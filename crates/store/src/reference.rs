@@ -13,6 +13,8 @@ pub enum ModelRef {
     Oci(crate::OciRef),
     /// A GGUF file already on disk.
     Local(PathBuf),
+    /// A model imported from disk with `ai-engine add`, by name.
+    LocalName(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,12 +55,14 @@ fn valid_part(s: &str) -> bool {
 
 impl ModelRef {
     /// Parse `hf.co/owner/repo[:tag]` (also `huggingface.co/...` and
-    /// `https://` forms), or a path to a `.gguf` file.
+    /// `https://`, `file://` forms), a path to a `.gguf` file, or the name
+    /// of a model added with `ai-engine add`.
     pub fn parse(s: &str) -> Result<ModelRef, ParseError> {
         let s = s.trim();
         let rest = s
             .strip_prefix("https://")
             .or_else(|| s.strip_prefix("http://"))
+            .or_else(|| s.strip_prefix("file://"))
             .unwrap_or(s);
         if let Some(r) = rest
             .strip_prefix("hf.co/")
@@ -85,15 +89,22 @@ impl ModelRef {
                 tag,
             }));
         }
-        if s.ends_with(".gguf") || s.starts_with('/') || s.starts_with("./") || s.starts_with("../")
+        if rest.ends_with(".gguf")
+            || rest.starts_with('/')
+            || rest.starts_with("./")
+            || rest.starts_with("../")
         {
-            return Ok(ModelRef::Local(PathBuf::from(s)));
+            return Ok(ModelRef::Local(PathBuf::from(rest)));
         }
         if let Some(r) = crate::OciRef::parse(rest) {
             return Ok(ModelRef::Oci(r));
         }
+        // A bare word: the name of a model imported with `ai-engine add`.
+        if !s.is_empty() && !s.contains('/') && !s.contains(':') {
+            return Ok(ModelRef::LocalName(s.to_string()));
+        }
         Err(ParseError(format!(
-            "{s}: not a model reference; use hf.co/OWNER/REPO[:TAG], REGISTRY/REPO[:TAG], or a path to a .gguf file"
+            "{s}: not a model reference; use hf.co/OWNER/REPO[:TAG], REGISTRY/REPO[:TAG], a path to a .gguf file, or the name of a model added with `ai-engine add PATH`"
         )))
     }
 }
@@ -130,6 +141,14 @@ mod tests {
         assert_eq!(
             ModelRef::parse("/srv/x.gguf"),
             Ok(ModelRef::Local("/srv/x.gguf".into()))
+        );
+        assert_eq!(
+            ModelRef::parse("file:///srv/x.gguf"),
+            Ok(ModelRef::Local("/srv/x.gguf".into()))
+        );
+        assert_eq!(
+            ModelRef::parse("qwen3-8b"),
+            Ok(ModelRef::LocalName("qwen3-8b".into()))
         );
         assert!(matches!(
             ModelRef::parse("registry.ollama.ai/library/qwen3:0.6b"),

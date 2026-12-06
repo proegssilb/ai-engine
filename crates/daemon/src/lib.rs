@@ -104,6 +104,22 @@ impl Daemon {
                     manifest: None,
                 })
             }
+            ModelRef::LocalName(name) => {
+                let m = self
+                    .stores
+                    .get(&ModelRef::LocalName(name.clone()))
+                    .map_err(|e| ApiError::internal(e.to_string()))?
+                    .ok_or_else(|| {
+                        ApiError::not_found(format!(
+                            "model {name} not found; add it first with `ai-engine add PATH`"
+                        ))
+                    })?;
+                Ok(Resolved {
+                    name: m.manifest.name.clone(),
+                    path: m.path,
+                    manifest: Some(m.manifest),
+                })
+            }
             ModelRef::Oci(o) => {
                 let m = self
                     .stores

@@ -38,6 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         ModelRef::Local(_) => return Err("local files don't need pulling".into()),
+        ModelRef::LocalName(n) => return Err(format!("{n} is already in the store").into()),
     };
     let hub = Hub::public()?;
     if dry {

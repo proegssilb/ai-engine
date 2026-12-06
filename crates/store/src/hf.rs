@@ -157,7 +157,7 @@ fn has_tag(stem: &str, tag: &str) -> bool {
 }
 
 /// `name-00001-of-00003` -> (name, 1, 3)
-fn strip_split(stem: &str) -> Option<(&str, u32, u32)> {
+pub(crate) fn strip_split(stem: &str) -> Option<(&str, u32, u32)> {
     let (rest, of) = stem.rsplit_once("-of-")?;
     let (name, idx) = rest.rsplit_once('-')?;
     if idx.len() != 5 || of.len() != 5 {

@@ -56,6 +56,7 @@ cargo build --release -p ai-engine --features cuda  # NVIDIA; CUDA_ARCHITECTURES
 target/release/ai-engine serve &                    # API on 127.0.0.1:11435, data in ~/.ai-engine
 target/release/ai-engine pull hf.co/Qwen/Qwen3-8B-GGUF:Q4_K_M
 target/release/ai-engine pull registry.example.com/team/model:q4   # or any OCI registry
+target/release/ai-engine add /data/Qwen3-8B-Q8_0.gguf              # a GGUF already on disk: hard-linked into the store, split sets included
 curl -s localhost:11435/api/chat -d '{"model":"hf.co/Qwen/Qwen3-8B-GGUF","messages":[{"role":"user","content":"Hi"}]}'
 target/release/ai-engine run hf.co/Qwen/Qwen3-8B-GGUF "Hi"   # one reply; without a prompt, a chat (Ctrl-D or /bye to leave)
 target/release/ai-engine place hf.co/Qwen/Qwen3-8B-GGUF   # where every weight really is
@@ -83,7 +84,7 @@ busy). Against the MVP list in [features.md](docs/features.md):
 | Area | Done | Not yet |
 |---|---|---|
 | Install | one binary (daemon, worker, CLI); config file; CUDA build (links; GPU run pending); systemd unit (`contrib/systemd`); portable CPU builds (x86-64 v2/v3/v4, `AIE_CPU_TARGET`); `tools/release.sh` and `install.sh` (see below for what is verified) | CUDA release asset never built end to end; v4 build compiled but not run (no AVX-512 here) |
-| Models | pull by Hugging Face shorthand and from OCI registries (verified, resumable, split models); local GGUF files; list, remove; several stores, one per disk, chosen at pull (`--store`) | registry credentials (v1) |
+| Models | pull by Hugging Face shorthand and from OCI registries (verified, resumable, split models); `add` imports local GGUF files (hard-linked when on the store's disk, split sets included); list, remove; several stores, one per disk, chosen at pull (`--store`) | registry credentials (v1) |
 | Serving | ollama and OpenAI APIs with streaming; several models at once; keep-alive; one request at a time per model | |
 | Placement | anatomy; auto-place (llama.cpp's fit); intents by share per tier; fit check by our estimate, then llama.cpp's dry run before loading; apply on reload; every load verified weight by weight; web UI with machine view and placement editor (`/ui/`) | KV cache placement (v1) |
 | Monitoring | per model: requests, tokens, prompt and generation speed, disk-tier residency (`/api/aie/stats`, UI); per device: free memory and what each model holds (`/api/aie/machine`); the machine view's RAM bar shows the last minute of host memory (ours, free, other, disk cache; blurred by how much each border moved), per NUMA node on multi-socket machines (verified on a one-node machine only); placement panel shows per-device weights/KV/scratch, expert cache split and disk-tier residency | Prometheus (v1) |
