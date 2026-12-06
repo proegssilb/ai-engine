@@ -13,7 +13,7 @@ pub enum ModelRef {
     Oci(crate::OciRef),
     /// A GGUF file already on disk.
     Local(PathBuf),
-    /// A model imported from disk with `ai-engine add`, by name.
+    /// A model imported into a store with `add`, named by a bare word.
     LocalName(String),
 }
 
@@ -55,14 +55,13 @@ fn valid_part(s: &str) -> bool {
 
 impl ModelRef {
     /// Parse `hf.co/owner/repo[:tag]` (also `huggingface.co/...` and
-    /// `https://`, `file://` forms), a path to a `.gguf` file, or the name
-    /// of a model added with `ai-engine add`.
+    /// `https://` forms), a path to a `.gguf` file, or a bare word naming
+    /// an imported local model.
     pub fn parse(s: &str) -> Result<ModelRef, ParseError> {
         let s = s.trim();
         let rest = s
             .strip_prefix("https://")
             .or_else(|| s.strip_prefix("http://"))
-            .or_else(|| s.strip_prefix("file://"))
             .unwrap_or(s);
         if let Some(r) = rest
             .strip_prefix("hf.co/")
@@ -89,22 +88,19 @@ impl ModelRef {
                 tag,
             }));
         }
-        if rest.ends_with(".gguf")
-            || rest.starts_with('/')
-            || rest.starts_with("./")
-            || rest.starts_with("../")
+        if s.ends_with(".gguf") || s.starts_with('/') || s.starts_with("./") || s.starts_with("../")
         {
-            return Ok(ModelRef::Local(PathBuf::from(rest)));
+            return Ok(ModelRef::Local(PathBuf::from(s)));
         }
         if let Some(r) = crate::OciRef::parse(rest) {
             return Ok(ModelRef::Oci(r));
         }
-        // A bare word: the name of a model imported with `ai-engine add`.
+        // A bare word (no `/` or `:`) names an imported local model.
         if !s.is_empty() && !s.contains('/') && !s.contains(':') {
             return Ok(ModelRef::LocalName(s.to_string()));
         }
         Err(ParseError(format!(
-            "{s}: not a model reference; use hf.co/OWNER/REPO[:TAG], REGISTRY/REPO[:TAG], a path to a .gguf file, or the name of a model added with `ai-engine add PATH`"
+            "{s}: not a model reference; use hf.co/OWNER/REPO[:TAG], REGISTRY/REPO[:TAG], or a path to a .gguf file"
         )))
     }
 }
@@ -142,14 +138,6 @@ mod tests {
             ModelRef::parse("/srv/x.gguf"),
             Ok(ModelRef::Local("/srv/x.gguf".into()))
         );
-        assert_eq!(
-            ModelRef::parse("file:///srv/x.gguf"),
-            Ok(ModelRef::Local("/srv/x.gguf".into()))
-        );
-        assert_eq!(
-            ModelRef::parse("qwen3-8b"),
-            Ok(ModelRef::LocalName("qwen3-8b".into()))
-        );
         assert!(matches!(
             ModelRef::parse("registry.ollama.ai/library/qwen3:0.6b"),
             Ok(ModelRef::Oci(_))
@@ -162,6 +150,15 @@ mod tests {
             panic!()
         };
         assert_eq!(r.to_string(), "hf.co/a/b:Q8_0");
+        // A bare word names a model imported with `add`.
+        assert_eq!(
+            ModelRef::parse("qwen3-local"),
+            Ok(ModelRef::LocalName("qwen3-local".into()))
+        );
+        assert_eq!(
+            ModelRef::parse("my.model"),
+            Ok(ModelRef::LocalName("my.model".into()))
+        );
     }
 
     #[test]

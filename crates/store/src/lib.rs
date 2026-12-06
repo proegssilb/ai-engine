@@ -7,8 +7,9 @@
 //! blobs/sha256/<hex>                         file content, verified on download
 //! blobs/sha256/<hex>.partial                 an interrupted download, resumed next time
 //! manifests/hf.co/<owner>/<repo>/<TAG>.json  what a reference resolved to
-//! manifests/local/<NAME>.json                 what `add` imported from disk
+//! manifests/local/<name>.json                 what `add` imported from a local file
 //! models/hf.co/<owner>/<repo>/<TAG>/<file>   symlinks with the original file names
+//! models/local/<name>/<file>                  the same, for imported local models
 //! ```
 //!
 //! The symlink folder exists because llama.cpp finds the parts of a split
@@ -123,7 +124,7 @@ pub enum Source {
         /// Manifest digest the reference resolved to.
         digest: String,
     },
-    /// A file imported from disk with `add`.
+    /// A GGUF file (or split set) imported from local disk with `add`.
     Local { name: String },
 }
 
@@ -339,50 +340,54 @@ impl Store {
         self.commit(&manifest)
     }
 
-    /// Import a GGUF file already on disk into the store, under `name`
-    /// (default: the file's stem, split suffix removed). A file named like a
-    /// split part (`name-0000N-of-0000M.gguf`) imports its whole set, in
-    /// order, so llama.cpp finds the parts by file name. Every file is hashed
-    /// into a content-addressed blob: hard-linked when that works, copied
-    /// across filesystems. The original file is left alone.
+    /// Import a local GGUF file as `name`, hard-linking its content into the
+    /// blob store where possible (a copy when that's not, e.g. across
+    /// filesystems). For a split file (`NAME-0000N-of-0000M.gguf`) every
+    /// sibling shard must sit beside it; they're imported in numeric order,
+    /// whatever shard is given. The default name is the file name without
+    /// `.gguf` and the split suffix.
     pub async fn add(
         &self,
-        src: &Path,
+        src: impl AsRef<Path>,
         name: Option<&str>,
         progress: &mut (dyn FnMut(Progress) + Send),
     ) -> Result<Model, Error> {
-        if !src.exists() {
-            return Err(Error::NotFound(src.display().to_string()));
-        }
-        let src = src.canonicalize()?;
-        if !src.is_file() {
-            return Err(Error::NotFound(format!("{} is not a file", src.display())));
-        }
-        let name = match name.map(str::trim).filter(|n| !n.is_empty()) {
-            Some(n) => n.to_string(),
-            None => hf::stem_of(&src.to_string_lossy()).unwrap_or_else(|| "model".to_string()),
-        };
-        if name.contains('/') || name.contains(':') {
-            return Err(Error::Manifest(format!(
-                "{name:?}: a model name can't contain '/' or ':'"
-            )));
-        }
-        let mut entries = Vec::new();
-        for f in self.split_set(&src)? {
-            let (sha256, size) = self.ingest(&f, progress).await?;
-            entries.push(FileEntry {
-                path: f
+        let src = std::fs::canonicalize(src)?;
+        let name = match name {
+            Some(n) => {
+                if !valid_name(n) {
+                    return Err(Error::Manifest(format!(
+                        "bad model name {n:?}: empty, or path-like ('/', ':' or '.')"
+                    )));
+                }
+                n.to_string()
+            }
+            None => {
+                let file = src
                     .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| Error::Manifest("file name isn't valid UTF-8".into()))?;
+                hf::stem_of(&src.to_string_lossy()).unwrap_or_else(|| file.to_string())
+            }
+        };
+        let shards = self.split_set(&src)?;
+        let mut entries = Vec::new();
+        for p in &shards {
+            let file = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| Error::Manifest("file name isn't valid UTF-8".into()))?;
+            let sha256 = self.ingest(p, file, progress).await?;
+            entries.push(FileEntry {
+                path: file.into(),
                 sha256,
-                size,
+                size: std::fs::metadata(p)?.len(),
             });
         }
         let manifest = Manifest {
             schema: 1,
             name: name.clone(),
-            source: Source::Local { name: name.clone() },
+            source: Source::Local { name },
             files: entries,
             pulled_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -392,107 +397,98 @@ impl Store {
         self.commit(&manifest)
     }
 
-    /// The file itself, or every part of its split set
-    /// (`name-0000N-of-0000M.gguf`), in order.
+    /// The files to import for `src`: itself, or, when its name carries a
+    /// split suffix, every shard `NAME-0000N-of-0000M.gguf` beside it in
+    /// numeric order (all must be present).
     fn split_set(&self, src: &Path) -> Result<Vec<PathBuf>, Error> {
-        let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-        let Some((name, idx, count)) = hf::strip_split(stem) else {
+        let stem = src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_suffix(".gguf"))
+            .and_then(hf::strip_split);
+        let Some((base, _, total)) = stem else {
             return Ok(vec![src.to_path_buf()]);
         };
-        if idx < 1 || idx > count {
-            return Err(Error::Manifest(format!(
-                "{}: part {idx} of {count} makes no sense",
-                src.display()
+        let dir = src.parent().unwrap_or(Path::new("."));
+        let missing: Vec<PathBuf> = (1..=total)
+            .map(|i| dir.join(format!("{base}-{i:05}-of-{total:05}.gguf")))
+            .filter(|p| !p.is_file())
+            .collect();
+        if !missing.is_empty() {
+            let where_ = missing
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(Error::NotFound(format!(
+                "{base} is split into {total} parts; missing: {where_}"
             )));
         }
-        let dir = src.parent().unwrap_or(Path::new("."));
-        let mut parts = Vec::new();
-        for i in 1..=count {
-            let p = dir.join(format!("{name}-{i:05}-of-{count:05}.gguf"));
-            if !p.is_file() {
-                return Err(Error::NotFound(p.display().to_string()));
-            }
-            parts.push(p);
-        }
-        Ok(parts)
+        Ok((1..=total)
+            .map(|i| dir.join(format!("{base}-{i:05}-of-{total:05}.gguf")))
+            .collect())
     }
 
-    /// Hash one file and place it in the store as a blob: hard-linked when
-    /// that works (importing then costs no space), copied otherwise.
-    /// Returns (sha256, size).
+    /// Hash a source file and get its content into `blobs/sha256/<digest>`:
+    /// reuse the blob if present, else hard-link the source (a copy across
+    /// filesystems). The source is left untouched. Returns the digest.
     async fn ingest(
         &self,
         src: &Path,
+        name: &str,
         progress: &mut (dyn FnMut(Progress) + Send),
-    ) -> Result<(String, u64), Error> {
-        let name = src
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| src.display().to_string());
-        let size = tokio::fs::metadata(src).await?.len();
-        let mut buf = vec![0u8; 1 << 20];
+    ) -> Result<String, Error> {
+        let size = std::fs::metadata(src)?.len();
         let mut hasher = Sha256::new();
-        let mut done = 0u64;
         let mut f = tokio::fs::File::open(src).await?;
-        while done < size {
-            let want = (size - done).min(buf.len() as u64) as usize;
-            let n = f.read(&mut buf[..want]).await?;
+        let mut buf = vec![0u8; 1 << 20];
+        let mut done = 0u64;
+        progress(Progress {
+            file: name.into(),
+            done,
+            total: size,
+        });
+        loop {
+            let n = f.read(&mut buf).await?;
             if n == 0 {
                 break;
             }
             hasher.update(&buf[..n]);
             done += n as u64;
             progress(Progress {
-                file: name.clone(),
+                file: name.into(),
                 done,
                 total: size,
             });
         }
-        if done != size {
-            return Err(Error::Http(format!(
-                "{name}: read {done} bytes, expected {size}"
-            )));
-        }
-        let sha = hex(&hasher.finalize());
-        let dest = self.blob_path(&sha);
-        if tokio::fs::metadata(&dest)
-            .await
-            .is_ok_and(|m| m.len() == size)
-        {
-            return Ok((sha, size));
-        }
-        if std::fs::hard_link(src, &dest).is_ok() {
-            return Ok((sha, size));
-        }
-        // hard-link failed (another filesystem, or no permission): copy
-        let partial = dest.with_extension("partial");
-        let mut inp = tokio::fs::File::open(src).await?;
-        let mut out = tokio::fs::File::create(&partial).await?;
-        done = 0;
-        while done < size {
-            let want = (size - done).min(buf.len() as u64) as usize;
-            let n = inp.read(&mut buf[..want]).await?;
-            if n == 0 {
-                break;
+        let digest = hex(&hasher.finalize());
+        let dest = self.blob_path(&digest);
+        if !dest.exists() {
+            match std::fs::hard_link(src, &dest) {
+                Ok(()) => {}
+                Err(_) => {
+                    let partial = dest.with_extension("partial");
+                    let mut inp = tokio::fs::File::open(src).await?;
+                    let mut out = tokio::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(&partial)
+                        .await?;
+                    loop {
+                        let n = inp.read(&mut buf).await?;
+                        if n == 0 {
+                            break;
+                        }
+                        out.write_all(&buf[..n]).await?;
+                    }
+                    out.flush().await?;
+                    drop(out);
+                    tokio::fs::rename(&partial, &dest).await?;
+                }
             }
-            out.write_all(&buf[..n]).await?;
-            done += n as u64;
-            progress(Progress {
-                file: name.clone(),
-                done,
-                total: size,
-            });
         }
-        out.flush().await?;
-        drop(out);
-        if done != size {
-            tokio::fs::remove_file(&partial).await.ok();
-            return Err(Error::Http(format!(
-                "{name}: copied {done} bytes, expected {size}"
-            )));
-        }
-        tokio::fs::rename(&partial, &dest).await?;
-        Ok((sha, size))
+        Ok(digest)
     }
 
     /// Download one blob unless present, resuming a partial download, and
@@ -673,7 +669,7 @@ impl Store {
     pub fn remove(&self, r: &ModelRef) -> Result<u64, Error> {
         let Some((ns, tag)) = ref_key(r) else {
             return Err(Error::Manifest(
-                "removing needs a tagged hf.co or registry reference".into(),
+                "removing needs a hf.co, registry or imported local model reference".into(),
             ));
         };
         let mp = self.manifest_path(&ns, &tag);
@@ -714,4 +710,14 @@ impl Store {
 
 pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// A model name must be a bare word: not empty, not path-like.
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains(':')
+        && name != "."
+        && name != ".."
 }

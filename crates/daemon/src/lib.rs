@@ -104,14 +104,14 @@ impl Daemon {
                     manifest: None,
                 })
             }
-            ModelRef::LocalName(name) => {
+            ModelRef::LocalName(n) => {
                 let m = self
                     .stores
-                    .get(&ModelRef::LocalName(name.clone()))
+                    .get(&ModelRef::LocalName(n))
                     .map_err(|e| ApiError::internal(e.to_string()))?
                     .ok_or_else(|| {
                         ApiError::not_found(format!(
-                            "model {name} not found; add it first with `ai-engine add PATH`"
+                            "model {name} not found; import it with `ai-engine add PATH`"
                         ))
                     })?;
                 Ok(Resolved {

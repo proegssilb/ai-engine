@@ -330,84 +330,6 @@ pub struct ModelReq {
     store: Option<String>,
 }
 
-#[derive(Deserialize)]
-pub struct AddReq {
-    /// Path to a GGUF file; a split part's path imports its whole set.
-    path: String,
-    /// Name the model; default: the file's stem, split suffix removed.
-    name: Option<String>,
-    /// Which store (disk) to put it in, by root path; default the first.
-    store: Option<String>,
-    stream: Option<bool>,
-}
-
-/// `ai-engine add PATH`: import a local GGUF file into the store, hard-linked
-/// when it's on the store's filesystem (features.md: use a GGUF already on
-/// disk). Split sets (`name-0000N-of-0000M.gguf`) import whole.
-pub async fn add(st: State, Body(r): Body<AddReq>) -> Result<Response, ApiError> {
-    // `file:///path/model.gguf` names the same file as the bare path
-    let path = std::path::PathBuf::from(r.path.strip_prefix("file://").unwrap_or(&r.path));
-    let meta = tokio::fs::metadata(&path)
-        .await
-        .map_err(|_| ApiError::not_found(format!("{} doesn't exist", path.display())))?;
-    if !meta.is_file() {
-        return Err(ApiError::bad_request(format!(
-            "{} is not a file",
-            path.display()
-        )));
-    }
-    let name = match r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
-        Some(n) => n.to_string(),
-        None => aie_store::hf::stem_of(&path.to_string_lossy()).unwrap_or_else(|| "model".into()),
-    };
-    if name.contains('/') || name.contains(':') {
-        return Err(ApiError::bad_request(format!(
-            "{name:?}: a model name can't contain '/' or ':'"
-        )));
-    }
-    st.0.stores
-        .pick(r.store.as_deref())
-        .map_err(ApiError::bad_request)?;
-    let store = r.store.clone();
-    let (tx, rx) = tokio::sync::mpsc::channel::<Value>(256);
-    let d = st.0.clone();
-    tokio::spawn(async move {
-        let _one = d.pulling.lock().await;
-        let tx2 = tx.clone();
-        let mut last = std::time::Instant::now() - Duration::from_secs(1);
-        let mut progress = |p: aie_store::Progress| {
-            if p.done == p.total || last.elapsed() > Duration::from_millis(250) {
-                last = std::time::Instant::now();
-                let _ = tx2.try_send(json!({ "status": format!("adding {}", p.file), "digest": p.file, "total": p.total, "completed": p.done }));
-            }
-        };
-        let result = d
-            .stores
-            .pick(store.as_deref())
-            .expect("store checked before the add started")
-            .add(&path, Some(&name), &mut progress)
-            .await;
-        let _ = match result {
-            Ok(m) => {
-                let _ = tx.send(json!({ "status": "writing manifest" })).await;
-                tx.send(json!({ "status": "success", "name": m.manifest.name, "size": m.manifest.size() })).await
-            }
-            Err(e) => tx.send(json!({ "error": e.to_string() })).await,
-        };
-    });
-    let events = tokio_stream::wrappers::ReceiverStream::new(rx);
-    if r.stream.unwrap_or(true) {
-        return Ok(ndjson(events));
-    }
-    let all: Vec<Value> = events.collect().await;
-    match all.last() {
-        Some(v) if v.get("error").is_some() => Err(ApiError::internal(
-            v["error"].as_str().unwrap_or("").to_string(),
-        )),
-        _ => Ok(Json(json!({ "status": "success" })).into_response()),
-    }
-}
-
 pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, ApiError> {
     let res = st.0.resolve(&r.model)?;
     let g =
@@ -442,9 +364,12 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
 
 pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiError> {
     let target = ModelRef::parse(&r.model).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    if matches!(target, ModelRef::Local(_) | ModelRef::LocalName(_)) {
+    if matches!(target, ModelRef::Local(_)) {
+        return Err(ApiError::bad_request("local files don't need pulling"));
+    }
+    if matches!(target, ModelRef::LocalName(_)) {
         return Err(ApiError::bad_request(
-            "local files don't need pulling; `ai-engine add PATH` imports one into the store",
+            "imported models are already local; use `ai-engine add PATH` to import a GGUF",
         ));
     }
     st.0.stores
@@ -489,6 +414,72 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
                 let _ = tx.send(json!({ "status": "writing manifest" })).await;
                 tx.send(json!({ "status": "success" })).await
             }
+            Err(e) => tx.send(json!({ "error": e.to_string() })).await,
+        };
+    });
+    let events = tokio_stream::wrappers::ReceiverStream::new(rx);
+    if r.stream.unwrap_or(true) {
+        return Ok(ndjson(events));
+    }
+    let all: Vec<Value> = events.collect().await;
+    match all.last() {
+        Some(v) if v.get("error").is_some() => Err(ApiError::internal(
+            v["error"].as_str().unwrap_or("").to_string(),
+        )),
+        _ => Ok(Json(json!({ "status": "success" })).into_response()),
+    }
+}
+
+/// Import a local GGUF file (and, for a split model, its sibling shards)
+/// into a store, where it gets a stable name like a pulled model.
+#[derive(Deserialize)]
+pub struct AddReq {
+    /// Path to a GGUF file; a split file's shards must sit beside it.
+    path: String,
+    /// Name to import under; default the file name's stem.
+    name: Option<String>,
+    /// Which store (disk) to import into, by root path; default the first.
+    store: Option<String>,
+    stream: Option<bool>,
+}
+
+pub async fn add(st: State, Body(r): Body<AddReq>) -> Result<Response, ApiError> {
+    let src = std::path::Path::new(&r.path);
+    let canonical = std::fs::canonicalize(src)
+        .map_err(|e| ApiError::bad_request(format!("{}: {e}", r.path)))?;
+    if !canonical.is_file() {
+        return Err(ApiError::bad_request(format!(
+            "{} isn't a file",
+            canonical.display()
+        )));
+    }
+    st.0.stores
+        .pick(r.store.as_deref())
+        .map_err(ApiError::bad_request)?;
+    let store = r.store.clone();
+    let name = r.name.clone();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Value>(256);
+    let d = st.0.clone();
+    tokio::spawn(async move {
+        let _one = d.pulling.lock().await;
+        let tx2 = tx.clone();
+        let mut last = std::time::Instant::now() - Duration::from_secs(1);
+        let mut progress = |p: aie_store::Progress| {
+            if p.done == p.total || last.elapsed() > Duration::from_millis(250) {
+                last = std::time::Instant::now();
+                let _ = tx2.try_send(json!({ "status": format!("adding {}", p.file), "total": p.total, "completed": p.done }));
+            }
+        };
+        let result = d
+            .stores
+            .pick(store.as_deref())
+            .expect("store checked before the import started")
+            .add(&canonical, name.as_deref(), &mut progress)
+            .await;
+        let _ = match result {
+            Ok(m) => tx
+                .send(json!({ "status": "success", "name": m.manifest.name, "size": m.manifest.size() }))
+                .await,
             Err(e) => tx.send(json!({ "error": e.to_string() })).await,
         };
     });

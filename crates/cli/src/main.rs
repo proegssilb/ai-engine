@@ -37,16 +37,15 @@ enum Cmd {
         #[arg(long)]
         store: Option<String>,
     },
-    /// Add a local GGUF file to the store (split sets, named like
-    /// NAME-00001-of-00002.gguf, import whole). Hard-linked when the file is
-    /// on the store's filesystem, copied otherwise; the original is left alone.
+    /// Import a local GGUF file (and, for a split model, its sibling shards)
+    /// into a store, so it gets a stable name like a pulled model.
     Add {
-        /// Path to a GGUF file, or a file:// URL naming one.
-        path: String,
-        /// Name the model; default: the file's name without .gguf and split suffix.
+        /// Path to a GGUF file; a split file's shards must sit beside it.
+        path: PathBuf,
+        /// Name to import under; default the file name's stem.
         #[arg(long)]
         name: Option<String>,
-        /// Which store (disk) to put it in, by root path; default the first.
+        /// Which store (disk) to import into, by root path; default the first.
         #[arg(long)]
         store: Option<String>,
     },
@@ -212,10 +211,11 @@ fn human(b: u64) -> String {
 }
 
 async fn pull(host: &str, model: &str, store: Option<String>) -> Result<(), String> {
-    stream(
+    stream_progress(
         host,
         "/api/pull",
-        json!({ "model": model, "stream": true, "store": store }),
+        &json!({ "model": model, "stream": true, "store": store }),
+        "pull failed",
     )
     .await?;
     Ok(())
@@ -223,36 +223,54 @@ async fn pull(host: &str, model: &str, store: Option<String>) -> Result<(), Stri
 
 async fn add(
     host: &str,
-    path: &str,
+    path: &std::path::Path,
     name: Option<String>,
     store: Option<String>,
 ) -> Result<(), String> {
-    let last = stream(
+    // Resolve relative paths in the caller's directory, not the daemon's.
+    let path = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let v = stream_progress(
         host,
         "/api/add",
-        json!({ "path": path, "name": name, "store": store, "stream": true }),
+        &json!({ "path": path, "name": name, "store": store, "stream": true }),
+        "add failed",
     )
     .await?;
-    let name = last["name"].as_str().unwrap_or(path);
     println!(
-        "added {name} ({})",
-        human(last["size"].as_u64().unwrap_or(0))
+        "added {} ({})",
+        v["name"].as_str().unwrap_or_default(),
+        human(v["size"].as_u64().unwrap_or(0))
     );
     Ok(())
 }
 
-/// POST `body` to `path` on the daemon and print its NDJSON progress; returns
+/// POST to the daemon and read its NDJSON progress stream, showing progress
+/// on stderr; an error event, or a non-success HTTP status, fails. Returns
 /// the last event.
-async fn stream(host: &str, path: &str, body: Value) -> Result<Value, String> {
+async fn stream_progress(
+    host: &str,
+    path: &str,
+    body: &Value,
+    failed: &str,
+) -> Result<Value, String> {
     let mut resp = reqwest::Client::new()
         .post(url(host, path))
-        .json(&body)
+        .json(body)
         .send()
         .await
         .map_err(|e| format!("can't reach the daemon at {host} ({e})"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let v: Value = resp.json().await.unwrap_or(Value::Null);
+        return Err(v
+            .get("error")
+            .and_then(|e| e.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| format!("HTTP {status}")));
+    }
+    let mut final_event = Value::Null;
     let mut buf = Vec::new();
     let mut last = String::new();
-    let mut lastv = Value::Null;
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
         buf.extend_from_slice(&chunk);
         while let Some(i) = buf.iter().position(|&b| b == b'\n') {
@@ -262,7 +280,7 @@ async fn stream(host: &str, path: &str, body: Value) -> Result<Value, String> {
             };
             if let Some(e) = v.get("error") {
                 eprintln!();
-                return Err(e.as_str().unwrap_or("pull failed").to_string());
+                return Err(e.as_str().unwrap_or(failed).to_string());
             }
             let status = v["status"].as_str().unwrap_or("");
             match (
@@ -285,20 +303,10 @@ async fn stream(host: &str, path: &str, body: Value) -> Result<Value, String> {
                     eprintln!("{status}");
                 }
             }
-            lastv = v;
+            final_event = v;
         }
     }
-    // an error answered before streaming started comes as a plain JSON body,
-    // without the trailing newline the loop above waits for
-    if !resp.status().is_success() {
-        let v: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
-        return Err(v
-            .get("error")
-            .and_then(|e| e.as_str())
-            .map(String::from)
-            .unwrap_or_else(|| format!("HTTP {}", resp.status())));
-    }
-    Ok(lastv)
+    Ok(final_event)
 }
 
 /// One streamed reply from /api/chat (ollama's NDJSON): the text goes to
