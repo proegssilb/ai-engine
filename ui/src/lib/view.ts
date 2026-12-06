@@ -29,6 +29,8 @@ export interface HwBox {
   path?: string
   /** what the device reports in use, all processes */
   deviceUsed?: number
+  /** why the device's memory couldn't be measured; total/deviceUsed are then not a measurement */
+  error?: string
 }
 
 export interface Panel {
@@ -327,7 +329,7 @@ export function buildView(input: ViewInput): View {
   let g = 0
   machine.devices.forEach((d) => {
     if (!d.gpu) return
-    add({ key: `gpu${g}`, kind: 'gpu', title: `GPU ${g}`, detail: d.description, total: d.total, node: nodeOf(d.numa_node), deviceUsed: d.total - d.free })
+    add({ key: `gpu${g}`, kind: 'gpu', title: `GPU ${g}`, detail: d.description, total: d.total, node: nodeOf(d.numa_node), deviceUsed: d.total - d.free, error: d.error ?? undefined })
     g++
   })
   const disks = machine.disks?.length ? machine.disks : machine.disk ? [machine.disk] : []

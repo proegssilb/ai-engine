@@ -71,7 +71,7 @@ pub fn probe() -> serde_json::Value {
         .map(|d| {
             // unknown stays unknown here: the UI decides where such a device goes
             let node = d.pci_bus_id.as_deref().and_then(|p| numa::pci_node_opt(Path::new("/"), p));
-            serde_json::json!({ "name": d.name, "description": d.description, "total": d.total, "free": d.free, "gpu": d.is_gpu, "pci_bus_id": d.pci_bus_id, "numa_node": node })
+            serde_json::json!({ "name": d.name, "description": d.description, "total": d.total, "free": d.free, "gpu": d.is_gpu, "pci_bus_id": d.pci_bus_id, "numa_node": node, "error": d.memory_error })
         })
         .collect();
     let m = machine();
@@ -92,11 +92,17 @@ pub fn probe() -> serde_json::Value {
 
 /// GPUs as llama.cpp sees them, and host RAM from /proc/meminfo.
 pub fn machine() -> aie_plan::fit::Machine {
-    let gpus = aie_llama::devices()
-        .into_iter()
+    machine_of(&aie_llama::devices())
+}
+
+/// The fit machine from an already-enumerated device list: GPUs as llama.cpp
+/// sees them, and host RAM from /proc/meminfo.
+fn machine_of(devices: &[aie_llama::Device]) -> aie_plan::fit::Machine {
+    let gpus = devices
+        .iter()
         .filter(|d| d.is_gpu)
         .map(|d| aie_plan::fit::Capacity {
-            name: d.name,
+            name: d.name.clone(),
             total: d.total,
             free: d.free,
         })
@@ -126,7 +132,24 @@ fn decide(cfg: &Config, anatomy: &aie_anatomy::Anatomy) -> Result<(Plan, Setting
     match &cfg.placement {
         Placement::Planned { plan, settings } => Ok((plan.clone(), settings.clone())),
         Placement::Intent { intent } => {
-            let machine = machine();
+            let devices = aie_llama::devices();
+            // A GPU whose memory couldn't be measured (a failed query: 0 free,
+            // 0 total, say what for) must not be checked against: its numbers
+            // aren't a measurement, and feeding them to the fit check makes the
+            // check say the card is empty (#4).
+            let mut broken: Vec<String> = devices
+                .iter()
+                .filter(|d| d.is_gpu)
+                .filter_map(|d| d.memory_error.as_ref().map(|e| format!("{}: {e}", d.name)))
+                .collect();
+            if !broken.is_empty() {
+                broken.sort();
+                return Err(format!(
+                    "can't check this placement: a GPU's memory couldn't be measured ({})",
+                    broken.join("; ")
+                ));
+            }
+            let machine = machine_of(&devices);
             let gpus = machine.gpus.len() as u32;
             let plan = aie_plan::plan(anatomy, intent, gpus).map_err(|e| e.to_string())?;
             let report = aie_plan::fit::check(

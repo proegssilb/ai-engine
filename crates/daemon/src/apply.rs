@@ -24,6 +24,9 @@ pub struct Device {
     pub total: u64,
     /// Free right now (RAM: available, i.e. including cache that can be dropped).
     pub free: u64,
+    /// Why the device's memory couldn't be measured (a failed query, #4); the
+    /// numbers above are then not a measurement.
+    pub error: Option<String>,
 }
 
 /// Bytes a model holds (or would hold) per device.
@@ -114,8 +117,17 @@ pub fn check(
             .filter_map(|(m, r)| Some((m.clone(), *r.as_ref().ok()?.get(&d.name)?)))
             .collect();
         let need: u64 = by_model.values().sum();
-        let fits = need <= available;
-        if !fits {
+        // A device whose memory couldn't be measured (a failed query, #4): don't
+        // pretend it's a zero-byte card -- fail any proposed use of it with the
+        // query error, and don't block an edit that doesn't use it.
+        let fits = match &d.error {
+            Some(e) if need > 0 => {
+                problems.push(format!("{} couldn't be checked: {}", label(&d.name), e));
+                false
+            }
+            _ => need <= available,
+        };
+        if !fits && d.error.is_none() {
             let who: Vec<String> = by_model
                 .iter()
                 .map(|(m, b)| format!("{m} {}", gib(*b)))
@@ -170,6 +182,7 @@ mod tests {
             name: name.into(),
             total,
             free,
+            error: None,
         }
     }
     fn u(pairs: &[(&str, u64)]) -> Usage {
@@ -226,6 +239,31 @@ mod tests {
                 "a: core layers can't go on disk",
                 "b: GPU 1 doesn't exist on this machine"
             ]
+        );
+    }
+
+    #[test]
+    fn an_unqueryable_gpu_fails_any_use_of_it_but_not_an_edit_that_skips_it() {
+        let devices = [
+            Device {
+                name: "CUDA0".into(),
+                total: 0,
+                free: 0,
+                error: Some("NVML: out of memory".into()),
+            },
+            dev(RAM, 64 * G, 40 * G),
+        ];
+        // An edit that doesn't touch the GPU isn't blocked by it.
+        let edits = [("a".to_string(), Ok(u(&[(RAM, 10 * G)])))];
+        let c = check(&devices, &edits, &[]);
+        assert!(c.fits, "{:?}", c.problems);
+        // An edit that does can't be checked against fabricated zero capacities.
+        let edits = [("a".to_string(), Ok(u(&[("CUDA0", G)])))];
+        let c = check(&devices, &edits, &[]);
+        assert!(!c.fits);
+        assert_eq!(
+            c.problems,
+            ["GPU 0 couldn't be checked: NVML: out of memory"]
         );
     }
 

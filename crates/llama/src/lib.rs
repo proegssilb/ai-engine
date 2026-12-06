@@ -37,9 +37,10 @@ pub mod sys {
     include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
 
-use std::ffi::CStr;
+use std::collections::BTreeMap;
+use std::ffi::{CStr, CString};
 use std::fmt;
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
 
 pub type Token = i32;
 
@@ -136,6 +137,10 @@ pub struct Device {
     pub is_gpu: bool,
     /// PCI address as ggml reports it (`0000:c1:00.0`), when it knows one.
     pub pci_bus_id: Option<String>,
+    /// Why the memory numbers couldn't be queried, when neither NVML nor
+    /// ggml could read them: a `0/0` from `cudaMemGetInfo` on a busy card is
+    /// a failed query, not a measurement, so it must never pass as one (#4).
+    pub memory_error: Option<String>,
 }
 
 fn dev_count() -> usize {
@@ -145,45 +150,321 @@ fn dev_count() -> usize {
 }
 
 /// Devices llama.cpp can use, in its order (GPU index = position among GPUs).
+///
+/// For NVIDIA GPUs, memory comes from NVML (the driver) whenever its library
+/// can be loaded and initialised: NVML reads the card without a CUDA context,
+/// so its `total` is right even when the card is so busy that ggml's
+/// `cudaMemGetInfo` fails and reports `0/0`. When neither source can be
+/// queried, the device carries a [`Device::memory_error`] saying why, instead
+/// of passing a failed query off as a measurement of no memory (#4).
 pub fn devices() -> Vec<Device> {
     init();
     // Backends can log while reporting memory.
     let _log = log_read();
-    // SAFETY: `init()` ran above, so the device registry is set up; every index is below
-    // ggml_backend_dev_count(), so each `d` is a registered device. `props` is zeroed first,
-    // which is a valid value for this plain struct of pointers, sizes and flags, and ggml fills
-    // it in. The returned strings are NUL-terminated and owned by the device, which lives for
-    // the process; they're copied before returning.
+    let mut rows: Vec<Device> = Vec::new();
+    let mut ggml_errors: Vec<Option<String>> = Vec::new();
+    // SAFETY: `init()` ran above, so the device registry is set up; every index
+    // is below ggml_backend_dev_count(), so each `d` is a registered device.
+    // `props` is zeroed first, which is a valid value for this plain struct of
+    // pointers, sizes and flags, and ggml fills it in (the memory fields come
+    // from the backend's own get_memory). The strings ggml returns are
+    // NUL-terminated and owned by the device, which lives for the process;
+    // they're copied before returning.
     unsafe {
-        (0..sys::ggml_backend_dev_count())
-            .map(|i| {
-                let d = sys::ggml_backend_dev_get(i);
-                let (mut free, mut total) = (0usize, 0usize);
-                sys::ggml_backend_dev_memory(d, &mut free, &mut total);
-                let mut props: sys::ggml_backend_dev_props = std::mem::zeroed();
-                sys::ggml_backend_dev_get_props(d, &mut props);
-                let pci_bus_id = (!props.device_id.is_null()).then(|| {
-                    CStr::from_ptr(props.device_id)
-                        .to_string_lossy()
-                        .to_lowercase()
-                });
-                Device {
-                    name: CStr::from_ptr(sys::ggml_backend_dev_name(d))
-                        .to_string_lossy()
-                        .into_owned(),
-                    description: CStr::from_ptr(sys::ggml_backend_dev_description(d))
-                        .to_string_lossy()
-                        .into_owned(),
-                    free: free as u64,
-                    total: total as u64,
-                    is_gpu: sys::ggml_backend_dev_type(d)
-                        == sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_GPU,
-                    pci_bus_id,
-                }
-            })
-            .collect()
+        for i in 0..sys::ggml_backend_dev_count() {
+            let d = sys::ggml_backend_dev_get(i);
+            // ggml logs a warning when it can't read the device's memory (a busy
+            // card: "cudaMemGetInfo failed"); keep the line it just logged.
+            let before = ggml_mem_warnings().len();
+            let mut props: sys::ggml_backend_dev_props = std::mem::zeroed();
+            sys::ggml_backend_dev_get_props(d, &mut props);
+            let warns = ggml_mem_warnings();
+            ggml_errors.push((warns.len() > before).then(|| warns[before].clone()));
+            let pci_bus_id = (!props.device_id.is_null()).then(|| {
+                CStr::from_ptr(props.device_id)
+                    .to_string_lossy()
+                    .to_lowercase()
+            });
+            rows.push(Device {
+                name: CStr::from_ptr(sys::ggml_backend_dev_name(d))
+                    .to_string_lossy()
+                    .into_owned(),
+                description: CStr::from_ptr(sys::ggml_backend_dev_description(d))
+                    .to_string_lossy()
+                    .into_owned(),
+                free: props.memory_free as u64,
+                total: props.memory_total as u64,
+                is_gpu: sys::ggml_backend_dev_type(d)
+                    == sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_GPU,
+                pci_bus_id,
+                memory_error: None,
+            });
+        }
+    }
+    // NVML: the driver's own numbers, looked up by the PCI bus ids ggml knows.
+    let ids: Vec<&str> = rows
+        .iter()
+        .filter(|d| d.is_gpu)
+        .filter_map(|d| d.pci_bus_id.as_deref())
+        .collect();
+    let nvml = nvml_memories(&ids);
+    for (d, ggml_error) in rows.iter_mut().zip(ggml_errors) {
+        let query = match (d.is_gpu, d.pci_bus_id.as_deref()) {
+            (true, Some(pci)) => nvml.get(pci).cloned(),
+            _ => None,
+        };
+        let (free, total, memory_error) =
+            select_memory(query, d.free, d.total, ggml_error.as_deref());
+        d.free = free;
+        d.total = total;
+        d.memory_error = memory_error;
+    }
+    rows
+}
+
+/// The memory warnings ggml has logged (its log, captured by [`log`]): the
+/// backend logs a `cudaMemGetInfo failed` warning when the device's memory
+/// can't be read (e.g. a busy card), instead of failing the query.
+fn ggml_mem_warnings() -> Vec<String> {
+    log::grep("cudaMemGetInfo failed")
+}
+
+/// Pick the memory a device reports, and say why there is none when there is
+/// none.
+///
+/// NVML wins whenever it answers (it reads the card without a CUDA context, so
+/// a busy card still reports its real capacity); ggml's numbers are the
+/// fallback; when both sources failed, the device gets an error saying so
+/// rather than a `0/0` that reads like a broken card and feeds bad numbers to
+/// the fit check (#4).
+fn select_memory(
+    nvml: Option<Result<(u64, u64), String>>,
+    ggml_free: u64,
+    ggml_total: u64,
+    ggml_error: Option<&str>,
+) -> (u64, u64, Option<String>) {
+    if let Some(Ok((free, total))) = nvml {
+        return (free, total, None);
+    }
+    if ggml_free + ggml_total > 0 {
+        return (ggml_free, ggml_total, None);
+    }
+    let mut why: Vec<String> = Vec::new();
+    if let Some(Err(e)) = nvml {
+        why.push(format!("NVML: {e}"));
+    }
+    if let Some(e) = ggml_error {
+        why.push(e.to_string());
+    }
+    if why.is_empty() {
+        why.push("the device reported 0 bytes free and 0 bytes total".into());
+    }
+    (0, 0, Some(why.join("; ")))
+}
+
+// ---- NVML ---------------------------------------------------------------
+//
+// The driver's own view of the card: total memory needs no CUDA context, so
+// NVML can read it while the card is too busy for ggml's `cudaMemGetInfo`.
+// Loaded dynamically from the driver's library, like llama.cpp does; there is
+// no build-time dependency.
+
+/// NVML's device handle (`nvmlDevice_t`): an opaque pointer.
+type NvmlDevice = *mut libc::c_void;
+
+/// `nvmlDeviceGetMemoryInfo`'s output: three byte counts.
+#[repr(C)]
+struct NvmlMemory {
+    total: u64,
+    free: u64,
+    used: u64,
+}
+
+/// The NVML entry points used here, resolved from the driver's library at
+/// first use. `None` when the library can't be loaded: no NVIDIA driver, or a
+/// CPU-only host.
+struct Nvml {
+    init: unsafe extern "C" fn() -> libc::c_int,
+    shutdown: unsafe extern "C" fn() -> libc::c_int,
+    by_pci_bus_id: unsafe extern "C" fn(*const libc::c_char, *mut NvmlDevice) -> libc::c_int,
+    get_memory_info: unsafe extern "C" fn(NvmlDevice, *mut NvmlMemory) -> libc::c_int,
+    error_string: unsafe extern "C" fn(libc::c_int) -> *const libc::c_char,
+}
+
+static NVML: OnceLock<Option<Nvml>> = OnceLock::new();
+
+fn nvml() -> Option<&'static Nvml> {
+    NVML.get_or_init(load_nvml).as_ref()
+}
+
+/// `dlopen` the driver's NVML library and resolve the functions used here.
+fn load_nvml() -> Option<Nvml> {
+    for name in ["libnvidia-ml.so.1", "libnvidia-ml.so"] {
+        if let Some(n) = open_nvml(name) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// `dlsym` one function of a loaded library: its address, or `None` if the
+/// symbol isn't there.
+fn dlsym_raw(lib: *mut libc::c_void, name: &str) -> Option<*mut libc::c_void> {
+    let name = CString::new(name).ok()?;
+    // SAFETY: dlsym takes an open library handle and a NUL-terminated name from
+    // the CString; the return is the symbol's address, or null.
+    let f = unsafe { libc::dlsym(lib, name.as_ptr()) };
+    (!f.is_null()).then_some(f)
+}
+
+/// Load the library called `name` and resolve NVML's entry points from it.
+fn open_nvml(name: &str) -> Option<Nvml> {
+    let name = CString::new(name).ok()?;
+    // SAFETY: dlopen takes a NUL-terminated name from the CString and returns a
+    // handle or null; RTLD_NOW resolves everything eagerly.
+    let lib = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    if lib.is_null() {
+        return None;
+    }
+    // SAFETY: each symbol is resolved by the name NVML's header gives it, and
+    // each transmute names the exact signature its `Nvml` field expects.
+    let n = unsafe {
+        type Init = unsafe extern "C" fn() -> libc::c_int;
+        Nvml {
+            init: std::mem::transmute::<*mut libc::c_void, Init>(dlsym_raw(lib, "nvmlInit_v2")?),
+            shutdown: std::mem::transmute::<*mut libc::c_void, Init>(dlsym_raw(
+                lib,
+                "nvmlShutdown",
+            )?),
+            by_pci_bus_id: std::mem::transmute::<
+                *mut libc::c_void,
+                unsafe extern "C" fn(*const libc::c_char, *mut NvmlDevice) -> libc::c_int,
+            >(dlsym_raw(lib, "nvmlDeviceGetHandleByPciBusId_v2")?),
+            get_memory_info: std::mem::transmute::<
+                *mut libc::c_void,
+                unsafe extern "C" fn(NvmlDevice, *mut NvmlMemory) -> libc::c_int,
+            >(dlsym_raw(lib, "nvmlDeviceGetMemoryInfo")?),
+            error_string: std::mem::transmute::<
+                *mut libc::c_void,
+                unsafe extern "C" fn(libc::c_int) -> *const libc::c_char,
+            >(dlsym_raw(lib, "nvmlErrorString")?),
+        }
+    };
+    Some(n)
+}
+
+/// NVML's memory for each NVIDIA device, by its PCI bus id: empty when the
+/// driver's library can't be loaded, one entry per id that NVML couldn't look
+/// up otherwise.
+fn nvml_memories(pci_ids: &[&str]) -> BTreeMap<String, Result<(u64, u64), String>> {
+    let mut out = BTreeMap::new();
+    let Some(n) = nvml() else { return out };
+    // SAFETY: nvmlInit_v2 has no preconditions beyond the loaded library; it
+    // initialises the driver's management interface process-globally.
+    let err = unsafe { (n.init)() };
+    if err != 0 {
+        let msg = nvml_error(n, err);
+        for id in pci_ids {
+            out.insert((*id).to_string(), Err(msg.clone()));
+        }
+        return out;
+    }
+    for id in pci_ids {
+        out.insert((*id).to_string(), nvml_memory(n, id));
+    }
+    // SAFETY: nvmlShutdown takes no arguments and its result is not needed.
+    unsafe { (n.shutdown)() };
+    out
+}
+
+/// One device's memory per NVML, looked up by PCI bus id.
+fn nvml_memory(n: &Nvml, pci: &str) -> Result<(u64, u64), String> {
+    let pci = CString::new(pci).map_err(|_| "the PCI bus id contained a NUL byte".to_string())?;
+    let mut dev: NvmlDevice = std::ptr::null_mut();
+    // SAFETY: nvmlDeviceGetHandleByPciBusId_v2 takes the NUL-terminated bus id
+    // from the CString and a pointer to a handle it fills in on success.
+    let err = unsafe { (n.by_pci_bus_id)(pci.as_ptr(), &mut dev) };
+    if err != 0 {
+        return Err(nvml_error(n, err));
+    }
+    let mut mem = NvmlMemory {
+        total: 0,
+        free: 0,
+        used: 0,
+    };
+    // SAFETY: `dev` is a live device handle returned by the call above; the
+    // memory struct is zeroed, which NVML overwrites.
+    let err = unsafe { (n.get_memory_info)(dev, &mut mem) };
+    if err != 0 {
+        return Err(nvml_error(n, err));
+    }
+    Ok((mem.free, mem.total))
+}
+
+/// NVML's name for an error code.
+fn nvml_error(n: &Nvml, err: libc::c_int) -> String {
+    // SAFETY: nvmlErrorString returns a NUL-terminated string that stays
+    // valid for the process, for any error code; it is copied here.
+    unsafe {
+        let s = (n.error_string)(err);
+        if s.is_null() {
+            format!("NVML error {err}")
+        } else {
+            CStr::from_ptr(s).to_string_lossy().into_owned()
+        }
     }
 }
 
 /// Whether this build includes the CUDA backend.
 pub const CUDA: bool = cfg!(feature = "cuda");
+
+#[cfg(test)]
+mod tests {
+    use super::select_memory;
+
+    #[test]
+    fn valid_ggml_memory_is_kept_when_nvml_is_not_queried() {
+        let (free, total, error) = select_memory(None, 20 << 30, 32 << 30, None);
+        assert_eq!((free, total), (20 << 30, 32 << 30));
+        assert_eq!(error, None);
+    }
+
+    #[test]
+    fn ggml_zero_zero_with_nvml_reports_the_cards_memory() {
+        // A busy card: ggml's cudaMemGetInfo failed (0/0, and the warning it
+        // logged), NVML read the real capacity without a CUDA context.
+        let (free, total, error) = select_memory(
+            Some(Ok((400 << 20, 32 << 30))),
+            0,
+            0,
+            Some(
+                "ggml_backend_cuda_device_get_memory: cudaMemGetInfo failed (out of memory), returning 0/0",
+            ),
+        );
+        assert_eq!((free, total), (400 << 20, 32 << 30));
+        assert_eq!(error, None);
+    }
+
+    #[test]
+    fn both_sources_failed_say_why_instead_of_reporting_zero() {
+        let (free, total, error) = select_memory(
+            Some(Err("out of memory".into())),
+            0,
+            0,
+            Some(
+                "ggml_backend_cuda_device_get_memory: cudaMemGetInfo failed (out of memory), returning 0/0",
+            ),
+        );
+        assert_eq!((free, total), (0, 0));
+        let error = error.expect("an unqueryable device must say why");
+        assert!(error.contains("NVML: out of memory"), "{error}");
+        assert!(error.contains("cudaMemGetInfo failed"), "{error}");
+    }
+
+    #[test]
+    fn zero_zero_with_nothing_to_query_it_says_so() {
+        let (free, total, error) = select_memory(None, 0, 0, None);
+        assert_eq!((free, total), (0, 0));
+        assert!(error.is_some());
+    }
+}

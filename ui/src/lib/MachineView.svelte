@@ -46,9 +46,10 @@
   const ours = (b: HwBox) => chipsOf(b).reduce((s, c) => s + c.bytes, 0)
   const isSel = (c: Chip) => !!selected && selected.model === c.model && selected.sub !== null && selected.sub === c.sub
   // header: used / capacity. Devices and disks: what the device reports (the same number
-  // their bar draws); RAM: our models' exact memory.
+  // their bar draws); RAM: our models' exact memory. A device whose memory
+  // couldn't be measured says so instead of showing 0/0.
   const used = (b: HwBox) => projected[b.key] ?? Math.max(b.deviceUsed ?? 0, ours(b))
-  const headText = (b: HwBox) => (b.kind === 'ram' ? pair(ours(b), b.total) : pair(used(b), b.total))
+  const headText = (b: HwBox) => (b.error ? 'memory unknown' : b.kind === 'ram' ? pair(ours(b), b.total) : pair(used(b), b.total))
   // linear usage bar: our pieces in model colours, then whatever else the device reports used
   function segs(b: HwBox) {
     const T = Math.max(b.total, 1)
@@ -106,6 +107,7 @@
                   <div class="why">{reason(b.key)}</div>
                 {/if}
                 {#if over[b.key]}<div class="why over">{over[b.key]}</div>{/if}
+                {#if b.error}<div class="why">{b.error}</div>{/if}
                 {#if b.kind === 'cpu'}
                   <p class="cpu-note muted">Compute only. Runs what sits in RAM {b.node}.</p>
                   {#each runsOf(b) as c (c.id)}
@@ -126,7 +128,7 @@
                   {#if b.kind === 'disk'}
                     <div class="free">{chipsOf(b).length ? '' : 'Empty. '}{bigsize(Math.max(0, b.total - (b.deviceUsed ?? 0)))} free</div>
                   {:else if !chipsOf(b).length}
-                    <div class="empty">Empty.</div>
+                    <div class="empty">{b.error ? 'memory unknown' : 'Empty.'}</div>
                   {/if}
                 {/if}
               </div>

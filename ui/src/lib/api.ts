@@ -27,6 +27,8 @@ export interface Device {
   pci_bus_id?: string | null
   /** the PCI device's NUMA node; null/absent when the kernel doesn't say */
   numa_node?: number | null
+  /** why the device's memory couldn't be measured; total/free are then not a measurement */
+  error?: string | null
 }
 
 /** Latest value plus the min and max over the daemon's 60 s window (bytes). */

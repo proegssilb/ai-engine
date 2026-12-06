@@ -397,12 +397,14 @@ async fn check_prepared(
             name: d["name"].as_str().unwrap_or_default().to_string(),
             total: d["total"].as_u64().unwrap_or(0),
             free: d["free"].as_u64().unwrap_or(0),
+            error: d["error"].as_str().map(str::to_string),
         })
         .collect();
     devices.push(crate::apply::Device {
         name: crate::apply::RAM.into(),
         total: probe["ram"]["total"].as_u64().unwrap_or(0),
         free: probe["ram"]["available"].as_u64().unwrap_or(0),
+        error: None,
     });
     let edits: Vec<_> = prepared
         .iter()
