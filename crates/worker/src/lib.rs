@@ -121,10 +121,42 @@ pub fn machine() -> aie_plan::fit::Machine {
     }
 }
 
-/// Resolve the placement mode into a plan and load settings.
-fn decide(cfg: &Config, anatomy: &aie_anatomy::Anatomy) -> Result<(Plan, Settings), String> {
+/// The free memory below which a GPU can't host anything at all: not even a
+/// CUDA context and compute buffers fit (the same estimates aie-plan's fit
+/// check uses). Offloading to a GPU with less free than this fails inside
+/// llama.cpp's CUDA backend, which aborts the process (issue #3).
+fn gpu_floor() -> u64 {
+    let o = aie_plan::fit::Overheads::default();
+    o.cuda_context + o.gpu_compute
+}
+
+/// Whether the machine has GPUs and every one of them is full. No GPUs is not
+/// "full": that's an ordinary CPU machine, where automatic placement already
+/// stays on the host.
+fn all_gpus_full(devices: &[aie_llama::Device]) -> bool {
+    let gpus: Vec<&aie_llama::Device> = devices.iter().filter(|d| d.is_gpu).collect();
+    !gpus.is_empty() && gpus.iter().all(|d| d.free < gpu_floor())
+}
+
+/// The host-side fallback for automatic placement when no GPU can host the
+/// model: everything in the RAM tier, like an explicit intent, for a machine
+/// with no GPUs. Unlike llama.cpp's fit, this doesn't trust a full GPU to make
+/// room (issue #3).
+fn host_fallback(cfg: &Config, anatomy: &aie_anatomy::Anatomy) -> Result<(Plan, Settings), String> {
+    let intent = aie_plan::Intent::all_on(aie_plan::Tier::Ram, u64::from(cfg.context.n_ctx));
+    let plan = aie_plan::plan(anatomy, &intent, 0).map_err(|e| e.to_string())?;
+    let settings = aie_plan::llama::compile(anatomy, &plan, 0).map_err(|e| e.to_string())?;
+    Ok((plan, settings))
+}
+
+/// Resolve the placement mode into a plan and load settings, plus warnings to
+/// show the user when the placement had to change under them.
+fn decide(
+    cfg: &Config,
+    anatomy: &aie_anatomy::Anatomy,
+) -> Result<(Plan, Settings, Vec<String>), String> {
     match &cfg.placement {
-        Placement::Planned { plan, settings } => Ok((plan.clone(), settings.clone())),
+        Placement::Planned { plan, settings } => Ok((plan.clone(), settings.clone(), Vec::new())),
         Placement::Intent { intent } => {
             let machine = machine();
             let gpus = machine.gpus.len() as u32;
@@ -140,9 +172,27 @@ fn decide(cfg: &Config, anatomy: &aie_anatomy::Anatomy) -> Result<(Plan, Setting
             }
             let settings =
                 aie_plan::llama::compile(anatomy, &plan, gpus).map_err(|e| e.to_string())?;
-            Ok((plan, settings))
+            Ok((plan, settings, Vec::new()))
         }
         Placement::Auto { n_ctx_min, margin } => {
+            // Issue #3: with every visible GPU too full to host even a CUDA
+            // context, llama.cpp's fit still chooses the GPU (it doesn't know
+            // what a context costs) and the load aborts inside the CUDA
+            // backend. Put the model on the host and say why.
+            let devices = aie_llama::devices();
+            if all_gpus_full(&devices) {
+                let (plan, settings) = host_fallback(cfg, anatomy)?;
+                let full: Vec<String> = devices
+                    .iter()
+                    .filter(|d| d.is_gpu)
+                    .map(|d| format!("{} has {} MiB free", d.name, d.free >> 20))
+                    .collect();
+                let note = format!(
+                    "no GPU has room for a model ({}): automatic placement put it on the host instead",
+                    full.join(", ")
+                );
+                return Ok((plan, settings, vec![note]));
+            }
             let fitted = aie_llama::fit::fit(&cfg.model, cfg.context.n_ctx, *n_ctx_min, *margin)
                 .map_err(|e| e.to_string())?;
             let s = fitted.settings;
@@ -155,7 +205,7 @@ fn decide(cfg: &Config, anatomy: &aie_anatomy::Anatomy) -> Result<(Plan, Setting
                 allow_repack: false,
                 host_node: None,
             };
-            Ok((plan, s))
+            Ok((plan, s, Vec::new()))
         }
     }
 }
@@ -225,7 +275,7 @@ pub fn dry_run(cfg: &Config) -> Result<DryRun, String> {
         Placement::Auto { .. } => None,
     };
     numa::choose(&topo, requested, &[], &[])?;
-    let (plan, settings) = decide(cfg, &anatomy)?;
+    let (plan, settings, _notes) = decide(cfg, &anatomy)?;
     // Same buffer types as a real load, minus anything with side effects.
     let pin = aie_llama::pinned::PinOptions {
         numa_node: None,
@@ -252,7 +302,7 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
         Placement::Auto { .. } => None,
     };
     numa::choose(&topo, requested, &[], &[])?;
-    let (plan, settings) = decide(cfg, &anatomy)?;
+    let (plan, settings, notes) = decide(cfg, &anatomy)?;
 
     // Pin the host side to one socket before llama.cpp allocates or starts
     // threads: next to the GPU holding the layers, unless chosen.
@@ -271,6 +321,12 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
     if context.threads <= 0 {
         context.threads = numa::default_threads(&host);
     }
+    if !notes.is_empty() {
+        // Nothing is on a GPU (the fallback in decide): don't let the
+        // scheduler build GPU scratch buffers either — allocating them on a
+        // full GPU aborts the process (issue #3).
+        context.op_offload = false;
+    }
     let threads = context.threads;
 
     // Driver features are used when they're there (spikes/memory): CUDA
@@ -286,7 +342,7 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
     // llama.cpp's own dry run: the authoritative check before allocating.
     let measured =
         aie_llama::fit::measure(&cfg.model, &opts, &context).map_err(|e| e.to_string())?;
-    if matches!(cfg.placement, Placement::Intent { .. }) {
+    if !matches!(cfg.placement, Placement::Auto { .. }) {
         let short: Vec<String> = measured
             .iter()
             .filter(|m| m.kind == "device" && m.total > 0 && m.need() > m.free)
@@ -336,7 +392,8 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
         .map(|t| (gguf.file_offset(t), t.size))
         .collect();
     let disk_tier_bytes = disk_ranges.iter().map(|r| r.1).sum();
-    let mut warnings = load_warnings();
+    let mut warnings = notes;
+    warnings.extend(load_warnings());
 
     let ctx = Context::new(model.clone(), context.clone()).map_err(|e| e.to_string())?;
     // Measure where things landed; on several sockets, say what isn't where promised.
@@ -595,4 +652,80 @@ pub async fn connect(
         }))
         .await?;
     Ok(pb::worker_client::WorkerClient::new(channel))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gpu(free: u64) -> aie_llama::Device {
+        aie_llama::Device {
+            name: "CUDA0".into(),
+            description: String::new(),
+            free,
+            total: 32 << 30,
+            is_gpu: true,
+            pci_bus_id: None,
+        }
+    }
+
+    /// The issue's machine: 32,288 of 32,768 MiB taken by another process.
+    #[test]
+    fn a_full_gpu_triggers_the_host_fallback() {
+        assert!(all_gpus_full(&[gpu(480 << 20)]));
+        assert!(all_gpus_full(&[gpu(0)]));
+        assert!(all_gpus_full(&[gpu(480 << 20), gpu(1 << 20)]));
+    }
+
+    #[test]
+    fn a_gpu_with_room_does_not() {
+        assert!(!all_gpus_full(&[gpu(gpu_floor())]));
+        assert!(!all_gpus_full(&[gpu(480 << 20), gpu(gpu_floor())]));
+    }
+
+    /// No GPUs is an ordinary CPU machine, not a full one: automatic placement
+    /// already stays on the host there.
+    #[test]
+    fn a_machine_without_gpus_is_not_full() {
+        assert!(!all_gpus_full(&[]));
+        assert!(!all_gpus_full(&[aie_llama::Device {
+            is_gpu: false,
+            ..gpu(0)
+        }]));
+    }
+
+    /// The host fallback keeps every weight off the GPUs: nothing is offloaded,
+    /// so a full GPU is never touched (issue #3).
+    #[test]
+    fn the_host_fallback_stays_off_the_gpus() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/qwen3-8b-q4_k_m.header.gguf");
+        let gguf = aie_gguf::Gguf::open_header(&path).unwrap();
+        let anatomy = aie_anatomy::Anatomy::from_gguf(&gguf).unwrap();
+        let cfg = Config {
+            model: path,
+            placement: Placement::Auto {
+                n_ctx_min: 512,
+                margin: 512 << 20,
+            },
+            pin: PinOptions::default(),
+            context: ContextParams {
+                n_ctx: 1024,
+                ..Default::default()
+            },
+        };
+        let (plan, settings) = host_fallback(&cfg, &anatomy).unwrap();
+        assert_eq!(settings.n_gpu_layers, 0);
+        assert!(settings.tensor_split.is_empty());
+        assert!(
+            plan.tensors
+                .values()
+                .all(|t| !matches!(t, aie_plan::Tier::Gpu(_)))
+        );
+        assert!(
+            plan.layer_home
+                .iter()
+                .all(|t| !matches!(t, aie_plan::Tier::Gpu(_)))
+        );
+    }
 }
