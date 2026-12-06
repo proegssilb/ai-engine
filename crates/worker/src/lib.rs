@@ -67,11 +67,12 @@ pub struct Config {
 /// initialises CUDA.
 pub fn probe() -> serde_json::Value {
     let devices: Vec<serde_json::Value> = aie_llama::devices()
-        .into_iter()
+        .iter()
         .map(|d| {
             // unknown stays unknown here: the UI decides where such a device goes
-            let node = d.pci_bus_id.as_deref().and_then(|p| numa::pci_node_opt(Path::new("/"), p));
-            serde_json::json!({ "name": d.name, "description": d.description, "total": d.total, "free": d.free, "gpu": d.is_gpu, "pci_bus_id": d.pci_bus_id, "numa_node": node })
+            let node =
+                d.pci_bus_id.as_deref().and_then(|p| numa::pci_node_opt(Path::new("/"), p));
+            device_json(d, node)
         })
         .collect();
     let m = machine();
@@ -88,6 +89,22 @@ pub fn probe() -> serde_json::Value {
         "numa": numa,
         "cuda_build": aie_llama::CUDA,
     })
+}
+
+/// One device as the machine view shows it.
+///
+/// A backend that can't read a GPU's memory reports it as 0/0 (llama.cpp logs
+/// the reason; parsing those lines is forbidden, D4). A bare 0/0 reads like a
+/// broken card and gives the fit check bad numbers, so such a device also gets
+/// an `"error"` saying its memory could not be queried (#4).
+fn device_json(d: &aie_llama::Device, node: Option<u32>) -> serde_json::Value {
+    let mut v = serde_json::json!({ "name": d.name, "description": d.description, "total": d.total, "free": d.free, "gpu": d.is_gpu, "pci_bus_id": d.pci_bus_id, "numa_node": node });
+    if d.is_gpu && d.total == 0 {
+        v["error"] = serde_json::json!(
+            "couldn't query this device's memory: the backend reports 0/0 (e.g. creating the device's context failed, out of memory)"
+        );
+    }
+    v
 }
 
 /// GPUs as llama.cpp sees them, and host RAM from /proc/meminfo.
@@ -595,4 +612,36 @@ pub async fn connect(
         }))
         .await?;
     Ok(pb::worker_client::WorkerClient::new(channel))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(name: &str, is_gpu: bool, free: u64, total: u64) -> aie_llama::Device {
+        aie_llama::Device {
+            name: name.into(),
+            description: "desc".into(),
+            free,
+            total,
+            is_gpu,
+            pci_bus_id: Some("0000:02:00.0".into()),
+        }
+    }
+
+    #[test]
+    fn unqueryable_gpus_say_why_and_queryable_ones_say_nothing() {
+        // A GPU the backend couldn't read reports 0/0; it must say so instead
+        // of showing a bare 0/0 that reads like a broken card (#4).
+        let v = device_json(&device("CUDA0", true, 0, 0), Some(0));
+        assert_eq!(v["total"], 0);
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("couldn't query")));
+
+        // a GPU with memory, and non-GPU devices, carry no error
+        let v = device_json(&device("CUDA0", true, 3 << 30, 32 << 30), Some(0));
+        assert!(v.get("error").is_none());
+        let v = device_json(&device("CPU", false, 0, 0), None);
+        assert!(v.get("error").is_none());
+        assert_eq!(v["numa_node"], serde_json::Value::Null);
+    }
 }
