@@ -43,6 +43,106 @@ async fn post(c: &reqwest::Client, base: &str, path: &str, body: Value) -> (u16,
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn add_list_remove_local() {
+    let home = std::env::temp_dir().join(format!("aie-e2e-add-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let store = home.join("store");
+    std::fs::write(
+        home.join("config.toml"),
+        format!("stores = [{:?}]\n", store),
+    )
+    .unwrap();
+    let port = 40000 + (std::process::id() % 10000) as u16;
+    let base = format!("http://127.0.0.1:{port}");
+    let child = Command::new(env!("CARGO_BIN_EXE_ai-engine"))
+        .arg("serve")
+        .env("AIE_HOME", &home)
+        .env("AIE_HOST", format!("127.0.0.1:{port}"))
+        .spawn()
+        .unwrap();
+    let _d = Daemon(child, home.clone());
+    let c = reqwest::Client::new();
+    for _ in 0..100 {
+        if c.get(&base).send().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // The user's own file: a copy of a header fixture.
+    let src_dir = home.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let src = src_dir.join("my-model-Q4_K_M.gguf");
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/qwen3-8b-q4_k_m.header.gguf"),
+        &src,
+    )
+    .unwrap();
+    let bytes = std::fs::metadata(&src).unwrap().len();
+
+    let cli = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ai-engine"))
+            .args(args)
+            .env("AIE_HOST", &base)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "ai-engine {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // `add` registers the file under the name it was given...
+    let out = cli(&[
+        "add",
+        src.to_str().unwrap(),
+        "--name",
+        "local-qwen",
+        "--store",
+        store.to_str().unwrap(),
+    ]);
+    assert!(out.contains("added local-qwen"), "{out}");
+
+    // ...shows up in `list` and /api/tags, with the file's size...
+    assert!(cli(&["list"]).contains("local-qwen"));
+    let tags: Value = c
+        .get(format!("{base}/api/tags"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let models = tags["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1, "{tags}");
+    assert_eq!(models[0]["name"].as_str().unwrap(), "local-qwen");
+    assert_eq!(models[0]["size"].as_u64().unwrap(), bytes);
+
+    // ...and resolves like any other model.
+    let (code, _) = post(&c, &base, "/api/show", json!({ "model": "local-qwen" })).await;
+    assert_eq!(code, 200);
+
+    // `rm` removes it from the store but never touches the user's file.
+    assert!(cli(&["rm", "local-qwen"]).contains("deleted local-qwen"));
+    assert!(!cli(&["list"]).contains("local-qwen"));
+    let tags: Value = c
+        .get(format!("{base}/api/tags"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tags["models"].as_array().unwrap().len(), 0, "{tags}");
+    assert_eq!(std::fs::metadata(&src).unwrap().len(), bytes, "source kept");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn serve_load_chat_place() {
     let Some(store) = store() else {
         eprintln!("skipping: Qwen3-0.6B not in the test store");

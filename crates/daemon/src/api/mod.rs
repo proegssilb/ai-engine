@@ -24,6 +24,7 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/api/ps", get(ollama::ps))
         .route("/api/show", post(ollama::show))
         .route("/api/pull", post(ollama::pull))
+        .route("/api/aie/add", post(ollama::add))
         .route("/api/delete", delete(ollama::delete))
         .route("/api/chat", post(ollama::chat))
         .route("/api/generate", post(ollama::generate))

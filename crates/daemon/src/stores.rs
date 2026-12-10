@@ -53,6 +53,16 @@ impl Stores {
         Ok(None)
     }
 
+    /// A model imported with `add`, from whichever store has it (first match).
+    pub fn get_local(&self, name: &str) -> Result<Option<Model>, Error> {
+        for s in &self.0 {
+            if let Some(m) = s.get_local(name)? {
+                return Ok(Some(m));
+            }
+        }
+        Ok(None)
+    }
+
     /// Every model in every store, with its store root.
     pub fn list_with_root(&self) -> Result<Vec<(Model, PathBuf)>, Error> {
         let mut out = Vec::new();
@@ -79,6 +89,23 @@ impl Stores {
         }
         if !found {
             return Err(Error::NotFound(format!("{r:?}")));
+        }
+        Ok(freed)
+    }
+
+    /// Remove a model imported with `add` from every store that has it.
+    /// Returns bytes freed.
+    pub fn remove_local(&self, name: &str) -> Result<u64, Error> {
+        let mut freed = 0;
+        let mut found = false;
+        for s in &self.0 {
+            if s.get_local(name)?.is_some() {
+                freed += s.remove_local(name)?;
+                found = true;
+            }
+        }
+        if !found {
+            return Err(Error::NotFound(name.into()));
         }
         Ok(freed)
     }

@@ -37,6 +37,18 @@ enum Cmd {
         #[arg(long)]
         store: Option<String>,
     },
+    /// Import a local GGUF file (and, for a split model, its sibling shards)
+    /// into a store under a stable name, like a pulled model.
+    Add {
+        /// Path to a GGUF file; a split file's shards must sit beside it.
+        path: PathBuf,
+        /// Name to import under; default the file name's stem.
+        #[arg(long)]
+        name: Option<String>,
+        /// Which store (disk) to import into, by root path; default the first.
+        #[arg(long)]
+        store: Option<String>,
+    },
     /// List downloaded models.
     #[command(alias = "ls")]
     List,
@@ -126,6 +138,7 @@ fn main() {
                 aie_worker::run(cfg, &socket).await
             }
             Cmd::Pull { model, store } => pull(&cli.host, &model, store).await,
+            Cmd::Add { path, name, store } => add(&cli.host, &path, name, store).await,
             Cmd::List => list(&cli.host).await,
             Cmd::Rm { model } => {
                 call(
@@ -240,6 +253,30 @@ async fn pull(host: &str, model: &str, store: Option<String>) -> Result<(), Stri
             }
         }
     }
+    Ok(())
+}
+
+async fn add(
+    host: &str,
+    path: &std::path::Path,
+    name: Option<String>,
+    store: Option<String>,
+) -> Result<(), String> {
+    // Resolve relative paths in the caller's directory, not the daemon's;
+    // if that fails, let the daemon report why.
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let v = call(
+        host,
+        reqwest::Method::POST,
+        "/api/aie/add",
+        Some(json!({ "path": path, "name": name, "store": store })),
+    )
+    .await?;
+    println!(
+        "added {} ({})",
+        v["name"].as_str().unwrap_or_default(),
+        human(v["size"].as_u64().unwrap_or(0))
+    );
     Ok(())
 }
 

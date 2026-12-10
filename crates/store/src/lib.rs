@@ -7,7 +7,9 @@
 //! blobs/sha256/<hex>                         file content, verified on download
 //! blobs/sha256/<hex>.partial                 an interrupted download, resumed next time
 //! manifests/hf.co/<owner>/<repo>/<TAG>.json  what a reference resolved to
+//! manifests/local/<name>.json                 what `add` imported from a local file
 //! models/hf.co/<owner>/<repo>/<TAG>/<file>   symlinks with the original file names
+//! models/local/<name>/<file>                  the same, for imported local models
 //! ```
 //!
 //! The symlink folder exists because llama.cpp finds the parts of a split
@@ -122,6 +124,8 @@ pub enum Source {
         /// Manifest digest the reference resolved to.
         digest: String,
     },
+    /// A GGUF file (or split set) imported from local disk with `add`.
+    Local { name: String },
 }
 
 impl Source {
@@ -138,6 +142,7 @@ impl Source {
                 reference,
                 ..
             } => (PathBuf::from(registry).join(repository), reference.clone()),
+            Source::Local { name } => (PathBuf::from("local"), name.clone()),
         }
     }
 }
@@ -334,6 +339,153 @@ impl Store {
         self.commit(&manifest)
     }
 
+    /// Import a local GGUF file as `name`, hard-linking its content into
+    /// the blob store where possible (a copy when that's not, e.g. across
+    /// filesystems). For a split file (`NAME-0000N-of-0000M.gguf`) every
+    /// shard must sit beside it; they're imported in numeric order,
+    /// whatever shard is given, and the original file names are kept so
+    /// llama.cpp can find the siblings. The default name is the file name
+    /// without `.gguf` and the split suffix. A name already in the store is
+    /// refused rather than replaced. The source files are never touched.
+    pub async fn add(&self, src: impl AsRef<Path>, name: Option<&str>) -> Result<Model, Error> {
+        let src = std::fs::canonicalize(src)?;
+        if src.extension().and_then(|e| e.to_str()) != Some("gguf") {
+            return Err(invalid(format!("{} is not a .gguf file", src.display())));
+        }
+        let name = match name {
+            Some(n) => {
+                if !valid_name(n) {
+                    return Err(invalid(format!(
+                        "bad model name {n:?}: only letters, digits, . _ - are allowed"
+                    )));
+                }
+                n.to_string()
+            }
+            None => {
+                let file = src
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| invalid("the file name isn't valid UTF-8".into()))?;
+                let stem = hf::stem_of(&src.to_string_lossy()).unwrap_or_else(|| file.to_string());
+                if !valid_name(&stem) {
+                    return Err(invalid(format!(
+                        "{} can't name a model; pass --name",
+                        src.display()
+                    )));
+                }
+                stem
+            }
+        };
+        let mp = self.manifest_path(Path::new("local"), &name);
+        if mp.exists() {
+            return Err(invalid(format!(
+                "{name} is already in this store; `ai-engine rm {name}` first"
+            )));
+        }
+        let shards = self.split_set(&src)?;
+        let mut entries = Vec::new();
+        for p in &shards {
+            let file = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| invalid("the file name isn't valid UTF-8".into()))?;
+            let (sha256, size) = self.ingest(p).await?;
+            entries.push(FileEntry {
+                path: file.into(),
+                sha256,
+                size,
+            });
+        }
+        let manifest = Manifest {
+            schema: 1,
+            name: name.clone(),
+            source: Source::Local { name },
+            files: entries,
+            pulled_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        };
+        self.commit(&manifest)
+    }
+
+    /// The files to import for `src`: itself, or, when its name carries a
+    /// split suffix, every shard `NAME-0000N-of-0000M.gguf` beside it in
+    /// numeric order (all must be present).
+    fn split_set(&self, src: &Path) -> Result<Vec<PathBuf>, Error> {
+        let stem = src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_suffix(".gguf"))
+            .and_then(hf::strip_split);
+        let Some((base, _, total)) = stem else {
+            return Ok(vec![src.to_path_buf()]);
+        };
+        let dir = src.parent().unwrap_or(Path::new("."));
+        let set: Vec<PathBuf> = (1..=total)
+            .map(|i| dir.join(format!("{base}-{i:05}-of-{total:05}.gguf")))
+            .collect();
+        let missing: Vec<&Path> = set
+            .iter()
+            .map(|p| p.as_path())
+            .filter(|p| !p.is_file())
+            .collect();
+        if !missing.is_empty() {
+            let where_: Vec<String> = missing.iter().map(|p| p.display().to_string()).collect();
+            return Err(Error::NotFound(format!(
+                "{base} is split into {total} parts; missing: {}",
+                where_.join(", ")
+            )));
+        }
+        Ok(set)
+    }
+
+    /// Hash a source file and get its content into `blobs/sha256/<digest>`:
+    /// reuse the blob if present, else hard-link the source (a copy across
+    /// filesystems). Returns the digest and the actual size.
+    async fn ingest(&self, src: &Path) -> Result<(String, u64), Error> {
+        let mut hasher = Sha256::new();
+        let mut f = tokio::fs::File::open(src).await?;
+        let mut buf = vec![0u8; 1 << 20];
+        let mut size = 0u64;
+        loop {
+            let n = f.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            size += n as u64;
+        }
+        let digest = hex(&hasher.finalize());
+        let dest = self.blob_path(&digest);
+        if !dest.exists() {
+            match std::fs::hard_link(src, &dest) {
+                Ok(()) => {}
+                Err(_) => {
+                    let partial = dest.with_extension("partial");
+                    let mut inp = tokio::fs::File::open(src).await?;
+                    let mut out = tokio::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(&partial)
+                        .await?;
+                    loop {
+                        let n = inp.read(&mut buf).await?;
+                        if n == 0 {
+                            break;
+                        }
+                        out.write_all(&buf[..n]).await?;
+                    }
+                    out.flush().await?;
+                    drop(out);
+                    tokio::fs::rename(&partial, &dest).await?;
+                }
+            }
+        }
+        Ok((digest, size))
+    }
+
     /// Download one blob unless present, resuming a partial download, and
     /// verify it against its SHA-256.
     async fn fetch(
@@ -472,7 +624,19 @@ impl Store {
         let Some((ns, tag)) = ref_key(r) else {
             return Ok(None);
         };
-        let p = self.manifest_path(&ns, &tag);
+        self.complete(&ns, &tag)
+    }
+
+    /// A model imported with `add`, by its exact name.
+    pub fn get_local(&self, name: &str) -> Result<Option<Model>, Error> {
+        if !valid_name(name) {
+            return Ok(None);
+        }
+        self.complete(Path::new("local"), name)
+    }
+
+    fn complete(&self, ns: &Path, tag: &str) -> Result<Option<Model>, Error> {
+        let p = self.manifest_path(ns, tag);
         if !p.exists() {
             return Ok(None);
         }
@@ -515,12 +679,25 @@ impl Store {
                 "removing needs a tagged hf.co or registry reference".into(),
             ));
         };
-        let mp = self.manifest_path(&ns, &tag);
+        self.remove_at(&ns, &tag)
+    }
+
+    /// Remove a model imported with `add`, by its exact name. The user's
+    /// original files are never touched; only the store's copies go.
+    pub fn remove_local(&self, name: &str) -> Result<u64, Error> {
+        if !valid_name(name) {
+            return Err(Error::NotFound(name.into()));
+        }
+        self.remove_at(Path::new("local"), name)
+    }
+
+    fn remove_at(&self, ns: &Path, tag: &str) -> Result<u64, Error> {
+        let mp = self.manifest_path(ns, tag);
         if !mp.exists() {
-            return Err(Error::NotFound(format!("{}", ns.join(&tag).display())));
+            return Err(Error::NotFound(format!("{}", ns.join(tag).display())));
         }
         std::fs::remove_file(&mp)?;
-        let dir = self.model_dir(&ns, &tag);
+        let dir = self.model_dir(ns, tag);
         if dir.exists() {
             std::fs::remove_dir_all(&dir)?;
         }
@@ -553,4 +730,19 @@ impl Store {
 
 pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// A model name must be a bare word of letters, digits, `.`, `_` and `-`;
+/// nothing path-like can escape the store with it.
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn invalid(msg: String) -> Error {
+    Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
 }

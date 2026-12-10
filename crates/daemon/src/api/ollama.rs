@@ -425,9 +425,44 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
     }
 }
 
+/// Import a local GGUF file (and, for a split model, its sibling shards)
+/// into a store under a stable name.
+#[derive(Deserialize)]
+pub struct AddReq {
+    /// Path to a GGUF file; a split file's shards must sit beside it.
+    path: String,
+    /// Name to import under; default the file name's stem.
+    name: Option<String>,
+    /// Which store (disk) to import into, by root path; default the first.
+    store: Option<String>,
+}
+
+pub async fn add(st: State, Body(r): Body<AddReq>) -> Result<Json<Value>, ApiError> {
+    st.0.stores
+        .pick(r.store.as_deref())
+        .map_err(ApiError::bad_request)?;
+    let _one = st.0.pulling.lock().await;
+    let m =
+        st.0.stores
+            .pick(r.store.as_deref())
+            .expect("store checked before the import started")
+            .add(std::path::Path::new(&r.path), r.name.as_deref())
+            .await
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(
+        json!({ "name": m.manifest.name, "size": m.manifest.size() }),
+    ))
+}
+
 pub async fn delete(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiError> {
     let res = st.0.resolve(&r.model)?;
     st.0.workers.unload(&res.name).await;
+    if let Some(aie_store::Source::Local { name }) = res.manifest.as_ref().map(|m| &m.source) {
+        st.0.stores
+            .remove_local(name)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        return Ok(Json(json!({})).into_response());
+    }
     let target = ModelRef::parse(&res.name).map_err(|e| ApiError::bad_request(e.to_string()))?;
     if matches!(target, ModelRef::Local(_)) {
         return Err(ApiError::bad_request(

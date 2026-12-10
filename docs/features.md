@@ -31,7 +31,7 @@ Draft: stages marked **?** are open questions, not decisions.
 |---|---|
 | Pull from Hugging Face by shorthand (`pull hf.co/Qwen/Qwen3-30B-A3B-GGUF:Q4_K_M`); the tag picks the quantization, split files handled | MVP |
 | Pull from community registries in a known format: OCI distribution spec, content-addressed blobs and a manifest with typed layers (GGUF, template, parameters). Any OCI registry can host models; we run no server and keep no catalog | MVP |
-| Use a GGUF already on disk | MVP |
+| Use a GGUF already on disk: `add /path/model-00001-of-00002.gguf --name NAME` imports it (split files included) under a stable name | MVP |
 | List and remove models; show size and family | MVP |
 | Choose which disk a model is stored on (this is the disk tier) | MVP |
 | Modelfile equivalent: base model + defaults (prompt template, context, sampling) | v1 |

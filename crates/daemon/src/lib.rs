@@ -87,8 +87,23 @@ impl Daemon {
     }
 
     /// Find a pulled model by the name a client used. A tagless `hf.co/o/r`
-    /// picks the only pulled tag, or Q4_K_M among several.
+    /// picks the only pulled tag, or Q4_K_M among several. A bare word may
+    /// name a model imported with `add`.
     pub fn resolve(&self, name: &str) -> Result<Resolved, ApiError> {
+        if !name.is_empty()
+            && !name.contains('/')
+            && !name.contains(':')
+            && let Some(m) = self
+                .stores
+                .get_local(name)
+                .map_err(|e| ApiError::internal(e.to_string()))?
+        {
+            return Ok(Resolved {
+                name: m.manifest.name.clone(),
+                path: m.path,
+                manifest: Some(m.manifest),
+            });
+        }
         let r = ModelRef::parse(name).map_err(|e| ApiError::bad_request(e.to_string()))?;
         match r {
             ModelRef::Local(p) => {
