@@ -307,8 +307,13 @@ pub async fn chat(
     headers: HeaderMap,
     Body(r): Body<ChatReq>,
 ) -> Result<Response, ApiError> {
+    // without a key (when keys are set), keep_alive can't unload or pin
+    let may_keep = super::auth::authorized(&st.0.cfg.api_keys, &headers);
     if r.messages.is_empty() {
         // ollama: an empty chat just loads the model
+        if !may_keep && r.keep_alive.is_some() {
+            return Ok(super::auth::unauthorized(&headers));
+        }
         let d = &st.0;
         let res = d.resolve(&r.model)?;
         let spec = d.load_spec(&res, None)?;
@@ -327,7 +332,8 @@ pub async fn chat(
     }
     // The model's own template, with tools and thinking (issue #11).
     let req = super::chat::from_ollama(&r.messages, r.tools.as_ref(), r.think.as_ref())?;
-    let mut o = gen_options(&st.0, r.options, &r.keep_alive)?;
+    let ka = if may_keep { r.keep_alive } else { None };
+    let mut o = gen_options(&st.0, r.options, &ka)?;
     o.session = super::session_header(&headers);
     let wrap: Wrap = |model, parts, done| {
         let mut message = json!({ "role": "assistant" });
@@ -397,7 +403,13 @@ pub async fn generate(
         let req = super::chat::from_ollama(&messages, None, r.think.as_ref())?;
         Input::ChatJson(req.to_string())
     };
-    let mut o = gen_options(&st.0, r.options, &r.keep_alive)?;
+    // without a key (when keys are set), keep_alive can't unload or pin
+    let ka = if super::auth::authorized(&st.0.cfg.api_keys, &headers) {
+        r.keep_alive
+    } else {
+        None
+    };
+    let mut o = gen_options(&st.0, r.options, &ka)?;
     o.session = super::session_header(&headers);
     let wrap: Wrap = |model, parts, done| {
         let mut v = json!({ "model": model, "created_at": rfc3339(SystemTime::now()), "response": parts["content"], "done": false });

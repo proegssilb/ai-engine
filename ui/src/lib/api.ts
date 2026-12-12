@@ -246,17 +246,22 @@ function authHeaders(): Record<string, string> {
 
 /**
  * Fetch with the stored API key. On a 401 (the server has keys set and
- * this browser has none, or a stale one), ask for the key once, keep it,
- * and try again.
+ * this browser has none, or a stale one), ask for the key once and try
+ * again; the key is kept only if the server accepts it.
  */
 async function send(path: string, init: RequestInit): Promise<Response> {
-  const go = () => fetch(path, { ...init, headers: { ...(init.headers as Record<string, string>), ...authHeaders() } })
-  const r = await go()
+  const go = (extra: Record<string, string>) =>
+    fetch(path, { ...init, headers: { ...(init.headers as Record<string, string>), ...extra } })
+  const r = await go(authHeaders())
   if (r.status !== 401) return r
-  const k = window.prompt('This server needs an API key for this action. Enter it:')
-  if (!k || !k.trim()) return r
-  localStorage.setItem(KEY, k.trim())
-  return go()
+  // the stored key (if any) was refused: forget it
+  localStorage.removeItem(KEY)
+  const k = window.prompt('This server needs an API key for this action. Enter it:')?.trim()
+  if (!k) return r
+  const again = await go({ authorization: `Bearer ${k}` })
+  // keep the key only once the server has taken it
+  if (again.status !== 401) localStorage.setItem(KEY, k)
+  return again
 }
 
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {

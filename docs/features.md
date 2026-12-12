@@ -55,8 +55,8 @@ Draft: stages marked **?** are open questions, not decisions.
 | Speech-to-text model (whisper.cpp), OpenAI-compatible transcription endpoint | v1 **?** |
 | ollama-compatible API, so existing ollama clients work unchanged | MVP |
 | Embeddings endpoint | v1 |
-| Listens on localhost by default; the listen address is an ordinary setting. Optional API keys (`api_keys`, `AIE_API_KEY`): once one is set, the endpoints that pull, add or delete models or change placements need `Authorization: Bearer <key>`. Access control for inference belongs in a gateway in front (as with vLLM, TGI and ollama deployments) | MVP |
-| API keys | later, if users ask |
+| Listens on localhost by default; the listen address is an ordinary setting. Optional API keys (`api_keys`, `AIE_API_KEY`): once one is set, the endpoints that pull, add or delete models or change placements need `Authorization: Bearer <key>` (the CLI sends `AIE_API_KEY`), and without one ollama's `keep_alive` can't unload or pin models. Access control for inference belongs in a gateway in front (as with vLLM, TGI and ollama deployments) | MVP |
+| API keys for inference too, several users with their own keys | later, if users ask |
 | Text-to-speech (the mockup's Kokoro) | v2 **?** |
 | Vision input (the mockup's vision encoders) | v2 **?** |
 

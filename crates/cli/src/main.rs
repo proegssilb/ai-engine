@@ -180,6 +180,23 @@ fn main() {
     }
 }
 
+/// An HTTP client for the daemon, sending `AIE_API_KEY` (if set) as the
+/// bearer key that a daemon with API keys asks for.
+fn client() -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Ok(k) = std::env::var("AIE_API_KEY")
+        && !k.trim().is_empty()
+        && let Ok(mut v) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", k.trim()))
+    {
+        v.set_sensitive(true);
+        headers.insert(reqwest::header::AUTHORIZATION, v);
+    }
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap_or_default()
+}
+
 fn url(host: &str, path: &str) -> String {
     let h = host.trim_end_matches('/');
     if h.starts_with("http") {
@@ -195,7 +212,7 @@ async fn call(
     path: &str,
     body: Option<Value>,
 ) -> Result<Value, String> {
-    let mut req = reqwest::Client::new().request(method, url(host, path));
+    let mut req = client().request(method, url(host, path));
     if let Some(b) = body {
         req = req.json(&b);
     }
@@ -280,7 +297,7 @@ async fn add(
 /// POST `body` to an endpoint that streams `/api/pull`-style progress, and
 /// show the progress on stderr.
 async fn progress_call(host: &str, path: &str, body: Value) -> Result<(), String> {
-    let mut resp = reqwest::Client::new()
+    let mut resp = client()
         .post(url(host, path))
         .json(&body)
         .send()
@@ -440,7 +457,7 @@ impl PullProgress {
 /// stdout as it arrives, and a dim line on stderr says how many tokens and how
 /// fast. Returns the reply, so a conversation can keep its history.
 async fn chat_turn(host: &str, model: &str, history: &[Value]) -> Result<String, String> {
-    let mut resp = reqwest::Client::new()
+    let mut resp = client()
         .post(url(host, "/api/chat"))
         .json(&json!({ "model": model, "messages": history, "stream": true }))
         .send()

@@ -65,6 +65,8 @@ async fn serve_load_chat_place() {
         .arg("serve")
         .env("AIE_HOME", &home)
         .env("AIE_HOST", format!("127.0.0.1:{port}"))
+        // this test runs without keys, whatever the developer's shell has
+        .env_remove("AIE_API_KEY")
         .spawn()
         .unwrap();
     let _d = Daemon(child, home.clone());
@@ -745,6 +747,30 @@ async fn api_key_guards_state_changing_endpoints() {
         .await
         .unwrap();
     assert_eq!(r.status().as_u16(), 401);
+    // an explicit load or unload needs the key too; plain loading doesn't
+    let (code, v) = post(
+        &c,
+        &base,
+        "/api/chat",
+        json!({ "model": "nobody/nothing", "messages": [], "keep_alive": 0 }),
+    )
+    .await;
+    assert_eq!(code, 401, "{v}");
+    // the CLI sends AIE_API_KEY
+    let out = Command::new(env!("CARGO_BIN_EXE_ai-engine"))
+        .args(["--host", &base, "rm", "nobody/nothing"])
+        .env("AIE_API_KEY", "from-env")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("API key"), "{err}");
+    let out = Command::new(env!("CARGO_BIN_EXE_ai-engine"))
+        .args(["--host", &base, "rm", "nobody/nothing"])
+        .env_remove("AIE_API_KEY")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("API key"), "{err}");
     // reading stays open
     let r = c.get(format!("{base}/api/tags")).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 200);

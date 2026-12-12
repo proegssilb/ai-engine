@@ -84,7 +84,10 @@ config.toml, and/or `AIE_API_KEY`), the endpoints that change what the
 server holds need `Authorization: Bearer <key>` and answer 401 without it:
 `POST /api/pull`, `DELETE /api/delete`, `POST /api/aie/add`,
 `PUT /api/aie/placement` and `POST /api/aie/placement/apply`. Reading and
-inference stay open. The web UI asks for the key the first time it needs
+inference stay open, but without a key ollama's `keep_alive` is ignored and
+an explicit load or unload (an empty chat with `keep_alive`) is refused, so
+nobody can unload or pin models. The CLI sends `AIE_API_KEY` if it is set
+in its environment. The web UI asks for the key the first time it needs
 it and keeps it in the browser. Anything listening beyond localhost should
 set a key; access control for inference belongs in a gateway in front.
 

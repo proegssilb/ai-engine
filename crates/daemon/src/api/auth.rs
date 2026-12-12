@@ -2,7 +2,10 @@
 //! adding and deleting models, and saving or applying placements. With no
 //! key configured they are open, as in ollama; once at least one key is set
 //! (`api_keys` in config.toml, or `AIE_API_KEY`), each of them needs
-//! `Authorization: Bearer <key>`. Reading and inference endpoints stay open.
+//! `Authorization: Bearer <key>`. Reading and inference endpoints stay open,
+//! but without a key a request's ollama `keep_alive` is ignored, and an
+//! explicit load or unload (an empty chat with `keep_alive`) is refused, so
+//! nobody can unload or pin models without one.
 
 use super::State;
 use crate::ApiError;
@@ -27,7 +30,7 @@ pub fn protected(method: &Method, path: &str) -> bool {
 /// The key a request carries: `Authorization: Bearer <key>`.
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     let v = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let (scheme, key) = v.trim().split_once(' ')?;
+    let (scheme, key) = v.trim().split_once(char::is_whitespace)?;
     scheme
         .eq_ignore_ascii_case("bearer")
         .then_some(key.trim())
@@ -50,29 +53,34 @@ pub fn matches(keys: &[String], given: &str) -> bool {
     })
 }
 
+/// Whether a request may change server state: no keys are set, or it
+/// carries one of them.
+pub fn authorized(keys: &[String], headers: &HeaderMap) -> bool {
+    keys.is_empty() || bearer(headers).is_some_and(|k| matches(keys, k))
+}
+
+/// The 401 for a request that needs a key and has none, or a wrong one.
+pub fn unauthorized(headers: &HeaderMap) -> Response {
+    let msg = if bearer(headers).is_some() {
+        "invalid API key"
+    } else {
+        "this needs an API key: send Authorization: Bearer <key>"
+    };
+    let mut r = ApiError(401, msg.into(), None).into_response();
+    r.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        "Bearer".parse().expect("valid header"),
+    );
+    r
+}
+
 /// Middleware: refuse a protected request without a valid key, when keys
 /// are configured.
 pub async fn require_key(st: State, req: Request, next: Next) -> Response {
-    let keys = &st.0.cfg.api_keys;
-    if keys.is_empty() || !protected(req.method(), req.uri().path()) {
+    if !protected(req.method(), req.uri().path()) || authorized(&st.0.cfg.api_keys, req.headers()) {
         return next.run(req).await;
     }
-    match bearer(req.headers()) {
-        Some(k) if matches(keys, k) => next.run(req).await,
-        given => {
-            let msg = if given.is_some() {
-                "invalid API key"
-            } else {
-                "this endpoint needs an API key: send Authorization: Bearer <key>"
-            };
-            let mut r = ApiError(401, msg.into(), None).into_response();
-            r.headers_mut().insert(
-                header::WWW_AUTHENTICATE,
-                "Bearer".parse().expect("valid header"),
-            );
-            r
-        }
-    }
+    unauthorized(req.headers())
 }
 
 #[cfg(test)]
@@ -110,6 +118,8 @@ mod tests {
         h.insert(header::AUTHORIZATION, "Bearer  abc ".parse().unwrap());
         assert_eq!(bearer(&h), Some("abc"));
         h.insert(header::AUTHORIZATION, "bearer abc".parse().unwrap());
+        assert_eq!(bearer(&h), Some("abc"));
+        h.insert(header::AUTHORIZATION, "Bearer\tabc".parse().unwrap());
         assert_eq!(bearer(&h), Some("abc"));
         h.insert(header::AUTHORIZATION, "Basic abc".parse().unwrap());
         assert_eq!(bearer(&h), None);
