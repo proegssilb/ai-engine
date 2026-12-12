@@ -129,6 +129,40 @@ Per-expert placement (R5) falls out of the loader: experts are slices of the
 route each selected expert to wherever it lives. D6 still holds: users choose
 sizes per tier, the engine chooses which experts.
 
+### CubeCL as a kernel source
+
+CubeCL (Burn's GPU language: kernels written in Rust, compiled to CUDA, ROCm,
+Metal, Vulkan, WebGPU or CPU) was checked on 2026-12-12 as a way to write our
+own kernels without `unsafe`. Its kernels now live in the CubeK crates
+(`cubek-matmul`, `cubek-attention`, `cubek-quant`, ...), currently at
+0.4.0-pre.3 on cubecl 0.12.0-pre.3; the last stable line is cubecl 0.11.4.
+
+| Need | CubeCL / CubeK today |
+|---|---|
+| Dense f16/f32 matmul | Mature: tensor-core (`mma`), multi-stage and TMA variants, autotuned; Burn reports it on par with cuBLAS. V100 tensor cores are registered (`arch >= 70`) |
+| GGUF quantized matmul (Q4_K, Q6_K, ...) | **Missing.** `cubek-quant` has Burn's own formats (symmetric per-block q2/q4/q8, fp4/fp8, two-level scales), not ggml's k-quants. We'd port llama.cpp's MMQ/MMVQ kernels ourselves, which is the hardest and most speed-critical kernel work there is |
+| Attention | Present, including a paged (page-table) path, in the pre-release only |
+| MoE | Grouped and routed ("expert slab") matmul, pre-release only, unquantized |
+| CPU | `cubecl-cpu` exists; no evidence it competes with ggml or candle on quantized CPU matmul |
+| Unsafe for us | **None needed** to write and launch our own kernels: `cubecl_std::tensor::TensorHandle::into_arg` and `launch` are safe, and kernels run bounds-checked by default. The raw argument constructors (`TensorArg::from_raw_parts`) are `unsafe` and avoidable |
+
+**Mixing CubeCL kernels with candle on the same GPU doesn't work cleanly.**
+Both sit on cudarc 0.19 and CUDA's primary context, so their device pointers
+are valid in each other's process, but CubeCL has no public way to wrap memory
+it didn't allocate (only host memory, through the safe `import_host_memory`),
+and attaching it to another stream is an `unsafe fn` (`GpuStorage::on_stream`).
+So passing a candle tensor to a CubeCL kernel means either a copy through the
+host on every call, or `unsafe` pointer glue that we'd own. Two memory pools on
+one GPU would also blur the memory accounting the planner relies on.
+
+**Conclusion.** Not a replacement for candle in phases 0–5: the quantized GGUF
+kernels it lacks are exactly what we need most, and its LLM kernels are
+pre-release. Don't mix the two inside one forward pass. Revisit it as an
+all-in-one alternative (Burn + CubeK for everything) once CubeK has GGUF-style
+quantized matmul in a stable release, or if candle's GPU side turns out to need
+many custom kernels, since writing those for candle means `unsafe` cudarc
+launches and in CubeCL it doesn't.
+
 ### Multi-GPU and tensor parallelism
 
 Splitting a model across GPUs by layer, or by expert, needs no collective
@@ -237,4 +271,5 @@ longer maps the file).
   `src/gguf/`; project README: <https://github.com/EricLBuehler/mistral.rs>
 - xInfer README: <https://github.com/guoqingbao/xinfer>
 - Burn-LM announcement: <https://burn.dev/blog/burn-lm-announcement>
+- CubeK 0.4.0-pre.3 and cubecl 0.12.0-pre.3 crate sources (crates.io, 2026-11-30); Burn 0.22 release notes: <https://newreleases.io/project/github/tracel-ai/burn/release/v0.22.0>
 - tokenizers 0.23.2 crate manifest (default features `onig`, `esaxx_fast`)
