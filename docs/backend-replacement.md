@@ -129,6 +129,22 @@ Per-expert placement (R5) falls out of the loader: experts are slices of the
 route each selected expert to wherever it lives. D6 still holds: users choose
 sizes per tier, the engine chooses which experts.
 
+### Multi-GPU and tensor parallelism
+
+Splitting a model across GPUs by layer, or by expert, needs no collective
+communication: activations move with `Tensor::to_device`, which is safe. That
+covers the placements the product offers today.
+
+Tensor parallelism (each matrix split across GPUs, results summed with an
+all-reduce) is not built into candle. Its multi-GPU example wraps cudarc's
+NCCL bindings in a custom op, with a handful of `unsafe` lines (an uninitialised
+GPU allocation and `Send`/`Sync` impls). mistral.rs and xInfer do the same
+inside their own crates. If we want it later, it goes in one small crate of its
+own, written against cudarc's safe NCCL API where possible, with every
+remaining `unsafe` line documented. It is not part of phases 0–5: on 2× V100
+over PCIe the interconnect limits what it gains, and llama.cpp's own `tensor`
+split mode is experimental and doesn't combine with its auto-fit.
+
 ## Migration phases
 
 Each phase leaves the app working and shippable. llama.cpp stays the default
