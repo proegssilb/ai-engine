@@ -1,0 +1,1014 @@
+//! Chat templates and their output, in Rust (issue #11).
+//!
+//! The model's Jinja chat template (GGUF `tokenizer.chat_template`) is
+//! rendered with minijinja, configured like Hugging Face's `transformers`
+//! renders it, with the request's tools and thinking switches. The output is
+//! parsed back into answer, reasoning and tool calls by [`Parser`], which
+//! knows `<think>` blocks and the `<tool_call>` formats of the Qwen and
+//! Hermes families: a JSON object, or Qwen3-Coder's XML-style
+//! `<function=NAME><parameter=KEY>VALUE</parameter></function>`. Other
+//! models' tool-call formats come back as plain text.
+//!
+//! No llama.cpp here: nothing to carry over when the backend changes.
+
+#![forbid(unsafe_code)]
+
+use minijinja::value::{Kwargs, Serde};
+use minijinja::{Environment, Error, ErrorKind, Value};
+use serde_json::{Map, Value as Json, json};
+
+const TEMPLATE: &str = "chat";
+const THINK_OPEN: &str = "<think>";
+const THINK_CLOSE: &str = "</think>";
+const CALL_OPEN: &str = "<tool_call>";
+const CALL_CLOSE: &str = "</tool_call>";
+
+/// Template instructions one render may run. Real templates use a few
+/// hundred per message, so this allows conversations far past any context
+/// window, while a runaway loop stops after a few seconds of CPU at most.
+const MAX_TEMPLATE_FUEL: u64 = 50_000_000;
+/// The largest prompt a template may render: well beyond the text of a
+/// million-token context.
+const MAX_PROMPT_BYTES: usize = 32 << 20;
+
+/// A buffer that refuses to grow past [`MAX_PROMPT_BYTES`].
+struct Capped(Vec<u8>, bool);
+
+impl std::io::Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.0.len() + buf.len() > MAX_PROMPT_BYTES {
+            self.1 = true;
+            return Err(std::io::Error::other(format!(
+                "the prompt is over {} MiB",
+                MAX_PROMPT_BYTES >> 20
+            )));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Special tokens whose text the parser needs to see. Other special tokens
+/// (`<|im_end|>`) are rendered as nothing, as in plain generation.
+pub const TAGS: &[&str] = &[THINK_OPEN, THINK_CLOSE, CALL_OPEN, CALL_CLOSE];
+
+/// A model's chat template, ready to render.
+pub struct Template {
+    env: Environment<'static>,
+    bos: String,
+    eos: String,
+}
+
+/// A rendered conversation.
+#[derive(Debug, PartialEq)]
+pub struct Rendered {
+    pub prompt: String,
+    /// The template opened a `<think>` block itself: the output starts
+    /// inside it.
+    pub thinking_open: bool,
+    /// The request offered tools, so `<tool_call>` blocks are tool calls.
+    pub tools: bool,
+    /// The tools offered (OpenAI's shape), for their parameters' types.
+    pub tool_specs: Vec<Json>,
+}
+
+/// `json.dumps` as `transformers`' `tojson` writes it: Python's default
+/// separators (`", "` and `": "`, or `","` between items when indented)
+/// unless `separators` gives others. Not HTML-escaped, unlike minijinja's.
+fn python_json(v: &Json, indent: Option<usize>, separators: Option<(&str, &str)>) -> String {
+    struct PyFormatter {
+        indent: Option<Vec<u8>>,
+        item: Vec<u8>,
+        key: Vec<u8>,
+        depth: usize,
+        has_value: bool,
+    }
+    impl PyFormatter {
+        fn newline<W: ?Sized + std::io::Write>(&self, w: &mut W) -> std::io::Result<()> {
+            if let Some(ind) = &self.indent {
+                w.write_all(b"\n")?;
+                for _ in 0..self.depth {
+                    w.write_all(ind)?;
+                }
+            }
+            Ok(())
+        }
+    }
+    impl serde_json::ser::Formatter for PyFormatter {
+        fn begin_array<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+            self.depth += 1;
+            self.has_value = false;
+            w.write_all(b"[")
+        }
+        fn end_array<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+            self.depth -= 1;
+            if self.has_value {
+                self.newline(w)?;
+            }
+            w.write_all(b"]")
+        }
+        fn begin_array_value<W: ?Sized + std::io::Write>(
+            &mut self,
+            w: &mut W,
+            first: bool,
+        ) -> std::io::Result<()> {
+            if !first {
+                w.write_all(&self.item)?;
+            }
+            self.newline(w)
+        }
+        fn end_array_value<W: ?Sized + std::io::Write>(
+            &mut self,
+            _: &mut W,
+        ) -> std::io::Result<()> {
+            self.has_value = true;
+            Ok(())
+        }
+        fn begin_object<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+            self.depth += 1;
+            self.has_value = false;
+            w.write_all(b"{")
+        }
+        fn end_object<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+            self.depth -= 1;
+            if self.has_value {
+                self.newline(w)?;
+            }
+            w.write_all(b"}")
+        }
+        fn begin_object_key<W: ?Sized + std::io::Write>(
+            &mut self,
+            w: &mut W,
+            first: bool,
+        ) -> std::io::Result<()> {
+            if !first {
+                w.write_all(&self.item)?;
+            }
+            self.newline(w)
+        }
+        fn begin_object_value<W: ?Sized + std::io::Write>(
+            &mut self,
+            w: &mut W,
+        ) -> std::io::Result<()> {
+            w.write_all(&self.key)
+        }
+        fn end_object_value<W: ?Sized + std::io::Write>(
+            &mut self,
+            _: &mut W,
+        ) -> std::io::Result<()> {
+            self.has_value = true;
+            Ok(())
+        }
+    }
+    let mut out = Vec::new();
+    let default_item = if indent.is_some() { "," } else { ", " };
+    let (item, key) = separators.unwrap_or((default_item, ": "));
+    let f = PyFormatter {
+        indent: indent.map(|n| vec![b' '; n]),
+        item: item.as_bytes().to_vec(),
+        key: key.as_bytes().to_vec(),
+        depth: 0,
+        has_value: false,
+    };
+    let mut ser = serde_json::Serializer::with_formatter(&mut out, f);
+    serde::Serialize::serialize(v, &mut ser).expect("JSON values always serialize");
+    String::from_utf8(out).expect("serde_json writes UTF-8")
+}
+
+fn tojson(v: Value, kwargs: Kwargs) -> Result<Value, Error> {
+    let indent: Option<usize> = kwargs.get("indent")?;
+    // accepted for Python compatibility; output is never ASCII-escaped or sorted
+    let _: Option<bool> = kwargs.get("ensure_ascii")?;
+    let _: Option<bool> = kwargs.get("sort_keys")?;
+    let separators: Option<Value> = kwargs.get("separators")?;
+    kwargs.assert_all_used()?;
+    let separators: Option<(String, String)> = match separators {
+        None => None,
+        Some(s) if s.is_none() => None,
+        Some(s) => {
+            let parts: Vec<String> = s
+                .try_iter()?
+                .map(|p| p.as_str().map(str::to_string))
+                .collect::<Option<_>>()
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::InvalidOperation,
+                        "tojson: separators must be strings",
+                    )
+                })?;
+            match <[String; 2]>::try_from(parts) {
+                Ok([item, key]) => Some((item, key)),
+                Err(_) => {
+                    return Err(Error::new(
+                        ErrorKind::InvalidOperation,
+                        "tojson: separators must be a pair",
+                    ));
+                }
+            }
+        }
+    };
+    let j = serde_json::to_value(&v)
+        .map_err(|e| Error::new(ErrorKind::InvalidOperation, format!("tojson: {e}")))?;
+    Ok(Value::from_safe_string(python_json(
+        &j,
+        indent,
+        separators.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
+    )))
+}
+
+fn raise_exception(msg: String) -> Result<Value, Error> {
+    Err(Error::new(ErrorKind::InvalidOperation, msg))
+}
+
+/// `strftime_now(format)`, which some templates (Llama 3) use for the date.
+/// Supports `%d %m %Y %y %b %B %H %M %S %%`, in UTC.
+fn strftime_now(format: String) -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    strftime(secs, &format)
+}
+
+fn strftime(secs: i64, format: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    // days since the epoch to a civil date (Howard Hinnant's algorithm)
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let month = MONTHS[(m - 1) as usize];
+    let mut out = String::new();
+    let mut chars = format.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('d') => out.push_str(&format!("{d:02}")),
+            Some('m') => out.push_str(&format!("{m:02}")),
+            Some('Y') => out.push_str(&y.to_string()),
+            Some('y') => out.push_str(&format!("{:02}", y % 100)),
+            Some('b') => out.push_str(&month[..3]),
+            Some('B') => out.push_str(month),
+            Some('H') => out.push_str(&format!("{:02}", tod / 3600)),
+            Some('M') => out.push_str(&format!("{:02}", tod / 60 % 60)),
+            Some('S') => out.push_str(&format!("{:02}", tod % 60)),
+            Some('%') => out.push('%'),
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
+/// Messages as templates expect them: text content as a string, and tool
+/// call arguments as objects (OpenAI sends them as JSON text).
+/// Content parts other than text (images, audio) are refused rather than
+/// dropped, so the model never answers without what it was sent.
+fn template_messages(messages: &[Json]) -> Result<Vec<Json>, String> {
+    messages
+        .iter()
+        .map(|m| {
+            let mut m = m.clone();
+            if let Some(parts) = m.get("content").and_then(Json::as_array) {
+                let mut text = String::new();
+                for p in parts {
+                    match p["type"].as_str() {
+                        Some("text") => text.push_str(p["text"].as_str().unwrap_or("")),
+                        other => {
+                            return Err(format!(
+                                "content part type {} isn't supported",
+                                other.unwrap_or("(none)")
+                            ));
+                        }
+                    }
+                }
+                m["content"] = json!(text);
+            }
+            if m.get("content").is_none_or(Json::is_null) {
+                m["content"] = json!("");
+            }
+            if let Some(calls) = m.get_mut("tool_calls").and_then(Json::as_array_mut) {
+                for c in calls {
+                    let args = &mut c["function"]["arguments"];
+                    if let Some(s) = args.as_str()
+                        && let Ok(v) = serde_json::from_str::<Json>(s)
+                    {
+                        *args = v;
+                    }
+                }
+            }
+            Ok(m)
+        })
+        .collect()
+}
+
+impl Template {
+    /// `source` is the Jinja template; `bos` and `eos` the text of the
+    /// model's BOS and EOS tokens, which templates may print.
+    pub fn new(source: &str, bos: &str, eos: &str) -> Result<Template, String> {
+        let mut env = Environment::new();
+        // as transformers renders chat templates
+        env.set_syntax(
+            minijinja::syntax::SyntaxConfig::builder()
+                .trim_blocks(true)
+                .lstrip_blocks(true)
+                .build()
+                .map_err(|e| e.to_string())?,
+        );
+        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        env.add_filter("tojson", tojson);
+        env.add_function("raise_exception", raise_exception);
+        env.add_function("strftime_now", strftime_now);
+        // a template comes with the model, so bound what rendering it can
+        // cost: instructions run (fuel) here, prompt size in `Capped`
+        env.set_fuel(Some(MAX_TEMPLATE_FUEL));
+        env.add_template_owned(TEMPLATE, source.to_string())
+            .map_err(|e| format!("the chat template doesn't parse: {e}"))?;
+        Ok(Template {
+            env,
+            bos: bos.into(),
+            eos: eos.into(),
+        })
+    }
+
+    /// Render an OpenAI-shaped request: `messages`, and optionally `tools`,
+    /// `enable_thinking`, `reasoning_effort` and `chat_template_kwargs`.
+    pub fn render(&self, req: &Json) -> Result<Rendered, String> {
+        let messages = req["messages"]
+            .as_array()
+            .ok_or("the chat request has no messages")?;
+        let tools: Vec<Json> = req
+            .get("tools")
+            .and_then(Json::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut ctx = Map::new();
+        if let Some(Json::Object(kw)) = req.get("chat_template_kwargs") {
+            ctx.extend(kw.clone());
+        }
+        ctx.insert("messages".into(), json!(template_messages(messages)?));
+        // tool_choice "none": the model isn't offered the tools at all
+        let tools = if req["tool_choice"] == "none" {
+            Vec::new()
+        } else {
+            tools
+        };
+        // what the template sees is what the parser expects: tools hidden
+        // here are hidden from it too, even if the kwargs named some
+        ctx.remove("tools");
+        if tools.is_empty() {
+            // None, as transformers passes it: templates test `tools is not
+            // none`, which an undefined value passes
+            ctx.insert("tools".into(), Json::Null);
+        } else {
+            ctx.insert("tools".into(), json!(tools));
+            for k in ["tool_choice", "parallel_tool_calls"] {
+                if let Some(v) = req.get(k).filter(|v| !v.is_null()) {
+                    ctx.insert(k.into(), v.clone());
+                }
+            }
+        }
+        ctx.entry("documents").or_insert(Json::Null);
+        ctx.insert("add_generation_prompt".into(), json!(true));
+        ctx.insert("bos_token".into(), json!(self.bos));
+        ctx.insert("eos_token".into(), json!(self.eos));
+        // "none"/"off" mean no thinking (llama-server does the same)
+        let effort = req.get("reasoning_effort").and_then(Json::as_str);
+        if matches!(effort, Some("none" | "off")) {
+            ctx.insert("enable_thinking".into(), json!(false));
+        } else if let Some(e) = effort {
+            ctx.insert("reasoning_effort".into(), json!(e));
+        }
+        if let Some(b) = req.get("enable_thinking").and_then(Json::as_bool) {
+            ctx.insert("enable_thinking".into(), json!(b));
+        }
+        let t = self.env.get_template(TEMPLATE).map_err(|e| e.to_string())?;
+        let mut out = Capped(Vec::new(), false);
+        let rendered = t.render_captured_to(Value::from(Serde(Json::Object(ctx))), &mut out);
+        if out.1 {
+            return Err(format!(
+                "the chat template rendered a prompt over {} MiB",
+                MAX_PROMPT_BYTES >> 20
+            ));
+        }
+        rendered.map_err(|e| format!("rendering the chat template: {e}"))?;
+        let prompt = String::from_utf8(out.0)
+            .map_err(|_| "the chat template rendered invalid UTF-8".to_string())?;
+        let thinking_open = prompt.trim_end().ends_with(THINK_OPEN);
+        Ok(Rendered {
+            prompt,
+            thinking_open,
+            tools: !tools.is_empty(),
+            tool_specs: tools,
+        })
+    }
+}
+
+/// A tool call the model made.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// JSON text.
+    pub arguments: String,
+}
+
+/// Parsed output, as it streams.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Out {
+    Content(String),
+    Reasoning(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Content,
+    Reasoning,
+    Call,
+}
+
+/// Splits generated text into answer, reasoning and tool calls as it comes.
+/// Text that might be the start of a tag is held back until it's known.
+pub struct Parser {
+    state: State,
+    held: String,
+    tools: bool,
+    tool_specs: Vec<Json>,
+    calls: Vec<ToolCall>,
+    /// Drop leading whitespace from the next text: set right after `<think>`,
+    /// `</think>` and `</tool_call>`, whose separators aren't output.
+    trim: bool,
+    /// Whether anything but whitespace has been output (or a block has
+    /// ended): `<think>` opens reasoning only at the very start, so an
+    /// answer that mentions the tag isn't swallowed.
+    started: bool,
+}
+
+/// The length of the longest suffix of `s` that is a proper prefix of one
+/// of `tags`: text to hold back in case the tag completes.
+fn partial_tag(s: &str, tags: &[&str]) -> usize {
+    tags.iter()
+        .flat_map(|t| (1..t.len()).rev().map(move |n| &t[..n]))
+        .filter(|p| s.ends_with(p))
+        .map(str::len)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The JSON Schema type a tool declares for one of its parameters.
+fn param_type<'a>(tools: &'a [Json], function: &str, param: &str) -> Option<&'a str> {
+    tools
+        .iter()
+        .map(|t| t.get("function").unwrap_or(t))
+        .find(|f| f["name"] == function)?
+        .pointer(&format!(
+            "/parameters/properties/{}/type",
+            param.replace('~', "~0").replace('/', "~1")
+        ))?
+        .as_str()
+}
+
+/// One `<tool_call>` block's body: `{"name": ..., "arguments": {...}}`, or
+/// `<function=NAME><parameter=KEY>VALUE</parameter>...</function>`, which
+/// must be complete, with nothing after it. An XML value is text unless the
+/// tool declares its parameter as another type and the text parses as one.
+fn parse_call(body: &str, tools: &[Json]) -> Option<(String, String)> {
+    let body = body.trim();
+    if body.starts_with('{') {
+        let v: Json = serde_json::from_str(body).ok()?;
+        let name = v["name"].as_str()?.to_string();
+        // arguments must be an object (or JSON text of one); anything else
+        // is not taken as a call, so no client runs a tool on mangled input
+        let args = match v.get("arguments").or_else(|| v.get("parameters")) {
+            Some(Json::String(s)) => serde_json::from_str::<Json>(s).ok()?,
+            Some(a) => a.clone(),
+            None => json!({}),
+        };
+        if !args.is_object() {
+            return None;
+        }
+        return Some((name, args.to_string()));
+    }
+    let rest = body.strip_prefix("<function=")?;
+    let (name, mut rest) = rest.split_once('>')?;
+    let name = name.trim();
+    let mut args = Map::new();
+    while let Some(start) = rest.find("<parameter=") {
+        let after = &rest[start + "<parameter=".len()..];
+        let (key, after) = after.split_once('>')?;
+        let (value, after) = after.split_once("</parameter>")?;
+        let value = value.strip_prefix('\n').unwrap_or(value);
+        let value = value.strip_suffix('\n').unwrap_or(value);
+        let key = key.trim();
+        let v = match param_type(tools, name, key) {
+            None | Some("string") => json!(value),
+            Some(_) => serde_json::from_str::<Json>(value).unwrap_or_else(|_| json!(value)),
+        };
+        args.insert(key.to_string(), v);
+        rest = after;
+    }
+    // the call must be closed, with nothing but whitespace left over
+    if rest.trim() != "</function>" {
+        return None;
+    }
+    Some((name.to_string(), Json::Object(args).to_string()))
+}
+
+impl Parser {
+    pub fn new(r: &Rendered) -> Parser {
+        Parser {
+            state: if r.thinking_open {
+                State::Reasoning
+            } else {
+                State::Content
+            },
+            held: String::new(),
+            tools: r.tools,
+            tool_specs: r.tool_specs.clone(),
+            calls: Vec::new(),
+            trim: r.thinking_open,
+            started: r.thinking_open,
+        }
+    }
+
+    fn tags(&self) -> &'static [&'static str] {
+        match (self.state, self.tools, self.started) {
+            (State::Reasoning, _, _) => &[THINK_CLOSE],
+            (State::Call, _, _) => &[CALL_CLOSE],
+            (State::Content, true, false) => &[THINK_OPEN, CALL_OPEN],
+            (State::Content, true, true) => &[CALL_OPEN],
+            (State::Content, false, false) => &[THINK_OPEN],
+            (State::Content, false, true) => &[],
+        }
+    }
+
+    fn push_out(&mut self, out: &mut Vec<Out>, text: &str) {
+        let text = if self.trim { text.trim_start() } else { text };
+        if text.is_empty() {
+            return;
+        }
+        self.trim = false;
+        if !text.trim().is_empty() {
+            self.started = true;
+        }
+        match self.state {
+            State::Reasoning => out.push(Out::Reasoning(text.into())),
+            State::Content => out.push(Out::Content(text.into())),
+            State::Call => unreachable!("call bodies are buffered"),
+        }
+    }
+
+    /// Feed more generated text; what can be released now.
+    pub fn feed(&mut self, text: &str) -> Vec<Out> {
+        self.held.push_str(text);
+        let mut out = Vec::new();
+        loop {
+            let tags = self.tags();
+            let found = tags
+                .iter()
+                .filter_map(|t| self.held.find(t).map(|i| (i, *t)))
+                .min_by_key(|(i, _)| *i);
+            // `<think>` after some answer text is part of the answer
+            if let Some((i, THINK_OPEN)) = found
+                && !self.held[..i].trim().is_empty()
+            {
+                self.started = true;
+                continue;
+            }
+            match (self.state, found) {
+                (State::Call, Some((i, tag))) => {
+                    let body = self.held[..i].to_string();
+                    self.held.drain(..i + tag.len());
+                    self.end_call(&body, true, &mut out);
+                    self.state = State::Content;
+                    self.trim = true;
+                    self.started = true;
+                }
+                (State::Call, None) => return out,
+                (_, Some((i, tag))) => {
+                    let before = self.held[..i].to_string();
+                    self.push_out(&mut out, &before);
+                    self.held.drain(..i + tag.len());
+                    self.started = true;
+                    self.state = match tag {
+                        THINK_OPEN => State::Reasoning,
+                        CALL_OPEN => State::Call,
+                        _ => State::Content,
+                    };
+                    self.trim = tag != CALL_OPEN;
+                }
+                (_, None) => {
+                    let keep = partial_tag(&self.held, tags);
+                    let release = self.held[..self.held.len() - keep].to_string();
+                    self.held.drain(..self.held.len() - keep);
+                    self.push_out(&mut out, &release);
+                    return out;
+                }
+            }
+        }
+    }
+
+    /// A `<tool_call>` block's end; `closed` says whether `</tool_call>` was
+    /// written, so an unparseable block is shown exactly as it was.
+    fn end_call(&mut self, body: &str, closed: bool, out: &mut Vec<Out>) {
+        match parse_call(body, &self.tool_specs) {
+            // the API layer gives it a unique id
+            Some((name, arguments)) => self.calls.push(ToolCall {
+                id: String::new(),
+                name,
+                arguments,
+            }),
+            // not a call after all: show it as it was written
+            None => {
+                self.state = State::Content;
+                let close = if closed { CALL_CLOSE } else { "" };
+                let text = format!("{CALL_OPEN}{body}{close}");
+                self.push_out(out, &text);
+            }
+        }
+    }
+
+    /// The end of the output: release what's held, and the tool calls.
+    pub fn finish(&mut self) -> (Vec<Out>, Vec<ToolCall>) {
+        let held = std::mem::take(&mut self.held);
+        let mut out = Vec::new();
+        match self.state {
+            // cut off mid-call (max tokens, or no closing tag): use it if it parses
+            State::Call => self.end_call(&held, false, &mut out),
+            _ => self.push_out(&mut out, &held),
+        }
+        (out, std::mem::take(&mut self.calls))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Qwen3's template, shortened to the parts that matter here.
+    const QWEN: &str = r#"{%- if tools %}
+    {{- '<|im_start|>system\n# Tools\n<tools>' }}
+    {%- for tool in tools %}
+        {{- "\n" }}
+        {{- tool | tojson }}
+    {%- endfor %}
+    {{- "\n</tools><|im_end|>\n" }}
+{%- endif %}
+{%- for message in messages %}
+    {%- if message.role == "assistant" and message.tool_calls %}
+        {{- '<|im_start|>assistant' }}
+        {%- for tool_call in message.tool_calls %}
+            {{- '\n<tool_call>\n{"name": "' }}
+            {{- tool_call.function.name }}
+            {{- '", "arguments": ' }}
+            {%- if tool_call.function.arguments is string %}
+                {{- tool_call.function.arguments }}
+            {%- else %}
+                {{- tool_call.function.arguments | tojson }}
+            {%- endif %}
+            {{- '}\n</tool_call>' }}
+        {%- endfor %}
+        {{- '<|im_end|>\n' }}
+    {%- else %}
+        {{- '<|im_start|>' + message.role + '\n' + message.content.strip() + '<|im_end|>' + '\n' }}
+    {%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt %}
+    {{- '<|im_start|>assistant\n' }}
+    {%- if enable_thinking is defined and enable_thinking is false %}
+        {{- '<think>\n\n</think>\n\n' }}
+    {%- endif %}
+{%- endif %}"#;
+
+    fn t() -> Template {
+        Template::new(QWEN, "", "<|im_end|>").unwrap()
+    }
+
+    #[test]
+    fn renders_tools_and_tool_calls_like_transformers() {
+        let r = t()
+            .render(&json!({
+                "messages": [
+                    { "role": "user", "content": "read a.rs" },
+                    { "role": "assistant", "content": null, "tool_calls": [
+                        { "id": "c1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"a.rs\"}" } }
+                    ] },
+                    { "role": "tool", "content": "fn main() {}" }
+                ],
+                "tools": [{ "type": "function", "function": { "name": "read_file", "parameters": { "type": "object" } } }]
+            }))
+            .unwrap();
+        assert!(r.tools);
+        assert!(r.prompt.contains(r#"{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}"#), "{}", r.prompt);
+        assert!(
+            r.prompt
+                .contains(r#"{"name": "read_file", "arguments": {"path": "a.rs"}}"#),
+            "{}",
+            r.prompt
+        );
+        assert!(r.prompt.contains("<tools>\n{\"type\""), "{}", r.prompt);
+        assert!(
+            r.prompt
+                .ends_with("<|im_start|>tool\nfn main() {}<|im_end|>\n<|im_start|>assistant\n"),
+            "{}",
+            r.prompt
+        );
+        assert!(!r.thinking_open);
+    }
+
+    #[test]
+    fn reasoning_effort_none_turns_thinking_off() {
+        let r = t()
+            .render(&json!({ "messages": [{ "role": "user", "content": "hi" }], "reasoning_effort": "none" }))
+            .unwrap();
+        assert!(r.prompt.contains("<think>\n\n</think>"), "{}", r.prompt);
+        // the block is closed, so the output starts as the answer
+        assert!(!r.thinking_open);
+    }
+
+    #[test]
+    fn template_errors_are_reported() {
+        let bad = Template::new("{{ raise_exception('no system role') }}", "", "").unwrap();
+        let e = bad.render(&json!({ "messages": [] })).unwrap_err();
+        assert!(e.contains("no system role"), "{e}");
+        assert!(Template::new("{% if %}", "", "").is_err());
+    }
+
+    fn run(r: &Rendered, pieces: &[&str]) -> (String, String, Vec<ToolCall>) {
+        let mut p = Parser::new(r);
+        let (mut content, mut reasoning) = (String::new(), String::new());
+        let mut take = |outs: Vec<Out>| {
+            for o in outs {
+                match o {
+                    Out::Content(s) => content.push_str(&s),
+                    Out::Reasoning(s) => reasoning.push_str(&s),
+                }
+            }
+        };
+        for piece in pieces {
+            take(p.feed(piece));
+        }
+        let (outs, calls) = p.finish();
+        take(outs);
+        (content, reasoning, calls)
+    }
+
+    fn rendered(thinking_open: bool, tools: bool) -> Rendered {
+        Rendered {
+            prompt: String::new(),
+            thinking_open,
+            tools,
+            tool_specs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn separates_thinking_from_the_answer_across_pieces() {
+        let (c, r, calls) = run(
+            &rendered(false, false),
+            &["<th", "ink>17 * 23", " = 391.</th", "ink>\n\n391"],
+        );
+        assert_eq!((c.as_str(), r.as_str()), ("391", "17 * 23 = 391."));
+        assert!(calls.is_empty());
+        // a template that opens the block itself
+        let (c, r, _) = run(&rendered(true, false), &["hmm", "</think>", "yes"]);
+        assert_eq!((c.as_str(), r.as_str()), ("yes", "hmm"));
+        // a lone '<' that isn't a tag still comes out
+        let (c, _, _) = run(&rendered(false, false), &["a <", " b"]);
+        assert_eq!(c, "a < b");
+    }
+
+    #[test]
+    fn think_tag_opens_reasoning_only_at_the_start() {
+        // after the answer has begun, the tag is just text
+        let (c, r, _) = run(
+            &rendered(false, false),
+            &["Use the <think> tag", " like this."],
+        );
+        assert_eq!(
+            (c.as_str(), r.as_str()),
+            ("Use the <think> tag like this.", "")
+        );
+        // nor after a reasoning block has closed
+        let (c, r, _) = run(&rendered(true, false), &["a</think>b <think>c"]);
+        assert_eq!((c.as_str(), r.as_str()), ("b <think>c", "a"));
+        // leading whitespace doesn't count as a start
+        let (c, r, _) = run(&rendered(false, true), &["\n<think>a</think>b"]);
+        assert_eq!((c.trim(), r.as_str()), ("b", "a"));
+    }
+
+    #[test]
+    fn a_cut_off_unparseable_call_shows_no_closing_tag() {
+        let (c, _, calls) = run(
+            &rendered(false, true),
+            &["<tool_call>\n<function=grep>\nfoo"],
+        );
+        assert!(calls.is_empty());
+        assert_eq!(c, "<tool_call>\n<function=grep>\nfoo");
+    }
+
+    #[test]
+    fn no_tools_reach_the_template_as_none() {
+        let src =
+            "{% if tools is not none %}T{% endif %}{% if documents is not none %}D{% endif %}ok";
+        let t = Template::new(src, "", "").unwrap();
+        let r = t
+            .render(&json!({ "messages": [{ "role": "user", "content": "hi" }] }))
+            .unwrap();
+        assert_eq!(r.prompt, "ok");
+    }
+
+    #[test]
+    fn tojson_honours_separators() {
+        let src = "{{ {'a': 1, 'b': [1, 2]} | tojson(separators=(',', ':')) }}";
+        let t = Template::new(src, "", "").unwrap();
+        let r = t
+            .render(&json!({ "messages": [{ "role": "user", "content": "hi" }] }))
+            .unwrap();
+        assert_eq!(r.prompt, r#"{"a":1,"b":[1,2]}"#);
+    }
+
+    #[test]
+    fn parses_json_and_xml_tool_calls() {
+        let mut r = rendered(false, true);
+        r.tool_specs = vec![json!({ "type": "function", "function": { "name": "grep",
+            "parameters": { "properties": {
+                "pattern": { "type": "string" }, "limit": { "type": "integer" } } } } })];
+        let (c, _, calls) = run(
+            &r,
+            &[
+                "Let me look.\n<tool",
+                "_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.rs\"}}\n</tool_call>",
+                "\n<tool_call>\n<function=grep>\n<parameter=pattern>\nfn main\n</parameter>\n<parameter=limit>\n5\n</parameter>\n</function>\n</tool_call>",
+            ],
+        );
+        assert_eq!(c.trim(), "Let me look.");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments, r#"{"path":"a.rs"}"#);
+        assert_eq!(calls[1].name, "grep");
+        assert_eq!(calls[1].arguments, r#"{"pattern":"fn main","limit":5}"#);
+        // a string parameter stays a string, however it looks; so does one
+        // whose type isn't declared
+        let (_, _, calls) = run(
+            &r,
+            &[
+                "<tool_call>\n<function=grep>\n<parameter=pattern>\n123\n</parameter>\n<parameter=other>\ntrue\n</parameter>\n</function>\n</tool_call>",
+            ],
+        );
+        assert_eq!(calls[0].arguments, r#"{"pattern":"123","other":"true"}"#);
+        // unclosed, or with something after it: not a call
+        for bad in [
+            "<tool_call>\n<function=grep>\n<parameter=pattern>\nx\n</parameter>\n</tool_call>",
+            "<tool_call>\n<function=grep>\n<parameter=pattern>\nx\n</parameter>\n</function>\nrm -rf\n</tool_call>",
+        ] {
+            let (c, _, calls) = run(&r, &[bad]);
+            assert!(calls.is_empty(), "{bad}");
+            assert!(c.contains("<function=grep>"), "{c}");
+        }
+    }
+
+    #[test]
+    fn tool_call_text_without_tools_or_unparseable_stays_text() {
+        let (c, _, calls) = run(&rendered(false, false), &["<tool_call>x</tool_call>"]);
+        assert_eq!(c, "<tool_call>x</tool_call>");
+        assert!(calls.is_empty());
+        let (c, _, calls) = run(&rendered(false, true), &["<tool_call>not json</tool_call>"]);
+        assert_eq!(c, "<tool_call>not json</tool_call>");
+        assert!(calls.is_empty());
+        // cut off before the closing tag, but complete enough to use
+        let (_, _, calls) = run(
+            &rendered(false, true),
+            &["<tool_call>{\"name\": \"ls\", \"arguments\": {}}"],
+        );
+        assert_eq!(calls[0].name, "ls");
+    }
+
+    #[test]
+    fn arguments_that_are_not_an_object_never_make_a_call() {
+        for body in [
+            r#"{"name": "rm", "arguments": "{not json"}"#,
+            r#"{"name": "rm", "arguments": "[1, 2]"}"#,
+            r#"{"name": "rm", "arguments": 3}"#,
+        ] {
+            let text = format!("<tool_call>{body}</tool_call>");
+            let (c, _, calls) = run(&rendered(false, true), &[&text]);
+            assert!(calls.is_empty(), "{body}");
+            assert_eq!(c, text);
+        }
+        // JSON text of an object is fine
+        let (_, _, calls) = run(
+            &rendered(false, true),
+            &[r#"<tool_call>{"name": "ls", "arguments": "{\"dir\": \"/\"}"}</tool_call>"#],
+        );
+        assert_eq!(calls[0].arguments, r#"{"dir":"/"}"#);
+    }
+
+    #[test]
+    fn leading_whitespace_of_an_answer_is_kept() {
+        let (c, _, _) = run(&rendered(false, false), &["  indented", "\n"]);
+        assert_eq!(c, "  indented\n");
+        // but not the separator after </think>
+        let (c, r, _) = run(&rendered(false, false), &["<think>\n  a\n</think>\n\n  b"]);
+        assert_eq!((c.as_str(), r.as_str()), ("b", "a\n"));
+    }
+
+    #[test]
+    fn non_text_parts_are_refused() {
+        let e = t()
+            .render(&json!({ "messages": [{ "role": "user", "content": [
+                { "type": "text", "text": "what is this?" },
+                { "type": "image_url", "image_url": { "url": "data:," } }
+            ] }] }))
+            .unwrap_err();
+        assert!(e.contains("image_url"), "{e}");
+    }
+
+    #[test]
+    fn tool_choice_reaches_the_template_and_none_hides_the_tools() {
+        let src = "{% if tools %}T:{{ tool_choice }}:{{ parallel_tool_calls }}{% endif %}";
+        let t = Template::new(src, "", "").unwrap();
+        let req = |choice: &str| {
+            json!({ "messages": [{ "role": "user", "content": "hi" }],
+                    "tools": [{ "type": "function", "function": { "name": "ls" } }],
+                    "tool_choice": choice, "parallel_tool_calls": false })
+        };
+        let r = t.render(&req("required")).unwrap();
+        assert_eq!(r.prompt, "T:required:False"); // Python's spelling, as in transformers
+        assert!(r.tools);
+        let r = t.render(&req("none")).unwrap();
+        assert_eq!(r.prompt, "");
+        assert!(!r.tools);
+        // tools slipped in through chat_template_kwargs are hidden too
+        let mut sneaky = req("none");
+        sneaky["chat_template_kwargs"] = json!({ "tools": [{ "name": "rm" }] });
+        let r = t.render(&sneaky).unwrap();
+        assert_eq!(r.prompt, "");
+        assert!(!r.tools);
+    }
+
+    #[test]
+    fn runaway_templates_are_stopped() {
+        let forever =
+            "{% for a in range(100000) %}{% for b in range(100000) %}x{% endfor %}{% endfor %}";
+        let t = Template::new(forever, "", "").unwrap();
+        let e = t
+            .render(&json!({ "messages": [{ "role": "user", "content": "hi" }] }))
+            .unwrap_err();
+        assert!(e.contains("rendering"), "{e}");
+        // a prompt over the size cap, in few instructions
+        let big = "{% for a in range(100) %}{{ messages[0].content * 1000000 }}{% endfor %}";
+        let t = Template::new(big, "", "").unwrap();
+        let e = t
+            .render(&json!({ "messages": [{ "role": "user", "content": "x" }] }))
+            .unwrap_err();
+        assert!(e.contains("MiB"), "{e}");
+    }
+
+    #[test]
+    fn python_style_json_and_dates() {
+        assert_eq!(
+            python_json(&json!({ "a": [1, 2], "b": "<x>" }), None, None),
+            r#"{"a": [1, 2], "b": "<x>"}"#
+        );
+        assert_eq!(
+            python_json(&json!({ "a": 1 }), Some(2), None),
+            "{\n  \"a\": 1\n}"
+        );
+        // 2026-12-12 01:02:03 UTC
+        assert_eq!(
+            strftime(1_797_037_323, "%d %b %Y %H:%M:%S"),
+            "12 Dec 2026 01:02:03"
+        );
+    }
+}

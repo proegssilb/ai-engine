@@ -1,12 +1,11 @@
 //! ollama-compatible API, so existing ollama clients work unchanged
 //! (features.md). Shapes follow ollama's docs/api.md.
 
-use super::{Body, State, content_text, default_sampling};
+use super::{Body, State, default_sampling};
 use crate::{ApiError, GenOptions, rfc3339};
 use aie_proto::worker::done::Reason;
 use aie_proto::worker::generate_event::Event;
 use aie_proto::worker::generate_request::Input;
-use aie_proto::worker::{Chat, ChatMessage};
 use aie_store::ModelRef;
 use axum::Json;
 use axum::body::Body as HttpBody;
@@ -103,6 +102,10 @@ fn ndjson(stream: impl futures_util::Stream<Item = Value> + Send + 'static) -> R
     ([("content-type", "application/x-ndjson")], body).into_response()
 }
 
+/// Builds one response line from the message parts (`content`, and maybe
+/// `thinking` and `tool_calls`) and, on the last line, the final stats.
+type Wrap = fn(&str, &Value, Option<&Value>) -> Value;
+
 /// Shared by /api/chat and /api/generate: `wrap` builds each line from a
 /// piece of text (or the final line with stats).
 async fn run(
@@ -111,7 +114,7 @@ async fn run(
     input: Input,
     o: GenOptions,
     stream: bool,
-    wrap: fn(&str, &str, Option<&Value>) -> Value,
+    wrap: Wrap,
 ) -> Result<Response, ApiError> {
     let t0 = std::time::Instant::now();
     let (resolved, events) = st.0.generate(&model, input, o).await?;
@@ -131,29 +134,54 @@ async fn run(
     };
     if stream {
         let name2 = name.clone();
-        let lines = events.map(move |ev| match ev {
-            Ok(e) => match e.event {
-                Some(Event::Text(t)) => wrap(&name2, &t, None),
-                Some(Event::Done(d)) => wrap(
-                    &name2,
-                    "",
-                    Some(&finish(&d, t0.elapsed().as_nanos() as u64)),
-                ),
-                None => json!({}),
-            },
-            Err(e) => json!({ "error": e.1 }),
+        let lines = events.filter_map(move |ev| {
+            let line = match ev {
+                Ok(e) => match e.event {
+                    Some(Event::Text(t)) => Some(wrap(&name2, &json!({ "content": t }), None)),
+                    Some(Event::Reasoning(t)) => {
+                        Some(wrap(&name2, &json!({ "content": "", "thinking": t }), None))
+                    }
+                    Some(Event::ToolCallsJson(j)) => Some(match super::chat::tool_calls(&j) {
+                        Ok(calls) => wrap(
+                            &name2,
+                            &json!({ "content": "", "tool_calls": calls.iter().map(super::chat::ollama_tool_call).collect::<Vec<_>>() }),
+                            None,
+                        ),
+                        Err(e) => json!({ "error": e.1 }),
+                    }),
+                    Some(Event::Done(d)) => Some(wrap(
+                        &name2,
+                        &json!({ "content": "" }),
+                        Some(&finish(&d, t0.elapsed().as_nanos() as u64)),
+                    )),
+                    None => None,
+                },
+                Err(e) => Some(json!({ "error": e.1 })),
+            };
+            std::future::ready(line)
         });
         return Ok(ndjson(lines));
     }
     let mut text = String::new();
+    let mut thinking = String::new();
+    let mut calls = Vec::new();
     let mut events = Box::pin(events);
     while let Some(ev) = events.next().await {
         match ev?.event {
             Some(Event::Text(t)) => text.push_str(&t),
+            Some(Event::Reasoning(t)) => thinking.push_str(&t),
+            Some(Event::ToolCallsJson(j)) => calls = super::chat::tool_calls(&j)?,
             Some(Event::Done(d)) => {
+                let mut parts = json!({ "content": text });
+                if !thinking.is_empty() {
+                    parts["thinking"] = json!(thinking);
+                }
+                if !calls.is_empty() {
+                    parts["tool_calls"] = calls.iter().map(super::chat::ollama_tool_call).collect();
+                }
                 return Ok(Json(wrap(
                     &name,
-                    &text,
+                    &parts,
                     Some(&finish(&d, t0.elapsed().as_nanos() as u64)),
                 ))
                 .into_response());
@@ -172,6 +200,9 @@ pub struct ChatReq {
     stream: Option<bool>,
     options: Option<Options>,
     keep_alive: Option<Value>,
+    tools: Option<Value>,
+    /// true/false, or an effort level ("low", "medium", "high").
+    think: Option<Value>,
 }
 
 pub async fn chat(
@@ -179,18 +210,7 @@ pub async fn chat(
     headers: HeaderMap,
     Body(r): Body<ChatReq>,
 ) -> Result<Response, ApiError> {
-    let mut messages = Vec::new();
-    for m in &r.messages {
-        let role = m
-            .get("role")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| ApiError::bad_request("message without a role"))?;
-        messages.push(ChatMessage {
-            role: role.into(),
-            content: content_text(m.get("content").unwrap_or(&Value::Null))?,
-        });
-    }
-    if messages.is_empty() {
+    if r.messages.is_empty() {
         // ollama: an empty chat just loads the model
         let d = &st.0;
         let res = d.resolve(&r.model)?;
@@ -208,10 +228,16 @@ pub async fn chat(
         }
         return Ok(Json(json!({ "model": res.name, "created_at": rfc3339(SystemTime::now()), "message": { "role": "assistant", "content": "" }, "done": true, "done_reason": if ka == Some(Duration::ZERO) { "unload" } else { "load" } })).into_response());
     }
+    // The model's own template, with tools and thinking (issue #11).
+    let req = super::chat::from_ollama(&r.messages, r.tools.as_ref(), r.think.as_ref())?;
     let mut o = gen_options(&st.0, r.options, &r.keep_alive)?;
     o.session = super::session_header(&headers);
-    let wrap: fn(&str, &str, Option<&Value>) -> Value = |model, text, done| {
-        let mut v = json!({ "model": model, "created_at": rfc3339(SystemTime::now()), "message": { "role": "assistant", "content": text }, "done": false });
+    let wrap: Wrap = |model, parts, done| {
+        let mut message = json!({ "role": "assistant" });
+        if let (Value::Object(m), Value::Object(p)) = (&mut message, parts) {
+            m.extend(p.clone());
+        }
+        let mut v = json!({ "model": model, "created_at": rfc3339(SystemTime::now()), "message": message, "done": false });
         if let Some(Value::Object(d)) = done {
             v.as_object_mut().unwrap().extend(d.clone());
         }
@@ -220,7 +246,7 @@ pub async fn chat(
     run(
         st,
         r.model,
-        Input::Chat(Chat { messages }),
+        Input::ChatJson(req.to_string()),
         o,
         r.stream.unwrap_or(true),
         wrap,
@@ -239,6 +265,7 @@ pub struct GenerateReq {
     stream: Option<bool>,
     options: Option<Options>,
     keep_alive: Option<Value>,
+    think: Option<Value>,
 }
 
 pub async fn generate(
@@ -256,6 +283,8 @@ pub async fn generate(
                 stream: r.stream,
                 options: r.options,
                 keep_alive: r.keep_alive,
+                tools: None,
+                think: None,
             }),
         )
         .await;
@@ -265,21 +294,19 @@ pub async fn generate(
     } else {
         let mut messages = Vec::new();
         if let Some(s) = r.system {
-            messages.push(ChatMessage {
-                role: "system".into(),
-                content: s,
-            });
+            messages.push(json!({ "role": "system", "content": s }));
         }
-        messages.push(ChatMessage {
-            role: "user".into(),
-            content: r.prompt,
-        });
-        Input::Chat(Chat { messages })
+        messages.push(json!({ "role": "user", "content": r.prompt }));
+        let req = super::chat::from_ollama(&messages, None, r.think.as_ref())?;
+        Input::ChatJson(req.to_string())
     };
     let mut o = gen_options(&st.0, r.options, &r.keep_alive)?;
     o.session = super::session_header(&headers);
-    let wrap: fn(&str, &str, Option<&Value>) -> Value = |model, text, done| {
-        let mut v = json!({ "model": model, "created_at": rfc3339(SystemTime::now()), "response": text, "done": false });
+    let wrap: Wrap = |model, parts, done| {
+        let mut v = json!({ "model": model, "created_at": rfc3339(SystemTime::now()), "response": parts["content"], "done": false });
+        if let Some(t) = parts.get("thinking") {
+            v["thinking"] = t.clone();
+        }
         if let Some(Value::Object(d)) = done {
             v.as_object_mut().unwrap().extend(d.clone());
         }

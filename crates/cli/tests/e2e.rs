@@ -104,6 +104,46 @@ async fn serve_load_chat_place() {
     assert_eq!(v["choices"][0]["finish_reason"], "length");
     assert_eq!(v["usage"]["completion_tokens"], 5);
 
+    // tools and thinking go through the model's own template (#11)
+    let tools = json!([{ "type": "function", "function": {
+        "name": "read_file", "description": "Read a file from disk",
+        "parameters": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] } } }]);
+    let (code, v) = post(
+        &c,
+        &base,
+        "/v1/chat/completions",
+        json!({
+            "model": MODEL, "temperature": 0, "max_tokens": 200, "reasoning_effort": "none", "tools": tools,
+            "messages": [{ "role": "user", "content": "Show me what is in src/main.rs" }]
+        }),
+    )
+    .await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{v}");
+    let call = &v["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(call["function"]["name"], "read_file", "{v}");
+    let args: Value =
+        serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args["path"], "src/main.rs", "{v}");
+    // thinking comes back separately, not mixed into the answer
+    let (code, v) = post(
+        &c,
+        &base,
+        "/v1/chat/completions",
+        json!({
+            "model": MODEL, "temperature": 0, "max_tokens": 400,
+            "messages": [{ "role": "user", "content": "What is 2+2? Answer with the number." }]
+        }),
+    )
+    .await;
+    assert_eq!(code, 200, "{v}");
+    let m = &v["choices"][0]["message"];
+    assert!(
+        !m["reasoning_content"].as_str().unwrap_or("").is_empty(),
+        "{v}"
+    );
+    assert!(!m["content"].as_str().unwrap().contains("<think>"), "{v}");
+
     // A prompt longer than the context (2048) is the client's error, with
     // OpenAI's code, and is refused before a stream starts (issue #13).
     let long = "hello ".repeat(3000);

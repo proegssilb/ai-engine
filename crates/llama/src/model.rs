@@ -3,7 +3,7 @@
 use crate::pinned::{self, PinOptions};
 use crate::{Error, Token, init, sys};
 use aie_plan::llama::{BufDest, Settings};
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::Mutex;
@@ -235,16 +235,6 @@ impl Model {
         unsafe { sys::llama_model_size(self.raw()) }
     }
 
-    /// The model's own chat template (Jinja source), if it has one.
-    pub fn chat_template(&self) -> Option<String> {
-        // SAFETY: `self.raw()` is the llama_model this value owns (non-null, freed only in
-        // Drop). A null template name asks for the default template.
-        let p = unsafe { sys::llama_model_chat_template(self.raw(), std::ptr::null()) };
-        // SAFETY: `p` is non-null (checked) and points at a NUL-terminated string owned by the
-        // model; it is copied immediately.
-        (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
-    }
-
     pub fn is_eog(&self, t: Token) -> bool {
         // SAFETY: `self.vocab()` points into the model this value owns, which outlives the
         // call.
@@ -298,7 +288,14 @@ impl Model {
     }
 
     /// One token's bytes. May be part of a UTF-8 character; see [`crate::context::Utf8Stream`].
+    /// Special tokens (`<|im_end|>`) render as nothing.
     pub fn piece(&self, t: Token) -> Vec<u8> {
+        self.piece_special(t, false)
+    }
+
+    /// [`Model::piece`], with special tokens rendered as their text when
+    /// `special` (a chat format's `<think>` or `<tool_call>`).
+    pub fn piece_special(&self, t: Token, special: bool) -> Vec<u8> {
         // llama.cpp looks the token up with `.at()`, which throws for an id
         // outside the vocabulary; that exception would end the process.
         if t < 0 || t as usize >= self.n_vocab() {
@@ -315,7 +312,7 @@ impl Model {
                 buf.as_mut_ptr() as *mut _,
                 buf.len() as i32,
                 0,
-                false,
+                special,
             )
         };
         if n < 0 {
@@ -329,76 +326,12 @@ impl Model {
                     buf.as_mut_ptr() as *mut _,
                     buf.len() as i32,
                     0,
-                    false,
+                    special,
                 )
             };
         }
         buf.truncate(n.max(0) as usize);
         buf
-    }
-
-    /// Format a conversation with the model's chat template. Uses llama.cpp's
-    /// built-in template support (no Jinja); fails for templates it doesn't know.
-    pub fn apply_chat_template(
-        &self,
-        messages: &[(String, String)],
-        add_assistant: bool,
-    ) -> Result<String, Error> {
-        let tmpl = self
-            .chat_template()
-            .ok_or_else(|| Error::Tokenize("the model has no chat template".into()))?;
-        let tmpl =
-            CString::new(tmpl).map_err(|_| Error::Tokenize("template contains NUL".into()))?;
-        let owned: Vec<(CString, CString)> = messages
-            .iter()
-            .map(|(r, c)| Ok((CString::new(r.as_str())?, CString::new(c.as_str())?)))
-            .collect::<Result<_, std::ffi::NulError>>()
-            .map_err(|_| Error::Tokenize("message contains NUL".into()))?;
-        let msgs: Vec<sys::llama_chat_message> = owned
-            .iter()
-            .map(|(r, c)| sys::llama_chat_message {
-                role: r.as_ptr(),
-                content: c.as_ptr(),
-            })
-            .collect();
-        let total: usize = messages.iter().map(|(r, c)| r.len() + c.len()).sum();
-        let mut buf = vec![0u8; total * 2 + 256];
-        // SAFETY: `tmpl` and every role/content pointer in `msgs` are NUL-terminated strings
-        // owned by `tmpl` and `owned`, alive for the call; `msgs` has `msgs.len()` entries;
-        // `buf` has `buf.len()` writable bytes, and the function copies at most `length`
-        // (= buf.len()) bytes with strncpy, and nothing when the length is negative.
-        let mut n = unsafe {
-            sys::llama_chat_apply_template(
-                tmpl.as_ptr(),
-                msgs.as_ptr(),
-                msgs.len(),
-                add_assistant,
-                buf.as_mut_ptr() as *mut _,
-                buf.len() as i32,
-            )
-        };
-        if n > buf.len() as i32 {
-            buf.resize(n as usize, 0);
-            // SAFETY: As above, with `buf` resized to the length the first call asked for.
-            n = unsafe {
-                sys::llama_chat_apply_template(
-                    tmpl.as_ptr(),
-                    msgs.as_ptr(),
-                    msgs.len(),
-                    add_assistant,
-                    buf.as_mut_ptr() as *mut _,
-                    buf.len() as i32,
-                )
-            };
-        }
-        if n < 0 {
-            return Err(Error::Tokenize(
-                "llama.cpp doesn't support this model's chat template".into(),
-            ));
-        }
-        buf.truncate(n as usize);
-        String::from_utf8(buf)
-            .map_err(|_| Error::Tokenize("template produced invalid UTF-8".into()))
     }
 }
 
