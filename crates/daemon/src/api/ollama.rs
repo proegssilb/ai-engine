@@ -22,11 +22,10 @@ use std::time::{Duration, SystemTime};
 /// refused old ollamas), so this is an ollama version, not ai-engine's.
 /// Going lower to claim only what is served isn't useful: `tools` arrived in
 /// 0.3.0, so any version clients accept implies features this API doesn't
-/// handle yet. Known gaps up to 0.8.0: `tools`, `format` (structured output)
-/// and `images`; each model's `capabilities` in `/api/show` says what it
-/// really serves. This stays below 0.9.0, which added `think`, until thinking
-/// is in `SERVED` (#11).
-pub const OLLAMA_API_VERSION: &str = "0.8.0";
+/// handle yet. Known gaps up to 0.9.0: `format` (structured output) and
+/// `images`; each model's `capabilities` in `/api/show` says what it really
+/// serves. 0.9.0 added `think`, which the chat endpoints handle (#11).
+pub const OLLAMA_API_VERSION: &str = "0.9.0";
 
 pub async fn version() -> Json<Value> {
     Json(json!({
@@ -90,10 +89,10 @@ pub fn file_type_name(ft: u64) -> Option<&'static str> {
 /// The capabilities this API actually serves. A capability is advertised
 /// only when the template has it *and* it is in this list, so clients never
 /// get a plain completion back for a feature they were told works. Tool
-/// calls and thinking join when the chat endpoints handle them (#11);
-/// `insert` needs `suffix` on `/api/generate`; `vision` needs projector
+/// calls and thinking are handled by the chat endpoints (#11); `insert`
+/// needs `suffix` on `/api/generate`; `vision` needs projector
 /// (mmproj) support, which ollama keys it on rather than the template.
-const SERVED: &[&str] = &["completion"];
+const SERVED: &[&str] = &["completion", "tools", "thinking"];
 
 /// ollama's `capabilities`, from what the chat templates can do (the
 /// default and any named variants), limited to what is in `SERVED`.
@@ -655,9 +654,12 @@ mod tests {
     #[test]
     fn capabilities_follow_the_chat_template() {
         assert_eq!(capabilities([""]), vec!["completion"]);
-        // the template has them, but the API doesn't serve them yet
         let qwen = "{%- if tools %}...{%- if enable_thinking is defined %}<think>";
-        assert_eq!(capabilities([qwen]), vec!["completion"]);
+        assert_eq!(
+            capabilities([qwen]),
+            vec!["completion", "tools", "thinking"]
+        );
+        // the template has it, but the API doesn't serve it yet
         assert_eq!(
             capabilities(["{{ prefix }}<fim>{{ suffix }}"]),
             vec!["completion"]

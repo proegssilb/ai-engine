@@ -94,7 +94,11 @@ async fn serve_load_chat_place() {
     let (code, v) = post(&c, &base, "/api/show", json!({ "model": MODEL })).await;
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["details"]["quantization_level"], "Q8_0", "{v}");
-    assert_eq!(v["capabilities"], json!(["completion"]));
+    // Qwen3's template has tool calls and thinking, both served (#11)
+    assert_eq!(
+        v["capabilities"],
+        json!(["completion", "tools", "thinking"])
+    );
     let ver: Value = c
         .get(format!("{base}/api/version"))
         .send()
@@ -103,9 +107,9 @@ async fn serve_load_chat_place() {
         .json()
         .await
         .unwrap();
-    // exactly the ollama release whose API shapes are followed (0.8.0:
-    // before `think`), as a plain x.y.z that clients' version checks can parse
-    assert_eq!(ver["version"], "0.8.0", "{ver}");
+    // exactly the ollama release whose API shapes are followed (0.9.0:
+    // `think`), as a plain x.y.z that clients' version checks can parse
+    assert_eq!(ver["version"], "0.9.0", "{ver}");
     let parts: Vec<u32> = ver["version"]
         .as_str()
         .unwrap()
