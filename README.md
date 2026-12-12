@@ -94,14 +94,20 @@ the management port separately:
 
 The management address serves every route, because the web UI loads and
 unloads models through `/api/chat` and lists them with `/api/tags` and
-`/api/ps`, and so the CLI works against it alone: point `--host` (or
-`AIE_HOST` for the client commands) at it for `pull`, `add`, `rm` and
-`place`. On the inference address the management routes answer 404, with a
-message pointing to the management address. API keys apply the same way on
-both: with a key set, the write endpoints need it, and on the inference
-address an empty chat with `keep_alive` (a load or unload) still needs it.
-The two addresses must differ; the daemon won't start if either can't be
-bound.
+`/api/ps`. The CLI sends `pull`, `add`, `rm` and `place` to
+`--management-host` / `AIE_MANAGEMENT_HOST` when that is set, and
+everything else to `--host` / `AIE_HOST`, so the same two variables work
+for `serve` and for the client commands. On the inference address the
+management routes answer 404, with a message pointing to the management
+address.
+
+API keys apply the same way on both addresses. Without a key set, an
+inference client can still load, pin or unload models with ollama's
+`keep_alive` (an empty chat with `keep_alive: 0` unloads), so a split
+deployment should set one: then `keep_alive` needs the key on either
+address, and the gateway's clients can only run models. The two addresses
+must not overlap (the same address, or the same port with either one
+`0.0.0.0` / `::`), and the daemon won't start if either can't be bound.
 
 ### API keys
 

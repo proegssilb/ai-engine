@@ -157,14 +157,22 @@ impl Config {
         if let Ok(h) = std::env::var("AIE_HOST") {
             c.listen = parse_host(&h).ok_or(format!("AIE_HOST: bad address {h:?}"))?;
         }
-        if let Ok(h) = std::env::var("AIE_MANAGEMENT_HOST")
-            && !h.trim().is_empty()
-        {
-            c.management_listen =
-                Some(parse_host(&h).ok_or(format!("AIE_MANAGEMENT_HOST: bad address {h:?}"))?);
+        if let Ok(h) = std::env::var("AIE_MANAGEMENT_HOST") {
+            c.management_listen = if h.trim().is_empty() {
+                None
+            } else {
+                Some(parse_host(&h).ok_or(format!("AIE_MANAGEMENT_HOST: bad address {h:?}"))?)
+            };
         }
         Ok(c)
     }
+}
+
+/// Whether two listen addresses would take the same socket: equal, or on
+/// the same port with either one a wildcard (`0.0.0.0`, `::`), which covers
+/// every address of its kind.
+pub fn overlap(a: SocketAddr, b: SocketAddr) -> bool {
+    a == b || (a.port() == b.port() && (a.ip().is_unspecified() || b.ip().is_unspecified()))
 }
 
 /// `host:port`, `host` (default port) or `:port`.
@@ -225,6 +233,18 @@ mod tests {
         assert_eq!(parse_duration("5x"), None);
         assert_eq!(parse_duration("5"), Some(Duration::from_secs(5)));
         assert_eq!(parse_duration("m"), None);
+    }
+
+    #[test]
+    fn overlapping_addresses() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        assert!(overlap(a("127.0.0.1:1"), a("127.0.0.1:1")));
+        assert!(overlap(a("0.0.0.0:1"), a("127.0.0.1:1")));
+        assert!(overlap(a("127.0.0.1:1"), a("[::]:1")));
+        assert!(overlap(a("[::]:1"), a("0.0.0.0:1")));
+        assert!(!overlap(a("127.0.0.1:1"), a("127.0.0.1:2")));
+        assert!(!overlap(a("0.0.0.0:1"), a("0.0.0.0:2")));
+        assert!(!overlap(a("127.0.0.1:1"), a("10.0.0.1:1")));
     }
 
     #[test]

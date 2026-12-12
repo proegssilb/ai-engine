@@ -389,9 +389,11 @@ impl Drop for LeasedStream {
 /// Serve until Ctrl-C / SIGTERM, then stop every worker.
 pub async fn serve(cfg: Config) -> Result<(), String> {
     let listen = cfg.listen;
-    if Some(listen) == cfg.management_listen {
+    if let Some(m) = cfg.management_listen
+        && config::overlap(listen, m)
+    {
         return Err(format!(
-            "management_listen is the same address as listen ({listen}); leave it unset to serve everything there"
+            "management_listen ({m}) overlaps listen ({listen}): use another port, or leave it unset to serve everything on one address"
         ));
     }
     let d = Daemon::new(cfg)?;
@@ -444,51 +446,70 @@ pub async fn serve(cfg: Config) -> Result<(), String> {
             "management and web UI on http://{addr}/ui/; http://{listen} serves inference only"
         );
     }
-    // One signal stops both servers.
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    // One signal stops both servers; so does either one failing.
+    let stop = Arc::new(tokio::sync::watch::channel(false).0);
+    let on_signal = stop.clone();
     tokio::spawn(async move {
-        let mut term =
-            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("can't watch for SIGTERM: {e}");
-                    let _ = tokio::signal::ctrl_c().await;
-                    let _ = stop_tx.send(true);
-                    return;
-                }
-            };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
-        }
-        let _ = stop_tx.send(true);
+        shutdown_signal().await;
+        on_signal.send_replace(true);
     });
     let workers = d.workers.clone();
     let result = match management {
-        None => run(listener, api::router(d), stop_rx).await,
+        None => run(listener, api::router(d), &stop).await,
         Some((_, mgmt)) => {
-            let main = run(listener, api::inference_router(d.clone()), stop_rx.clone());
-            let mgmt = run(mgmt, api::management_router(d), stop_rx);
-            tokio::try_join!(main, mgmt).map(|_| ())
+            let (a, b) = tokio::join!(
+                run(listener, api::inference_router(d.clone()), &stop),
+                run(mgmt, api::management_router(d), &stop),
+            );
+            a.and(b)
         }
     };
     workers.shutdown().await;
     result
 }
 
-/// Serve one address until `stop` turns true.
+/// Ctrl-C or SIGTERM. If neither can be watched the daemon runs until
+/// killed, rather than stopping as soon as it starts.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            eprintln!("can't watch for Ctrl-C: {e}");
+            std::future::pending::<()>().await;
+        }
+    };
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut t) => {
+                t.recv().await;
+            }
+            Err(e) => {
+                eprintln!("can't watch for SIGTERM: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = term => {}
+    }
+}
+
+/// Serve one address until `stop` turns true. A server that fails sets it,
+/// so the other drains gracefully too rather than being cut off.
 async fn run(
     listener: tokio::net::TcpListener,
     app: axum::Router,
-    mut stop: tokio::sync::watch::Receiver<bool>,
+    stop: &tokio::sync::watch::Sender<bool>,
 ) -> Result<(), String> {
-    axum::serve(listener, app)
+    let mut rx = stop.subscribe();
+    let r = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            // a dropped sender also ends the wait
-            let _ = stop.wait_for(|s| *s).await;
+            let _ = rx.wait_for(|s| *s).await;
         })
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string());
+    stop.send_replace(true);
+    r
 }
 
 /// RFC 3339 UTC timestamp with microseconds, as ollama writes them.

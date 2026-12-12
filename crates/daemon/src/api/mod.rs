@@ -187,10 +187,8 @@ mod tests {
         format!("http://{addr}")
     }
 
-    fn daemon(keys: &[&str]) -> Arc<Daemon> {
-        let home =
-            std::env::temp_dir().join(format!("aie-routes-{}-{}", std::process::id(), keys.len()));
-        let mut cfg = Config::new(home);
+    fn daemon(home: &std::path::Path, keys: &[&str]) -> Arc<Daemon> {
+        let mut cfg = Config::new(home.to_path_buf());
         cfg.api_keys = keys.iter().map(|k| k.to_string()).collect();
         Daemon::new(cfg).unwrap()
     }
@@ -202,8 +200,10 @@ mod tests {
     #[tokio::test]
     async fn split_addresses_serve_their_own_routes() {
         use reqwest::Method as M;
-        let d = daemon(&["k"]);
-        let c = reqwest::Client::new();
+        let home = std::env::temp_dir().join(format!("aie-routes-{}", std::process::id()));
+        let d = daemon(&home, &["k"]);
+        // straight to localhost, whatever HTTP_PROXY says
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
         let main = spawn(inference_router(d.clone())).await;
         let mgmt = spawn(management_router(d.clone())).await;
         let one = spawn(router(d)).await;
@@ -263,6 +263,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status().as_u16(), 401);
+        std::fs::remove_dir_all(&home).ok();
     }
 
     #[test]
