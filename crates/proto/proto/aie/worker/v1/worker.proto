@@ -91,6 +91,11 @@ message GenerateRequest {
   uint32 max_tokens = 4;
   // Generation stops before any of these strings; they aren't returned.
   repeated string stop = 5;
+  // Whose request this is: the cache left by the previous request is reused
+  // only when it came from the same key. Unset (no client session) never
+  // reuses, so one client can't learn from cached_tokens how much of its
+  // prompt matches another's.
+  optional uint64 cache_key = 6;
 }
 
 message Done {

@@ -162,6 +162,9 @@ fn decide(cfg: &Config, anatomy: &aie_anatomy::Anatomy) -> Result<(Plan, Setting
 
 struct Loaded {
     ctx: Arc<Mutex<Context>>,
+    /// Whose request left the context's cache (`GenerateRequest.cache_key`);
+    /// changed only while `ctx` is locked.
+    cache_owner: std::sync::Mutex<Option<u64>>,
     model: Arc<Model>,
     status: pb::StatusReply,
     /// File ranges (offset, length) of weights on the disk tier.
@@ -388,6 +391,7 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
     };
     Ok(Loaded {
         ctx: Arc::new(Mutex::new(ctx)),
+        cache_owner: Default::default(),
         model,
         status,
         disk_ranges,
@@ -496,6 +500,7 @@ impl Worker for Service {
         };
         let sampling = sampling(req.sampling);
         let stops = req.stop;
+        let cache_key = req.cache_key;
 
         let (tx, rx) = mpsc::channel(64);
         let loaded = self.0.clone();
@@ -509,6 +514,23 @@ impl Worker for Service {
                 let mut scan = stop::StopScanner::new(stops);
                 let mut hit_stop = false;
                 let mut cancelled = false;
+                // Reuse the cache only within one client session: another
+                // client's could tell from cached_tokens how much of its
+                // prompt matched the last one.
+                // `ctx` is ours alone here, so the owner can be read, the
+                // cache cleared and the owner set in separate steps: the lock
+                // isn't held while clearing, and the new owner is recorded
+                // only once the old content is gone.
+                let owner = &loaded2.cache_owner;
+                let lock = || {
+                    owner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                };
+                if !reuses_cache(*lock(), cache_key) {
+                    ctx.clear();
+                }
+                *lock() = cache_key;
                 let g = ctx.generate(&prompt, max, &sampling, |t| {
                     let (out, hit) = scan.push(&utf8.push(&model.piece(t)));
                     if !out.is_empty()
@@ -619,9 +641,25 @@ pub async fn connect(
     Ok(pb::worker_client::WorkerClient::new(channel))
 }
 
+/// Whether a request with `key` may reuse the cache that a request with
+/// `owner` left: only when both come from the same client session, or
+/// neither has one (requests without a session share one cache).
+fn reuses_cache(owner: Option<u64>, key: Option<u64>) -> bool {
+    owner == key
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cache_is_reused_only_within_one_session() {
+        assert!(reuses_cache(Some(7), Some(7)));
+        assert!(!reuses_cache(Some(7), Some(8)));
+        assert!(!reuses_cache(None, Some(7)));
+        assert!(!reuses_cache(Some(7), None));
+        assert!(reuses_cache(None, None));
+    }
 
     #[test]
     fn a_prompt_must_leave_room_to_generate() {

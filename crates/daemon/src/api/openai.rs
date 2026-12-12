@@ -108,7 +108,10 @@ fn options(d: &crate::Daemon, r: &Req, headers: &HeaderMap) -> GenOptions {
         keep_alive: Some(d.cfg.keep_alive),
         session: r
             .prompt_cache_key
-            .clone()
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(String::from)
             .or_else(|| super::session_header(headers)),
     }
 }

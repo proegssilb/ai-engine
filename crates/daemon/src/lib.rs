@@ -289,6 +289,15 @@ impl Daemon {
             sampling: Some(o.sampling),
             max_tokens: o.max_tokens,
             stop: o.stop,
+            cache_key: match o.session.as_deref() {
+                Some(s) => Some(self.workers.cache_key(&spec.name, s)),
+                None if self.cfg.anonymous_cache => None,
+                // a fresh random key: matches no other request's
+                None => Some(std::hash::BuildHasher::hash_one(
+                    &std::hash::RandomState::new(),
+                    (),
+                )),
+            },
         };
         let unload_after = o.keep_alive == Some(Duration::ZERO);
         let stream = match client.generate(req).await {

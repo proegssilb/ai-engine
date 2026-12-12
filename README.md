@@ -72,7 +72,13 @@ would put where and whether they fit together, without changing anything;
 if they don't fit.
 
 Settings go in `~/.ai-engine/config.toml` (`listen`, `stores` (one per disk), `keep_alive`,
-`n_ctx`, `n_batch`, `threads`, `load_timeout`) or `AIE_HOME` / `AIE_HOST`.
+`n_ctx`, `n_batch`, `threads`, `load_timeout`, `anonymous_cache`) or `AIE_HOME` / `AIE_HOST`.
+
+Requests without a session id (`prompt_cache_key`, or an `X-Session-Id`
+header) share one prompt cache per model copy, so on a shared server one
+client's `cached_tokens` can show how much of its prompt matched another's.
+A real deployment should have its gateway require a session id, set
+`anonymous_cache = false`, or both.
 
 ## Status
 

@@ -30,6 +30,12 @@ pub struct Config {
     /// Start workers with swap forbidden (systemd user scope) when possible,
     /// so the RAM tier stays in RAM without mlock.
     pub forbid_worker_swap: bool,
+    /// Whether requests without a session id share one prompt cache per
+    /// model copy (the default). Off, each such request starts from an
+    /// empty cache. A shared deployment should turn this off, or have its
+    /// gateway require a session id, so clients can't learn from
+    /// `cached_tokens` how much of their prompt matched another's.
+    pub anonymous_cache: bool,
     /// The executable to start workers with (`<exe> worker ...`); the daemon's own by default.
     pub worker_exe: PathBuf,
 }
@@ -47,6 +53,7 @@ struct File {
     threads: Option<i32>,
     load_timeout: Option<String>,
     forbid_worker_swap: Option<bool>,
+    anonymous_cache: Option<bool>,
 }
 
 pub const DEFAULT_PORT: u16 = 11435;
@@ -64,6 +71,7 @@ impl Config {
             threads: 0,
             load_timeout: Duration::from_secs(1800),
             forbid_worker_swap: true,
+            anonymous_cache: true,
             worker_exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ai-engine")),
         }
     }
@@ -107,6 +115,9 @@ impl Config {
             }
             if let Some(v) = f.forbid_worker_swap {
                 c.forbid_worker_swap = v;
+            }
+            if let Some(v) = f.anonymous_cache {
+                c.anonymous_cache = v;
             }
             if let Some(v) = f.load_timeout {
                 c.load_timeout =
