@@ -163,6 +163,51 @@ quantized matmul in a stable release, or if candle's GPU side turns out to need
 many custom kernels, since writing those for candle means `unsafe` cudarc
 launches and in CubeCL it doesn't.
 
+### Libraries outside the AI ecosystem
+
+Checked on 2026-12-12: general-purpose Rust math and GPU crates that could
+fill candle's gaps or replace parts of it. "Unsafe for us" is what our own code
+would need to use it.
+
+| Crate | Maturity | What it gives us | Unsafe for us | Gap it closes |
+|---|---|---|---|---|
+| **pulp** 0.22 | Mature; the SIMD layer under faer, ~21M recent downloads | Safe runtime CPU-feature dispatch, and safe access to AVX2/AVX-512/NEON intrinsics, including the integer dot products (`_mm256_maddubs_epi16`) that k-quant kernels are built on | None | **CPU MoE speed and quant coverage**: our own quantized dot products for exactly the types we need |
+| Safe `core::arch` intrinsics (Rust 1.87+) | Stable | Most intrinsics are safe to call inside a `#[target_feature]` function; only pointer loads/stores and the call into the function stay `unsafe` | A few lines per kernel, unless pulp does the dispatch | Same as pulp; pulp is the safer way in |
+| `std::simd` | **Nightly only** | Portable SIMD | None | Not usable on stable |
+| multiversion / wide | Mature | Function multiversioning; portable SIMD types | None / none | Alternatives to pulp |
+| **gemm** 0.19 | Mature; candle's CPU f32/f16 matmul already uses it | Fast dense GEMM on CPU | None | Prefill on CPU after dequantizing a tile; nothing for decode, which is memory-bound and needs fused quantized dot products |
+| faer 0.24 | Mature, linear-algebra focused | Dense GEMM and decompositions | None | Nothing gemm doesn't already cover for us |
+| matrixmultiply 0.3 / ndarray 0.17 | Very mature | f32/f64 GEMM, n-d arrays | None | Slower than gemm for our shapes; no f16, no quantized types |
+| BLAS bindings (openblas-src, cblas-sys) | Mature, but C libraries over FFI | Vendor GEMM | Some, and a C build | Nothing gemm lacks; adds FFI, so no |
+| **cudarc** cuBLAS / cuBLASLt | Mature | Tensor-core f16 GEMM on V100 | **`gemm` is an `unsafe fn`** | Already used inside candle's CUDA matmul, so we get it there without writing `unsafe` |
+| **wgpu** 31 | Very mature (Firefox, Bevy); compute shaders on Vulkan, Metal, DX12 | GPU kernels in WGSL with a safe Rust API; subgroups and f16 supported | None: WGSL is validated and bounds-checked | Could write our own GPU kernels safely, but tensor cores are reachable only through an experimental 8×8 f32 cooperative-matrix feature, so no tensor cores on V100. Can't share memory with CUDA |
+| vulkano 0.35 | Maintained, last release Aug 2025 | Typed Vulkan | **`dispatch` is `unsafe`** | Worse than wgpu for us |
+| rust-gpu (spirv-std 0.11) | Community project, active, pinned nightly toolchain | Write shaders in Rust, compile to SPIR-V, run through wgpu | Kernel code is mostly safe | Nicer language than WGSL for the same wgpu path; the nightly pin is a cost |
+| Rust-CUDA (cust, cuda_std) | Rebooted on GitHub, crates.io releases from 2022 | Write CUDA kernels in Rust | Kernels use raw pointers: lots | Doesn't fit the unsafe rule |
+
+**What this changes in the plan:**
+
+- **CPU MoE speed has a safe fallback inside the plan.** candle's CPU custom
+  ops (`CustomOp1::cpu_fwd` and friends) are safe traits that hand us plain
+  slices. If phase 1 shows candle's CPU quantized matmul is too slow, we write
+  our own Q4_K/Q6_K/Q8_0 dot products with pulp, ported from ggml's
+  well-documented CPU code, and plug them in as custom ops. No `unsafe`, no
+  new engine.
+- **Quant coverage on CPU** closes the same way: dequantization for an extra
+  type (IQ4_XS, for example) is plain scalar Rust first, then pulp for speed.
+  On the GPU, the cheap version is "dequantize to f16, then cuBLAS through
+  candle", which is fine for prompt processing and wasteful for decode.
+- **V100 attention is not closed by anything outside the AI ecosystem.**
+  candle's unfused attention runs on cuBLAS and works on sm_70; it costs memory
+  and speed at long contexts. A fused kernel would have to be written: CUDA
+  through candle means `unsafe` launch code, wgpu or CubeCL can't share memory
+  with candle's CUDA tensors, and flash-attention crates need sm_80.
+- **An all-wgpu GPU backend** is the only fully safe GPU path, and it would
+  also cover AMD and Apple. It gives up tensor cores on V100 and means writing
+  every quantized kernel ourselves (llama.cpp's Vulkan shaders, MIT, are the
+  reference to port). It's a candidate for a later, second GPU backend, not a
+  replacement for candle's CUDA path.
+
 ### Multi-GPU and tensor parallelism
 
 Splitting a model across GPUs by layer, or by expert, needs no collective
@@ -242,15 +287,20 @@ longer maps the file).
   Phase 1 measures it before anything depends on it. Fallbacks, in order:
   contribute to candle's CPU kernels (candle has no written policy on
   AI-assisted contributions and has merged PRs co-authored with Claude, e.g.
-  #3400, #3944, #4039, unlike llama.cpp's rules in D3); keep llama.cpp only for CPU-heavy
-  placements until it catches up.
+  #3400, #3944, #4039, unlike llama.cpp's rules in D3); write our own
+  quantized dot products with pulp and plug them in as safe candle custom ops
+  (see "Libraries outside the AI ecosystem"); keep llama.cpp only for
+  CPU-heavy placements until one of those catches up.
 - **Quant coverage.** candle reads F32, F16, BF16, Q4_0/1, Q5_0/1, Q8_0/1 and
   Q2_K–Q8_K. It does not read the IQ* types or MXFP4, which some popular
   uploads use. The store should say so when a model is pulled, not fail at
-  load.
+  load. Extra types can be added on the CPU as our own dequantizers (scalar,
+  then pulp); on the GPU as dequantize-then-cuBLAS until a real kernel exists.
 - **V100.** bf16 kernels are compiled out below sm_80, so models run in f16;
-  flash-attention crates need sm_80 and aren't usable. Phase 1 runs on the
-  V100s.
+  flash-attention crates need sm_80 and aren't usable, so attention is
+  unfused (cuBLAS matmuls plus softmax), which costs memory and speed at long
+  contexts. Nothing outside the AI ecosystem fixes this; a fused kernel is
+  our own work. Phase 1 measures it on the V100s.
 - **Architecture code is ours now.** Each new family is model code we write
   and test (D4's caveat). Mitigated by adapting candle-transformers and
   mistral.rs code, which already cover most families, but it's real work per
@@ -274,4 +324,7 @@ longer maps the file).
 - xInfer README: <https://github.com/guoqingbao/xinfer>
 - Burn-LM announcement: <https://burn.dev/blog/burn-lm-announcement>
 - CubeK 0.4.0-pre.3 and cubecl 0.12.0-pre.3 crate sources (crates.io, 2026-11-30); Burn 0.22 release notes: <https://newreleases.io/project/github/tracel-ai/burn/release/v0.22.0>
+- pulp 0.22.3, vulkano 0.35.2, wgpu-types 31.0.1, cudarc 0.19.10 crate sources
+  (crates.io); crates.io metadata for gemm, faer, matrixmultiply, ndarray,
+  spirv-std, cust
 - tokenizers 0.23.2 crate manifest (default features `onig`, `esaxx_fast`)
