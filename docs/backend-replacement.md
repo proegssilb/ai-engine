@@ -1,0 +1,224 @@
+# Replacing llama.cpp
+
+**Status:** proposal (2026-12-12). Nothing here is built yet. If adopted, it
+becomes decision D7 and supersedes the "llama.cpp via FFI" part of D3 and the
+timing in D5. The boundary from D4 stays exactly as it is: **own the loader and
+the memory manager; borrow the compute kernels.** Only the kernel library
+changes.
+
+## Why
+
+- **Unsafe code we can't review.** `crates/llama` holds about 130 `unsafe`
+  sites: bindgen bindings, a ggml buffer type implemented in Rust, callbacks
+  that llama.cpp calls into, and a C++ shim. The owner is a junior Rust
+  developer and can't reliably review that code. Everything else in the
+  workspace is `#![forbid(unsafe_code)]` except `aie-sys`.
+- **The build.** Vendored llama.cpp, carried patches (`patches/`), bindgen and
+  a ~10 minute cmake build. Every upgrade means regenerating bindings against
+  an internal header (`ggml-backend-impl.h`) and rerunning the placement
+  regression test. Renovate PR #1 is ignored for this reason.
+- **Placement leaks (D4).** Every leak we found was in llama.cpp's loader,
+  scheduler or cache, never in its kernels: weights relocated unasked, a log
+  that misreports placement, experts placed only a whole tensor at a time, the
+  disk tier left to the page cache. Owning the loader removes the whole class.
+- **What we need next isn't in the C API.** Real per-model batching (#19),
+  per-expert placement, and a disk tier we choose are all memory-manager work,
+  and we'd be doing it through FFI.
+
+## Requirements
+
+| # | Requirement | Notes |
+|---|---|---|
+| R1 | **No new `unsafe` in our code** | The new backend crate is `#![forbid(unsafe_code)]`. Unsafe inside well-used dependencies is acceptable, ranked by how much there is and who maintains it |
+| R2 | GGUF, including split files | We already parse GGUF ourselves (`aie-gguf`, split files in PR #34) |
+| R3 | Qwen3 dense and Qwen3 MoE first | The MVP families |
+| R4 | CUDA and CPU | 2× V100 (sm_70, no bf16) is the test GPU box; CPU-only must work |
+| R5 | Per-tensor / per-expert placement across GPUs, RAM and disk | The product's core (D2, D6) |
+| R6 | Real batching per model | #19 waits on this |
+| R7 | Prompt (prefix) caching for sticky sessions | #18, #43 |
+| R8 | Chat templates, tool and thinking parsing in Rust | Already backend-independent: minijinja + PR #40 |
+| R9 | Tokenizer in Rust, built from GGUF metadata | Today llama.cpp tokenizes |
+
+## Candidates
+
+Checked on 2026-12-12 against crates.io and the published crate sources.
+Unsafe counts are `unsafe {`, `unsafe fn` and `unsafe impl` occurrences in the
+published crate; they're a rough size of what we'd be trusting, not a quality
+grade.
+
+| Candidate | What it is | Fits R3–R7 | Placement granularity | Unsafe we'd write | Unsafe we'd trust |
+|---|---|---|---|---|---|
+| **candle** 0.11.1 (Hugging Face, Oct 2026) | Tensor library with GGUF quantized matmul on CPU and CUDA, MoE kernels, reference Qwen3 / Qwen3-MoE models | Kernels yes; batching and prefix cache are ours to write | **Per tensor**: every tensor carries its own `Device` | **None**: GGUF reading, `QTensor::from_data`, device moves and ops are safe APIs | candle-core ≈680, candle-nn ≈40, cudarc (CUDA bindings, mostly generated) when `cuda` is on |
+| **mistral.rs** 0.8.1 (Apr 2026 on crates.io) | Full engine on a candle fork: GGUF, Qwen3 MoE, PagedAttention, continuous batching, prefix caching, tool calling, Rust SDK | All of them | **Per layer** (`DeviceMapSetting`: N layers per device, rest on host). No expert-level offload | None if used as a library | ≈260 in mistralrs-core + quant, plus its candle |
+| **xInfer** (MIT) | Pure-Rust engine, CUDA and Metal; GGUF, Qwen3 MoE, continuous batching, prefix cache | All but CPU | A **fraction** of each layer's experts on GPU, CUDA only | None if used as a library | Unmeasured; young project |
+| **burn** 0.22 / CubeCL | General deep-learning framework, own kernel compiler | GGUF k-quant inference is not first-class; Burn-LM is alpha | Per tensor | None | Large |
+| llama-cpp-2 and other llama.cpp bindings | Safer wrappers over the same C++ | Same as today | Same as today | Less than today | All of llama.cpp |
+| vLLM / SGLang (D5) | Python servers | Yes, but not V100 (recent vLLM) | GB budget or layer groups | n/a | n/a, Python process |
+
+Notes on the ones that lose:
+
+- **mistral.rs** is the most complete engine, but it owns the loader and the
+  scheduler, which is the half we need to own (D4). Its placement is whole
+  layers per device, coarser than today's llama.cpp overrides, so adopting it
+  would be a step back on R5. Its crates.io releases also lag its repository
+  and it pins its own candle line. It is the best **reference** for code we
+  write: scheduler, paged KV bookkeeping, GGUF tokenizer and split-file
+  handling, all MIT.
+- **xInfer** has no CPU backend (fails R4) and placement is a single fraction.
+  Worth watching, and a second reference for continuous batching on candle-style
+  tensors.
+- **burn** would mean writing the quantized kernels ourselves, which D1 rules
+  out.
+- **Safer llama.cpp bindings** shrink our unsafe but keep everything else
+  that's wrong: the C++ build, the leaks, the C API's limits.
+
+## Recommendation
+
+**Use candle as the kernel library and write our own thin engine on top of it,
+in a new `aie-candle` backend crate with `#![forbid(unsafe_code)]`.**
+
+What we borrow from candle (nothing to review in our code):
+
+- Quantized matmul for GGUF types on CPU (AVX/NEON, with repacking) and CUDA
+  (MMQ/MMVQ kernels), including on sm_70: bf16 kernels are compiled out below
+  sm_80, so the V100s run f16.
+- MoE expert matmul over GGUF weights (`indexed_moe_forward`,
+  `candle_nn::moe::moe_gemm_gguf`).
+- Attention, including variable-length batched attention
+  (`candle_nn::attention::flash_attn_varlen_*`), RMSNorm, RoPE, softmax,
+  sampling helpers.
+- A Hugging Face tokenizer built from GGUF metadata
+  (`candle::quantized::tokenizer::TokenizerFromGguf`), on the `tokenizers`
+  crate with `fancy-regex` and no C regex library (candle-core already turns
+  off `onig`).
+- The Qwen3 and Qwen3-MoE model code in candle-transformers
+  (`quantized_qwen3.rs`, `quantized_qwen3_moe.rs`, ≈500 lines each) as the
+  starting point for ours.
+
+What we write (all safe Rust):
+
+- **Model code per family** (Qwen3 dense, Qwen3 MoE), adapted from
+  candle-transformers so that each tensor is loaded onto the device the plan
+  gives it, activations move between devices where the plan crosses one, and
+  the forward pass takes a batch of sequences. This is the D4 caveat
+  ("per-model architecture code") coming due; for two families it's a few
+  hundred lines each.
+- **The loader:** `aie-gguf` already knows every tensor's file, offset and
+  type, split files included. Read each tensor with
+  `std::os::unix::fs::FileExt::read_exact_at` (safe) and build it with
+  `QTensor::from_data(bytes, device, dtype)`.
+- **KV cache and scheduler:** block-allocated KV per sequence (paged in the
+  bookkeeping sense, on ordinary candle tensors), a continuous-batching loop,
+  and a prefix cache keyed by token blocks. That last piece is what sticky
+  sessions (#18, #43) reuse.
+- **Placement verification by construction:** we allocated every tensor, so
+  the report walks our own tensors and reads their devices. The address-check
+  verifier, the scheduler callback and the "llama.cpp's log lies" caveats go
+  away.
+
+### How each placement tier maps
+
+| Tier (D2) | Today on llama.cpp | On candle |
+|---|---|---|
+| GPU n | ggml device buffer types via overrides | Tensor loaded on `Device::Cuda(n)` |
+| RAM we own | Rust ggml buffer type: pinned, mlocked, NUMA-bound | Tensor on `Device::Cpu`. NUMA by loading under a memory policy (`set_mempolicy`, first touch) and pinning the rayon pool to the node, both through existing safe wrappers in `aie-sys`. Swap is held off by the cgroup (`memory.swap.max = 0`), which is already the guarantee in [placement-guarantees.md](reference/placement-guarantees.md). Pinned (page-locked) host memory is dropped: D6 measured it at 3% on prompt processing and nothing on decode |
+| Disk | mmap'd model file, contents chosen by the kernel | **Expert streaming we control**: cold experts stay in the file, and the experts a batch selects are read with `read_exact_at` into a bounded hot-expert cache in RAM (or on a GPU). This is the "real NVMe expert streaming" D2 called the first thing llama.cpp can't express |
+
+Per-expert placement (R5) falls out of the loader: experts are slices of the
+`ffn_*_exps` tensors, so the loader can split them into hot and cold sets and
+route each selected expert to wherever it lives. D6 still holds: users choose
+sizes per tier, the engine chooses which experts.
+
+## Migration phases
+
+Each phase leaves the app working and shippable. llama.cpp stays the default
+until phase 5.
+
+**Phase 0: a real backend seam.** The `Backend` trait in
+[architecture.md](architecture.md) is still a sketch: the worker calls
+`aie_llama` directly. Introduce the trait in the worker, move today's code
+behind a `LlamaBackend`, and move tokenization out of llama.cpp to the
+`tokenizers` crate (built from GGUF metadata). Test that our tokens match
+llama.cpp's on a corpus for each supported model. No behaviour change.
+
+**Phase 1: correctness and speed spike (go/no-go).** Under `spikes/candle/`,
+run Qwen3 dense and Qwen3-30B-A3B through candle on CPU and on one V100,
+single sequence. Gates:
+- Greedy output matches llama.cpp for the first 64 tokens on a fixed prompt
+  set; logits agree within a stated tolerance.
+- Decode and prompt speed against llama.cpp on the same quant, on CPU and
+  GPU. **The CPU MoE number decides it**: hybrid GPU+RAM placement means
+  experts run on the CPU, which is where ggml is strongest. If candle is far
+  behind, stop and reassess (see risks).
+
+**Phase 2: `aie-candle` backend, one sequence.** Dense and MoE, per-tensor
+placement across GPUs and RAM, split GGUF through `aie-gguf`, verification by
+construction, memory accounting from our own allocations plus CUDA's free
+memory. Selectable per model (`backend = "candle"` in the saved placement),
+llama.cpp still the default. The planner's `aie_plan::llama` compile step gets
+a sibling that emits a candle placement map; the intent and plan formats don't
+change.
+
+**Phase 3: batching and the prefix cache.** Block KV cache, continuous
+batching in the worker, the prefix cache under sticky sessions. Lifts the
+one-request-per-worker limit; this is what closes #19.
+
+**Phase 4: the disk tier and expert placement.** Hot-expert cache, streamed
+cold experts, per-expert placement in the planner and the UI, NUMA binding.
+
+**Phase 5: candle by default, then remove llama.cpp.** After a release on
+candle by default with llama.cpp as the fallback, delete `crates/llama`,
+`vendor/`, `patches/`, the C++ fit shim, bindgen and cmake. Then prune
+`aie-sys` wrappers that only served llama.cpp (`AnonMap::from_raw`, the
+buffer-type `mmap`/`mlock` paths, `mincore` residency if the disk tier no
+longer maps the file).
+
+## What stays
+
+| Part | Fate |
+|---|---|
+| `aie-gguf` (incl. split files), `aie-anatomy` | Kept; the anatomy parser becomes the loader's index |
+| `aie-plan` planner, intents, saved placements | Kept; only the compile target is new |
+| Daemon, store, router, lifecycle, gRPC worker protocol, UI | Kept unchanged |
+| Chat templates (minijinja), tool and thinking parsing (PR #40), sampling defaults (#15) | Kept; already backend-independent |
+| Sticky sessions (#18, #43) | Routing kept; the cache they reuse moves from llama.cpp's KV to ours |
+| Memory estimator | Kept, and becomes authoritative: the llama.cpp dry run (`common_fit_measure`) is replaced by our own arithmetic checked against what we actually allocate |
+| Auto-placement (`common_fit_params`) | Replaced by our planner's own fit |
+| `aie-sys` | Kept, smaller |
+
+## Risks
+
+- **CPU speed.** candle's CPU quantized matmul has historically trailed ggml.
+  Phase 1 measures it before anything depends on it. Fallbacks, in order:
+  contribute to candle's CPU kernels; keep llama.cpp only for CPU-heavy
+  placements until it catches up.
+- **Quant coverage.** candle reads F32, F16, BF16, Q4_0/1, Q5_0/1, Q8_0/1 and
+  Q2_K–Q8_K. It does not read the IQ* types or MXFP4, which some popular
+  uploads use. The store should say so when a model is pulled, not fail at
+  load.
+- **V100.** bf16 kernels are compiled out below sm_80, so models run in f16;
+  flash-attention crates need sm_80 and aren't usable. Phase 1 runs on the
+  V100s.
+- **Architecture code is ours now.** Each new family is model code we write
+  and test (D4's caveat). Mitigated by adapting candle-transformers and
+  mistral.rs code, which already cover most families, but it's real work per
+  family and the reason v2 ("any HF model") still needs a second backend.
+- **candle is pre-1.0.** API churn between minor versions; pin it and upgrade
+  deliberately, as with llama.cpp today but without the bindings.
+- **Unsafe moves, it doesn't vanish.** candle-core and cudarc contain unsafe
+  code; we trust them instead of writing our own. That's the trade this plan
+  makes on purpose: they are widely used and maintained by others, and our
+  code stays reviewable.
+- **Batching is real work.** The scheduler and paged KV are the largest new
+  code. mistral.rs's scheduler is the model to follow.
+
+## Sources
+
+- candle 0.11.1 crate source (crates.io, 2026-10-31): `candle-core/src/quantized/`,
+  `candle-nn/src/{moe.rs,attention/}`, `candle-transformers/src/models/quantized_qwen3*.rs`,
+  `candle-kernels/build.rs`
+- mistral.rs 0.8.1 crate source (crates.io, 2026-04-02): `src/device_map.rs`,
+  `src/gguf/`; project README: <https://github.com/EricLBuehler/mistral.rs>
+- xInfer README: <https://github.com/guoqingbao/xinfer>
+- Burn-LM announcement: <https://burn.dev/blog/burn-lm-announcement>
+- tokenizers 0.23.2 crate manifest (default features `onig`, `esaxx_fast`)
