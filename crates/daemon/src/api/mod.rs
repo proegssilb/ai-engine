@@ -16,7 +16,40 @@ use std::sync::Arc;
 
 pub type State = axum::extract::State<Arc<Daemon>>;
 
+/// Every route on one address: the default, with no `management_listen`.
 pub fn router(d: Arc<Daemon>) -> Router {
+    with_auth(inference_routes().merge(management_routes()), d)
+}
+
+/// The main address when management has its own (`management_listen`):
+/// only what a gateway needs to run models. Model management, placement,
+/// machine stats and the web UI answer 404 here, with a pointer to the
+/// management address.
+pub fn inference_router(d: Arc<Daemon>) -> Router {
+    with_auth(inference_routes().fallback(not_here), d)
+}
+
+/// The management address: every route, the inference ones included, so
+/// the web UI (which loads and unloads models through `/api/chat`) and the
+/// CLI work against it alone.
+pub fn management_router(d: Arc<Daemon>) -> Router {
+    router(d)
+}
+
+/// API keys apply the same way whichever address a request came in on.
+/// A route layer, so a path the address doesn't serve gets its 404 rather
+/// than a 401.
+fn with_auth(r: Router<Arc<Daemon>>, d: Arc<Daemon>) -> Router {
+    r.route_layer(axum::middleware::from_fn_with_state(
+        d.clone(),
+        auth::require_key,
+    ))
+    .with_state(d)
+}
+
+/// Running models, and listing what can be run: served on the main
+/// address in either mode.
+fn inference_routes() -> Router<Arc<Daemon>> {
     Router::new()
         // ollama-compatible
         .route("/", get(|| async { "ai-engine is running" }))
@@ -24,14 +57,20 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/api/tags", get(ollama::tags))
         .route("/api/ps", get(ollama::ps))
         .route("/api/show", post(ollama::show))
-        .route("/api/pull", post(ollama::pull))
-        .route("/api/delete", delete(ollama::delete))
         .route("/api/chat", post(ollama::chat))
         .route("/api/generate", post(ollama::generate))
         // OpenAI-compatible
         .route("/v1/models", get(openai::models))
         .route("/v1/chat/completions", post(openai::chat))
         .route("/v1/completions", post(openai::completions))
+}
+
+/// Changing what the server holds and where, machine stats, and the web
+/// UI: on the management address when there is one.
+fn management_routes() -> Router<Arc<Daemon>> {
+    Router::new()
+        .route("/api/pull", post(ollama::pull))
+        .route("/api/delete", delete(ollama::delete))
         // placement
         .route(
             "/api/aie/placement",
@@ -46,11 +85,24 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/ui", get(ui::redirect))
         .route("/ui/", get(ui::index))
         .route("/ui/{*path}", get(ui::file))
-        .layer(axum::middleware::from_fn_with_state(
-            d.clone(),
-            auth::require_key,
-        ))
-        .with_state(d)
+}
+
+/// Whether a path belongs to the management address when the two are split.
+fn management_path(path: &str) -> bool {
+    matches!(path, "/api/pull" | "/api/delete" | "/ui")
+        || path.starts_with("/api/aie/")
+        || path.starts_with("/ui/")
+}
+
+/// The main address's answer to anything it doesn't serve.
+async fn not_here(uri: axum::http::Uri) -> ApiError {
+    if management_path(uri.path()) {
+        ApiError::not_found(
+            "not on this address: model management and the web UI are on the server's management address",
+        )
+    } else {
+        ApiError::not_found("not found")
+    }
 }
 
 /// JSON body regardless of `Content-Type`: ollama accepts requests without
@@ -120,4 +172,120 @@ pub fn session_header(h: &axum::http::HeaderMap) -> Option<String> {
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(String::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Config;
+
+    /// Serve `app` on a free localhost port; its base URL.
+    async fn spawn(app: Router) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    fn daemon(keys: &[&str]) -> Arc<Daemon> {
+        let home =
+            std::env::temp_dir().join(format!("aie-routes-{}-{}", std::process::id(), keys.len()));
+        let mut cfg = Config::new(home);
+        cfg.api_keys = keys.iter().map(|k| k.to_string()).collect();
+        Daemon::new(cfg).unwrap()
+    }
+
+    async fn status(c: &reqwest::Client, m: reqwest::Method, url: String) -> u16 {
+        c.request(m, url).send().await.unwrap().status().as_u16()
+    }
+
+    #[tokio::test]
+    async fn split_addresses_serve_their_own_routes() {
+        use reqwest::Method as M;
+        let d = daemon(&["k"]);
+        let c = reqwest::Client::new();
+        let main = spawn(inference_router(d.clone())).await;
+        let mgmt = spawn(management_router(d.clone())).await;
+        let one = spawn(router(d)).await;
+
+        // the gateway's address: listing and inference, nothing else
+        assert_eq!(status(&c, M::GET, format!("{main}/api/tags")).await, 200);
+        assert_eq!(status(&c, M::GET, format!("{main}/v1/models")).await, 200);
+        assert_eq!(status(&c, M::GET, format!("{main}/api/ps")).await, 200);
+        for (m, p) in [
+            (M::GET, "/ui/"),
+            (M::GET, "/ui"),
+            (M::GET, "/ui/assets/x.js"),
+            (M::GET, "/api/aie/placement?model=x"),
+            (M::POST, "/api/aie/placement/apply"),
+            (M::PUT, "/api/aie/placement"),
+            (M::POST, "/api/aie/add"),
+            (M::POST, "/api/pull"),
+            (M::DELETE, "/api/delete"),
+        ] {
+            let r = c.request(m, format!("{main}{p}")).send().await.unwrap();
+            assert_eq!(r.status().as_u16(), 404, "{p}");
+            let body = r.text().await.unwrap();
+            assert!(body.contains("management address"), "{p}: {body}");
+        }
+        let r = c.get(format!("{main}/nope")).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 404);
+        assert!(!r.text().await.unwrap().contains("management"));
+
+        // the management address and the single address serve everything,
+        // with keys enforced on both
+        for base in [&mgmt, &one] {
+            assert_eq!(status(&c, M::GET, format!("{base}/ui/")).await, 200);
+            assert_eq!(status(&c, M::GET, format!("{base}/api/tags")).await, 200);
+            assert_eq!(status(&c, M::POST, format!("{base}/api/pull")).await, 401);
+            assert_eq!(
+                status(&c, M::DELETE, format!("{base}/api/delete")).await,
+                401
+            );
+            assert_eq!(
+                status(&c, M::PUT, format!("{base}/api/aie/placement")).await,
+                401
+            );
+            // an empty chat with keep_alive is an unload: refused without a key
+            let r = c
+                .post(format!("{base}/api/chat"))
+                .body(r#"{"model":"x","messages":[],"keep_alive":0}"#)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 401);
+        }
+        // and on the gateway's address too
+        let r = c
+            .post(format!("{main}/api/chat"))
+            .body(r#"{"model":"x","messages":[],"keep_alive":0}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 401);
+    }
+
+    #[test]
+    fn management_paths() {
+        for p in [
+            "/ui",
+            "/ui/",
+            "/ui/x",
+            "/api/aie/machine",
+            "/api/pull",
+            "/api/delete",
+        ] {
+            assert!(management_path(p), "{p}");
+        }
+        for p in [
+            "/",
+            "/api/chat",
+            "/api/tags",
+            "/v1/models",
+            "/uix",
+            "/api/aie",
+        ] {
+            assert!(!management_path(p), "{p}");
+        }
+    }
 }

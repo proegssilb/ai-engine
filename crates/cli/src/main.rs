@@ -29,6 +29,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the daemon (API on AIE_HOST; data in AIE_HOME, default ~/.ai-engine).
+    /// With AIE_MANAGEMENT_HOST (or management_listen in config.toml) set, the
+    /// web UI and model management move to that address, and AIE_HOST keeps
+    /// only inference; point other commands' --host at the management one.
     Serve,
     /// Download a model: hf.co/OWNER/REPO[:TAG] or REGISTRY/REPO[:TAG].
     Pull {

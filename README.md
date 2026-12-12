@@ -72,9 +72,36 @@ would put where and whether they fit together, without changing anything;
 `POST /api/aie/placement/apply` with the same body applies them all, or none
 if they don't fit.
 
-Settings go in `~/.ai-engine/config.toml` (`listen`, `stores` (one per disk), `keep_alive`,
-`n_ctx`, `n_batch`, `threads`, `load_timeout`, `anonymous_cache`, `api_keys`) or `AIE_HOME` /
-`AIE_HOST` / `AIE_API_KEY`.
+Settings go in `~/.ai-engine/config.toml` (`listen`, `management_listen`, `stores` (one per disk),
+`keep_alive`, `n_ctx`, `n_batch`, `threads`, `load_timeout`, `anonymous_cache`, `api_keys`) or
+`AIE_HOME` / `AIE_HOST` / `AIE_MANAGEMENT_HOST` / `AIE_API_KEY`.
+
+### A separate management address
+
+By default everything, the web UI included, is on one address (`listen`).
+Set `management_listen` (or `AIE_MANAGEMENT_HOST`) to a second address to
+split them, for example to give a gateway the inference port and firewall
+the management port separately:
+
+| Route | `listen` (split) | `management_listen` |
+|---|---|---|
+| `/`, `GET /api/version`, `GET /api/tags`, `GET /api/ps`, `POST /api/show` | yes | yes |
+| `POST /api/chat`, `POST /api/generate` | yes | yes |
+| `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions` | yes | yes |
+| `POST /api/pull`, `DELETE /api/delete` | no | yes |
+| everything under `/api/aie/` (add, placement, machine, stats) | no | yes |
+| the web UI, `/ui/` | no | yes |
+
+The management address serves every route, because the web UI loads and
+unloads models through `/api/chat` and lists them with `/api/tags` and
+`/api/ps`, and so the CLI works against it alone: point `--host` (or
+`AIE_HOST` for the client commands) at it for `pull`, `add`, `rm` and
+`place`. On the inference address the management routes answer 404, with a
+message pointing to the management address. API keys apply the same way on
+both: with a key set, the write endpoints need it, and on the inference
+address an empty chat with `keep_alive` (a load or unload) still needs it.
+The two addresses must differ; the daemon won't start if either can't be
+bound.
 
 ### API keys
 

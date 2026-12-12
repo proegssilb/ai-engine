@@ -11,6 +11,12 @@ pub struct Config {
     /// Where the API listens. Localhost by default; no built-in auth
     /// (features.md): put a gateway in front for anything else.
     pub listen: SocketAddr,
+    /// A second address for the web UI and model management (pull, add,
+    /// delete, placement, machine stats). Unset (the default), everything is
+    /// on `listen`. Set, `listen` keeps only inference and model listing, so
+    /// a gateway can reach it while the management address is firewalled
+    /// separately (see `api::inference_router`).
+    pub management_listen: Option<SocketAddr>,
     /// Everything the daemon keeps: store, placements, sockets, logs.
     pub home: PathBuf,
     /// Model store roots, one per disk (default `$AIE_HOME/store`). A model's
@@ -49,6 +55,7 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 struct File {
     listen: Option<SocketAddr>,
+    management_listen: Option<SocketAddr>,
     store: Option<PathBuf>,
     stores: Option<Vec<PathBuf>>,
     keep_alive: Option<String>,
@@ -68,6 +75,7 @@ impl Config {
     pub fn new(home: PathBuf) -> Config {
         Config {
             listen: SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
+            management_listen: None,
             stores: vec![home.join("store")],
             home,
             keep_alive: Duration::from_secs(30 * 60),
@@ -82,7 +90,8 @@ impl Config {
         }
     }
 
-    /// `$AIE_HOME` (default `~/.ai-engine`), its `config.toml`, then `AIE_HOST`.
+    /// `$AIE_HOME` (default `~/.ai-engine`), its `config.toml`, then
+    /// `AIE_HOST` and `AIE_MANAGEMENT_HOST`.
     pub fn load() -> Result<Config, String> {
         let home = std::env::var_os("AIE_HOME")
             .map(PathBuf::from)
@@ -96,6 +105,9 @@ impl Config {
             let f: File = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
             if let Some(v) = f.listen {
                 c.listen = v;
+            }
+            if let Some(v) = f.management_listen {
+                c.management_listen = Some(v);
             }
             if let Some(v) = f.store {
                 c.stores = vec![v];
@@ -144,6 +156,12 @@ impl Config {
         }
         if let Ok(h) = std::env::var("AIE_HOST") {
             c.listen = parse_host(&h).ok_or(format!("AIE_HOST: bad address {h:?}"))?;
+        }
+        if let Ok(h) = std::env::var("AIE_MANAGEMENT_HOST")
+            && !h.trim().is_empty()
+        {
+            c.management_listen =
+                Some(parse_host(&h).ok_or(format!("AIE_MANAGEMENT_HOST: bad address {h:?}"))?);
         }
         Ok(c)
     }
