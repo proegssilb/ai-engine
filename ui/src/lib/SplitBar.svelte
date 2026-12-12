@@ -32,7 +32,7 @@
   const shown = $derived(tiers.filter((k) => (pct[k] ?? 0) > 0))
   // tiers with a field: those with a share, and ones added by hand
   let added = $state<string[]>([])
-  const fields = $derived(tiers.filter((k) => (pct[k] ?? 0) > 0 || added.includes(k)))
+  const fields = $derived(tiers.filter((k) => (pct[k] ?? 0) > 0 || added.includes(k) || typing?.k === k))
   const free = $derived(tiers.filter((k) => !fields.includes(k)))
   const fmt = (b: number) => { if (b < (1 << 30)) return size(b); const v = b / (1 << 30); return Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : v.toFixed(v < 10 ? 1 : 0) }
   // the unit of the size fields: MiB for small subsystems
@@ -70,16 +70,43 @@
     target.addEventListener('pointerup', up)
   }
 
-  function setGiB(k: string, v: number) {
-    pct[k] = round1(Math.min(100, Math.max(0, (100 * v * div) / Math.max(total, 1))))
+  // The field being typed in shows the typed text, not a value worked back
+  // from pct: re-rendering it on each keystroke rounded or clamped the text
+  // under the caret, so "100" in a share field could read "1000".
+  let typing = $state<{ id: string; k: string; text: string } | null>(null)
+  const fieldValue = (id: string, v: number) => (typing?.id === id ? typing.text : String(v))
+
+  function input(e: Event & { currentTarget: HTMLInputElement }, id: string, k: string, max: number, digits: number, set: (v: number) => void) {
+    const el = e.currentTarget
+    // keeps the row while its share is typed down to 0
+    typing = { id, k, text: el.value }
+    // part-typed ("1." in some browsers, "1e", "-"): wait for the rest
+    if (el.validity.badInput) return
+    let v = +el.value || 0
+    // out of range: put the clamped number in the field, as the share uses it
+    if (v < 0 || v > max) {
+      v = +Math.min(max, Math.max(0, v)).toFixed(digits)
+      el.value = String(v)
+      typing = { id, k, text: el.value }
+    }
+    set(v)
     onedit()
+  }
+
+  function setPct(k: string, v: number) {
+    pct[k] = v
+  }
+
+  // not rounded: the size field shows what was typed once it loses focus too
+  function setGiB(k: string, v: number) {
+    pct[k] = Math.min(100, Math.max(0, (100 * v * div) / Math.max(total, 1)))
   }
 </script>
 
 <div class="split">
   <div class="bar" bind:this={bar}>
     {#each shown as k, i (k)}
-      <div class="seg" style="flex: {pct[k]} 1 0; background: {shade(i)}" title="{name(k)}: {pct[k]}% = {size((pct[k] / 100) * total)}">
+      <div class="seg" style="flex: {pct[k]} 1 0; background: {shade(i)}" title="{name(k)}: {round1(pct[k])}% = {size((pct[k] / 100) * total)}">
         <span>{fmt((pct[k] / 100) * total)}</span>
         {#if i < shown.length - 1}
           <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -99,8 +126,8 @@
     {#each fields as k (k)}
       <label>
         <span class="n">{name(k)}</span>
-        <input type="number" min="0" max="100" step="1" value={pct[k] ?? 0} oninput={(e) => { pct[k] = Math.min(100, Math.max(0, +e.currentTarget.value || 0)); onedit() }} aria-label="{name(k)} share in percent" />%
-        <input type="number" min="0" step="0.5" value={+((((pct[k] ?? 0) / 100) * total) / div).toFixed(unit === 'GiB' ? 2 : 0)} oninput={(e) => setGiB(k, +e.currentTarget.value || 0)} aria-label="{name(k)} size in {unit}" />{unit}
+        <input type="number" min="0" max="100" step="1" value={fieldValue(`${k}%`, round1(pct[k] ?? 0))} oninput={(e) => input(e, `${k}%`, k, 100, 1, (v) => setPct(k, v))} onblur={() => (typing = null)} aria-label="{name(k)} share in percent" />%
+        <input type="number" min="0" step="0.5" value={fieldValue(`${k}G`, +((((pct[k] ?? 0) / 100) * total) / div).toFixed(unit === 'GiB' ? 2 : 0))} oninput={(e) => input(e, `${k}G`, k, total / div, unit === 'GiB' ? 2 : 0, (v) => setGiB(k, v))} onblur={() => (typing = null)} aria-label="{name(k)} size in {unit}" />{unit}
       </label>
     {/each}
   </div>
