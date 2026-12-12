@@ -18,8 +18,114 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
+/// The ollama release whose API shapes this compatibility layer follows.
+/// Clients compare `/api/version` against minimums of their own (Open WebUI
+/// refused old ollamas), so this is an ollama version, not ai-engine's.
+/// Going lower to claim only what is served isn't useful: `tools` arrived in
+/// 0.3.0, so any version clients accept implies features this API doesn't
+/// handle yet. Known gaps up to 0.8.0: `tools`, `format` (structured output)
+/// and `images`; each model's `capabilities` in `/api/show` says what it
+/// really serves. This stays below 0.9.0, which added `think`, until thinking
+/// is in `SERVED` (#11).
+pub const OLLAMA_API_VERSION: &str = "0.8.0";
+
 pub async fn version() -> Json<Value> {
-    Json(json!({ "version": env!("CARGO_PKG_VERSION") }))
+    Json(json!({
+        "version": OLLAMA_API_VERSION,
+        "aie_version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+/// `general.file_type` (llama.cpp's `llama_ftype`) as ollama names it.
+pub fn file_type_name(ft: u64) -> Option<&'static str> {
+    Some(match ft {
+        0 => "F32",
+        1 => "F16",
+        2 => "Q4_0",
+        3 => "Q4_1",
+        // legacy: Q4_1 with F16 output, and two formats llama.cpp dropped
+        4 => "Q4_1_F16",
+        5 => "Q4_2",
+        6 => "Q4_3",
+        7 => "Q8_0",
+        8 => "Q5_0",
+        9 => "Q5_1",
+        10 => "Q2_K",
+        11 => "Q3_K_S",
+        12 => "Q3_K_M",
+        13 => "Q3_K_L",
+        14 => "Q4_K_S",
+        15 => "Q4_K_M",
+        16 => "Q5_K_S",
+        17 => "Q5_K_M",
+        18 => "Q6_K",
+        19 => "IQ2_XXS",
+        20 => "IQ2_XS",
+        21 => "Q2_K_S",
+        22 => "IQ3_XS",
+        23 => "IQ3_XXS",
+        24 => "IQ1_S",
+        25 => "IQ4_NL",
+        26 => "IQ3_S",
+        27 => "IQ3_M",
+        28 => "IQ2_S",
+        29 => "IQ2_M",
+        30 => "IQ4_XS",
+        31 => "IQ1_M",
+        32 => "BF16",
+        // no longer written, but older files still carry them
+        33 => "Q4_0_4_4",
+        34 => "Q4_0_4_8",
+        35 => "Q4_0_8_8",
+        36 => "TQ1_0",
+        37 => "TQ2_0",
+        38 => "MXFP4",
+        39 => "NVFP4",
+        40 => "Q1_0",
+        41 => "Q2_0",
+        42 => "F8_E4M3",
+        _ => return None,
+    })
+}
+
+/// The capabilities this API actually serves. A capability is advertised
+/// only when the template has it *and* it is in this list, so clients never
+/// get a plain completion back for a feature they were told works. Tool
+/// calls and thinking join when the chat endpoints handle them (#11);
+/// `insert` needs `suffix` on `/api/generate`; `vision` needs projector
+/// (mmproj) support, which ollama keys it on rather than the template.
+const SERVED: &[&str] = &["completion"];
+
+/// ollama's `capabilities`, from what the chat templates can do (the
+/// default and any named variants), limited to what is in `SERVED`.
+pub fn capabilities<'a>(templates: impl IntoIterator<Item = &'a str>) -> Vec<&'static str> {
+    let mut out = vec!["completion"];
+    let templates: Vec<&str> = templates.into_iter().collect();
+    let any = |keys: &[&str]| templates.iter().any(|t| keys.iter().any(|k| t.contains(k)));
+    if any(&["tools", "tool_calls"]) {
+        out.push("tools");
+    }
+    if any(&["enable_thinking", "reasoning_content", "<think>"]) {
+        out.push("thinking");
+    }
+    if any(&["suffix"]) {
+        out.push("insert");
+    }
+    out.retain(|c| SERVED.contains(c));
+    out
+}
+
+/// Every chat template in the file: `tokenizer.chat_template` and the named
+/// variants (`tokenizer.chat_template.<name>`, e.g. `tool_use`), which is
+/// how llama.cpp's converter stores Hugging Face's list of templates.
+fn chat_templates(g: &aie_gguf::Gguf) -> Vec<&str> {
+    g.metadata
+        .iter()
+        .filter(|(k, _)| {
+            *k == "tokenizer.chat_template" || k.starts_with("tokenizer.chat_template.")
+        })
+        .filter_map(|(_, v)| v.as_str())
+        .collect()
 }
 
 #[derive(Deserialize, Default)]
@@ -290,10 +396,14 @@ pub fn details(path: &std::path::Path) -> Value {
     for t in &g.tensors {
         *by_type.entry(t.ty.to_string().to_uppercase()).or_default() += t.size;
     }
-    let quant = by_type
-        .into_iter()
-        .max_by_key(|(_, b)| *b)
-        .map(|(t, _)| t)
+    // the file's own label, as ollama reports it; the type holding the most
+    // bytes only when there's none (mixed quants rarely match it)
+    let quant = g
+        .get_u64("general.file_type")
+        // a value this table doesn't know is still the file's label:
+        // report it as ollama does rather than guess from the tensors
+        .map(|ft| file_type_name(ft).unwrap_or("unknown").to_string())
+        .or_else(|| by_type.into_iter().max_by_key(|(_, b)| *b).map(|(t, _)| t))
         .unwrap_or_default();
     let size = if params >= 1_000_000_000 {
         format!("{:.1}B", params as f64 / 1e9)
@@ -364,7 +474,7 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
         "template": template,
         "details": details(&res.path),
         "model_info": info,
-        "capabilities": ["completion"],
+        "capabilities": capabilities(chat_templates(&g)),
         "modified_at": rfc3339(SystemTime::now()),
     })))
 }
@@ -465,4 +575,75 @@ pub async fn ps(st: State) -> Json<Value> {
         }));
     }
     Json(json!({ "models": list }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aie_gguf::{GgmlType, Value as G};
+
+    fn gguf(name: &str, file_type: Option<u32>) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("aie-{name}-{}.gguf", std::process::id()));
+        let mut w = aie_gguf::write::Writer::new().str("general.architecture", "llama");
+        if let Some(ft) = file_type {
+            w = w.kv("general.file_type", G::U32(ft));
+        }
+        // most bytes in Q6_K, as in a mixed "Q4_K_M" quant
+        let w = w
+            .tensor("blk.0.ffn_down.weight", GgmlType::Q6_K, &[256, 64])
+            .tensor("blk.0.attn_q.weight", GgmlType::Q4_K, &[256, 16]);
+        w.write(std::fs::File::create(&path).unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn quantization_level_is_the_files_own_label() {
+        let p = gguf("ft", Some(15));
+        let d = details(&p);
+        std::fs::remove_file(&p).ok();
+        assert_eq!(d["quantization_level"], "Q4_K_M");
+        // without a label: the type holding the most bytes
+        let p = gguf("noft", None);
+        let d = details(&p);
+        std::fs::remove_file(&p).ok();
+        assert_eq!(d["quantization_level"], "Q6_K");
+        assert_eq!(file_type_name(26), Some("IQ3_S"));
+        assert_eq!(file_type_name(39), Some("NVFP4"));
+        assert_eq!(file_type_name(33), Some("Q4_0_4_4"));
+        assert_eq!(file_type_name(35), Some("Q4_0_8_8"));
+        // llama.h in vendor/llama.cpp: LLAMA_FTYPE_MOSTLY_F8_E4M3 = 42
+        assert_eq!(file_type_name(42), Some("F8_E4M3"));
+        assert_eq!(file_type_name(4), Some("Q4_1_F16"));
+        assert_eq!(file_type_name(6), Some("Q4_3"));
+        assert_eq!(file_type_name(1024), None);
+        // a label the table doesn't know is not replaced by a guess
+        let p = gguf("ftunknown", Some(999));
+        let d = details(&p);
+        std::fs::remove_file(&p).ok();
+        assert_eq!(d["quantization_level"], "unknown");
+    }
+
+    #[test]
+    fn capabilities_follow_the_chat_template() {
+        assert_eq!(capabilities([""]), vec!["completion"]);
+        // the template has them, but the API doesn't serve them yet
+        let qwen = "{%- if tools %}...{%- if enable_thinking is defined %}<think>";
+        assert_eq!(capabilities([qwen]), vec!["completion"]);
+        assert_eq!(
+            capabilities(["{{ prefix }}<fim>{{ suffix }}"]),
+            vec!["completion"]
+        );
+    }
+
+    #[test]
+    fn named_template_variants_are_read_too() {
+        let w = aie_gguf::write::Writer::new()
+            .str("tokenizer.chat_template", "{{ messages }}")
+            .str("tokenizer.chat_template.tool_use", "{% if tools %}")
+            .tensor("t", GgmlType::F32, &[1]);
+        let mut buf = Vec::new();
+        w.write(&mut buf).unwrap();
+        let g = aie_gguf::Gguf::from_reader(&buf[..]).unwrap();
+        assert_eq!(chat_templates(&g), vec!["{{ messages }}", "{% if tools %}"]);
+    }
 }

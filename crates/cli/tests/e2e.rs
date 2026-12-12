@@ -89,6 +89,32 @@ async fn serve_load_chat_place() {
     );
     assert_eq!(v["done"], true);
 
+    // ollama compatibility: the file's quant label, the template's
+    // capabilities, and an ollama version clients accept
+    let (code, v) = post(&c, &base, "/api/show", json!({ "model": MODEL })).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["details"]["quantization_level"], "Q8_0", "{v}");
+    assert_eq!(v["capabilities"], json!(["completion"]));
+    let ver: Value = c
+        .get(format!("{base}/api/version"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // exactly the ollama release whose API shapes are followed (0.8.0:
+    // before `think`), as a plain x.y.z that clients' version checks can parse
+    assert_eq!(ver["version"], "0.8.0", "{ver}");
+    let parts: Vec<u32> = ver["version"]
+        .as_str()
+        .unwrap()
+        .split('.')
+        .map(|p| p.parse().unwrap())
+        .collect();
+    assert_eq!(parts.len(), 3, "{ver}");
+    assert_eq!(ver["aie_version"], env!("CARGO_PKG_VERSION"), "{ver}");
+
     // The worker log keeps llama.cpp's load lines after a successful load
     // (issue #12): buffer sizes per device, KV cache, compute buffers.
     // Only this model's log: logs/<model name with / and : replaced>.log.
