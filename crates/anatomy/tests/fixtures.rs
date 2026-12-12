@@ -150,6 +150,65 @@ fn errors() {
     assert_eq!(a.kv, None);
 }
 
+/// A two-file model the way gguf-split writes it: metadata in the first
+/// file, tensors in both, `split.count`/`split.no` (u16) in each (issue #8).
+#[test]
+fn split_model_reads_every_file() {
+    use aie_gguf::Value;
+    let dir = std::env::temp_dir().join(format!("aie-anatomy-split-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = dir.join("m-00001-of-00002.gguf");
+    Writer::new()
+        .str("general.architecture", "x")
+        .u32("x.block_count", 1)
+        .kv("split.count", Value::U16(2))
+        .kv("split.no", Value::U16(0))
+        .tensor("token_embd.weight", GgmlType::F32, &[8, 4])
+        .tensor("blk.0.attn_q.weight", GgmlType::F32, &[8, 8])
+        .write_header_file(&first)
+        .unwrap();
+    Writer::new()
+        .kv("split.count", Value::U16(2))
+        .kv("split.no", Value::U16(1))
+        .tensor("per_layer_token_embd.weight", GgmlType::F32, &[8, 100])
+        .write_header_file(dir.join("m-00002-of-00002.gguf"))
+        .unwrap();
+
+    let shards = aie_gguf::open_shards(&first, false).unwrap();
+    assert_eq!(shards.len(), 2);
+    let a = Anatomy::from_shards(&shards).unwrap();
+    assert_eq!(a.parts.len(), 3);
+    assert_eq!(a.total_bytes(), (8 * 4 + 8 * 8 + 8 * 100) * 4);
+    assert_eq!(
+        a.subsystem_bytes()[&Subsystem::Embeddings],
+        (8 * 4 + 8 * 100) * 4
+    );
+    // The first file alone is what was read before: shard 2 was missing.
+    let first_only = Anatomy::from_gguf(&Gguf::open_header(&first).unwrap()).unwrap();
+    assert_eq!(first_only.parts.len(), 2);
+
+    // Opening a later part, or with a part missing, is an error.
+    assert!(aie_gguf::open_shards(&dir.join("m-00002-of-00002.gguf"), false).is_err());
+    std::fs::remove_file(dir.join("m-00002-of-00002.gguf")).unwrap();
+    let e = aie_gguf::open_shards(&first, false)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("part 2 of 2"), "{e}");
+
+    // The same tensor in two files.
+    Writer::new()
+        .kv("split.count", Value::U16(2))
+        .kv("split.no", Value::U16(1))
+        .tensor("blk.0.attn_q.weight", GgmlType::F32, &[8, 8])
+        .write_header_file(dir.join("m-00002-of-00002.gguf"))
+        .unwrap();
+    let shards = aie_gguf::open_shards(&first, false).unwrap();
+    assert_eq!(
+        Anatomy::from_shards(&shards).unwrap_err(),
+        Error::DuplicateTensor("blk.0.attn_q.weight".into())
+    );
+}
+
 /// Qwen3-Next / Qwen 4 shape: a scalar `head_count_kv`, attention K/V in
 /// every 4th layer, gated delta nets (with their own fused `attn_qkv` and
 /// `ssm_*` tensors) in the rest (issue #9).

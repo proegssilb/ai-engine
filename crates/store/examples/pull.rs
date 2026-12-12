@@ -37,7 +37,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{} -> {}", m.manifest.name, m.path.display());
             return Ok(());
         }
-        ModelRef::Local(_) => return Err("local files don't need pulling".into()),
+        ModelRef::Local(_) | ModelRef::Added(_) => {
+            return Err("local files don't need pulling (use ai-engine add)".into());
+        }
     };
     let hub = Hub::public()?;
     if dry {

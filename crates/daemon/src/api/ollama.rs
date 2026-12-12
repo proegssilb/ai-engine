@@ -282,12 +282,30 @@ pub async fn generate(
 
 /// ollama's `details` for a model, from its GGUF header.
 pub fn details(path: &std::path::Path) -> Value {
-    let Ok(g) = aie_gguf::Gguf::open_header(path) else {
-        return json!({ "format": "gguf" });
+    // Every file of a split model: the later ones hold tensors too. A model
+    // that can't be read whole gets no details rather than partial ones;
+    // the reason goes to the daemon's log (loading it would fail the same way).
+    let shards = match aie_gguf::open_shards(path, false) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("details of {}: {e}", path.display());
+            return json!({ "format": "gguf" });
+        }
     };
-    let params: u64 = g.tensors.iter().map(|t| t.elements()).sum();
+    let g = &shards[0].gguf;
+    let mut seen = std::collections::HashSet::new();
+    let tensors: Vec<&aie_gguf::TensorInfo> = shards.iter().flat_map(|s| &s.gguf.tensors).collect();
+    if let Some(t) = tensors.iter().find(|t| !seen.insert(t.name.as_str())) {
+        eprintln!(
+            "details of {}: tensor {} appears in more than one file",
+            path.display(),
+            t.name
+        );
+        return json!({ "format": "gguf" });
+    }
+    let params: u64 = tensors.iter().map(|t| t.elements()).sum();
     let mut by_type: BTreeMap<String, u64> = BTreeMap::new();
-    for t in &g.tensors {
+    for t in &tensors {
         *by_type.entry(t.ty.to_string().to_uppercase()).or_default() += t.size;
     }
     let quant = by_type
@@ -371,8 +389,10 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
 
 pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiError> {
     let target = ModelRef::parse(&r.model).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    if matches!(target, ModelRef::Local(_)) {
-        return Err(ApiError::bad_request("local files don't need pulling"));
+    if matches!(target, ModelRef::Local(_) | ModelRef::Added(_)) {
+        return Err(ApiError::bad_request(
+            "local files don't need pulling; serve one by its path, or add it to the store with `ai-engine add PATH`",
+        ));
     }
     st.0.stores
         .pick(r.store.as_deref())
@@ -406,7 +426,7 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
                     .pull_oci(o, &mut progress)
                     .await
             }
-            ModelRef::Local(_) => unreachable!(),
+            ModelRef::Local(_) | ModelRef::Added(_) => unreachable!(),
         };
         let _ = match result {
             Ok(_) => {
@@ -432,15 +452,130 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
     }
 }
 
+#[derive(Deserialize)]
+pub struct AddReq {
+    /// The GGUF file on the daemon's machine (for a split model, its first part).
+    path: String,
+    /// `NAME` or `NAME:TAG`; the model is then `local/NAME:TAG`.
+    name: String,
+    /// Copy the file even when it could be hard-linked.
+    #[serde(default)]
+    copy: bool,
+    /// Which store (disk) to put it in, by root path; default the first.
+    store: Option<String>,
+    stream: Option<bool>,
+}
+
+/// POST /api/aie/add: put a GGUF that's already on this machine into the
+/// store as `local/NAME:TAG`, streaming progress like /api/pull (issue #5).
+pub async fn add(st: State, Body(r): Body<AddReq>) -> Result<Response, ApiError> {
+    let (name, tag) = match r.name.split_once(':') {
+        Some((n, t)) => (n, Some(t)),
+        None => (r.name.as_str(), None),
+    };
+    let target = aie_store::LocalRef::new(
+        name.strip_prefix(aie_store::LocalRef::PREFIX)
+            .unwrap_or(name),
+        tag,
+    )
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let path = std::path::PathBuf::from(&r.path);
+    if !path.is_absolute() {
+        return Err(ApiError::bad_request(
+            "path must be absolute (it is read by the daemon, not the client)",
+        ));
+    }
+    let into =
+        st.0.stores
+            .pick(r.store.as_deref())
+            .map_err(ApiError::bad_request)?
+            .root()
+            .to_path_buf();
+    let mode = if r.copy {
+        aie_store::AddMode::Copy
+    } else {
+        aie_store::AddMode::LinkOrCopy
+    };
+    let (tx, rx) = tokio::sync::mpsc::channel::<Value>(256);
+    let d = st.0.clone();
+    let store = r.store.clone();
+    tokio::spawn(async move {
+        let _one = d.pulling.lock().await;
+        // Requests find the first store that has a name; adding it to
+        // another would leave the new files unreachable. Checked under the
+        // lock, so two adds of one name can't both pass it.
+        let held = d.stores.holder(&ModelRef::Added(target.clone()));
+        let refused = match held {
+            Err(e) => Some(e.to_string()),
+            Ok(Some(holder)) if holder != into => Some(format!(
+                "{target} is already in the store at {}; add it there, or remove it first",
+                holder.display()
+            )),
+            Ok(_) => None,
+        };
+        if let Some(e) = refused {
+            let _ = tx.send(json!({ "error": e })).await;
+            return;
+        }
+        let tx2 = tx.clone();
+        let mut last = std::time::Instant::now() - Duration::from_secs(1);
+        let mut progress = |p: aie_store::Progress| {
+            if p.done == p.total || last.elapsed() > Duration::from_millis(250) {
+                last = std::time::Instant::now();
+                let _ = tx2.try_send(json!({ "status": format!("adding {}", p.file), "total": p.total, "completed": p.done }));
+            }
+        };
+        let result = d
+            .stores
+            .pick(store.as_deref())
+            .expect("store checked before the add started")
+            .add(&path, &target, mode, &mut progress)
+            .await;
+        let _ = match result {
+            Ok(m) => {
+                // a worker still serving the files this replaced
+                d.workers.unload(&m.manifest.name).await;
+                let _ = tx
+                    .send(json!({ "status": format!("added {}", m.manifest.name) }))
+                    .await;
+                tx.send(json!({ "status": "success", "model": m.manifest.name }))
+                    .await
+            }
+            Err(e) => tx.send(json!({ "error": e.to_string() })).await,
+        };
+    });
+    let events = tokio_stream::wrappers::ReceiverStream::new(rx);
+    if r.stream.unwrap_or(true) {
+        return Ok(ndjson(events));
+    }
+    let all: Vec<Value> = events.collect().await;
+    match all.last() {
+        Some(v) if v.get("error").is_some() => Err(ApiError::bad_request(
+            v["error"].as_str().unwrap_or("").to_string(),
+        )),
+        Some(v) => Ok(Json(v.clone()).into_response()),
+        None => Err(ApiError::internal("add ended without a result")),
+    }
+}
+
 pub async fn delete(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiError> {
+    // Not while a pull or add is between placing blobs and committing its
+    // manifest: removal's garbage collection would take those blobs. Taken
+    // first, so the unload below is the last thing before the removal. A
+    // pull can take many minutes, so say so rather than wait behind it.
+    let Ok(_one) = st.0.pulling.try_lock() else {
+        return Err(ApiError::conflict(
+            "a pull or add is in progress; try again when it has finished",
+        ));
+    };
     let res = st.0.resolve(&r.model)?;
-    st.0.workers.unload(&res.name).await;
     let target = ModelRef::parse(&res.name).map_err(|e| ApiError::bad_request(e.to_string()))?;
     if matches!(target, ModelRef::Local(_)) {
         return Err(ApiError::bad_request(
             "local files aren't deleted; remove them yourself",
         ));
     }
+    st.0.workers.unload(&res.name).await;
     st.0.stores
         .remove(&target)
         .map_err(|e| ApiError::internal(e.to_string()))?;

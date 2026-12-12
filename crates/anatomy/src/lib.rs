@@ -26,7 +26,7 @@ pub const MAX_LAYERS: u64 = 4096;
     Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
 pub enum Subsystem {
-    /// Token embeddings (`token_embd`).
+    /// Token embeddings (`token_embd`, `per_layer_token_embd`).
     Embeddings,
     /// Attention projections (`attn_q/k/v/output`).
     Attention,
@@ -103,7 +103,10 @@ pub fn classify(name: &str) -> (Subsystem, Option<u32>) {
         };
         return (s, layer);
     }
-    let s = if name.starts_with("token_embd") {
+    // `per_layer_token_embd` (Gemma 3n, Qwen 4) is an input-side lookup
+    // like `token_embd`: a few rows read per token, so it belongs with the
+    // embeddings, typically in RAM.
+    let s = if name.starts_with("token_embd") || name.starts_with("per_layer_token_embd") {
         Subsystem::Embeddings
     } else if name.starts_with("output") {
         Subsystem::OutputHead
@@ -162,6 +165,8 @@ pub struct MoeShape {
 pub enum Error {
     NoArchitecture,
     MissingKey(String),
+    /// Two files of a split model hold a tensor of the same name.
+    DuplicateTensor(String),
     /// Metadata that can't describe a real model.
     BadMetadata(String),
     /// A tensor names a layer at or beyond `block_count`.
@@ -177,6 +182,7 @@ impl fmt::Display for Error {
         match self {
             Error::NoArchitecture => write!(f, "general.architecture is missing"),
             Error::MissingKey(k) => write!(f, "metadata key {k} is missing"),
+            Error::DuplicateTensor(t) => write!(f, "tensor {t} appears in more than one file"),
             Error::BadMetadata(m) => write!(f, "{m}"),
             Error::LayerOutOfRange {
                 tensor,
@@ -215,6 +221,18 @@ pub struct Anatomy {
 
 impl Anatomy {
     pub fn from_gguf(g: &Gguf) -> Result<Anatomy, Error> {
+        Self::from_split(&[g])
+    }
+
+    /// A model split across several GGUF files ([`aie_gguf::open_shards`]):
+    /// the metadata comes from the first file, the tensors from all of them,
+    /// in file order.
+    pub fn from_shards(shards: &[aie_gguf::Shard]) -> Result<Anatomy, Error> {
+        Self::from_split(&shards.iter().map(|s| &s.gguf).collect::<Vec<_>>())
+    }
+
+    fn from_split(files: &[&Gguf]) -> Result<Anatomy, Error> {
+        let g = *files.first().ok_or(Error::NoArchitecture)?;
         let arch = g.architecture().ok_or(Error::NoArchitecture)?.to_string();
         let key = |s: &str| g.arch_u64(s);
         let layers =
@@ -234,8 +252,12 @@ impl Anatomy {
             _ => None,
         };
 
-        let mut parts = Vec::with_capacity(g.tensors.len());
-        for t in &g.tensors {
+        let mut parts = Vec::with_capacity(files.iter().map(|f| f.tensors.len()).sum());
+        let mut seen = std::collections::HashSet::new();
+        for t in files.iter().flat_map(|f| &f.tensors) {
+            if !seen.insert(t.name.as_str()) {
+                return Err(Error::DuplicateTensor(t.name.clone()));
+            }
             let (subsystem, layer) = classify(&t.name);
             if let Some(l) = layer
                 && l >= layers
@@ -473,6 +495,7 @@ mod tests {
             ("blk.0.ffn_gate.weight", DenseFfn, Some(0)),
             ("output.weight", OutputHead, None),
             ("output_norm.weight", OutputHead, None),
+            ("per_layer_token_embd.weight", Embeddings, None),
             ("rope_freqs.weight", Other, None),
         ];
         for (name, s, l) in cases {

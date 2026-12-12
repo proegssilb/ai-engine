@@ -13,6 +13,7 @@ cuda = []
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+aie-gguf = { path = "../gguf" }
 aie-plan = { path = "../plan" }
 libc = "0.2"
 aie-sys = { path = "../sys" }
@@ -24,7 +25,6 @@ cmake = "0.1"
 
 [dev-dependencies]
 aie-anatomy = { path = "../anatomy" }
-aie-gguf = { path = "../gguf" }
 
 [lints]
 workspace = true

@@ -20,7 +20,7 @@
 use aie_plan::Tier;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// A NUMA node as sysfs describes it.
@@ -475,12 +475,12 @@ pub struct MapsSplit {
 
 /// [`parse_numa_maps`], keeping apart the pages of `file` (a canonical path)
 /// and anonymous pages. Other file mappings (libraries) are ignored.
-pub fn split_numa_maps(text: &str, file: &str) -> MapsSplit {
+pub fn split_numa_maps(text: &str, files: &[String]) -> MapsSplit {
     let mut out = MapsSplit::default();
-    let want = format!("file={file}");
+    let want: Vec<String> = files.iter().map(|f| format!("file={f}")).collect();
     for line in text.lines() {
         let toks: Vec<&str> = line.split_whitespace().collect();
-        let is_file = toks.iter().any(|t| *t == want);
+        let is_file = toks.iter().any(|t| want.iter().any(|w| t == w));
         let is_anon = !toks.iter().any(|t| t.starts_with("file="));
         if !is_file && !is_anon {
             continue;
@@ -683,7 +683,7 @@ pub fn report(
     topo: &Topology,
     a: &Applied,
     threads: i32,
-    model: &Path,
+    model: &[PathBuf],
     alloc: HostAlloc,
 ) -> HostReport {
     // Every thread's affinity, not just this one's.
@@ -713,9 +713,12 @@ pub fn report(
             *tier.entry(n).or_insert(0) += v;
         }
     }
-    let canon = std::fs::canonicalize(model)
+    // Every file of the model (several for a split GGUF).
+    let canon: Vec<String> = model
+        .iter()
+        .filter_map(|m| std::fs::canonicalize(m).ok())
         .map(|c| c.display().to_string())
-        .unwrap_or_default();
+        .collect();
     let read_maps = || std::fs::read_to_string("/proc/self/numa_maps").unwrap_or_default();
     let text = read_maps();
     let split = split_numa_maps(&text, &canon);
@@ -776,7 +779,7 @@ pub fn report_json(
     topo: &Topology,
     a: &Applied,
     threads: i32,
-    model: &Path,
+    model: &[PathBuf],
     alloc: HostAlloc,
 ) -> String {
     static CACHE: Mutex<Option<(std::time::Instant, String)>> = Mutex::new(None);
@@ -979,9 +982,12 @@ mod tests {
 7f30 default file=/m.gguf mapped=2 mapmax=2 N1=2 kernelpagesize_kB=4
 7f40 default file=/lib.so mapped=9 N1=9 kernelpagesize_kB=4
 ";
-        let m = split_numa_maps(text, "/m.gguf");
+        let m = split_numa_maps(text, &["/m.gguf".into()]);
         assert_eq!(m.file[&0], 4096);
         assert_eq!(m.file[&1], 4 * 4096);
+        // Both files of a split model count as the model's cache.
+        let m = split_numa_maps(text, &["/m.gguf".into(), "/lib.so".into()]);
+        assert_eq!(m.file[&1], 13 * 4096);
         assert_eq!(m.anon[&0], 6 * 4096);
         assert_eq!(m.anon[&1], 4 * 4096);
     }
@@ -1071,7 +1077,7 @@ mod tests {
             &real,
             &a,
             default_threads(&a),
-            Path::new("/nonexistent"),
+            &[PathBuf::from("/nonexistent")],
             HostAlloc::default(),
         );
         assert_eq!(r.node, n0);

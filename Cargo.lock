@@ -98,6 +98,7 @@ dependencies = [
 name = "aie-store"
 version = "0.0.0"
 dependencies = [
+ "aie-gguf",
  "axum",
  "reqwest",
  "serde",

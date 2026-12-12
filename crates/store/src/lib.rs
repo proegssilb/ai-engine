@@ -8,6 +8,7 @@
 //! blobs/sha256/<hex>.partial                 an interrupted download, resumed next time
 //! manifests/hf.co/<owner>/<repo>/<TAG>.json  what a reference resolved to
 //! models/hf.co/<owner>/<repo>/<TAG>/<file>   symlinks with the original file names
+//! manifests/local/<NAME>/<TAG>.json          a file added with `ai-engine add`
 //! ```
 //!
 //! The symlink folder exists because llama.cpp finds the parts of a split
@@ -22,7 +23,7 @@ pub mod oci;
 mod reference;
 
 pub use oci::OciRef;
-pub use reference::{HfRef, ModelRef, ParseError};
+pub use reference::{HfRef, LocalRef, ModelRef, ParseError};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -51,6 +52,8 @@ pub enum Error {
         actual: String,
     },
     Manifest(String),
+    /// A file given to [`Store::add`] that can't be added as it is.
+    Invalid(String),
 }
 
 impl fmt::Display for Error {
@@ -88,6 +91,7 @@ impl fmt::Display for Error {
                 )
             }
             Error::Manifest(m) => write!(f, "bad manifest: {m}"),
+            Error::Invalid(m) => f.write_str(m),
         }
     }
 }
@@ -122,6 +126,13 @@ pub enum Source {
         /// Manifest digest the reference resolved to.
         digest: String,
     },
+    /// Added from a file already on this machine (`ai-engine add`).
+    Local {
+        name: String,
+        tag: String,
+        /// Where the first file was added from.
+        origin: String,
+    },
 }
 
 impl Source {
@@ -138,6 +149,7 @@ impl Source {
                 reference,
                 ..
             } => (PathBuf::from(registry).join(repository), reference.clone()),
+            Source::Local { name, tag, .. } => (PathBuf::from("local").join(name), tag.clone()),
         }
     }
 }
@@ -153,8 +165,19 @@ fn ref_key(r: &ModelRef) -> Option<(PathBuf, String)> {
             PathBuf::from(&o.registry).join(&o.repository),
             o.reference.clone(),
         )),
+        ModelRef::Added(l) => Some((PathBuf::from("local").join(&l.name), l.tag.clone())),
         ModelRef::Local(_) => None,
     }
+}
+
+/// How [`Store::add`] puts a file into the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddMode {
+    /// Hard-link the file into the blobs (no copy, no extra space) when it
+    /// is on the store's filesystem, otherwise copy it.
+    LinkOrCopy,
+    /// Always copy, leaving the original independent of the store.
+    Copy,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -439,7 +462,225 @@ impl Store {
         Ok(())
     }
 
-    /// Write the manifest and the symlink folder.
+    /// Add a GGUF that's already on this machine, every part of a split
+    /// model included, under `local/NAME:TAG`. Each file is hashed (so the
+    /// blobs stay content-addressed and shared with pulls of the same file),
+    /// then hard-linked into the blobs when `mode` allows and the file is on
+    /// the store's filesystem, or copied. A hard link shares the file:
+    /// editing the original in place would change the stored model.
+    ///
+    /// Callers serialise this with pulls and removals: a removal's garbage
+    /// collection between placing the blobs and committing the manifest
+    /// would delete them.
+    pub async fn add(
+        &self,
+        first: &Path,
+        r: &LocalRef,
+        mode: AddMode,
+        progress: &mut (dyn FnMut(Progress) + Send),
+    ) -> Result<Model, Error> {
+        // the fields are public: don't let an unchecked name reach a path
+        let r = LocalRef::new(&r.name, Some(&r.tag)).map_err(|e| Error::Invalid(e.to_string()))?;
+        // Split parts are found beside the path as given (a symlink's
+        // siblings), then each part is read through its real path.
+        let first = std::path::absolute(first)
+            .map_err(|e| Error::NotFound(format!("{}: {e}", first.display())))?;
+        let shards = {
+            let f = first.clone();
+            tokio::task::spawn_blocking(move || aie_gguf::open_shards(&f, true))
+                .await
+                .map_err(|e| Error::Manifest(e.to_string()))?
+                .map_err(|e| {
+                    Error::Invalid(format!("{}: not a usable GGUF: {e}", first.display()))
+                })?
+        };
+        // the same tensor in two parts is a model nothing can load: refuse it
+        // before anything is placed
+        let mut seen = std::collections::HashSet::new();
+        if let Some(t) = shards
+            .iter()
+            .flat_map(|s| &s.gguf.tensors)
+            .find(|t| !seen.insert(t.name.as_str()))
+        {
+            return Err(Error::Invalid(format!(
+                "{}: tensor {} is in more than one part",
+                first.display(),
+                t.name
+            )));
+        }
+        let replacing = self.get(&ModelRef::Added(r.clone()))?.is_some();
+        let mut created = Vec::new();
+        let mut files = Vec::new();
+        for s in &shards {
+            let name = s
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            // Name the store's symlink like a GGUF, so a file from another
+            // engine's blob store (no extension) still looks like one, and
+            // split parts keep the names llama.cpp finds them by.
+            let link_name = if name.ends_with(".gguf") {
+                name.clone()
+            } else {
+                format!("{name}.gguf")
+            };
+            let placed = match std::fs::canonicalize(&s.path) {
+                Ok(real) => {
+                    self.place(&real, &link_name, mode, &mut created, progress)
+                        .await
+                }
+                Err(e) => Err(Error::NotFound(format!("{}: {e}", s.path.display()))),
+            };
+            // what was placed must be the file that was validated: a source
+            // changed in between could hash cleanly and still not be it
+            let placed = match placed {
+                Ok((sha, size)) => {
+                    let blob = self.blob_path(&sha);
+                    match tokio::task::spawn_blocking(move || aie_gguf::Gguf::open(&blob)).await {
+                        Ok(Ok(g)) if same_gguf(&g, &s.gguf) => Ok((sha, size)),
+                        _ => Err(Error::Invalid(format!(
+                            "{}: changed while it was being added; try again",
+                            s.path.display()
+                        ))),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            let (sha256, size) = match placed {
+                Ok(x) => x,
+                Err(e) => {
+                    // nothing refers to what this add put in the store yet
+                    for p in &created {
+                        std::fs::remove_file(p).ok();
+                    }
+                    return Err(e);
+                }
+            };
+            files.push(FileEntry {
+                path: link_name,
+                sha256,
+                size,
+            });
+        }
+        let m = Manifest {
+            schema: 1,
+            name: r.to_string(),
+            source: Source::Local {
+                name: r.name.clone(),
+                tag: r.tag.clone(),
+                origin: first.display().to_string(),
+            },
+            files,
+            pulled_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            // a local file has no generation_config.json to read
+            params: Default::default(),
+        };
+        let model = match self.commit(&m) {
+            Ok(model) => model,
+            Err(e) => {
+                for p in &created {
+                    std::fs::remove_file(p).ok();
+                }
+                return Err(e);
+            }
+        };
+        if replacing {
+            // blobs only the replaced files used. The add itself is done:
+            // a failure here only leaves unused blobs for a later collection.
+            if let Err(e) = self.gc() {
+                eprintln!("adding {}: removing unused blobs: {e}", m.name);
+            }
+        }
+        Ok(model)
+    }
+
+    /// Put one file in the blobs and return its SHA-256 and size. Every
+    /// blob accepted holds exactly the bytes hashed: a copy is hashed as
+    /// it's written; a hard link is to the very file hashed, unchanged
+    /// meanwhile; a blob already there is hashed again unless it is that
+    /// file. Blobs this creates are pushed to `created`.
+    async fn place(
+        &self,
+        src: &Path,
+        name: &str,
+        mode: AddMode,
+        created: &mut Vec<PathBuf>,
+        progress: &mut (dyn FnMut(Progress) + Send),
+    ) -> Result<(String, u64), Error> {
+        let changed = || {
+            Error::Invalid(format!(
+                "{}: changed while it was being added; try again",
+                src.display()
+            ))
+        };
+        let blobs = self.root.join("blobs/sha256");
+        std::fs::create_dir_all(&blobs)?;
+        // unique to this file of this add, even with adds running at once
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let temp = blobs.join(format!(
+            "add-{}-{}.partial",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        if mode == AddMode::Copy {
+            // A copy of its own, even if the blob exists as a link to src.
+            created.push(temp.clone());
+            let (sha, size) = copy_hashed(src, &temp, name, progress).await?;
+            let dest = self.blob_path(&sha);
+            let new = !dest.exists();
+            tokio::fs::rename(&temp, &dest).await?;
+            created.pop();
+            if new {
+                created.push(dest);
+            }
+            return Ok((sha, size));
+        }
+        let before = std::fs::metadata(src)?;
+        let (sha, size) = hash_file(src, name, progress).await?;
+        let after = std::fs::metadata(src)?;
+        if !same_file_state(&before, &after) {
+            return Err(changed());
+        }
+        let dest = self.blob_path(&sha);
+        if let Ok(have) = std::fs::metadata(&dest) {
+            use std::os::unix::fs::MetadataExt;
+            if (have.dev(), have.ino()) == (after.dev(), after.ino()) {
+                return Ok((sha, size));
+            }
+            if have.len() == size && hash_file(&dest, name, progress).await?.0 == sha {
+                return Ok((sha, size));
+            }
+            // a blob that isn't what its name says: replace it below
+        }
+        let new = !dest.exists();
+        created.push(temp.clone());
+        if tokio::fs::hard_link(src, &temp).await.is_ok() {
+            // still the file that was hashed?
+            if !std::fs::metadata(&temp).is_ok_and(|m| same_file_state(&after, &m)) {
+                return Err(changed());
+            }
+        } else {
+            // another filesystem: copy, and check the copy is what was hashed
+            let (copied, _) = copy_hashed(src, &temp, name, progress).await?;
+            if copied != sha {
+                return Err(changed());
+            }
+        }
+        tokio::fs::rename(&temp, &dest).await?;
+        created.pop();
+        if new {
+            created.push(dest);
+        }
+        Ok((sha, size))
+    }
+
+    /// Write the manifest and the symlink folder. A model already there is
+    /// replaced only once the new folder and manifest are fully written: if
+    /// anything fails first, the old one is left as it was.
     fn commit(&self, m: &Manifest) -> Result<Model, Error> {
         let (ns, tag) = m.source.key();
         // the folder replaced below is the tag's own, never its repo's
@@ -450,24 +691,72 @@ impl Store {
             )));
         }
         let dir = self.model_dir(&ns, &tag);
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir)?;
+        let parent = dir.parent().unwrap();
+        std::fs::create_dir_all(parent)?;
+        let leaf = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let pid = std::process::id();
+        let new_dir = parent.join(format!(".{leaf}.new-{pid}"));
+        let old_dir = parent.join(format!(".{leaf}.old-{pid}"));
+        if new_dir.exists() {
+            std::fs::remove_dir_all(&new_dir)?;
         }
-        std::fs::create_dir_all(&dir)?;
+        std::fs::create_dir_all(&new_dir)?;
         let depth = dir.strip_prefix(&self.root).unwrap().components().count();
         let up: PathBuf = std::iter::repeat_n("..", depth).collect();
-        for f in &m.files {
-            let base = f.path.rsplit('/').next().unwrap();
-            std::os::unix::fs::symlink(up.join("blobs/sha256").join(&f.sha256), dir.join(base))?;
+        let written = (|| -> Result<PathBuf, Error> {
+            for f in &m.files {
+                let base = f.path.rsplit('/').next().unwrap();
+                std::os::unix::fs::symlink(
+                    up.join("blobs/sha256").join(&f.sha256),
+                    new_dir.join(base),
+                )?;
+            }
+            let mp = self.manifest_path(&ns, &tag);
+            std::fs::create_dir_all(mp.parent().unwrap())?;
+            let tmp = mp.with_extension("json.tmp");
+            std::fs::write(
+                &tmp,
+                serde_json::to_vec_pretty(m).map_err(|e| Error::Manifest(e.to_string()))?,
+            )?;
+            Ok(tmp)
+        })();
+        let tmp = match written {
+            Ok(t) => t,
+            Err(e) => {
+                std::fs::remove_dir_all(&new_dir).ok();
+                return Err(e);
+            }
+        };
+        // Swap the folders, then the manifest; put the old folder back if
+        // the swap fails.
+        let had_old = dir.exists();
+        if had_old {
+            if old_dir.exists() {
+                std::fs::remove_dir_all(&old_dir)?;
+            }
+            std::fs::rename(&dir, &old_dir)?;
         }
-        let mp = self.manifest_path(&ns, &tag);
-        std::fs::create_dir_all(mp.parent().unwrap())?;
-        let tmp = mp.with_extension("json.tmp");
-        std::fs::write(
-            &tmp,
-            serde_json::to_vec_pretty(m).map_err(|e| Error::Manifest(e.to_string()))?,
-        )?;
-        std::fs::rename(&tmp, &mp)?;
+        if let Err(e) = std::fs::rename(&new_dir, &dir) {
+            if had_old {
+                std::fs::rename(&old_dir, &dir).ok();
+            }
+            std::fs::remove_dir_all(&new_dir).ok();
+            std::fs::remove_file(&tmp).ok();
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::rename(&tmp, self.manifest_path(&ns, &tag)) {
+            // put the old folder back with the old manifest, which is
+            // still in place
+            std::fs::remove_dir_all(&dir).ok();
+            if had_old {
+                std::fs::rename(&old_dir, &dir).ok();
+            }
+            std::fs::remove_file(&tmp).ok();
+            return Err(e.into());
+        }
+        if had_old {
+            std::fs::remove_dir_all(&old_dir).ok();
+        }
         self.model_of(m.clone())
     }
 
@@ -504,8 +793,14 @@ impl Store {
         })
     }
 
-    /// Every pulled model.
+    /// Every pulled model. A manifest this version can't read (say, one a
+    /// newer version wrote) is logged and left out, not an error.
     pub fn list(&self) -> Result<Vec<Model>, Error> {
+        self.scan(false)
+    }
+
+    /// `strict`: fail on a manifest that can't be read rather than skip it.
+    fn scan(&self, strict: bool) -> Result<Vec<Model>, Error> {
         let mut out = Vec::new();
         let mut stack = vec![self.root.join("manifests")];
         while let Some(d) = stack.pop() {
@@ -514,9 +809,20 @@ impl Store {
                 if p.is_dir() {
                     stack.push(p);
                 } else if p.extension().is_some_and(|x| x == "json") {
-                    let m: Manifest = serde_json::from_slice(&std::fs::read(&p)?)
-                        .map_err(|e| Error::Manifest(format!("{}: {e}", p.display())))?;
-                    out.push(self.model_of(m)?);
+                    let m = std::fs::read(&p)
+                        .map_err(Error::from)
+                        .and_then(|b| {
+                            serde_json::from_slice::<Manifest>(&b)
+                                .map_err(|e| Error::Manifest(e.to_string()))
+                        })
+                        .and_then(|m| self.model_of(m));
+                    match m {
+                        Ok(m) => out.push(m),
+                        Err(e) if strict => {
+                            return Err(Error::Manifest(format!("{}: {e}", p.display())));
+                        }
+                        Err(e) => eprintln!("{}: skipped: {e}", p.display()),
+                    }
                 }
             }
         }
@@ -528,7 +834,7 @@ impl Store {
     pub fn remove(&self, r: &ModelRef) -> Result<u64, Error> {
         let Some((ns, tag)) = ref_key(r) else {
             return Err(Error::Manifest(
-                "removing needs a tagged hf.co or registry reference".into(),
+                "removing needs a tagged hf.co, registry or local/ reference".into(),
             ));
         };
         let mp = self.manifest_path(&ns, &tag);
@@ -546,8 +852,9 @@ impl Store {
     /// Delete blobs no manifest references. Partial downloads are kept so an
     /// interrupted pull can resume.
     pub fn gc(&self) -> Result<u64, Error> {
+        // strict: a blob an unreadable manifest uses must not look unused
         let used: std::collections::HashSet<String> = self
-            .list()?
+            .scan(true)?
             .into_iter()
             .flat_map(|m| m.manifest.files.into_iter().map(|f| f.sha256))
             .collect();
@@ -556,6 +863,14 @@ impl Store {
             let e = e?;
             let name = e.file_name().to_string_lossy().into_owned();
             if name.ends_with(".partial") {
+                // A download's partial is kept so the pull can resume. An
+                // add's is never resumed: callers serialise adds with this
+                // collection, so one still here is from an add that was
+                // interrupted, and nothing will ever use it.
+                if name.starts_with("add-") {
+                    freed += e.metadata()?.len();
+                    std::fs::remove_file(e.path())?;
+                }
                 continue;
             }
             if !used.contains(&name) {
@@ -565,6 +880,105 @@ impl Store {
         }
         Ok(freed)
     }
+}
+
+/// SHA-256 and size of a file, reporting progress as `name`.
+async fn hash_file(
+    path: &Path,
+    name: &str,
+    progress: &mut (dyn FnMut(Progress) + Send),
+) -> Result<(String, u64), Error> {
+    let mut f = tokio::fs::File::open(path).await?;
+    let total = f.metadata().await?.len();
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 4 << 20];
+    let mut done = 0u64;
+    progress(Progress {
+        file: name.into(),
+        done,
+        total,
+    });
+    loop {
+        let n = f.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        done += n as u64;
+        progress(Progress {
+            file: name.into(),
+            done,
+            total,
+        });
+    }
+    if done != total {
+        return Err(Error::Invalid(format!(
+            "{}: read {done} bytes, expected {total} (did it change while adding?)",
+            path.display()
+        )));
+    }
+    Ok((hex(&hasher.finalize()), done))
+}
+
+/// Whether two GGUF headers describe the same model file: the same
+/// metadata, tensor table and data offset.
+fn same_gguf(a: &aie_gguf::Gguf, b: &aie_gguf::Gguf) -> bool {
+    a.metadata == b.metadata && a.tensors == b.tensors && a.data_offset == b.data_offset
+}
+
+/// Same file, same length, same modification time.
+fn same_file_state(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino(), a.len(), a.mtime(), a.mtime_nsec())
+        == (b.dev(), b.ino(), b.len(), b.mtime(), b.mtime_nsec())
+}
+
+/// Copy `src` to `dest`, hashing what is written. Returns its SHA-256 and size.
+async fn copy_hashed(
+    src: &Path,
+    dest: &Path,
+    name: &str,
+    progress: &mut (dyn FnMut(Progress) + Send),
+) -> Result<(String, u64), Error> {
+    let mut f = tokio::fs::File::open(src).await?;
+    let total = f.metadata().await?.len();
+    // never over an existing file: the name is this add's alone
+    let mut out = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .await?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 4 << 20];
+    let mut done = 0u64;
+    progress(Progress {
+        file: name.into(),
+        done,
+        total,
+    });
+    loop {
+        let n = f.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        out.write_all(&buf[..n]).await?;
+        done += n as u64;
+        progress(Progress {
+            file: name.into(),
+            done,
+            total,
+        });
+    }
+    out.flush().await?;
+    out.sync_all().await?;
+    if done != total {
+        return Err(Error::Invalid(format!(
+            "{}: read {done} bytes, expected {total} (did it change while adding?)",
+            src.display()
+        )));
+    }
+    Ok((hex(&hasher.finalize()), done))
 }
 
 pub(crate) fn hex(b: &[u8]) -> String {

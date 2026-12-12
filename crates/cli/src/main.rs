@@ -37,6 +37,23 @@ enum Cmd {
         #[arg(long)]
         store: Option<String>,
     },
+    /// Add a GGUF file that's already on this machine to the store, as
+    /// local/NAME[:TAG]. A split model is added from its first part
+    /// (NAME-00001-of-0000N.gguf), the other parts with it. The file is
+    /// hard-linked into the store when it's on the store's disk, else copied.
+    Add {
+        path: PathBuf,
+        /// NAME or NAME:TAG (default: the file name, tag latest).
+        #[arg(long)]
+        name: Option<String>,
+        /// Copy even when a hard link would do, so the store doesn't share
+        /// the original file.
+        #[arg(long)]
+        copy: bool,
+        /// Which store (disk) to put it in, by root path; default the first.
+        #[arg(long)]
+        store: Option<String>,
+    },
     /// List downloaded models.
     #[command(alias = "ls")]
     List,
@@ -125,7 +142,16 @@ fn main() {
                     .map_err(|e| format!("{}: {e}", config.display()))?;
                 aie_worker::run(cfg, &socket).await
             }
-            Cmd::Pull { model, store } => pull(&cli.host, &model, store).await,
+            Cmd::Pull { model, store } => {
+                let body = json!({ "model": model, "stream": true, "store": store });
+                progress_call(&cli.host, "/api/pull", body).await
+            }
+            Cmd::Add {
+                path,
+                name,
+                copy,
+                store,
+            } => add(&cli.host, &path, name, copy, store).await,
             Cmd::List => list(&cli.host).await,
             Cmd::Rm { model } => {
                 call(
@@ -197,13 +223,77 @@ fn human(b: u64) -> String {
     }
 }
 
-async fn pull(host: &str, model: &str, store: Option<String>) -> Result<(), String> {
+/// The name `add` gives a file when none is given: its file name without
+/// `.gguf` and a split part's `-0000N-of-0000M`, with anything a model name
+/// can't hold replaced by `-`.
+fn default_add_name(path: &std::path::Path) -> String {
+    let file = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut stem = file.strip_suffix(".gguf").unwrap_or(&file).to_string();
+    if let Some((rest, of)) = stem.rsplit_once("-of-")
+        && let Some((name, idx)) = rest.rsplit_once('-')
+        && idx.len() == 5
+        && of.len() == 5
+        && idx.chars().chain(of.chars()).all(|c| c.is_ascii_digit())
+    {
+        stem = name.to_string();
+    }
+    let name: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "-_.".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let name = name.trim_matches('.').to_string();
+    if name.is_empty() {
+        "model".into()
+    } else {
+        name
+    }
+}
+
+async fn add(
+    host: &str,
+    path: &std::path::Path,
+    name: Option<String>,
+    copy: bool,
+    store: Option<String>,
+) -> Result<(), String> {
+    // The daemon reads the file, so send it an absolute path; not resolved
+    // through symlinks, so a split model's other parts are found beside the
+    // path as given.
+    let abs = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !abs.is_file() {
+        return Err(format!("{}: not a file", path.display()));
+    }
+    let name = name.unwrap_or_else(|| default_add_name(&abs));
+    let body = json!({ "path": abs, "name": name, "copy": copy, "store": store, "stream": true });
+    progress_call(host, "/api/aie/add", body).await
+}
+
+/// POST `body` to an endpoint that streams `/api/pull`-style progress, and
+/// show the progress on stderr.
+async fn progress_call(host: &str, path: &str, body: Value) -> Result<(), String> {
     let mut resp = reqwest::Client::new()
-        .post(url(host, "/api/pull"))
-        .json(&json!({ "model": model, "stream": true, "store": store }))
+        .post(url(host, path))
+        .json(&body)
         .send()
         .await
         .map_err(|e| format!("can't reach the daemon at {host} ({e})"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let v: Value = resp.json().await.unwrap_or(Value::Null);
+        return Err(v["error"]
+            .as_str()
+            .map(String::from)
+            .unwrap_or_else(|| format!("HTTP {status}")));
+    }
     let mut buf = Vec::new();
     let mut progress = PullProgress::new(std::io::stderr().is_terminal());
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
@@ -676,6 +766,20 @@ fn urlencode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn add_names_a_file_after_itself() {
+        use std::path::Path;
+        let n = |p: &str| default_add_name(Path::new(p));
+        assert_eq!(n("/m/Qwen3-8B-Q4_K_M.gguf"), "Qwen3-8B-Q4_K_M");
+        assert_eq!(
+            n("/m/Qwen3.8-Flash-Next-IQ3_S-00001-of-00002.gguf"),
+            "Qwen3.8-Flash-Next-IQ3_S"
+        );
+        assert_eq!(n("/ollama/blobs/sha256-0123abcd"), "sha256-0123abcd");
+        assert_eq!(n("/m/my model (v2).gguf"), "my-model--v2-");
+        assert_eq!(n("/m/.gguf"), "model");
+    }
 
     #[test]
     fn pull_progress_off_a_terminal_prints_a_line_per_ten_percent() {

@@ -55,6 +55,9 @@ impl ApiError {
     pub fn bad_request(m: impl Into<String>) -> Self {
         ApiError(400, m.into(), None)
     }
+    pub fn conflict(m: impl Into<String>) -> Self {
+        ApiError(409, m.into(), None)
+    }
     pub fn internal(m: impl Into<String>) -> Self {
         ApiError(500, m.into(), None)
     }
@@ -134,10 +137,10 @@ impl Daemon {
                     manifest: None,
                 })
             }
-            ModelRef::Oci(o) => {
+            r @ (ModelRef::Oci(_) | ModelRef::Added(_)) => {
                 let m = self
                     .stores
-                    .get(&ModelRef::Oci(o))
+                    .get(&r)
                     .map_err(|e| ApiError::internal(e.to_string()))?
                     .ok_or_else(|| {
                         ApiError::not_found(format!("model {name} not found; pull it first"))

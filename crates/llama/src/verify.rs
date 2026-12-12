@@ -214,19 +214,23 @@ unsafe fn observe(t: *mut sys::ggml_tensor) {
     }
 }
 
-/// Address ranges where the model file is mapped in this process. Kept as
-/// separate ranges: two mappings of the same file (two loads) can have other
-/// memory, such as pinned buffers, between them.
+/// Address ranges where the model's files are mapped in this process: every
+/// file of a split model, since llama.cpp maps each one. Kept as separate
+/// ranges: two mappings of the same file (two loads) can have other memory,
+/// such as pinned buffers, between them.
 fn file_mappings(path: &std::path::Path) -> Vec<(usize, usize)> {
-    let Some(canon) = std::fs::canonicalize(path)
-        .ok()
-        .and_then(|c| c.to_str().map(String::from))
-    else {
-        return vec![];
+    let files: Vec<std::path::PathBuf> = match aie_gguf::open_shards(path, false) {
+        Ok(shards) => shards.into_iter().map(|s| s.path).collect(),
+        Err(_) => vec![path.to_path_buf()],
     };
+    let canon: Vec<String> = files
+        .iter()
+        .filter_map(|f| std::fs::canonicalize(f).ok())
+        .filter_map(|c| c.to_str().map(String::from))
+        .collect();
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
     maps.lines()
-        .filter(|l| l.ends_with(canon.as_str()))
+        .filter(|l| canon.iter().any(|c| l.ends_with(c.as_str())))
         .filter_map(|line| {
             let (s, e) = line.split_whitespace().next()?.split_once('-')?;
             Some((

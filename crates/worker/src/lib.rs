@@ -247,8 +247,11 @@ struct Loaded {
     ctx: Arc<Mutex<Context>>,
     model: Arc<Model>,
     status: pb::StatusReply,
-    /// File ranges (offset, length) of weights on the disk tier.
-    disk_ranges: Vec<(u64, u64)>,
+    /// File ranges (offset, length) of weights on the disk tier, per file
+    /// of the model.
+    disk_ranges: Vec<(PathBuf, Vec<(u64, u64)>)>,
+    /// Every file of the model (several for a split GGUF).
+    model_files: Vec<PathBuf>,
     stats: std::sync::Mutex<Stats>,
     /// Where the host side was pinned (see [`numa`]), and the machine's sockets.
     host: numa::Applied,
@@ -291,6 +294,25 @@ fn load_warnings() -> Vec<String> {
     out
 }
 
+/// The disk tier's weights as file ranges (offset, length), per file of the
+/// model: a tensor's offset is within its own file.
+fn disk_ranges(shards: &[aie_gguf::Shard], plan: &Plan) -> Vec<(PathBuf, Vec<(u64, u64)>)> {
+    shards
+        .iter()
+        .map(|s| {
+            let ranges = s
+                .gguf
+                .tensors
+                .iter()
+                .filter(|t| plan.tensors.get(&t.name) == Some(&aie_plan::Tier::Disk))
+                .map(|t| (s.gguf.file_offset(t), t.size))
+                .collect();
+            (s.path.clone(), ranges)
+        })
+        .filter(|(_, r): &(PathBuf, Vec<_>)| !r.is_empty())
+        .collect()
+}
+
 /// GPUs with much less free memory than they have, before this worker
 /// allocates anything: other processes, the display or the driver hold it,
 /// and an automatic placement will quietly put more on the host or disk
@@ -329,8 +351,8 @@ pub struct DryRun {
 }
 
 pub fn dry_run(cfg: &Config) -> Result<DryRun, String> {
-    let gguf = aie_gguf::Gguf::open(&cfg.model).map_err(|e| e.to_string())?;
-    let anatomy = aie_anatomy::Anatomy::from_gguf(&gguf).map_err(|e| e.to_string())?;
+    let shards = aie_gguf::open_shards(&cfg.model, true).map_err(|e| e.to_string())?;
+    let anatomy = aie_anatomy::Anatomy::from_shards(&shards).map_err(|e| e.to_string())?;
     let topo = numa::Topology::read(Path::new("/"));
     let requested = match &cfg.placement {
         Placement::Intent { intent } => intent.host_node,
@@ -354,8 +376,10 @@ pub fn dry_run(cfg: &Config) -> Result<DryRun, String> {
 
 /// Load the model and check its placement. Blocking; run before serving.
 fn load(cfg: &Config) -> Result<Loaded, String> {
-    let gguf = aie_gguf::Gguf::open(&cfg.model).map_err(|e| e.to_string())?;
-    let anatomy = aie_anatomy::Anatomy::from_gguf(&gguf).map_err(|e| e.to_string())?;
+    // Every file of a split model: tensors in later files are placed and
+    // checked like the rest (issue #8).
+    let shards = aie_gguf::open_shards(&cfg.model, true).map_err(|e| e.to_string())?;
+    let anatomy = aie_anatomy::Anatomy::from_shards(&shards).map_err(|e| e.to_string())?;
     // Refuse a socket that doesn't exist before doing anything expensive.
     let root = Path::new("/");
     let topo = numa::Topology::read(root);
@@ -467,13 +491,9 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
     let placement_json = serde_json::to_string(&report).map_err(|e| e.to_string())?;
     let plan_json = serde_json::to_string(&plan).map_err(|e| e.to_string())?;
 
-    let disk_ranges: Vec<(u64, u64)> = gguf
-        .tensors
-        .iter()
-        .filter(|t| plan.tensors.get(&t.name) == Some(&aie_plan::Tier::Disk))
-        .map(|t| (gguf.file_offset(t), t.size))
-        .collect();
-    let disk_tier_bytes = disk_ranges.iter().map(|r| r.1).sum();
+    let disk_ranges = disk_ranges(&shards, &plan);
+    let disk_tier_bytes = disk_ranges.iter().flat_map(|(_, r)| r).map(|r| r.1).sum();
+    let model_files: Vec<PathBuf> = shards.iter().map(|s| s.path.clone()).collect();
     let mut warnings = load_warnings();
     warnings.extend(busy_gpus);
 
@@ -502,7 +522,7 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
     } else {
         serde_json::to_string(&live).map_err(|e| e.to_string())?
     };
-    let hr = numa::report(&topo, &host, threads, &cfg.model, host_alloc);
+    let hr = numa::report(&topo, &host, threads, &model_files, host_alloc);
     for p in &hr.problems {
         if !warnings.contains(p) {
             warnings.push(p.clone());
@@ -529,6 +549,7 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
         model,
         status,
         disk_ranges,
+        model_files,
         stats: Default::default(),
         host,
         topo,
@@ -576,11 +597,15 @@ impl Worker for Service {
             &self.0.topo,
             &self.0.host,
             self.0.threads,
-            self.0.model.path(),
+            &self.0.model_files,
             self.0.host_alloc,
         );
-        st.disk_tier_resident =
-            aie_llama::residency::resident_file_bytes(self.0.model.path(), &self.0.disk_ranges);
+        st.disk_tier_resident = self
+            .0
+            .disk_ranges
+            .iter()
+            .map(|(path, ranges)| aie_llama::residency::resident_file_bytes(path, ranges))
+            .sum();
         Ok(Response::new(st))
     }
 
@@ -893,6 +918,43 @@ mod tests {
         };
         let (plan, _) = measured_plan(predicted, &report, &a);
         assert_eq!(plan.layer_home, vec![Tier::Gpu(0)]);
+    }
+
+    fn shard(path: &str, tensors: &[&str]) -> aie_gguf::Shard {
+        let mut w = aie_gguf::write::Writer::new();
+        for t in tensors {
+            w = w.tensor(*t, aie_gguf::GgmlType::F32, &[8]);
+        }
+        let gguf = aie_gguf::Gguf::from_reader(&w.header().unwrap()[..]).unwrap();
+        aie_gguf::Shard {
+            path: path.into(),
+            gguf,
+        }
+    }
+
+    #[test]
+    fn disk_ranges_are_per_file_of_a_split_model() {
+        let shards = [shard("/m-1.gguf", &["a", "b"]), shard("/m-2.gguf", &["c"])];
+        let plan = Plan {
+            layer_home: vec![],
+            tensors: [("a", Tier::Gpu(0)), ("b", Tier::Disk), ("c", Tier::Disk)]
+                .into_iter()
+                .map(|(n, t)| (n.to_string(), t))
+                .collect(),
+            n_ctx: 0,
+            expert_cache_bytes: 0,
+            allow_repack: false,
+            host_node: None,
+        };
+        let r = disk_ranges(&shards, &plan);
+        let off = |s: &aie_gguf::Shard, n: &str| s.gguf.file_offset(s.gguf.tensor(n).unwrap());
+        assert_eq!(
+            r,
+            [
+                (PathBuf::from("/m-1.gguf"), vec![(off(&shards[0], "b"), 32)]),
+                (PathBuf::from("/m-2.gguf"), vec![(off(&shards[1], "c"), 32)]),
+            ]
+        );
     }
 
     fn dev(name: &str, gpu: bool, free_gib: f64, total_gib: f64) -> aie_llama::Device {
