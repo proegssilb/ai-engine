@@ -210,6 +210,13 @@ fn escape(name: &str) -> String {
 /// llama.cpp computes it. `None` = CPU.
 fn layer_devices(n_layers: u32, n_gpu_layers: i32, tensor_split: &[f32]) -> Vec<Option<u32>> {
     let n_all = n_layers as i32;
+    // A negative count means every layer, as in llama_model::n_gpu_layers().
+    // It's llama.cpp's default, and what its fit leaves when everything fits.
+    let n_gpu_layers = if n_gpu_layers < 0 {
+        n_all + 1
+    } else {
+        n_gpu_layers
+    };
     let n_dev = tensor_split.len();
     let mut splits = tensor_split.to_vec();
     if splits.iter().all(|&x| x == 0.0) {
@@ -315,6 +322,16 @@ mod tests {
         assert_eq!(d[27], Some(0));
         assert_eq!(d[28], Some(1));
         assert_eq!(d[48], Some(1)); // output layer
+    }
+
+    #[test]
+    fn negative_gpu_layers_means_every_layer() {
+        // llama.cpp's default (-1), which its fit keeps when the model fits
+        let d = layer_devices(28, -1, &[1.0]);
+        assert_eq!(d.len(), 29);
+        assert!(d.iter().all(|x| *x == Some(0)));
+        // and with no GPU, still nothing offloaded
+        assert!(layer_devices(28, -1, &[]).iter().all(Option::is_none));
     }
 
     #[test]

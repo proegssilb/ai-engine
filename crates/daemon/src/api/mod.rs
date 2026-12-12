@@ -6,7 +6,6 @@ pub mod openai;
 pub mod ui;
 
 use crate::{ApiError, Daemon};
-use aie_proto::worker::Sampling;
 use axum::Router;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -76,17 +75,6 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// ollama's sampling defaults.
-pub fn default_sampling() -> Sampling {
-    Sampling {
-        temperature: 0.8,
-        top_k: 40,
-        top_p: 0.9,
-        min_p: 0.0,
-        seed: u32::MAX,
-    }
-}
-
 /// Text of a message's `content`: a string, or OpenAI's array of parts
 /// (text parts joined; other kinds rejected).
 pub fn content_text(v: &serde_json::Value) -> Result<String, ApiError> {
@@ -125,16 +113,4 @@ pub fn session_header(h: &axum::http::HeaderMap) -> Option<String> {
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(String::from)
-}
-
-/// `stop` as a string or a list of strings.
-pub fn stop_list(v: Option<&serde_json::Value>) -> Vec<String> {
-    match v {
-        Some(serde_json::Value::String(s)) => vec![s.clone()],
-        Some(serde_json::Value::Array(a)) => a
-            .iter()
-            .filter_map(|x| x.as_str().map(String::from))
-            .collect(),
-        _ => vec![],
-    }
 }

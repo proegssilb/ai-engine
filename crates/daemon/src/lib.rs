@@ -9,13 +9,14 @@ pub mod api;
 pub mod apply;
 pub mod config;
 pub mod memory;
+pub mod sampling;
 pub mod stores;
 pub mod workers;
 
 pub use config::Config;
 
 use aie_plan::Intent;
-use aie_proto::worker::{GenerateEvent, GenerateRequest, Sampling, generate_request::Input};
+use aie_proto::worker::{GenerateEvent, GenerateRequest, generate_request::Input};
 use aie_store::ModelRef;
 use aie_worker::Placement;
 use futures_util::{Stream, StreamExt};
@@ -34,6 +35,8 @@ pub struct Daemon {
     pub memory: memory::Sampler,
     /// One pull at a time (the store serialises per blob).
     pub pulling: tokio::sync::Mutex<()>,
+    /// Each model's own sampling defaults.
+    pub defaults: sampling::Cache,
 }
 
 /// An API error: HTTP status, message, and a machine-readable code for the
@@ -84,9 +87,11 @@ pub struct Resolved {
 
 /// How a request wants to generate.
 pub struct GenOptions {
-    pub sampling: Sampling,
+    /// What the request set; the rest comes from the model ([`sampling`]).
+    pub sampling: sampling::Requested,
     pub max_tokens: u32,
-    pub stop: Vec<String>,
+    /// `None` = the model's stop list; `Some(vec![])` = no stop strings.
+    pub stop: Option<Vec<String>>,
     pub n_ctx: Option<u32>,
     /// `None` = stay loaded; `Some(0)` = unload right after.
     pub keep_alive: Option<Duration>,
@@ -107,6 +112,7 @@ impl Daemon {
             stores,
             hub,
             pulling: tokio::sync::Mutex::new(()),
+            defaults: Default::default(),
         }))
     }
 
@@ -277,6 +283,10 @@ impl Daemon {
         ApiError,
     > {
         let r = self.resolve(model)?;
+        let defaults = self.defaults.get(&r).await;
+        let sampling = defaults.apply(&o.sampling);
+        // an omitted stop list takes the model's; an explicit [] means none
+        let stop = o.stop.unwrap_or_else(|| defaults.stop());
         let spec = self.load_spec(&r, o.n_ctx)?;
         let lease = self
             .workers
@@ -286,9 +296,9 @@ impl Daemon {
         let mut client = lease.client();
         let req = GenerateRequest {
             input: Some(input),
-            sampling: Some(o.sampling),
+            sampling: Some(sampling),
             max_tokens: o.max_tokens,
-            stop: o.stop,
+            stop,
         };
         let unload_after = o.keep_alive == Some(Duration::ZERO);
         let stream = match client.generate(req).await {

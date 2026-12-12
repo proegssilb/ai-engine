@@ -95,7 +95,7 @@
     <span class="total mono">{size(mv.size)}</span>
   </button>
   <div class="status">
-    <span class="mark {mv.status.kind}" title={mv.status.kind === 'verified' ? 'Every weight verified where planned' : mv.status.kind === 'misplaced' ? 'Some weights are not where planned; the chips say which' : 'Not loaded'}>{mv.status.kind === 'verified' ? '✓ ' : mv.status.kind === 'misplaced' ? '! ' : ''}{mv.status.text}</span>
+    <span class="mark {mv.status.kind}" title={mv.status.kind === 'verified' ? 'Every weight verified where planned' : mv.status.kind === 'misplaced' ? 'Some weights are not where planned; the chips say which' : mv.status.kind === 'measured' ? 'Automatic placement: shown where the load check found each weight (any it could not locate are where llama.cpp predicted)' : 'Not loaded'}>{mv.status.kind === 'verified' ? '✓ ' : mv.status.kind === 'misplaced' ? '! ' : ''}{mv.status.text}</span>
     {#if mv.statsLine}<span class="muted mono">{mv.statsLine}</span>{/if}
   </div>
   {#each mv.warnings as w (w)}<div class="warn bad">{w}</div>{/each}
@@ -313,6 +313,9 @@
   }
   .mark.verified {
     color: var(--ok);
+  }
+  .mark.measured {
+    color: var(--muted);
   }
   .mark.misplaced {
     color: var(--bad);

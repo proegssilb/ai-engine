@@ -213,17 +213,24 @@ pub fn tags(files: &[RepoFile]) -> Vec<String> {
 /// the only quantization if there's just one.
 pub const DEFAULT_TAG: &str = "Q4_K_M";
 
-/// Pick the files for a tag (case-insensitive, exact), split parts in order.
-pub fn select<'a>(files: &'a [RepoFile], tag: Option<&str>) -> Result<Vec<&'a RepoFile>, Error> {
+/// The tag a pull of `tag` gets: the one asked for, else the repo's default
+/// (Q4_K_M) if it has one, else its only one.
+pub fn pick_tag(files: &[RepoFile], tag: Option<&str>) -> Result<String, Error> {
     let offered = tags(files);
-    let tag = match tag {
+    Ok(match tag {
         Some(t) => t.to_string(),
         None if offered.iter().any(|t| t.eq_ignore_ascii_case(DEFAULT_TAG)) => {
             DEFAULT_TAG.to_string()
         }
         None if offered.len() == 1 => offered[0].clone(),
         None => return Err(Error::AmbiguousTag { offered }),
-    };
+    })
+}
+
+/// Pick the files for a tag (case-insensitive, exact), split parts in order.
+pub fn select<'a>(files: &'a [RepoFile], tag: Option<&str>) -> Result<Vec<&'a RepoFile>, Error> {
+    let offered = tags(files);
+    let tag = pick_tag(files, tag)?;
     let mut chosen: Vec<&RepoFile> = files
         .iter()
         .filter(|f| is_model_gguf(&f.path) && stem_of(&f.path).is_some_and(|s| has_tag(&s, &tag)))
@@ -334,6 +341,10 @@ mod tests {
             select(&files[..2], None),
             Err(Error::AmbiguousTag { .. })
         ));
+        // the tag a pull stores under is the one it chose by, never empty
+        assert_eq!(pick_tag(&files, None).unwrap(), "Q4_K_M");
+        assert_eq!(pick_tag(&files[..1], None).unwrap(), "Q2_K");
+        assert_eq!(pick_tag(&files, Some("bf16")).unwrap(), "bf16");
         // a missing split part is caught
         assert!(select(&files[..4], Some("BF16")).is_err());
     }

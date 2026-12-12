@@ -103,8 +103,8 @@ export interface ModelView {
   storeBox: string | null
   moe: boolean
   subs: SubView[]
-  /** verified placement: every weight where planned, N misplaced, or not loaded */
-  status: { kind: 'verified' | 'misplaced' | 'not loaded'; text: string }
+  /** verified placement: every weight where planned, N misplaced, measured (automatic placement, nothing planned to check against), or not loaded */
+  status: { kind: 'verified' | 'misplaced' | 'measured' | 'not loaded'; text: string }
   /** requests and speed, when loaded */
   statsLine: string | null
   /** shown on the card only when the RAM tier is not held by the OS */
@@ -567,7 +567,13 @@ export function buildView(input: ViewInput): View {
       storeBox: disks.length ? `disk${diskIndex}` : null,
       moe,
       subs,
-      status: !ld ? { kind: 'not loaded', text: 'not loaded' } : ld.misplaced === 0 ? { kind: 'verified', text: 'verified' } : { kind: 'misplaced', text: `${ld.misplaced} misplaced` },
+      status: !ld
+        ? { kind: 'not loaded', text: 'not loaded' }
+        : ld.plan_measured
+          ? { kind: 'measured', text: ld.unmeasured ? `measured, ${ld.unmeasured} predicted` : 'measured' }
+          : ld.misplaced === 0
+            ? { kind: 'verified', text: 'verified' }
+            : { kind: 'misplaced', text: `${ld.misplaced} misplaced` },
       statsLine: st ? `${st.requests} request${st.requests === 1 ? '' : 's'}${st.requests > 0 ? ` · prompt ${st.prefill_tps.toFixed(0)} tok/s · generation ${st.decode_tps.toFixed(1)} tok/s` : ''}` : null,
       fixes: rt && !rt.held_by_os ? rt.fixes : [],
       warnings: [...new Set([...(host?.problems ?? []), ...(ld?.warnings ?? [])])],

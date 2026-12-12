@@ -196,8 +196,21 @@ async fn auto_placement_is_llama_cpp_fit_and_checked() {
     let mut client = client.expect("worker never became ready");
     let st = client.status(StatusRequest {}).await.unwrap().into_inner();
     assert_eq!(st.misplaced, 0);
-    // No GPU here: llama.cpp keeps everything on the CPU, i.e. the mapped file.
+    // The recorded plan is the measured one (#14): every weight the check
+    // found on a tier is recorded on that tier.
+    assert!(st.plan_measured);
     let plan: aie_plan::Plan = serde_json::from_str(&st.plan_json).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&st.placement_json).unwrap();
+    let mut on_tiers = 0;
+    for (name, w) in report["weights"].as_object().unwrap() {
+        if let Some(t) = w.get("Tier") {
+            let t: Tier = serde_json::from_value(t.clone()).unwrap();
+            assert_eq!(plan.tensors[name], t, "{name}");
+            on_tiers += 1;
+        }
+    }
+    assert!(on_tiers > 0, "{report}");
+    // No GPU here: llama.cpp keeps everything on the CPU, i.e. the mapped file.
     assert!(plan.tensors.values().all(|t| *t == Tier::Disk));
     let (_, done) = collect(&mut client, chat("Hi", 3, vec![])).await;
     assert_eq!(done.completion_tokens, 3);

@@ -159,6 +159,10 @@ export interface Placement {
     description: string
     n_ctx: number
     misplaced: number
+    /** automatic placement: the plan is what the load check measured, so there's nothing to verify it against */
+    plan_measured: boolean
+    /** of those, weights the check never located, which keep llama.cpp's predicted tier */
+    unmeasured: number
     load_ms: number
     /** subsystem label -> tier key (gpu0, ram, disk) -> bytes */
     planned: Record<string, Record<string, number>>

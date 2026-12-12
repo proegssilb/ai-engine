@@ -554,6 +554,14 @@ async fn place(
         loaded["description"].as_str().unwrap_or(""),
         loaded["n_ctx"],
         match loaded["misplaced"].as_u64() {
+            // automatic placement records where the load put things (the
+            // loaded worker's mode, not the saved intent, which may be newer)
+            _ if loaded["plan_measured"] == true => match loaded["unmeasured"].as_u64() {
+                Some(0) | None => "placement as measured after loading".to_string(),
+                Some(n) => format!(
+                    "placement as measured after loading; {n} weights unmeasured, shown where llama.cpp predicted"
+                ),
+            },
             Some(0) => "every weight verified where planned".to_string(),
             Some(n) => format!("{n} WEIGHTS NOT WHERE PLANNED"),
             None => String::new(),

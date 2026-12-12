@@ -27,8 +27,8 @@ message StatusReply {
   // Weights not where the plan put them (0 = placement honoured).
   uint32 misplaced = 6;
   uint64 load_ms = 7;
-  // aie_plan::Plan as JSON: where the weights were meant to go (for auto
-  // placement, llama.cpp's fit resolved into a plan).
+  // aie_plan::Plan as JSON: where the weights were meant to go. For
+  // automatic placement (plan_measured), where the load put them instead.
   string plan_json = 8;
 
   // Running totals since load.
@@ -60,6 +60,14 @@ message StatusReply {
   // Of prompt_tokens, how many were reused from the cache rather than
   // decoded (#18); prefill_ns covers only the rest.
   uint64 cached_tokens = 22;
+  // Automatic placement: plan_json is what the load check measured, not a
+  // plan, so there's nothing to be misplaced against (misplaced is 0).
+  bool plan_measured = 23;
+  // With plan_measured: weights whose tier in plan_json is still llama.cpp's
+  // predicted one, because the check never read them, found them in a
+  // device buffer outside the planner's tiers, or saw them only through
+  // run-time copies (host memory, but not which).
+  uint32 unmeasured = 24;
 }
 
 message ChatMessage {

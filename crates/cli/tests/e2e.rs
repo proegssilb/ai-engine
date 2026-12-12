@@ -89,6 +89,23 @@ async fn serve_load_chat_place() {
     );
     assert_eq!(v["done"], true);
 
+    // The worker log keeps llama.cpp's load lines after a successful load
+    // (issue #12): buffer sizes per device, KV cache, compute buffers.
+    // Only this model's log: logs/<model name with / and : replaced>.log.
+    let log_path = std::fs::read_dir(home.join("logs"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().contains("Qwen3-0.6B-GGUF"))
+        .expect("no worker log for the model");
+    let logs = std::fs::read_to_string(&log_path).unwrap();
+    for needle in ["model buffer size", "KV buffer size", "compute buffer size"] {
+        assert!(
+            logs.contains(needle),
+            "{needle:?} not in the worker log:\n{logs}"
+        );
+    }
+
     // OpenAI chat
     let (code, v) = post(
         &c,
@@ -103,6 +120,33 @@ async fn serve_load_chat_place() {
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["choices"][0]["finish_reason"], "length");
     assert_eq!(v["usage"]["completion_tokens"], 5);
+
+    // more than one choice isn't supported: say so instead of returning one
+    let (code, v) = post(
+        &c,
+        &base,
+        "/v1/chat/completions",
+        json!({ "model": MODEL, "n": 2, "messages": [{ "role": "user", "content": "Hi" }] }),
+    )
+    .await;
+    assert_eq!(code, 400, "{v}");
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("n = 2"),
+        "{v}"
+    );
+    // a negative n and a malformed stop get the same 400
+    for bad in [
+        json!({ "n": -1 }),
+        json!({ "stop": 5 }),
+        json!({ "stop": [1] }),
+    ] {
+        let mut req = json!({ "model": MODEL, "messages": [{ "role": "user", "content": "Hi" }] });
+        req.as_object_mut()
+            .unwrap()
+            .extend(bad.as_object().unwrap().clone());
+        let (code, v) = post(&c, &base, "/v1/chat/completions", req).await;
+        assert_eq!(code, 400, "{bad}: {v}");
+    }
 
     // A prompt longer than the context (2048) is the client's error, with
     // OpenAI's code, and is refused before a stream starts (issue #13).
@@ -208,6 +252,7 @@ async fn serve_load_chat_place() {
         .await
         .unwrap();
     assert_eq!(p["loaded"]["misplaced"], 0, "{p}");
+    assert_eq!(p["loaded"]["plan_measured"], true, "{p}");
     assert!(p["intent"].is_null());
 
     // save an intent (layers pinned in RAM, half the FFN on disk), reload, verify
@@ -240,6 +285,7 @@ async fn serve_load_chat_place() {
         .await
         .unwrap();
     assert_eq!(p["loaded"]["misplaced"], 0, "{p}");
+    assert_eq!(p["loaded"]["plan_measured"], false, "{p}");
     let ffn = &p["loaded"]["planned"]["dense ffn"];
     assert!(
         ffn["ram"].as_u64().unwrap() > 0 && ffn["disk"].as_u64().unwrap() > 0,

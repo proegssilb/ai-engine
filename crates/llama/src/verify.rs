@@ -50,6 +50,19 @@ impl fmt::Display for Where {
     }
 }
 
+impl Where {
+    /// Whether a weight found here is on tier `t`. A weight only seen through
+    /// run-time copies is in host memory outside the pinned buffers: the
+    /// model file's mapping, so the disk tier (placement always maps the file).
+    pub fn is(&self, t: Tier) -> bool {
+        match self {
+            Where::Tier(w) => *w == t,
+            Where::HostViaCopy => t == Tier::Disk,
+            Where::Buffer(_) => false,
+        }
+    }
+}
+
 /// What the check found.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Report {
@@ -78,7 +91,7 @@ impl Report {
             .iter()
             .filter_map(|(name, actual)| {
                 let planned = *plan.tensors.get(name)?;
-                (actual != &Where::Tier(planned)).then(|| Mismatch {
+                (!actual.is(planned)).then(|| Mismatch {
                     tensor: name.clone(),
                     planned,
                     actual: actual.clone(),

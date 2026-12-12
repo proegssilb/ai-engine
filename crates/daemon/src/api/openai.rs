@@ -1,6 +1,7 @@
 //! OpenAI-compatible API: /v1/models, /v1/chat/completions, /v1/completions.
 
-use super::{Body, State, content_text, default_sampling, stop_list};
+use super::{Body, State, content_text};
+use crate::sampling::stop_list;
 use crate::{ApiError, GenOptions};
 use aie_proto::worker::done::Reason;
 use aie_proto::worker::generate_event::Event;
@@ -81,29 +82,49 @@ pub struct Req {
     max_completion_tokens: Option<u32>,
     temperature: Option<f32>,
     top_p: Option<f32>,
+    /// Not OpenAI's, but sent by clients that know llama.cpp's server.
+    top_k: Option<i32>,
+    min_p: Option<f32>,
     seed: Option<i64>,
     stop: Option<Value>,
+    /// Choices to return; only 1 is supported. Signed, so that a negative
+    /// one gets the same 400 as any other.
+    n: Option<i64>,
     /// OpenAI's key for routing requests to the same prompt cache (#18).
     prompt_cache_key: Option<String>,
 }
 
-fn options(d: &crate::Daemon, r: &Req, headers: &HeaderMap) -> GenOptions {
-    let mut s = default_sampling();
-    if let Some(t) = r.temperature {
-        s.temperature = t;
-    }
-    if let Some(p) = r.top_p {
-        s.top_p = p;
-    }
-    if let Some(v) = r.seed
-        && v >= 0
+/// What a request asks that can't be served as asked. One choice per
+/// request: say so rather than quietly return one of `n`. A malformed
+/// `stop` is an error too, not a reason to use the model's own.
+fn check(r: &Req) -> Result<(), ApiError> {
+    if let Some(n) = r.n
+        && n != 1
     {
-        s.seed = v as u32;
+        return Err(ApiError::bad_request(format!(
+            "n = {n} isn't supported; only one choice per request (n = 1)"
+        )));
     }
+    stop_list(r.stop.as_ref()).map_err(ApiError::bad_request)?;
+    Ok(())
+}
+
+fn options(d: &crate::Daemon, r: &Req, headers: &HeaderMap) -> GenOptions {
+    let s = crate::sampling::Requested {
+        temperature: r.temperature,
+        top_k: r.top_k,
+        top_p: r.top_p,
+        min_p: r.min_p,
+        // a negative seed asks for a random one (ollama's and llama.cpp's
+        // -1): llama.cpp's u32::MAX, not "unset", which a model's own seed
+        // would fill
+        seed: r.seed.map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
+    };
     GenOptions {
         sampling: s,
         max_tokens: r.max_completion_tokens.or(r.max_tokens).unwrap_or(0),
-        stop: stop_list(r.stop.as_ref()),
+        // checked in `check`
+        stop: stop_list(r.stop.as_ref()).ok().flatten(),
         n_ctx: None,
         keep_alive: Some(d.cfg.keep_alive),
         session: r
@@ -131,6 +152,9 @@ pub async fn chat(st: State, headers: HeaderMap, Body(r): Body<Req>) -> Response
     if messages.is_empty() {
         return err(ApiError::bad_request("messages is empty"));
     }
+    if let Err(e) = check(&r) {
+        return err(e);
+    }
     let o = options(&st.0, &r, &headers);
     respond(
         st,
@@ -151,6 +175,9 @@ pub async fn completions(st: State, headers: HeaderMap, Body(r): Body<Req>) -> R
         }
         _ => return err(ApiError::bad_request("prompt must be a string")),
     };
+    if let Err(e) = check(&r) {
+        return err(e);
+    }
     let o = options(&st.0, &r, &headers);
     respond(st, r.model, Input::Prompt(prompt), o, r.stream, false).await
 }
