@@ -22,6 +22,11 @@ struct Cli {
         default_value = "127.0.0.1:11435"
     )]
     host: String,
+    /// The daemon's management address, when it has one: `pull`, `add`,
+    /// `rm` and `place` go there instead of --host. For `serve`, where to
+    /// put the web UI and model management (see README).
+    #[arg(long, global = true, env = "AIE_MANAGEMENT_HOST")]
+    management_host: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -29,6 +34,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the daemon (API on AIE_HOST; data in AIE_HOME, default ~/.ai-engine).
+    /// With --management-host / AIE_MANAGEMENT_HOST (or management_listen in
+    /// config.toml) set, the web UI and model management move to that
+    /// address, and AIE_HOST keeps only inference.
     Serve,
     /// Download a model: hf.co/OWNER/REPO[:TAG] or REGISTRY/REPO[:TAG].
     Pull {
@@ -113,12 +121,30 @@ fn main() {
         .build()
         .expect("tokio runtime");
     let result = rt.block_on(async move {
+        // where model management goes: the management address if there is one
+        let mgmt = cli
+            .management_host
+            .clone()
+            .filter(|h| !h.trim().is_empty())
+            .unwrap_or_else(|| cli.host.clone());
         match cli.cmd {
             Cmd::Serve => {
                 let mut cfg = aie_daemon::Config::load()?;
                 if std::env::var_os("AIE_HOST").is_some() || cli.host != "127.0.0.1:11435" {
                     cfg.listen = aie_daemon::config::parse_host(&cli.host)
                         .ok_or(format!("bad --host {}", cli.host))?;
+                }
+                // the flag or AIE_MANAGEMENT_HOST overrides config.toml; an
+                // empty one means one address
+                if let Some(h) = &cli.management_host {
+                    cfg.management_listen = if h.trim().is_empty() {
+                        None
+                    } else {
+                        Some(
+                            aie_daemon::config::parse_host(h)
+                                .ok_or(format!("bad --management-host {h}"))?,
+                        )
+                    };
                 }
                 aie_daemon::serve(cfg).await
             }
@@ -144,18 +170,18 @@ fn main() {
             }
             Cmd::Pull { model, store } => {
                 let body = json!({ "model": model, "stream": true, "store": store });
-                progress_call(&cli.host, "/api/pull", body).await
+                progress_call(&mgmt, "/api/pull", body).await
             }
             Cmd::Add {
                 path,
                 name,
                 copy,
                 store,
-            } => add(&cli.host, &path, name, copy, store).await,
+            } => add(&mgmt, &path, name, copy, store).await,
             Cmd::List => list(&cli.host).await,
             Cmd::Rm { model } => {
                 call(
-                    &cli.host,
+                    &mgmt,
                     reqwest::Method::DELETE,
                     "/api/delete",
                     Some(json!({ "model": model })),
@@ -171,7 +197,7 @@ fn main() {
                 set,
                 auto,
                 reload,
-            } => place(&cli.host, &model, set, auto, reload).await,
+            } => place(&mgmt, &model, set, auto, reload).await,
         }
     });
     if let Err(e) = result {
@@ -198,11 +224,33 @@ fn client() -> reqwest::Client {
 }
 
 fn url(host: &str, path: &str) -> String {
-    let h = host.trim_end_matches('/');
-    if h.starts_with("http") {
-        format!("{h}{path}")
+    format!("{}{path}", base_url(host))
+}
+
+/// The daemon's base URL from an address as `serve` takes it (`host:port`,
+/// `host`, `:port`), so --host and --management-host mean the same thing
+/// to both. A wildcard listen address (`0.0.0.0`, `::`) is reached on
+/// loopback; an `https://` URL is used as given.
+fn base_url(host: &str) -> String {
+    let h = host.trim().trim_end_matches('/');
+    if h.starts_with("https://") {
+        return h.to_string();
+    }
+    let bare = h.trim_start_matches("http://");
+    if let Some(mut a) = aie_daemon::config::parse_host(bare) {
+        if a.ip().is_unspecified() {
+            a.set_ip(match a.ip() {
+                std::net::IpAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+                std::net::IpAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+            });
+        }
+        return format!("http://{a}");
+    }
+    // a host name: the default port unless it has one
+    if bare.contains(':') {
+        format!("http://{bare}")
     } else {
-        format!("http://{h}{path}")
+        format!("http://{bare}:{}", aie_daemon::config::DEFAULT_PORT)
     }
 }
 
@@ -783,6 +831,18 @@ fn urlencode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_forms() {
+        assert_eq!(base_url("127.0.0.1:11436"), "http://127.0.0.1:11436");
+        assert_eq!(base_url(":11436"), "http://127.0.0.1:11436");
+        assert_eq!(base_url("0.0.0.0:11436"), "http://127.0.0.1:11436");
+        assert_eq!(base_url("[::]:11436"), "http://[::1]:11436");
+        assert_eq!(base_url("http://127.0.0.1:1/"), "http://127.0.0.1:1");
+        assert_eq!(base_url("mgmt-box"), "http://mgmt-box:11435");
+        assert_eq!(base_url("mgmt-box:9"), "http://mgmt-box:9");
+        assert_eq!(base_url("https://ai.example/"), "https://ai.example");
+    }
 
     #[test]
     fn add_names_a_file_after_itself() {
