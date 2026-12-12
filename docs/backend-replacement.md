@@ -218,7 +218,14 @@ Tensor parallelism (each matrix split across GPUs, results summed with an
 all-reduce) is not built into candle. Its multi-GPU example wraps cudarc's
 NCCL bindings in a custom op, with a handful of `unsafe` lines (an uninitialised
 GPU allocation and `Send`/`Sync` impls). mistral.rs and xInfer do the same
-inside their own crates. If we want it later, it goes in one small crate of its
+inside their own crates. Upstream status (checked 2026-12-12 against candle's git refs): `main` has
+no tensor-parallel layers, only a `nccl` feature flag that passes through to
+cudarc (#3155). The one proposal, issue #3828 with PR #3829 (an outside
+contributor, 227 lines, dense `Tensor` weights only, no NCCL, no `unsafe`),
+was closed by its author as "too broad for now" and never reviewed. The "MLP
+seam" it built on (#3809) was merged into the contributor's fork, not into
+candle. Quantized multi-GPU (#1813) is still an open request. So nothing
+upstream to wait for: if we want it, we build it. If we want it later, it goes in one small crate of its
 own, written against cudarc's safe NCCL API where possible, with every
 remaining `unsafe` line documented. It is not part of phases 0–5: on 2× V100
 over PCIe the interconnect limits what it gains, and llama.cpp's own `tensor`
