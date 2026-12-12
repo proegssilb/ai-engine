@@ -216,6 +216,10 @@ pub struct Anatomy {
     pub kv_heads_by_layer: Vec<u32>,
     /// Hybrid models: the state of the layers without a KV cache.
     pub recurrent: Option<RecurrentShape>,
+    /// Cache elements per token that a sparse-attention indexer keeps in
+    /// each layer with a KV cache, next to it (Qwen 4's QSA); 0 for models
+    /// without one.
+    pub indexer_kv_len: u32,
     /// Every tensor, in file order.
     pub parts: Vec<Part>,
 }
@@ -314,6 +318,7 @@ impl Anatomy {
             })
         });
 
+        let indexer_kv_len = indexer_kv_len(g, &arch)?;
         Ok(Anatomy {
             architecture: arch,
             layers,
@@ -323,17 +328,24 @@ impl Anatomy {
             kv,
             kv_heads_by_layer,
             recurrent,
+            indexer_kv_len,
             parts,
         })
     }
 
     /// Bytes of KV cache that `layer` needs for `n_ctx` tokens with a cache
-    /// element of `elem_bytes`; 0 for a layer without one.
+    /// element of `elem_bytes`, the indexer's key cache included; 0 for a
+    /// layer without one.
     pub fn kv_bytes(&self, layer: u32, n_ctx: u64, elem_bytes: u64) -> u64 {
         let (Some(kv), Some(&heads)) = (self.kv, self.kv_heads_by_layer.get(layer as usize)) else {
             return 0;
         };
-        u64::from(heads) * u64::from(kv.key_len + kv.value_len) * elem_bytes * n_ctx
+        if heads == 0 {
+            return 0;
+        }
+        let per_token = u64::from(heads) * u64::from(kv.key_len + kv.value_len)
+            + u64::from(self.indexer_kv_len);
+        per_token * elem_bytes * n_ctx
     }
 
     /// Bytes of KV cache per token of context over all layers, each with its
@@ -491,6 +503,50 @@ fn kv_layout(
         },
         by_layer,
     )))
+}
+
+/// Cache elements per token of a sparse-attention indexer, per layer with a
+/// KV cache. As llama.cpp sizes it for `qwen4exp`: one key of
+/// `indexer.key_length` per token, and next to it the pooled key when the
+/// keys are pooled (any `attention.compress_ratios` above 0). Other
+/// architectures with an indexer cache it differently and aren't counted.
+///
+/// llama.cpp refuses a `qwen4exp` model without a nonzero
+/// `attention.indexer.key_length`, so that is bad metadata here too, as is
+/// a compress ratio that isn't an integer. A missing `compress_ratios`
+/// means unpooled keys, as in llama.cpp.
+fn indexer_kv_len(g: &Gguf, arch: &str) -> Result<u32, Error> {
+    if arch != "qwen4exp" {
+        return Ok(0);
+    }
+    let key_name = format!("{arch}.attention.indexer.key_length");
+    let key_len = match g.arch_u64("attention.indexer.key_length") {
+        Some(n) if n > 0 => n,
+        _ => {
+            return Err(Error::BadMetadata(format!(
+                "{key_name} is missing or 0; a {arch} model needs it"
+            )));
+        }
+    };
+    let ratios_name = format!("{arch}.attention.compress_ratios");
+    let pooled = match g.get(&ratios_name) {
+        None => false,
+        Some(v) => {
+            let ratios: Vec<Option<u64>> = match v.as_array() {
+                Some(a) => a.iter().map(|r| r.as_u64()).collect(),
+                None => vec![v.as_u64()],
+            };
+            if ratios.iter().any(Option::is_none) {
+                return Err(Error::BadMetadata(format!(
+                    "{ratios_name} has a non-integer entry"
+                )));
+            }
+            ratios.into_iter().flatten().any(|r| r > 0)
+        }
+    };
+    let rows = if pooled { 2 } else { 1 };
+    u32::try_from(key_len.saturating_mul(rows))
+        .map_err(|_| Error::BadMetadata(format!("{key_name} is {key_len}, too large to be real")))
 }
 
 /// Bytes of recurrent state per layer for one sequence, in f32, as

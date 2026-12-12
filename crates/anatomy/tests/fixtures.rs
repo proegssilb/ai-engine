@@ -291,7 +291,9 @@ fn mtp_layers_are_left_out() {
             Value::Array(4, vec![Value::U32(2); 5]),
         )
         .u32("qwen4exp.attention.key_length", 256)
-        .u32("qwen4exp.attention.value_length", 256);
+        .u32("qwen4exp.attention.value_length", 256)
+        // llama.cpp needs it for qwen4exp, and so does the anatomy
+        .u32("qwen4exp.attention.indexer.key_length", 128);
     for l in 0..5 {
         for t in ["attn_q", "attn_k", "attn_v", "attn_output"] {
             w = w.tensor(format!("blk.{l}.{t}.weight"), GgmlType::F32, &[4]);
@@ -415,5 +417,84 @@ fn a_partial_tensor_table_keeps_every_layers_kv() {
     let a = Anatomy::from_gguf(&Gguf::open_header(&p).unwrap()).unwrap();
     assert_eq!(a.kv_heads_by_layer, [2, 2, 2, 2]);
     assert_eq!(a.kv_bytes_per_token(2), 4 * a.kv_bytes(0, 1, 2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Qwen 4 (`qwen4exp`) shape: QSA keeps an indexer key cache next to the
+/// KV cache of each attention layer. llama.cpp caches the raw key and, when
+/// the keys are pooled (a compress ratio above 0), the pooled key beside it.
+/// On the real Qwen4-35B-A3B at 262144 tokens llama.cpp reported a 5120 MiB
+/// KV cache and a 1280 MiB indexer cache over its 10 attention layers.
+#[test]
+fn qwen4_counts_the_indexer_key_cache() {
+    use aie_gguf::Value;
+    let dir = std::env::temp_dir().join(format!("aie-anatomy-qwen4-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let header = |name: &str, ratio: u32| {
+        let p = dir.join(name);
+        let mut w = Writer::new()
+            .str("general.architecture", "qwen4exp")
+            .u32("qwen4exp.block_count", 8)
+            .u32("qwen4exp.embedding_length", 2048)
+            .u32("qwen4exp.attention.head_count", 16)
+            .u32("qwen4exp.attention.head_count_kv", 2)
+            .u32("qwen4exp.attention.key_length", 256)
+            .u32("qwen4exp.attention.value_length", 256)
+            .u32("qwen4exp.attention.indexer.head_count", 4)
+            .u32("qwen4exp.attention.indexer.key_length", 128)
+            .kv(
+                "qwen4exp.attention.compress_ratios",
+                Value::Array(
+                    4,
+                    (0..8)
+                        .map(|l| Value::U32(if l % 4 == 3 { ratio } else { 0 }))
+                        .collect(),
+                ),
+            )
+            .u32("qwen4exp.ssm.conv_kernel", 4)
+            .u32("qwen4exp.ssm.inner_size", 4096)
+            .u32("qwen4exp.ssm.state_size", 128)
+            .u32("qwen4exp.ssm.group_count", 16);
+        for l in 0..8 {
+            let names: &[&str] = if l % 4 == 3 {
+                &["attn_q", "attn_k", "attn_v", "attn_output"]
+            } else {
+                &["attn_qkv", "attn_gate", "ssm_conv1d", "ssm_out"]
+            };
+            for t in names {
+                w = w.tensor(format!("blk.{l}.{t}.weight"), GgmlType::F32, &[4]);
+            }
+        }
+        w.write_header_file(&p).unwrap();
+        Anatomy::from_gguf(&Gguf::open_header(&p).unwrap()).unwrap()
+    };
+
+    let a = header("pooled.gguf", 4);
+    // 2 heads x (256 + 256) for K/V, plus 128 x 2 for the indexer
+    assert_eq!(a.indexer_kv_len, 256);
+    assert_eq!(a.kv_bytes(3, 1000, 2), (1024 + 256) * 2 * 1000);
+    assert_eq!(a.kv_bytes(0, 1000, 2), 0);
+    assert_eq!(a.kv_bytes_per_token(2), 2 * (1024 + 256) * 2);
+    // the real model: 10 attention layers at 262144 tokens, f16
+    assert_eq!(10 * a.kv_bytes(3, 262144, 2), (5120 + 1280) * 1024 * 1024);
+
+    let a = header("unpooled.gguf", 0);
+    assert_eq!(a.indexer_kv_len, 128);
+
+    // llama.cpp won't load a qwen4exp model without the indexer's key
+    // length, so neither does the anatomy
+    let p = dir.join("no-indexer.gguf");
+    Writer::new()
+        .str("general.architecture", "qwen4exp")
+        .u32("qwen4exp.block_count", 4)
+        .u32("qwen4exp.embedding_length", 2048)
+        .u32("qwen4exp.attention.head_count", 16)
+        .u32("qwen4exp.attention.head_count_kv", 2)
+        .write_header_file(&p)
+        .unwrap();
+    assert!(matches!(
+        Anatomy::from_gguf(&Gguf::open_header(&p).unwrap()),
+        Err(Error::BadMetadata(_))
+    ));
     let _ = std::fs::remove_dir_all(&dir);
 }

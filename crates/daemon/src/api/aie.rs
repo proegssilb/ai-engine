@@ -712,6 +712,7 @@ mod tests {
             kv: None,
             kv_heads_by_layer: vec![],
             recurrent: None,
+            indexer_kv_len: 0,
             parts: vec![
                 part("a", Subsystem::Attention, 10),
                 part("b", Subsystem::Attention, 20),
