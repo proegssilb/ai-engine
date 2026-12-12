@@ -65,6 +65,9 @@ pub struct Template {
     /// thinking off is passed as `reasoning_effort: "off"` too. Templates
     /// whose efforts are only levels (gpt-oss) never get "off".
     effort_off: bool,
+    /// The effort levels the template names (from [`EFFORT_LEVELS`]), if
+    /// it names two or more; empty if it takes any.
+    efforts: Vec<&'static str>,
 }
 
 /// A rendered conversation.
@@ -380,7 +383,83 @@ fn neutralize_generation_tags(source: &str) -> String {
     out
 }
 
+/// Thinking effort levels, least to most, as clients name them (OpenAI's,
+/// Ollama's and Qwen 4's).
+const EFFORT_LEVELS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The effort levels a template takes, when it says which: the levels in a
+/// `reasoning_effort not in (...)` check, as Qwen 4's template refuses
+/// anything but `('xhigh', 'high', 'low', 'off')`. Empty when it has no such
+/// check: then it may take any level, so none is rewritten. Comments
+/// (`{# ... #}`) are skipped.
+fn named_efforts(source: &str) -> Vec<&'static str> {
+    let mut code = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(start) = rest.find("{#") {
+        code.push_str(&rest[..start]);
+        rest = match rest[start..].find("#}") {
+            Some(end) => &rest[start + end + 2..],
+            None => "",
+        };
+    }
+    code.push_str(rest);
+    let mut named = Vec::new();
+    let mut rest = code.as_str();
+    while let Some(start) = rest.find("{%") {
+        let tag = &rest[start + 2..];
+        let Some(end) = tag.find("%}") else {
+            break;
+        };
+        let stmt = &tag[..end];
+        if let Some(at) = stmt.find("reasoning_effort not in") {
+            let after = &stmt[at + "reasoning_effort not in".len()..];
+            let list = after
+                .find(['(', '['])
+                .zip(after.find([')', ']']))
+                .filter(|(a, b)| a < b)
+                .map_or("", |(a, b)| &after[a + 1..b]);
+            for l in EFFORT_LEVELS {
+                if !named.contains(l)
+                    && (list.contains(&format!("'{l}'")) || list.contains(&format!("\"{l}\"")))
+                {
+                    named.push(*l);
+                }
+            }
+        }
+        rest = &tag[end + 2..];
+    }
+    named
+}
+
 impl Template {
+    /// The effort to give the template for a requested one: as asked, unless
+    /// the template lists the levels it takes and not this one; then the
+    /// closest level it does take, the higher one on a tie. Qwen 4's
+    /// template, for one, takes only xhigh, high and low, and refuses
+    /// OpenAI's "medium". "max" isn't a level other templates know, so it's
+    /// refused unless the template lists its levels.
+    fn nearest_effort(&self, e: &str) -> Result<String, String> {
+        let Some(want) = EFFORT_LEVELS.iter().position(|l| *l == e) else {
+            return Ok(e.to_string());
+        };
+        if self.efforts.contains(&e) {
+            return Ok(e.to_string());
+        }
+        if self.efforts.is_empty() {
+            return if e == "max" {
+                Err("this model's chat template doesn't take reasoning effort \"max\"".into())
+            } else {
+                Ok(e.to_string())
+            };
+        }
+        let rank = |l: &&str| EFFORT_LEVELS.iter().position(|x| x == l).unwrap_or(0);
+        Ok(self
+            .efforts
+            .iter()
+            .min_by_key(|l| (rank(l).abs_diff(want), std::cmp::Reverse(rank(l))))
+            .map_or_else(|| e.to_string(), |l| (*l).to_string()))
+    }
+
     /// `source` is the Jinja template; `bos` and `eos` the text of the
     /// model's BOS and EOS tokens, which templates may print.
     pub fn new(source: &str, bos: &str, eos: &str) -> Result<Template, String> {
@@ -404,11 +483,13 @@ impl Template {
             .map_err(|e| format!("the chat template doesn't parse: {e}"))?;
         let effort_off = source.contains("reasoning_effort")
             && (source.contains("'off'") || source.contains("\"off\""));
+        let efforts = named_efforts(source);
         Ok(Template {
             env,
             bos: bos.into(),
             eos: eos.into(),
             effort_off,
+            efforts,
         })
     }
 
@@ -477,7 +558,7 @@ impl Template {
             }
         } else {
             if let Some(e) = effort.filter(|e| !matches!(e.as_str(), "none" | "off")) {
-                ctx.insert("reasoning_effort".into(), json!(e));
+                ctx.insert("reasoning_effort".into(), json!(self.nearest_effort(&e)?));
             }
             if let Some(b) = enable {
                 ctx.insert("enable_thinking".into(), json!(b));
@@ -841,6 +922,59 @@ mod tests {
         assert!(r.prompt.contains("<think>\n\n</think>"), "{}", r.prompt);
         // the block is closed, so the output starts as the answer
         assert!(!r.thinking_open);
+    }
+
+    #[test]
+    fn efforts_the_template_doesnt_name_go_to_the_nearest_it_does() {
+        // as Qwen 4's template checks its levels
+        let src = "{%- if reasoning_effort is defined and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}\
+                   {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}{%- endif -%}\
+                   {{- reasoning_effort | default('high') -}}";
+        let t = Template::new(src, "", "").unwrap();
+        let msgs = json!([{ "role": "user", "content": "hi" }]);
+        for (asked, got) in [
+            ("minimal", "low"),
+            ("low", "low"),
+            ("medium", "high"),
+            ("high", "high"),
+            ("xhigh", "xhigh"),
+            ("max", "xhigh"),
+        ] {
+            let r = t
+                .render(&json!({ "messages": msgs, "reasoning_effort": asked }))
+                .unwrap();
+            assert_eq!(r.prompt, got, "{asked}");
+        }
+        // a template that names no levels gets what was asked
+        let any = Template::new("{{ reasoning_effort }}", "", "").unwrap();
+        let r = any
+            .render(&json!({ "messages": msgs, "reasoning_effort": "medium" }))
+            .unwrap();
+        assert_eq!(r.prompt, "medium");
+        // levels a template only compares with, or names elsewhere, don't
+        // make a closed list: it may take any level
+        let open = "{#- reasoning_effort not in ('low', 'high') -#}\
+                    {%- if reasoning_effort == 'high' -%}H{%- elif reasoning_effort == 'low' -%}L\
+                    {%- else -%}{{ reasoning_effort }}{%- endif -%}\
+                    {%- set y = 'low' if reasoning_effort else 'high' -%}";
+        let open = Template::new(open, "", "").unwrap();
+        let r = open
+            .render(&json!({ "messages": msgs, "reasoning_effort": "medium" }))
+            .unwrap();
+        assert_eq!(r.prompt, "medium");
+        // ... and "max", which no such template knows, is refused
+        assert!(
+            open.render(&json!({ "messages": msgs, "reasoning_effort": "max" }))
+                .is_err()
+        );
+        // one listed level besides "off" is a closed list too
+        let one = "{%- if reasoning_effort not in ('high', 'off') -%}\
+                   {{- raise_exception('no') -}}{%- endif -%}{{- reasoning_effort -}}";
+        let one = Template::new(one, "", "").unwrap();
+        let r = one
+            .render(&json!({ "messages": msgs, "reasoning_effort": "medium" }))
+            .unwrap();
+        assert_eq!(r.prompt, "high");
     }
 
     #[test]
