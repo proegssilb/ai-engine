@@ -681,3 +681,71 @@ async fn serve_load_chat_place() {
     let (code, v) = post(&c, &base, "/api/chat", json!({ "model": "hf.co/nobody/nothing:Q4_K_M", "messages": [{ "role": "user", "content": "x" }] })).await;
     assert_eq!(code, 404, "{v}");
 }
+
+/// With an API key set, the endpoints that change models or placements need
+/// it; reading and inference stay open. Needs no model.
+#[tokio::test(flavor = "multi_thread")]
+async fn api_key_guards_state_changing_endpoints() {
+    let home = std::env::temp_dir().join(format!("aie-e2e-auth-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.toml"), "api_keys = [\"from-config\"]\n").unwrap();
+    // a different port from the other test, which runs in the same process
+    let port = 40000 + (std::process::id() % 20000) as u16;
+    let base = format!("http://127.0.0.1:{port}");
+    let child = Command::new(env!("CARGO_BIN_EXE_ai-engine"))
+        .arg("serve")
+        .env("AIE_HOME", &home)
+        .env("AIE_HOST", format!("127.0.0.1:{port}"))
+        .env("AIE_API_KEY", "from-env")
+        .spawn()
+        .unwrap();
+    let _d = Daemon(child, home.clone());
+    let c = reqwest::Client::new();
+    for _ in 0..100 {
+        if c.get(&base).send().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let delete = |key: Option<&str>| {
+        let mut r = c
+            .delete(format!("{base}/api/delete"))
+            .json(&json!({ "model": "nobody/nothing" }));
+        if let Some(k) = key {
+            r = r.bearer_auth(k);
+        }
+        r.send()
+    };
+    // no key, a wrong key: refused before anything is looked at
+    let r = delete(None).await.unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+    assert_eq!(r.headers()["www-authenticate"], "Bearer");
+    assert_eq!(delete(Some("wrong")).await.unwrap().status().as_u16(), 401);
+    // either configured key gets through, to the handler's own answer
+    // about a model that isn't there
+    for k in ["from-config", "from-env"] {
+        let code = delete(Some(k)).await.unwrap().status().as_u16();
+        assert!(code == 400 || code == 404, "{k}: {code}");
+    }
+    for (path, body) in [
+        ("/api/pull", json!({ "model": "nobody/nothing" })),
+        (
+            "/api/aie/add",
+            json!({ "model": "x", "path": "/nonexistent" }),
+        ),
+        ("/api/aie/placement/apply", json!({ "edits": [] })),
+    ] {
+        let (code, v) = post(&c, &base, path, body).await;
+        assert_eq!(code, 401, "{path}: {v}");
+    }
+    let r = c
+        .put(format!("{base}/api/aie/placement"))
+        .json(&json!({ "model": "x", "intent": null }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+    // reading stays open
+    let r = c.get(format!("{base}/api/tags")).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+}

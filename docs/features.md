@@ -55,7 +55,7 @@ Draft: stages marked **?** are open questions, not decisions.
 | Speech-to-text model (whisper.cpp), OpenAI-compatible transcription endpoint | v1 **?** |
 | ollama-compatible API, so existing ollama clients work unchanged | MVP |
 | Embeddings endpoint | v1 |
-| No built-in auth: listens on localhost by default, the listen address is an ordinary setting, and access control belongs in a gateway in front (as with vLLM, TGI and ollama deployments) | MVP |
+| Listens on localhost by default; the listen address is an ordinary setting. Optional API keys (`api_keys`, `AIE_API_KEY`): once one is set, the endpoints that pull, add or delete models or change placements need `Authorization: Bearer <key>`. Access control for inference belongs in a gateway in front (as with vLLM, TGI and ollama deployments) | MVP |
 | API keys | later, if users ask |
 | Text-to-speech (the mockup's Kokoro) | v2 **?** |
 | Vision input (the mockup's vision encoders) | v2 **?** |
@@ -110,8 +110,10 @@ Decided (2026-11-15):
   Short names come from registries, not a catalog we maintain: Hugging Face
   shorthand, plus OCI registries anyone can host.
 
-- No built-in auth; localhost by default. Production engines offer at most one
-  shared key and are deployed behind gateways.
+- Localhost by default, and optional API keys only for the endpoints that
+  change models or placements (chosen 2026-12-12: open until a key is set).
+  Production engines offer at most one shared key and are deployed behind
+  gateways.
 
 Nothing open in this document; architecture questions are in
 [architecture.md](architecture.md).

@@ -236,8 +236,31 @@ export interface ApplyResult {
 
 export class ApiError extends Error {}
 
+const KEY = 'aie-api-key'
+
+/** The server's API key for this browser, if one was entered. */
+function authHeaders(): Record<string, string> {
+  const k = localStorage.getItem(KEY)
+  return k ? { authorization: `Bearer ${k}` } : {}
+}
+
+/**
+ * Fetch with the stored API key. On a 401 (the server has keys set and
+ * this browser has none, or a stale one), ask for the key once, keep it,
+ * and try again.
+ */
+async function send(path: string, init: RequestInit): Promise<Response> {
+  const go = () => fetch(path, { ...init, headers: { ...(init.headers as Record<string, string>), ...authHeaders() } })
+  const r = await go()
+  if (r.status !== 401) return r
+  const k = window.prompt('This server needs an API key for this action. Enter it:')
+  if (!k || !k.trim()) return r
+  localStorage.setItem(KEY, k.trim())
+  return go()
+}
+
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const r = await fetch(path, {
+  const r = await send(path, {
     method,
     headers: body === undefined ? {} : { 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -269,7 +292,7 @@ export const api = {
 
   /** Pull with progress; resolves when done, rejects on error. */
   async pull(model: string, progress: (status: string, done?: number, total?: number) => void) {
-    const r = await fetch('/api/pull', { method: 'POST', body: JSON.stringify({ model, stream: true }) })
+    const r = await send('/api/pull', { method: 'POST', body: JSON.stringify({ model, stream: true }) })
     if (!r.ok || !r.body) throw new ApiError(`HTTP ${r.status}`)
     const reader = r.body.getReader()
     const dec = new TextDecoder()

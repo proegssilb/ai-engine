@@ -36,6 +36,10 @@ pub struct Config {
     /// gateway require a session id, so clients can't learn from
     /// `cached_tokens` how much of their prompt matched another's.
     pub anonymous_cache: bool,
+    /// API keys for the endpoints that change models or placements (see
+    /// `api::auth`). Empty: they are open. From `api_keys` in config.toml
+    /// plus `AIE_API_KEY`.
+    pub api_keys: Vec<String>,
     /// The executable to start workers with (`<exe> worker ...`); the daemon's own by default.
     pub worker_exe: PathBuf,
 }
@@ -54,6 +58,7 @@ struct File {
     load_timeout: Option<String>,
     forbid_worker_swap: Option<bool>,
     anonymous_cache: Option<bool>,
+    api_keys: Option<Vec<String>>,
 }
 
 pub const DEFAULT_PORT: u16 = 11435;
@@ -72,6 +77,7 @@ impl Config {
             load_timeout: Duration::from_secs(1800),
             forbid_worker_swap: true,
             anonymous_cache: true,
+            api_keys: Vec::new(),
             worker_exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ai-engine")),
         }
     }
@@ -119,10 +125,22 @@ impl Config {
             if let Some(v) = f.anonymous_cache {
                 c.anonymous_cache = v;
             }
+            if let Some(v) = f.api_keys {
+                // a blank key would be one anybody could send
+                if v.iter().any(|k| k.trim().is_empty()) {
+                    return Err(format!("{}: api_keys has a blank key", path.display()));
+                }
+                c.api_keys = v.into_iter().map(|k| k.trim().to_string()).collect();
+            }
             if let Some(v) = f.load_timeout {
                 c.load_timeout =
                     parse_duration(&v).ok_or(format!("load_timeout: bad duration {v:?}"))?;
             }
+        }
+        if let Ok(k) = std::env::var("AIE_API_KEY")
+            && !k.trim().is_empty()
+        {
+            c.api_keys.push(k.trim().to_string());
         }
         if let Ok(h) = std::env::var("AIE_HOST") {
             c.listen = parse_host(&h).ok_or(format!("AIE_HOST: bad address {h:?}"))?;
