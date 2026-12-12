@@ -200,8 +200,17 @@ mod tests {
     #[tokio::test]
     async fn split_addresses_serve_their_own_routes() {
         use reqwest::Method as M;
-        let home = std::env::temp_dir().join(format!("aie-routes-{}", std::process::id()));
-        let d = daemon(&home, &["k"]);
+        // removed on drop, so a failed assert doesn't leave it behind
+        struct Home(std::path::PathBuf);
+        impl Drop for Home {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).ok();
+            }
+        }
+        let home = Home(std::env::temp_dir().join(format!("aie-routes-{}", std::process::id())));
+        std::fs::remove_dir_all(&home.0).ok();
+        let home = &home.0;
+        let d = daemon(home, &["k"]);
         // straight to localhost, whatever HTTP_PROXY says
         let c = reqwest::Client::builder().no_proxy().build().unwrap();
         let main = spawn(inference_router(d.clone())).await;
@@ -263,7 +272,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status().as_u16(), 401);
-        std::fs::remove_dir_all(&home).ok();
     }
 
     #[test]

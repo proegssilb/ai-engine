@@ -134,8 +134,8 @@ fn main() {
                     cfg.listen = aie_daemon::config::parse_host(&cli.host)
                         .ok_or(format!("bad --host {}", cli.host))?;
                 }
-                // config.toml, else AIE_MANAGEMENT_HOST (read by Config::load);
-                // the flag wins, and an empty one means one address
+                // the flag or AIE_MANAGEMENT_HOST overrides config.toml; an
+                // empty one means one address
                 if let Some(h) = &cli.management_host {
                     cfg.management_listen = if h.trim().is_empty() {
                         None
@@ -224,11 +224,33 @@ fn client() -> reqwest::Client {
 }
 
 fn url(host: &str, path: &str) -> String {
-    let h = host.trim_end_matches('/');
-    if h.starts_with("http") {
-        format!("{h}{path}")
+    format!("{}{path}", base_url(host))
+}
+
+/// The daemon's base URL from an address as `serve` takes it (`host:port`,
+/// `host`, `:port`), so --host and --management-host mean the same thing
+/// to both. A wildcard listen address (`0.0.0.0`, `::`) is reached on
+/// loopback; an `https://` URL is used as given.
+fn base_url(host: &str) -> String {
+    let h = host.trim().trim_end_matches('/');
+    if h.starts_with("https://") {
+        return h.to_string();
+    }
+    let bare = h.trim_start_matches("http://");
+    if let Some(mut a) = aie_daemon::config::parse_host(bare) {
+        if a.ip().is_unspecified() {
+            a.set_ip(match a.ip() {
+                std::net::IpAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+                std::net::IpAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+            });
+        }
+        return format!("http://{a}");
+    }
+    // a host name: the default port unless it has one
+    if bare.contains(':') {
+        format!("http://{bare}")
     } else {
-        format!("http://{h}{path}")
+        format!("http://{bare}:{}", aie_daemon::config::DEFAULT_PORT)
     }
 }
 
@@ -809,6 +831,18 @@ fn urlencode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_forms() {
+        assert_eq!(base_url("127.0.0.1:11436"), "http://127.0.0.1:11436");
+        assert_eq!(base_url(":11436"), "http://127.0.0.1:11436");
+        assert_eq!(base_url("0.0.0.0:11436"), "http://127.0.0.1:11436");
+        assert_eq!(base_url("[::]:11436"), "http://[::1]:11436");
+        assert_eq!(base_url("http://127.0.0.1:1/"), "http://127.0.0.1:1");
+        assert_eq!(base_url("mgmt-box"), "http://mgmt-box:11435");
+        assert_eq!(base_url("mgmt-box:9"), "http://mgmt-box:9");
+        assert_eq!(base_url("https://ai.example/"), "https://ai.example");
+    }
 
     #[test]
     fn add_names_a_file_after_itself() {

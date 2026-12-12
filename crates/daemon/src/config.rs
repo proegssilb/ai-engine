@@ -169,10 +169,13 @@ impl Config {
 }
 
 /// Whether two listen addresses would take the same socket: equal, or on
-/// the same port with either one a wildcard (`0.0.0.0`, `::`), which covers
-/// every address of its kind.
+/// the same port with one a wildcard that covers the other (`0.0.0.0`
+/// covers IPv4, `::` covers both). Port 0 picks a free port, so it never
+/// clashes.
 pub fn overlap(a: SocketAddr, b: SocketAddr) -> bool {
-    a == b || (a.port() == b.port() && (a.ip().is_unspecified() || b.ip().is_unspecified()))
+    let covers =
+        |w: SocketAddr, o: SocketAddr| w.ip().is_unspecified() && (w.is_ipv6() || o.is_ipv4());
+    a.port() != 0 && a.port() == b.port() && (a.ip() == b.ip() || covers(a, b) || covers(b, a))
 }
 
 /// `host:port`, `host` (default port) or `:port`.
@@ -245,6 +248,9 @@ mod tests {
         assert!(!overlap(a("127.0.0.1:1"), a("127.0.0.1:2")));
         assert!(!overlap(a("0.0.0.0:1"), a("0.0.0.0:2")));
         assert!(!overlap(a("127.0.0.1:1"), a("10.0.0.1:1")));
+        assert!(!overlap(a("0.0.0.0:1"), a("[::1]:1")));
+        assert!(overlap(a("[::1]:1"), a("[::]:1")));
+        assert!(!overlap(a("127.0.0.1:0"), a("127.0.0.1:0")));
     }
 
     #[test]
