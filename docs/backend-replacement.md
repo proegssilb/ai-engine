@@ -240,7 +240,9 @@ longer maps the file).
 
 - **CPU speed.** candle's CPU quantized matmul has historically trailed ggml.
   Phase 1 measures it before anything depends on it. Fallbacks, in order:
-  contribute to candle's CPU kernels; keep llama.cpp only for CPU-heavy
+  contribute to candle's CPU kernels (candle has no written policy on
+  AI-assisted contributions and has merged PRs co-authored with Claude, e.g.
+  #3400, #3944, #4039, unlike llama.cpp's rules in D3); keep llama.cpp only for CPU-heavy
   placements until it catches up.
 - **Quant coverage.** candle reads F32, F16, BF16, Q4_0/1, Q5_0/1, Q8_0/1 and
   Q2_K–Q8_K. It does not read the IQ* types or MXFP4, which some popular
