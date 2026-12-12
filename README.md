@@ -73,7 +73,23 @@ would put where and whether they fit together, without changing anything;
 if they don't fit.
 
 Settings go in `~/.ai-engine/config.toml` (`listen`, `stores` (one per disk), `keep_alive`,
-`n_ctx`, `n_batch`, `threads`, `load_timeout`, `anonymous_cache`) or `AIE_HOME` / `AIE_HOST`.
+`n_ctx`, `n_batch`, `threads`, `load_timeout`, `anonymous_cache`, `api_keys`) or `AIE_HOME` /
+`AIE_HOST` / `AIE_API_KEY`.
+
+### API keys
+
+With no key set, every endpoint is open, as in ollama; the server listens on
+localhost by default. Once at least one key is set (`api_keys = ["..."]` in
+config.toml, and/or `AIE_API_KEY`), the endpoints that change what the
+server holds need `Authorization: Bearer <key>` and answer 401 without it:
+`POST /api/pull`, `DELETE /api/delete`, `POST /api/aie/add`,
+`PUT /api/aie/placement` and `POST /api/aie/placement/apply`. Reading and
+inference stay open, but without a key ollama's `keep_alive` is ignored and
+an explicit load or unload (an empty chat with `keep_alive`) is refused, so
+nobody can unload or pin models. The CLI sends `AIE_API_KEY` if it is set
+in its environment. The web UI asks for the key the first time it needs
+it and keeps it in the browser. Anything listening beyond localhost should
+set a key; access control for inference belongs in a gateway in front.
 
 Requests without a session id (`prompt_cache_key`, or an `X-Session-Id`
 header) share one prompt cache per model copy, so on a shared server one

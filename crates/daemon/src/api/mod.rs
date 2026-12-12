@@ -1,6 +1,7 @@
 //! HTTP routes.
 
 pub mod aie;
+pub mod auth;
 pub mod chat;
 pub mod ollama;
 pub mod openai;
@@ -45,6 +46,10 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/ui", get(ui::redirect))
         .route("/ui/", get(ui::index))
         .route("/ui/{*path}", get(ui::file))
+        .layer(axum::middleware::from_fn_with_state(
+            d.clone(),
+            auth::require_key,
+        ))
         .with_state(d)
 }
 

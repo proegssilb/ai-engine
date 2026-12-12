@@ -236,8 +236,36 @@ export interface ApplyResult {
 
 export class ApiError extends Error {}
 
+const KEY = 'aie-api-key'
+
+/** The server's API key for this browser, if one was entered. */
+function authHeaders(): Record<string, string> {
+  const k = localStorage.getItem(KEY)
+  return k ? { authorization: `Bearer ${k}` } : {}
+}
+
+/**
+ * Fetch with the stored API key. On a 401 (the server has keys set and
+ * this browser has none, or a stale one), ask for the key once and try
+ * again; the key is kept only if the server accepts it.
+ */
+async function send(path: string, init: RequestInit): Promise<Response> {
+  const go = (extra: Record<string, string>) =>
+    fetch(path, { ...init, headers: { ...(init.headers as Record<string, string>), ...extra } })
+  const r = await go(authHeaders())
+  if (r.status !== 401) return r
+  // the stored key (if any) was refused: forget it
+  localStorage.removeItem(KEY)
+  const k = window.prompt('This server needs an API key for this action. Enter it:')?.trim()
+  if (!k) return r
+  const again = await go({ authorization: `Bearer ${k}` })
+  // keep the key only once the server has taken it
+  if (again.status !== 401) localStorage.setItem(KEY, k)
+  return again
+}
+
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const r = await fetch(path, {
+  const r = await send(path, {
     method,
     headers: body === undefined ? {} : { 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -269,7 +297,7 @@ export const api = {
 
   /** Pull with progress; resolves when done, rejects on error. */
   async pull(model: string, progress: (status: string, done?: number, total?: number) => void) {
-    const r = await fetch('/api/pull', { method: 'POST', body: JSON.stringify({ model, stream: true }) })
+    const r = await send('/api/pull', { method: 'POST', body: JSON.stringify({ model, stream: true }) })
     if (!r.ok || !r.body) throw new ApiError(`HTTP ${r.status}`)
     const reader = r.body.getReader()
     const dec = new TextDecoder()
