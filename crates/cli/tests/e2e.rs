@@ -147,6 +147,45 @@ async fn serve_load_chat_place() {
     assert_eq!(v["choices"][0]["finish_reason"], "length");
     assert_eq!(v["usage"]["completion_tokens"], 5);
 
+    // tools and thinking go through the model's own template (#11)
+    let tools = json!([{ "type": "function", "function": {
+        "name": "read_file", "description": "Read a file from disk",
+        "parameters": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] } } }]);
+    let (code, v) = post(
+        &c,
+        &base,
+        "/v1/chat/completions",
+        json!({
+            "model": MODEL, "temperature": 0, "max_tokens": 200, "reasoning_effort": "none", "tools": tools,
+            "messages": [{ "role": "user", "content": "Show me what is in src/main.rs" }]
+        }),
+    )
+    .await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{v}");
+    let call = &v["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(call["function"]["name"], "read_file", "{v}");
+    let args: Value =
+        serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args["path"], "src/main.rs", "{v}");
+    // thinking comes back separately, not mixed into the answer
+    let (code, v) = post(
+        &c,
+        &base,
+        "/v1/chat/completions",
+        json!({
+            "model": MODEL, "temperature": 0, "max_tokens": 400,
+            "messages": [{ "role": "user", "content": "What is 2+2? Answer with the number." }]
+        }),
+    )
+    .await;
+    assert_eq!(code, 200, "{v}");
+    let m = &v["choices"][0]["message"];
+    assert!(
+        !m["reasoning_content"].as_str().unwrap_or("").is_empty(),
+        "{v}"
+    );
+    assert!(!m["content"].as_str().unwrap().contains("<think>"), "{v}");
     // more than one choice isn't supported: say so instead of returning one
     let (code, v) = post(
         &c,
@@ -227,6 +266,46 @@ async fn serve_load_chat_place() {
         "model": MODEL, "messages": [{ "role": "user", "content": "Hi /no_think" }], "max_tokens": 1
     })).await;
     assert_eq!(code, 200, "{v}");
+
+    // Requests to a busy copy wait their turn, and ps says how many (#19).
+    let slow = json!({ "model": MODEL, "prompt": "Count to one hundred.", "stream": false,
+        "options": { "num_predict": 64, "temperature": 0 } });
+    let jobs: Vec<_> = (0..2)
+        .map(|_| {
+            let (c, base, body) = (c.clone(), base.clone(), slow.clone());
+            tokio::spawn(async move { post(&c, &base, "/api/generate", body).await })
+        })
+        .collect();
+    let mut seen = 0;
+    for _ in 0..200 {
+        let ps: Value = c
+            .get(format!("{base}/api/ps"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        seen = seen.max(ps["models"][0]["queued"].as_u64().unwrap_or(0));
+        if seen > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(seen, 1, "the second request never showed as queued");
+    for j in jobs {
+        let (code, v) = j.await.unwrap();
+        assert_eq!(code, 200, "{v}");
+    }
+    let ps: Value = c
+        .get(format!("{base}/api/ps"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ps["models"][0]["queued"], 0, "{ps}");
 
     // placement: auto, verified
     let p: Value = c

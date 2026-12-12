@@ -55,6 +55,7 @@ async fn collect(
         match ev.event.unwrap() {
             Event::Text(t) => text.push_str(&t),
             Event::Done(d) => return (text, d),
+            Event::Reasoning(_) | Event::ToolCallsJson(_) => {}
         }
     }
     panic!("stream ended without Done")

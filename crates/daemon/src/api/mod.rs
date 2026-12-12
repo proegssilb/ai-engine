@@ -1,6 +1,7 @@
 //! HTTP routes.
 
 pub mod aie;
+pub mod chat;
 pub mod ollama;
 pub mod openai;
 pub mod ui;

@@ -1,12 +1,11 @@
 //! OpenAI-compatible API: /v1/models, /v1/chat/completions, /v1/completions.
 
-use super::{Body, State, content_text};
+use super::{Body, State};
 use crate::sampling::stop_list;
 use crate::{ApiError, GenOptions};
 use aie_proto::worker::done::Reason;
 use aie_proto::worker::generate_event::Event;
 use aie_proto::worker::generate_request::Input;
-use aie_proto::worker::{Chat, ChatMessage};
 use axum::Json;
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
@@ -51,8 +50,11 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
-fn finish_reason(r: i32) -> &'static str {
+/// A finished tool call wins over a length stop: the parser only reports
+/// complete calls, and the client has to act on them either way (#11).
+fn finish_reason(r: i32, tool_calls: bool) -> &'static str {
     match Reason::try_from(r).unwrap_or(Reason::Unspecified) {
+        _ if tool_calls => "tool_calls",
         Reason::Length | Reason::ContextFull => "length",
         _ => "stop",
     }
@@ -72,8 +74,6 @@ pub async fn models(st: State) -> Response {
 #[derive(Deserialize)]
 pub struct Req {
     model: String,
-    #[serde(default)]
-    messages: Vec<Value>,
     #[serde(default)]
     prompt: Option<Value>,
     #[serde(default)]
@@ -134,24 +134,16 @@ fn options(d: &crate::Daemon, r: &Req, headers: &HeaderMap) -> GenOptions {
     }
 }
 
-pub async fn chat(st: State, headers: HeaderMap, Body(r): Body<Req>) -> Response {
-    let mut messages = Vec::new();
-    for m in &r.messages {
-        let Some(role) = m.get("role").and_then(|x| x.as_str()) else {
-            return err(ApiError::bad_request("message without a role"));
-        };
-        let role = if role == "developer" { "system" } else { role };
-        match content_text(m.get("content").unwrap_or(&Value::Null)) {
-            Ok(c) => messages.push(ChatMessage {
-                role: role.into(),
-                content: c,
-            }),
-            Err(e) => return err(e),
-        }
-    }
-    if messages.is_empty() {
-        return err(ApiError::bad_request("messages is empty"));
-    }
+pub async fn chat(st: State, headers: HeaderMap, Body(body): Body<Value>) -> Response {
+    let r: Req = match serde_json::from_value(body.clone()) {
+        Ok(r) => r,
+        Err(e) => return err(ApiError::bad_request(format!("invalid request: {e}"))),
+    };
+    // The model's own template, with tools and thinking (issue #11).
+    let req = match super::chat::from_openai(body.as_object().unwrap_or(&Default::default())) {
+        Ok(v) => v,
+        Err(e) => return err(e),
+    };
     if let Err(e) = check(&r) {
         return err(e);
     }
@@ -159,7 +151,7 @@ pub async fn chat(st: State, headers: HeaderMap, Body(r): Body<Req>) -> Response
     respond(
         st,
         r.model,
-        Input::Chat(Chat { messages }),
+        Input::ChatJson(req.to_string()),
         o,
         r.stream,
         true,
@@ -210,24 +202,47 @@ async fn respond(
     if stream {
         let (id2, name2) = (id.clone(), name.clone());
         let mut first = chat;
+        let mut called = false;
         let chunks = events.flat_map(move |ev| {
             let mut out: Vec<Value> = Vec::new();
             let chunk = |choice: Value| {
                 json!({ "id": id2, "object": if chat { "chat.completion.chunk" } else { "text_completion" }, "created": created, "model": name2, "choices": [choice] })
             };
+            let mut delta = |mut d: Value| {
+                if first {
+                    d["role"] = json!("assistant");
+                    first = false;
+                }
+                chunk(json!({ "index": 0, "delta": d, "finish_reason": Value::Null }))
+            };
             match ev {
                 Ok(e) => match e.event {
                     Some(Event::Text(t)) => {
                         if chat {
-                            let delta = if first { json!({ "role": "assistant", "content": t }) } else { json!({ "content": t }) };
-                            first = false;
-                            out.push(chunk(json!({ "index": 0, "delta": delta, "finish_reason": Value::Null })));
+                            out.push(delta(json!({ "content": t })));
                         } else {
                             out.push(chunk(json!({ "index": 0, "text": t, "finish_reason": Value::Null })));
                         }
                     }
+                    Some(Event::Reasoning(t)) => out.push(delta(json!({ "reasoning_content": t }))),
+                    Some(Event::ToolCallsJson(j)) => match super::chat::tool_calls(&j) {
+                        Ok(calls) => {
+                            called |= !calls.is_empty();
+                            let calls: Vec<Value> = calls
+                                .iter()
+                                .enumerate()
+                                .map(|(i, c)| {
+                                    let mut v = super::chat::openai_tool_call(c, i, &id2);
+                                    v["index"] = json!(i);
+                                    v
+                                })
+                                .collect();
+                            out.push(delta(json!({ "tool_calls": calls })));
+                        }
+                        Err(e) => out.push(json!({ "error": { "message": e.1, "type": "server_error" } })),
+                    },
                     Some(Event::Done(d)) => {
-                        let fin = finish_reason(d.reason);
+                        let fin = finish_reason(d.reason, called);
                         let mut c = if chat {
                             chunk(json!({ "index": 0, "delta": {}, "finish_reason": fin }))
                         } else {
@@ -251,18 +266,37 @@ async fn respond(
     }
 
     let mut text = String::new();
+    let mut reasoning = String::new();
+    let mut calls = Vec::new();
     let mut events = Box::pin(events);
     while let Some(ev) = events.next().await {
         match ev {
             Err(e) => return err(e),
             Ok(e) => match e.event {
                 Some(Event::Text(t)) => text.push_str(&t),
+                Some(Event::Reasoning(t)) => reasoning.push_str(&t),
+                Some(Event::ToolCallsJson(j)) => match super::chat::tool_calls(&j) {
+                    Ok(c) => calls = c,
+                    Err(e) => return err(e),
+                },
                 Some(Event::Done(d)) => {
                     let usage = usage(&d);
+                    let fin = finish_reason(d.reason, !calls.is_empty());
                     let choice = if chat {
-                        json!({ "index": 0, "message": { "role": "assistant", "content": text }, "finish_reason": finish_reason(d.reason) })
+                        let mut message = json!({ "role": "assistant", "content": text });
+                        if !reasoning.is_empty() {
+                            message["reasoning_content"] = json!(reasoning);
+                        }
+                        if !calls.is_empty() {
+                            message["tool_calls"] = calls
+                                .iter()
+                                .enumerate()
+                                .map(|(i, c)| super::chat::openai_tool_call(c, i, &id))
+                                .collect();
+                        }
+                        json!({ "index": 0, "message": message, "finish_reason": fin })
                     } else {
-                        json!({ "index": 0, "text": text, "finish_reason": finish_reason(d.reason) })
+                        json!({ "index": 0, "text": text, "finish_reason": fin })
                     };
                     return Json(json!({ "id": id, "object": object, "created": created, "model": name, "choices": [choice], "usage": usage })).into_response();
                 }

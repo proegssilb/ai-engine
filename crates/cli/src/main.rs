@@ -459,16 +459,17 @@ async fn list(host: &str) -> Result<(), String> {
 async fn ps(host: &str) -> Result<(), String> {
     let v = call(host, reqwest::Method::GET, "/api/ps", None).await?;
     println!(
-        "{:<55} {:>10} {:>10} {:>7}  UNTIL",
-        "NAME", "SIZE", "ON GPU", "CONTEXT"
+        "{:<55} {:>10} {:>10} {:>7} {:>6}  UNTIL",
+        "NAME", "SIZE", "ON GPU", "CONTEXT", "QUEUED"
     );
     for m in v["models"].as_array().into_iter().flatten() {
         println!(
-            "{:<55} {:>10} {:>10} {:>7}  {}",
+            "{:<55} {:>10} {:>10} {:>7} {:>6}  {}",
             m["name"].as_str().unwrap_or(""),
             human(m["size"].as_u64().unwrap_or(0)),
             human(m["size_vram"].as_u64().unwrap_or(0)),
             m["context_length"].as_u64().unwrap_or(0),
+            m["queued"].as_u64().unwrap_or(0),
             m["expires_at"].as_str().unwrap_or("")
         );
     }

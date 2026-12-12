@@ -164,22 +164,17 @@ fn verify_catches_a_wrong_plan() {
 }
 
 #[test]
-fn chat_template_and_tokens() {
+fn tokens() {
     let Some(path) = model_path() else { return };
     let m = Model::load(&path, &LoadOptions::cpu()).unwrap();
-    assert!(m.chat_template().is_some());
-    let text = m
-        .apply_chat_template(&[("user".into(), "hi".into())], true)
-        .unwrap();
-    assert!(
-        text.contains("<|im_start|>user") && text.ends_with("<|im_start|>assistant\n"),
-        "{text:?}"
-    );
-    let toks = m.tokenize(&text, true).unwrap();
-    assert!(
-        toks.len() < 16,
-        "special tokens parsed as single tokens: {toks:?}"
-    );
+    // chat templates are rendered by the worker (crates/worker/src/chat.rs)
+    let text = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
+    let toks = m.tokenize(text, true).unwrap();
+    // each chat marker is one special token (Qwen3's <|im_start|> is
+    // 151644, <|im_end|> 151645), not spelled out in ordinary ones
+    let count = |id: i32| toks.iter().filter(|&&t| t == id).count();
+    assert_eq!((count(151644), count(151645)), (2, 1), "{toks:?}");
+    assert!(toks.len() < 16, "{toks:?}");
     let mut u = Utf8Stream::default();
     let round: String = toks.iter().map(|&t| u.push(&m.piece(t))).collect();
     assert!(round.contains("hi"));

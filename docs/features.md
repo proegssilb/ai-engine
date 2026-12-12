@@ -48,7 +48,7 @@ Draft: stages marked **?** are open questions, not decisions.
 | OpenAI-compatible API: chat, completions, streaming | MVP |
 | Several models loaded at once, each with its own placement | MVP |
 | Load on first request, unload after idle (keep-alive) | MVP |
-| One request at a time per model; others queue. An MVP-only shortcut: nothing else may depend on it | MVP |
+| One request at a time per model copy; others queue in arrival order, and a request whose client hangs up while waiting is dropped without running. `ps` and `/api/aie/stats` show how many are waiting (`queued`). An MVP-only shortcut until batching (#19): nothing else may depend on it | MVP |
 | Several requests at once per model | v1 |
 | Several copies of a model, each its own worker, optionally one per GPU (`copies` in the placement). Requests go to an idle copy; extra copies load on demand when they fit, at most 16, all with the same placement. GPU numbers are the daemon's own, i.e. counted inside its `CUDA_VISIBLE_DEVICES` if set (#17) | MVP |
 | Prompt cache reuse: a request that continues the previous one on its copy decodes only the new tokens (`usage.prompt_tokens_details.cached_tokens`). A client session (`prompt_cache_key` or an `X-Session-Id` header) sticks to one copy, best effort: sessions sharing a copy share its one cache. The cache is shared by everyone using the daemon, which is single-tenant: the cached count shows how much of a prompt matched the previous one (#18) | MVP |

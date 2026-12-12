@@ -94,6 +94,12 @@ message GenerateRequest {
     Chat chat = 1;
     // Used as-is.
     string prompt = 2;
+    // An OpenAI-shaped chat request as JSON: messages (with tool calls and
+    // tool results), and optionally tools, tool_choice, parallel_tool_calls,
+    // enable_thinking, reasoning_effort, chat_template_kwargs. Formatted with
+    // the model's Jinja template; the output is parsed into content,
+    // reasoning and tool calls (llama.cpp's common/chat, as llama-server).
+    string chat_json = 6;
   }
   Sampling sampling = 3;
   uint32 max_tokens = 4;
@@ -122,8 +128,14 @@ message Done {
 
 message GenerateEvent {
   oneof event {
+    // More of the answer.
     string text = 1;
     Done done = 2;
+    // More of the model's reasoning (chat_json requests only).
+    string reasoning = 3;
+    // The tool calls the model made, as a JSON array of {id, name,
+    // arguments} (arguments is JSON text); sent once, before done.
+    string tool_calls_json = 4;
   }
 }
 

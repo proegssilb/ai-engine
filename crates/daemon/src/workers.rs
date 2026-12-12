@@ -94,6 +94,12 @@ impl Worker {
     pub fn is_busy(&self) -> bool {
         self.active.load(Ordering::SeqCst) > 0
     }
+
+    /// Requests waiting their turn: a copy serves one at a time, in the
+    /// order they arrive (#19), so every active request but one waits.
+    pub fn queued(&self) -> usize {
+        self.active.load(Ordering::SeqCst).saturating_sub(1)
+    }
 }
 
 /// Holds a worker busy for the length of a request; on drop it's marked used.

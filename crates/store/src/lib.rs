@@ -247,18 +247,11 @@ impl Store {
     ) -> Result<Model, Error> {
         let revision = hub.revision(&r.repo, "main").await?;
         let files = hub.files(&r.repo, &revision).await?;
-        let chosen = hf::select(&files, r.tag.as_deref())?;
-        let tag = match &r.tag {
-            Some(t) => t.clone(),
-            None => {
-                let offered = hf::tags(&files);
-                let stem = hf::stem_of(&chosen[0].path).unwrap_or_default();
-                offered
-                    .into_iter()
-                    .find(|t| stem.to_ascii_uppercase().ends_with(&t.to_ascii_uppercase()))
-                    .unwrap_or_default()
-            }
-        };
+        // the tag the files are chosen by is the one they're stored under,
+        // so it is never empty (an empty one would name the repo's folder,
+        // which holds every other tag)
+        let tag = hf::pick_tag(&files, r.tag.as_deref())?;
+        let chosen = hf::select(&files, Some(&tag))?;
 
         let mut entries = Vec::new();
         for f in &chosen {
@@ -449,6 +442,13 @@ impl Store {
     /// Write the manifest and the symlink folder.
     fn commit(&self, m: &Manifest) -> Result<Model, Error> {
         let (ns, tag) = m.source.key();
+        // the folder replaced below is the tag's own, never its repo's
+        if tag.is_empty() || tag == "." || tag == ".." || tag.contains('/') {
+            return Err(Error::Manifest(format!(
+                "{}: {tag:?} isn't a tag a model can be stored under",
+                m.name
+            )));
+        }
         let dir = self.model_dir(&ns, &tag);
         if dir.exists() {
             std::fs::remove_dir_all(&dir)?;

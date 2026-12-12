@@ -72,6 +72,7 @@ pub async fn stats(st: State) -> Json<Value> {
         let mut s = live_stats(&w).await;
         if let Value::Object(m) = &mut s {
             m.insert("copy".into(), json!(w.copy));
+            m.insert("queued".into(), json!(w.queued()));
         }
         match out.get_mut(&w.name) {
             // list() gives a model's copies together, lowest first
