@@ -1,16 +1,17 @@
 //! Loading a model with the candle engine instead of llama.cpp.
 //!
 //! The user picks it per model with `"backend": "candle"` in the intent.
-//! This is phase 2c-1 of `docs/backend-replacement.md`: the engine can place
-//! every tensor and every layer on a place of its own, and reads split GGUF
-//! files, but this build can only create CPU places, so:
+//! This is phase 2c-2 of `docs/backend-replacement.md`: the engine places
+//! every tensor and every layer on a place of its own, reads split GGUF
+//! files, and (in a build with the `cuda` feature) runs layers on CUDA
+//! devices, a whole model on one GPU or layers split across several. So:
 //!
-//! * every tensor must be placed in RAM; a GPU is refused with a message
-//!   saying GPU support comes with phase 2c-2, and the disk tier is refused
-//!   (the engine reads every weight into memory it owns until phase 4);
-//! * no NUMA binding and no pinned RAM tier. Weights are plain host memory,
-//!   and what the engine loaded is what the plan said, so nothing can be
-//!   misplaced.
+//! * a GPU in the placement is refused by a build without CUDA, with a
+//!   message saying so; the embeddings must be in RAM (the engine reads a few
+//!   rows per token on the host); and the disk tier is refused (the engine
+//!   reads every weight into memory it owns until phase 4);
+//! * no NUMA binding and no pinned RAM tier. What the engine loaded is what
+//!   the plan said, so nothing can be misplaced.
 //!
 //! Anything the engine can't do is refused with a message saying why, rather
 //! than being quietly ignored. Serving (`generate`, `tokenize`, `status`) is
@@ -86,6 +87,19 @@ fn plan_for_candle(
     aie_plan::plan(anatomy, &intent, gpus).map_err(|e| e.to_string())
 }
 
+/// Refuse a placement that names GPUs (`named` is the highest GPU number + 1,
+/// 0 for none) in a build that cannot use them.
+fn gpu_support(named: u32, built_with_cuda: bool) -> Result<(), String> {
+    if named > 0 && !built_with_cuda {
+        return Err(format!(
+            "this ai-engine was built without CUDA support, but the placement uses GPU {}: \
+             place everything in RAM, or use a build with the `cuda` feature",
+            named - 1
+        ));
+    }
+    Ok(())
+}
+
 fn prepare(cfg: &Config) -> Result<Prepared, String> {
     let Placement::Intent { intent } = &cfg.placement else {
         return Err("the candle backend needs a placement written as an intent".into());
@@ -93,9 +107,7 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
     let shards = aie_gguf::open_shards(&cfg.model, true).map_err(|e| e.to_string())?;
     let anatomy = aie_anatomy::Anatomy::from_shards(&shards).map_err(|e| e.to_string())?;
     let model_cfg = aie_candle::Config::from_gguf(&shards[0].gguf)?;
-    // How many GPUs there are is not known to this build (it can't use
-    // any), so take the ones the intent names: the planner's own "no such
-    // GPU" check is not the message the user needs. The GPU refusal is below.
+    // The GPUs the intent names, as a count (highest number + 1).
     let named = [intent.embeddings, intent.output]
         .into_iter()
         .flatten()
@@ -107,12 +119,17 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
         })
         .max()
         .unwrap_or(0);
-    let plan = plan_for_candle(&anatomy, intent, named)?;
-    let map = aie_plan::candle::compile(&anatomy, &plan, named).map_err(|e| e.to_string())?;
-    if let Some(gpu) = map.gpus().first() {
+    gpu_support(named, aie_candle::gpu::BUILT_WITH_CUDA)?;
+    // The real count, so the planner's own "no such GPU" check and its
+    // automatic spread over GPUs see the machine. Without CUDA there are
+    // none (and `named` is 0, checked above).
+    let gpus = u32::try_from(aie_candle::gpu::device_count()).unwrap_or(u32::MAX);
+    let plan = plan_for_candle(&anatomy, intent, gpus)?;
+    let map = aie_plan::candle::compile(&anatomy, &plan, gpus).map_err(|e| e.to_string())?;
+    if let Tier::Gpu(n) = map.embeddings {
         return Err(format!(
-            "this build of the candle backend has no GPU support yet (phase 2c-2); \
-             this placement uses GPU {gpu}: place everything in RAM"
+            "the embeddings are placed on GPU {n}: the candle backend reads a few rows per token \
+             on the host, so place them in RAM"
         ));
     }
     let mut warnings = Vec::new();
@@ -134,26 +151,41 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
 }
 
 /// One memory row per place the model uses: the weights and the KV cache
-/// for `n_ctx` tokens that the engine's accounting gives for it. The engine
-/// allocates its compute scratch as it goes (`aie_candle::scratch_bytes` is
-/// an estimate, not a measurement), so `compute` is 0 rather than a guess.
-fn memory_rows(a: &aie_candle::Allocated, n_ctx: u64) -> Vec<aie_llama::fit::Measured> {
+/// for `n_ctx` tokens that the engine's accounting gives for it.
+///
+/// A GPU row also carries the GPU's `(free, total)` memory from `gpu_mem`
+/// (the daemon ignores a device row whose total is 0) and the engine's
+/// scratch estimate as `compute`: candle allocates its temporaries as it
+/// goes (and candle's fused expert kernel its buffers), so `scratch` is an
+/// estimate, not a measurement. The host row has no scratch.
+fn memory_rows(
+    a: &aie_candle::Allocated,
+    n_ctx: u64,
+    scratch: u64,
+    gpu_mem: impl Fn(usize) -> Option<(u64, u64)>,
+) -> Vec<aie_llama::fit::Measured> {
     let kv = a.kv_bytes(n_ctx);
     a.places()
         .into_iter()
         .map(|place| {
-            let (name, kind) = match place {
-                Place::Cpu => ("Host".to_string(), "host"),
-                Place::Cuda(n) => (format!("CUDA{n}"), "device"),
+            let (name, kind, (free, total), compute) = match place {
+                Place::Cpu => ("Host".to_string(), "host", (0, 0), 0),
+                Place::Cuda(n) => (
+                    format!("CUDA{n}"),
+                    "device",
+                    gpu_mem(n).unwrap_or((0, 0)),
+                    // only a GPU that runs layers has activations
+                    if kv.contains_key(&place) { scratch } else { 0 },
+                ),
             };
             aie_llama::fit::Measured {
                 name,
                 kind: kind.into(),
-                total: 0,
-                free: 0,
+                total,
+                free,
                 model: a.weights.get(&place).copied().unwrap_or(0),
                 context: kv.get(&place).copied().unwrap_or(0),
-                compute: 0,
+                compute,
             }
         })
         .collect()
@@ -185,7 +217,12 @@ pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
     let p = prepare(cfg)?;
     let predicted = aie_candle::predict(&p.model_cfg, &p.shards, &p.placement);
     Ok(DryRun {
-        measured: memory_rows(&predicted, u64::from(cfg.context.n_ctx)),
+        measured: memory_rows(
+            &predicted,
+            u64::from(cfg.context.n_ctx),
+            aie_candle::scratch_bytes(&p.model_cfg, u64::from(cfg.context.n_ctx)),
+            aie_candle::gpu::mem_info,
+        ),
         plan: p.plan,
     })
 }
@@ -211,7 +248,12 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
     let n_ctx = cfg.context.n_ctx;
     let session = model.new_session(n_ctx);
     let weight_bytes = files_size(&p.shards)?;
-    let rows = memory_rows(model.allocated(), u64::from(n_ctx));
+    let rows = memory_rows(
+        model.allocated(),
+        u64::from(n_ctx),
+        aie_candle::scratch_bytes(&p.model_cfg, u64::from(n_ctx)),
+        aie_candle::gpu::mem_info,
+    );
     let kv_on_host = rows
         .iter()
         .find(|r| r.kind == "host")
@@ -316,7 +358,7 @@ mod tests {
         a.add_weights(Place::Cpu, 100);
         a.add_weights(Place::Cuda(1), 40);
         a.kv_per_token.insert(Place::Cuda(1), 8);
-        let rows = memory_rows(&a, 10);
+        let rows = memory_rows(&a, 10, 7, |n| (n == 1).then_some((50, 1000)));
         assert_eq!(rows.len(), 2);
         assert_eq!(
             (rows[0].name.as_str(), rows[0].kind.as_str()),
@@ -328,5 +370,20 @@ mod tests {
             ("CUDA1", "device")
         );
         assert_eq!((rows[1].model, rows[1].context), (40, 80));
+        // the GPU row has its memory and the scratch, the host row neither
+        assert_eq!(
+            (rows[1].free, rows[1].total, rows[1].compute),
+            (50, 1000, 7)
+        );
+        assert_eq!((rows[0].free, rows[0].total, rows[0].compute), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_build_without_cuda_refuses_a_gpu_and_says_so() {
+        assert!(gpu_support(0, false).is_ok());
+        assert!(gpu_support(3, true).is_ok());
+        let e = gpu_support(2, false).unwrap_err();
+        assert!(e.contains("built without CUDA support"), "{e}");
+        assert!(e.contains("GPU 1"), "{e}");
     }
 }

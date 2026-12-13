@@ -239,8 +239,14 @@ async fn placements_candle_cannot_honour_are_refused_with_a_reason() {
         backend: Backend::Candle,
         ..Intent::all_on(Tier::Gpu(0), 128)
     };
-    let e = aie_worker::dry_run(&config(model.0.clone(), gpu)).unwrap_err();
-    assert!(e.contains("no GPU support yet (phase 2c-2)"), "{e}");
+    // (a build with CUDA would go on to look for the GPU)
+    #[cfg(not(feature = "cuda"))]
+    {
+        let e = aie_worker::dry_run(&config(model.0.clone(), gpu)).unwrap_err();
+        assert!(e.contains("built without CUDA support"), "{e}");
+    }
+    #[cfg(feature = "cuda")]
+    let _ = gpu;
 
     // a weight on disk: the planner allows it, the candle backend doesn't
     let mut disk = candle_intent(128);

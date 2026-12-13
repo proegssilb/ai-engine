@@ -1,10 +1,21 @@
-//! Prefill and decode speed of a GGUF model on the CPU, for comparing the two
-//! MoE paths (`--moe one-job` and `--moe per-expert`) in one binary.
+//! Prefill and decode speed of a GGUF model on the CPU or on CUDA devices,
+//! for comparing the two MoE paths (`--moe one-job` and `--moe per-expert`)
+//! and the placements in one binary.
 //!
 //! ```text
 //! cargo run --release -p aie-candle --example bench -- model.gguf \
-//!     [--prompt-tokens 64] [--gen 32] [--threads N] [--moe one-job|per-expert] [--rounds 2]
+//!     [--prompt-tokens 64] [--gen 32] [--threads N] [--moe one-job|per-expert] [--rounds 2] \
+//!     [--device cpu|cuda:N] [--split-gpus] [--model-code own|upstream] [--parity N]
 //! ```
+//!
+//! - `--device cuda:N` runs the whole model on that GPU (needs a build with
+//!   `--features cuda`); the default code of the architecture runs unless
+//!   `--model-code` says otherwise.
+//! - `--split-gpus` splits the layers into two halves, the first on `cuda:0`
+//!   and the second on `cuda:1` (our own code; embeddings stay in RAM).
+//! - `--parity N` also generates `N` tokens greedily, then loads the same
+//!   file on the CPU with our own code and reports how many of the `N`
+//!   tokens are the same.
 //!
 //! Always build with `--release`. One warm-up round runs first, untimed. The
 //! `AIE_CANDLE_MOE` environment variable (`one-job` or `per-expert`) sets
@@ -14,7 +25,7 @@
 //! The count in effect is printed.
 
 use aie_backend::{Model as _, Token};
-use aie_candle::{LoadOptions, Model, MoeMode};
+use aie_candle::{Config, LoadOptions, Model, ModelCode, MoeMode, Place, Placement};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -25,6 +36,11 @@ struct Args {
     threads: Option<usize>,
     moe: MoeMode,
     rounds: usize,
+    /// `None`: the CPU.
+    cuda: Option<usize>,
+    split_gpus: bool,
+    code: Option<ModelCode>,
+    parity: usize,
 }
 
 fn parse_moe(s: &str) -> Result<MoeMode, String> {
@@ -44,6 +60,10 @@ fn parse_args() -> Result<Args, String> {
         threads: None,
         moe: MoeMode::OneJob,
         rounds: 2,
+        cuda: None,
+        split_gpus: false,
+        code: None,
+        parity: 0,
     };
     if let Ok(v) = std::env::var("AIE_CANDLE_MOE") {
         a.moe = parse_moe(&v)?;
@@ -58,11 +78,30 @@ fn parse_args() -> Result<Args, String> {
             "--threads" => a.threads = Some(num(value(&arg)?)?),
             "--rounds" => a.rounds = num(value(&arg)?)?,
             "--moe" => a.moe = parse_moe(&value(&arg)?)?,
+            "--parity" => a.parity = num(value(&arg)?)?,
+            "--split-gpus" => a.split_gpus = true,
+            "--device" => {
+                a.cuda = match value(&arg)?.as_str() {
+                    "cpu" => None,
+                    d => Some(
+                        d.strip_prefix("cuda:")
+                            .and_then(|n| n.parse().ok())
+                            .ok_or(format!("--device takes cpu or cuda:N, not {d:?}"))?,
+                    ),
+                }
+            }
+            "--model-code" => {
+                a.code = Some(match value(&arg)?.as_str() {
+                    "own" => ModelCode::Own,
+                    "upstream" => ModelCode::Upstream,
+                    c => return Err(format!("--model-code takes own or upstream, not {c:?}")),
+                })
+            }
             _ if arg.starts_with("--") => return Err(format!("unknown option {arg}")),
             _ => path = Some(PathBuf::from(arg)),
         }
     }
-    a.path = path.ok_or("usage: bench <gguf> [--prompt-tokens N] [--gen N] [--threads N] [--moe one-job|per-expert] [--rounds N]")?;
+    a.path = path.ok_or("usage: bench <gguf> [--prompt-tokens N] [--gen N] [--threads N] [--moe one-job|per-expert] [--rounds N] [--device cpu|cuda:N] [--split-gpus] [--model-code own|upstream] [--parity N]")?;
     Ok(a)
 }
 
@@ -103,26 +142,67 @@ fn round(model: &std::sync::Arc<Model>, prompt: &[Token], gen_n: usize) -> (f64,
     (prefill, gen_n as f64 / t.elapsed().as_secs_f64())
 }
 
+/// The first `n` tokens of the greedy continuation of `prompt`.
+fn greedy(model: &std::sync::Arc<Model>, prompt: &[Token], n: usize) -> Vec<Token> {
+    let mut session = model.new_session((prompt.len() + n + 8) as u32);
+    let mut logits = model.forward_logits(&mut session, prompt).expect("prefill");
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let next = argmax(&logits);
+        out.push(next);
+        logits = model.forward_logits(&mut session, &[next]).expect("decode");
+    }
+    out
+}
+
+/// Layers in two halves: the first on `cuda:0`, the second on `cuda:1`. The
+/// embeddings stay in RAM; the output head goes with the last layer.
+fn split_placement(path: &std::path::Path) -> Placement {
+    let shards = aie_gguf::open_shards(path, true).expect("open the model");
+    let n_layer = Config::from_gguf(&shards[0].gguf).expect("config").n_layer;
+    let home = |il: usize| Place::Cuda(usize::from(il >= n_layer / 2));
+    let last = home(n_layer - 1);
+    let mut p = Placement::single(Place::Cpu);
+    p.layer_home = (0..n_layer).map(home).collect();
+    p.by_tensor.insert("output_norm.weight".into(), last);
+    p.by_tensor.insert("output.weight".into(), last);
+    p
+}
+
 fn main() {
     let a = parse_args().unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
     });
-    let opts = LoadOptions {
+    let mut opts = LoadOptions {
         threads: a.threads,
         moe: a.moe,
+        model_code: a.code,
         ..Default::default()
     };
+    if a.split_gpus {
+        opts.placement = Some(split_placement(&a.path));
+    } else if let Some(n) = a.cuda {
+        opts.device =
+            candle_core::Device::new_cuda(n).expect("CUDA device (a --features cuda build?)");
+    }
     let t = Instant::now();
     let model = Model::load(&a.path, &opts).expect("load");
     println!(
-        "loaded in {:.1}s; moe {:?}; candle threads {}; prompt {} tokens, generate {}",
+        "loaded in {:.1}s; {:?} code; {}; moe {:?}; candle threads {}; prompt {} tokens, generate {}",
         t.elapsed().as_secs_f64(),
+        model.model_code(),
+        if a.split_gpus {
+            "layers split over cuda:0 and cuda:1".to_string()
+        } else {
+            a.cuda.map_or("cpu".to_string(), |n| format!("cuda:{n}"))
+        },
         a.moe,
         candle_core::utils::get_num_threads(),
         a.prompt_tokens,
         a.gen_tokens
     );
+    println!("weights per place: {:?}", model.allocated().weights);
     let p = prompt(&model, a.prompt_tokens);
     round(&model, &p, a.gen_tokens.min(4)); // warm-up
     println!("round  prefill tok/s  decode tok/s");
@@ -135,4 +215,26 @@ fn main() {
     }
     let n = a.rounds.max(1) as f64;
     println!(" mean  {:>13.1}  {:>12.2}", sp / n, sd / n);
+
+    if a.parity > 0 {
+        let got = greedy(&model, &p, a.parity);
+        // free the GPU before the CPU copy is loaded
+        drop(model);
+        let cpu = Model::load(
+            &a.path,
+            &LoadOptions {
+                threads: a.threads,
+                model_code: Some(ModelCode::Own),
+                ..Default::default()
+            },
+        )
+        .expect("load on the CPU");
+        let want = greedy(&cpu, &p, a.parity);
+        let same = got.iter().zip(&want).take_while(|(g, w)| g == w).count();
+        println!(
+            "parity with the CPU: first {same} of {} greedy tokens agree{}",
+            a.parity,
+            if same == a.parity { " (all)" } else { "" }
+        );
+    }
 }

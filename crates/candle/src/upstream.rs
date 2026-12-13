@@ -13,13 +13,18 @@ use candle_transformers::models::{
 };
 use std::fs::File;
 use std::path::Path;
+use std::sync::Mutex;
 
 pub enum Upstream {
     Qwen3(quantized_qwen3::ModelWeights),
     Llama(quantized_llama::ModelWeights),
     Gemma3(quantized_gemma3::ModelWeights),
-    /// CUDA only. Not `Clone`: a session loads its own.
-    Qwen3Moe(Box<quantized_qwen3_moe::GGUFQWenMoE>),
+    /// CUDA only. Not `Clone`, and a second copy would be the model's whole
+    /// weights again on the GPU, so the copy is handed over: the model's
+    /// template gives it to the first session (leaving the slot empty), and
+    /// a session that needs a fresh one loads from the file once the old
+    /// copy is dropped. There is never more than one copy on the GPU.
+    Qwen3Moe(Mutex<Option<Box<quantized_qwen3_moe::GGUFQWenMoE>>>),
 }
 
 impl Upstream {
@@ -53,12 +58,10 @@ impl Upstream {
                          kernel has no CPU version): use ModelCode::Own on the CPU"
                     );
                 }
-                Upstream::Qwen3Moe(Box::new(quantized_qwen3_moe::GGUFQWenMoE::from_gguf(
-                    content,
-                    r,
-                    device,
-                    DType::F16,
-                )?))
+                // F16: the fused expert kernel takes no other type on a V100
+                let m =
+                    quantized_qwen3_moe::GGUFQWenMoE::from_gguf(content, r, device, DType::F16)?;
+                Upstream::Qwen3Moe(Mutex::new(Some(Box::new(m))))
             }
         })
     }
@@ -69,7 +72,13 @@ impl Upstream {
             Upstream::Qwen3(m) => Upstream::Qwen3(m.clone()),
             Upstream::Llama(m) => Upstream::Llama(m.clone()),
             Upstream::Gemma3(m) => Upstream::Gemma3(m.clone()),
-            Upstream::Qwen3Moe(_) => Upstream::load(arch, path, device)?,
+            Upstream::Qwen3Moe(slot) => {
+                let taken = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                match taken {
+                    Some(m) => Upstream::Qwen3Moe(Mutex::new(Some(m))),
+                    None => Upstream::load(arch, path, device)?,
+                }
+            }
         })
     }
 
@@ -98,7 +107,10 @@ impl Upstream {
             Upstream::Qwen3(m) => m.forward(&x, offset)?,
             Upstream::Llama(m) => m.forward(&x, offset)?,
             Upstream::Gemma3(m) => m.forward(&x, offset)?,
-            Upstream::Qwen3Moe(m) => m.forward(&x, offset)?,
+            Upstream::Qwen3Moe(slot) => match slot.get_mut().unwrap_or_else(|e| e.into_inner()) {
+                Some(m) => m.forward(&x, offset)?,
+                None => bail!("this Qwen 3 MoE copy was handed to a session"),
+            },
         };
         // (1, vocab) in practice; take whatever holds just the one row
         out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()

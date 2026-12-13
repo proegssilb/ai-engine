@@ -13,7 +13,7 @@
 //! |---|---|---|
 //! | weight matrix, embeddings, experts | its size in the file | its place |
 //! | norm weight | `elements * 4` (it is turned into f32) | its place |
-//! | router (`ffn_gate_inp`) | `elements * 4`, twice: the tensor and a plain `Vec<f32>` copy for one-token steps | the tensor at its place, the copy on the CPU |
+//! | router (`ffn_gate_inp`) | `elements * 4`; on the CPU twice: the tensor and a plain `Vec<f32>` copy for one-token steps | its place (and the copy, if the place is the CPU) |
 //! | `rope_freqs.weight` (Llama) | `elements * 4`, as a `Vec<f32>` | the CPU |
 //! | the output head of a tied model on another place than the embeddings | the embedding matrix again | the output place |
 //!
@@ -140,8 +140,11 @@ pub fn predict(cfg: &Config, shards: &[Shard], placement: &Placement) -> Allocat
             Role::Matrix => a.add_weights(place, t.size),
             Role::Norm => a.add_weights(place, f32_bytes(t)),
             Role::Router => {
+                // only the CPU's one-job experts keep a plain host copy
                 a.add_weights(place, f32_bytes(t));
-                a.add_weights(Place::Cpu, f32_bytes(t));
+                if place == Place::Cpu {
+                    a.add_weights(Place::Cpu, f32_bytes(t));
+                }
             }
             Role::HostTable => a.add_weights(Place::Cpu, f32_bytes(t)),
         }
@@ -186,6 +189,11 @@ pub fn kv_per_token(cfg: &Config, placement: &Placement) -> BTreeMap<Place, u64>
 ///   embedding width and the expert width (the dense width is not in
 ///   [`Config`]);
 /// - the query, key, value and attention output, four f32 `(n, q_dim)`.
+///
+/// On a GPU, candle's fused expert kernel also holds a few buffers of its
+/// own for a run of tokens (its F16 copy of the input and f32 outputs, about
+/// `n * n_expert_used * width` values); the `ffn` term, which takes the
+/// larger of the two widths, is meant to cover them.
 pub fn scratch_bytes(cfg: &Config, n_ctx: u64) -> u64 {
     let n = (crate::PREFILL_CHUNK as u64).min(n_ctx.max(1));
     let scores = 2 * cfg.n_head as u64 * n * n_ctx * 4;
