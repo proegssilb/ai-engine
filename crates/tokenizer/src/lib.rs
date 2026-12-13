@@ -7,15 +7,14 @@
 //! llama.cpp's rules where the two differ: which tokens are special, how
 //! special tokens are split out of the text, and what a token renders as.
 //!
-//! Nothing here is per model: the vocabulary, merges, token types and
-//! special tokens all come from the file. Two things limit which files it
-//! takes. The tokenizer kind: byte-level BPE (`tokenizer.ggml.model =
-//! "gpt2"`), which Qwen, Llama 3 and most recent families use; SentencePiece
-//! vocabularies (Llama 2, Gemma) would need a second kind. And the
-//! pre-tokenizer, one table entry per family ([`pre_tokenizer`]): only
-//! Qwen's (`tokenizer.ggml.pre = "qwen2"`, Qwen 2, 2.5 and 3) is in it so
-//! far. Anything else is refused with a reason when the tokenizer is built,
-//! never tokenized differently.
+//! Nothing here is per model: the vocabulary, merges, scores, token types
+//! and special tokens all come from the file. Two things limit which files
+//! it takes. The tokenizer kind (`tokenizer.ggml.model`): byte-level BPE
+//! (`"gpt2"`: Qwen, SmolLM, Llama 3 and most recent families) and
+//! SentencePiece (`"llama"`: Llama 2, Gemma 1 to 3), each as llama.cpp
+//! runs it. And, for BPE, the pre-tokenizer, one table entry per family
+//! ([`pre_tokenizer`]). Anything else is refused with a reason when the
+//! tokenizer is built, never tokenized differently.
 //!
 //! The rules followed are those of llama.cpp's `src/llama-vocab.cpp` at the
 //! vendored revision; the tests check them against llama.cpp's own
@@ -45,9 +44,21 @@ const QWEN2_SPLIT: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'
 fn pre_tokenizer(pre: &str) -> Option<&'static [&'static str]> {
     match pre {
         "qwen2" | "deepseek-r1-qwen" => Some(&[QWEN2_SPLIT]),
+        "gpt-2" => Some(&[GPT2_SPLIT]),
+        // digits one by one, then GPT-2's split
+        "smollm" => Some(&[r"\p{N}", GPT2_SPLIT]),
         _ => None,
     }
 }
+
+/// GPT-2's pre-tokenizer, as llama.cpp writes it (`LLAMA_VOCAB_PRE_TYPE_GPT2`).
+const GPT2_SPLIT: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)";
+
+/// The pre-tokenizer names [`pre_tokenizer`] knows, for error messages.
+const KNOWN_PRE: &str = "\"qwen2\", \"deepseek-r1-qwen\", \"gpt-2\", \"smollm\"";
+
+/// SentencePiece's stand-in for a space ("▁", U+2581).
+const SPM_SPACE: &str = "\u{2581}";
 
 /// Token attributes, as llama.cpp's `llama_token_attr` bits.
 #[allow(dead_code)] // UNUSED is kept to mirror llama.cpp's table
@@ -247,20 +258,28 @@ fn correct_attrs(g: &Gguf, texts: &[String], attrs: &mut [u32]) {
 
 /// A tokenizer built from one GGUF's metadata.
 pub struct Tokenizer {
-    /// Byte-level BPE with the pre-tokenizer, and no special tokens: those
-    /// are split out first, by llama.cpp's rules.
-    bpe: tokenizers::Tokenizer,
+    /// How text between special tokens becomes tokens.
+    kind: Kind,
     /// Token texts by id, as the file has them.
     texts: Vec<String>,
     /// Attribute bits by id ([`attr`]).
     attrs: Vec<u32>,
-    /// Tokens split out of text before BPE (control, user-defined and
-    /// unknown), longest text first, as llama.cpp orders them.
+    /// Tokens split out of text first (control, user-defined and unknown),
+    /// longest text first, as llama.cpp orders them.
     specials: Vec<Token>,
     bos: Option<Token>,
     eos: Option<Token>,
     add_bos: bool,
     add_eos: bool,
+}
+
+/// The two tokenizer kinds.
+enum Kind {
+    /// Byte-level BPE with the pre-tokenizer, and no special tokens: those
+    /// are split out first, by llama.cpp's rules.
+    Bpe(Box<tokenizers::Tokenizer>),
+    /// SentencePiece, as llama.cpp runs it.
+    Spm(Box<Spm>),
 }
 
 fn err(msg: impl Into<String>) -> Error {
@@ -282,17 +301,16 @@ impl Tokenizer {
         let model = g
             .get_str("tokenizer.ggml.model")
             .ok_or_else(|| err("the model has no tokenizer (tokenizer.ggml.model)"))?;
-        if model != "gpt2" {
-            return Err(err(format!(
-                "tokenizer type {model:?} isn't supported yet (only byte-level BPE, \"gpt2\")"
-            )));
-        }
-        let pre = g.get_str("tokenizer.ggml.pre").unwrap_or("default");
-        let splits = pre_tokenizer(pre).ok_or_else(|| {
-            err(format!(
-                "pre-tokenizer {pre:?} isn't supported yet (only Qwen's, \"qwen2\")"
-            ))
-        })?;
+        let spm = match model {
+            "gpt2" => false,
+            "llama" => true,
+            _ => {
+                return Err(err(format!(
+                    "tokenizer type {model:?} isn't supported yet (only byte-level BPE, \
+                     \"gpt2\", and SentencePiece, \"llama\")"
+                )));
+            }
+        };
         for key in [
             "tokenizer.ggml.normalizer.nfc",
             "tokenizer.ggml.normalizer.lowercase",
@@ -301,6 +319,12 @@ impl Tokenizer {
             if get_bool(g, key) == Some(true) {
                 return Err(err(format!("{key} isn't supported yet")));
             }
+        }
+        // llama.cpp strips spaces after Phi-3's special tokens, picked by
+        // the model's name whatever the tokenizer kind; that isn't done here
+        let name = g.get_str("general.name").unwrap_or("").to_lowercase();
+        if name.contains("phi-3") || name.contains("phi3") {
+            return Err(err("Phi-3's tokenizer isn't supported yet"));
         }
 
         let mut texts: Vec<String> = g
@@ -336,65 +360,19 @@ impl Tokenizer {
         };
         correct_attrs(g, &texts, &mut attrs);
 
-        let merges: Vec<(String, String)> = g
-            .get("tokenizer.ggml.merges")
-            .and_then(Value::as_array)
-            .ok_or_else(|| err("the model has no BPE merges (tokenizer.ggml.merges)"))?
-            .iter()
-            .map(|v| {
-                let m = v.as_str()?;
-                // "a b", split as llama.cpp does: at the first space after
-                // the first character, so a left token that is itself a
-                // space survives; no space gives an empty pair
-                // (bytes, as llama.cpp's strchr: the first character may be
-                // several bytes long, and a space is never inside one)
-                let at = m
-                    .as_bytes()
-                    .iter()
-                    .skip(1)
-                    .position(|&b| b == b' ')
-                    .map(|p| p + 1);
-                Some(match at {
-                    Some(at) => (m[..at].to_string(), m[at + 1..].to_string()),
-                    None => (String::new(), String::new()),
-                })
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| err("tokenizer.ggml.merges holds something other than text"))?
-            .into_iter()
-            // a pair with an empty side can never apply (llama.cpp keeps it
-            // and never uses it); the BPE builder would refuse it
-            .filter(|(a, b)| !a.is_empty() && !b.is_empty())
-            .collect();
-
         // llama.cpp refuses (asserts on) a text listed twice, so this does too
-        let mut vocab = Vocab::default();
+        let mut ids: HashMap<String, Token> = HashMap::with_capacity(texts.len());
         for (id, t) in texts.iter().enumerate() {
-            if vocab.insert(t.clone(), id as u32).is_some() {
+            if ids.insert(t.clone(), id as Token).is_some() {
                 return Err(err(format!("token {t:?} is in the vocabulary twice")));
             }
         }
-        let bpe = BPE::builder()
-            .vocab_and_merges(vocab, merges)
-            .build()
-            .map_err(|e| err(format!("building the BPE model: {e}")))?;
-        let mut steps = splits
-            .iter()
-            .map(|re| {
-                Split::new(
-                    SplitPattern::Regex((*re).into()),
-                    SplitDelimiterBehavior::Isolated,
-                    false,
-                )
-                .map(PreTokenizerWrapper::Split)
-                .map_err(|e| err(format!("the pre-tokenizer regex: {e}")))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        steps.push(PreTokenizerWrapper::ByteLevel(ByteLevel::new(
-            false, false, false,
-        )));
-        let mut tok = tokenizers::Tokenizer::new(bpe);
-        tok.with_pre_tokenizer(Some(PreTokenizerWrapper::Sequence(Sequence::new(steps))));
+
+        let kind = if spm {
+            Kind::Spm(Box::new(Spm::from_gguf(g, ids)?))
+        } else {
+            Kind::Bpe(Box::new(bpe_from_gguf(g, ids)?))
+        };
 
         let mut specials: Vec<Token> = (0..texts.len())
             .filter(|&i| attrs[i] & (attr::CONTROL | attr::USER_DEFINED | attr::UNKNOWN) != 0)
@@ -408,17 +386,18 @@ impl Tokenizer {
         // every special token of a real one against llama.cpp.
         specials.sort_by_key(|&t| std::cmp::Reverse(texts[t as usize].len()));
 
-        let id = |key: &str| -> Result<Option<Token>> {
+        let id = |key: &str, default: Option<Token>| -> Result<Option<Token>> {
             match g.get_u64(key) {
-                None => Ok(None),
+                None => Ok(default.filter(|&t| (t as usize) < texts.len())),
                 Some(v) if (v as usize) < texts.len() => Ok(Some(v as Token)),
                 Some(v) => Err(err(format!("{key} = {v} is outside the vocabulary"))),
             }
         };
-        let bos = id("tokenizer.ggml.bos_token_id")?;
-        let eos = id("tokenizer.ggml.eos_token_id")?;
-        // llama.cpp's default for these tokenizers is to add neither
-        let add_bos = get_bool(g, "tokenizer.ggml.add_bos_token").unwrap_or(false);
+        // llama.cpp's defaults: SentencePiece vocabularies put BOS at 1 and
+        // EOS at 2 and add BOS; BPE ones name theirs and add neither
+        let bos = id("tokenizer.ggml.bos_token_id", spm.then_some(1))?;
+        let eos = id("tokenizer.ggml.eos_token_id", spm.then_some(2))?;
+        let add_bos = get_bool(g, "tokenizer.ggml.add_bos_token").unwrap_or(spm);
         let add_eos = get_bool(g, "tokenizer.ggml.add_eos_token").unwrap_or(false);
         if add_bos && bos.is_none() {
             return Err(err("the model asks for a BOS token but names none"));
@@ -428,7 +407,7 @@ impl Tokenizer {
         }
 
         Ok(Tokenizer {
-            bpe: tok,
+            kind,
             texts,
             attrs,
             specials,
@@ -454,15 +433,40 @@ impl Tokenizer {
         if special && self.add_bos {
             out.extend(self.bos);
         }
-        for frag in self.partition(text, special) {
-            match frag {
-                Fragment::Token(t) => out.push(t),
-                Fragment::Text(s) => {
-                    let enc = self
-                        .bpe
-                        .encode(s, false)
-                        .map_err(|e| err(format!("tokenizing: {e}")))?;
-                    out.extend(enc.get_ids().iter().map(|&i| i as Token));
+        let frags = self.partition(text, special);
+        match &self.kind {
+            Kind::Bpe(bpe) => {
+                for frag in frags {
+                    match frag {
+                        Fragment::Token(t) => out.push(t),
+                        Fragment::Text(s) => {
+                            let enc = bpe
+                                .encode(s, false)
+                                .map_err(|e| err(format!("tokenizing: {e}")))?;
+                            out.extend(enc.get_ids().iter().map(|&i| i as Token));
+                        }
+                    }
+                }
+            }
+            Kind::Spm(spm) => {
+                // a space goes in front of the text, and (unless the scheme
+                // is "first") again after each special token
+                let mut prepend = spm.add_space_prefix;
+                for frag in frags {
+                    match frag {
+                        Fragment::Token(t) => {
+                            out.push(t);
+                            prepend = spm.add_space_prefix && !spm.prepend_first;
+                        }
+                        Fragment::Text(s) => {
+                            let mut text = s.replace(' ', SPM_SPACE);
+                            if prepend && (!spm.prepend_first || !text.starts_with(SPM_SPACE)) {
+                                text.insert_str(0, SPM_SPACE);
+                            }
+                            spm.encode(&text, &mut out)?;
+                            prepend = false;
+                        }
+                    }
                 }
             }
         }
@@ -519,9 +523,9 @@ impl Tokenizer {
     /// One token's bytes, as llama.cpp's `llama_token_to_piece` with no
     /// stripping: control and unknown tokens give nothing unless `special`;
     /// control, unknown and user-defined tokens render as their text;
-    /// ordinary tokens are decoded from byte-level BPE's characters back to
-    /// bytes; byte tokens (`<0x0A>`) give their byte. An id outside the
-    /// vocabulary gives nothing.
+    /// ordinary tokens are decoded (byte-level BPE's characters back to
+    /// bytes, SentencePiece's "▁" back to a space); byte tokens (`<0x0A>`)
+    /// give their byte. An id outside the vocabulary gives nothing.
     pub fn piece(&self, t: Token, special: bool) -> Vec<u8> {
         let Some(i) = usize::try_from(t).ok().filter(|&i| i < self.texts.len()) else {
             return Vec::new();
@@ -535,7 +539,10 @@ impl Tokenizer {
             return text.as_bytes().to_vec();
         }
         if a & attr::NORMAL != 0 {
-            return decode_byte_level(text);
+            return match self.kind {
+                Kind::Bpe(_) => decode_byte_level(text),
+                Kind::Spm(_) => text.replace(SPM_SPACE, " ").into_bytes(),
+            };
         }
         if a & attr::BYTE != 0 {
             // `<0xXX>`: the byte, read as llama.cpp's `token_to_byte` does
@@ -545,6 +552,263 @@ impl Tokenizer {
         }
         // unused and undefined tokens render as nothing
         Vec::new()
+    }
+}
+
+/// The byte-level BPE model and pre-tokenizer a GGUF describes.
+fn bpe_from_gguf(g: &Gguf, ids: HashMap<String, Token>) -> Result<tokenizers::Tokenizer> {
+    let pre = g.get_str("tokenizer.ggml.pre").unwrap_or("default");
+    let splits = pre_tokenizer(pre).ok_or_else(|| {
+        err(format!(
+            "pre-tokenizer {pre:?} isn't supported yet (only {KNOWN_PRE})"
+        ))
+    })?;
+    // llama.cpp puts a "▁" in front of a BPE vocabulary's text with this
+    // scheme; that isn't done here
+    if g.get_str("tokenizer.ggml.metaspace.prepend_scheme") == Some("first") {
+        return Err(err(
+            "the metaspace prepend scheme \"first\" isn't supported yet for BPE",
+        ));
+    }
+    let merges: Vec<(String, String)> = g
+        .get("tokenizer.ggml.merges")
+        .and_then(Value::as_array)
+        .ok_or_else(|| err("the model has no BPE merges (tokenizer.ggml.merges)"))?
+        .iter()
+        .map(|v| {
+            let m = v.as_str()?;
+            // "a b", split as llama.cpp does: at the first space after
+            // the first character, so a left token that is itself a
+            // space survives; no space gives an empty pair
+            // (bytes, as llama.cpp's strchr: the first character may be
+            // several bytes long, and a space is never inside one)
+            let at = m
+                .as_bytes()
+                .iter()
+                .skip(1)
+                .position(|&b| b == b' ')
+                .map(|p| p + 1);
+            Some(match at {
+                Some(at) => (m[..at].to_string(), m[at + 1..].to_string()),
+                None => (String::new(), String::new()),
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| err("tokenizer.ggml.merges holds something other than text"))?
+        .into_iter()
+        // a pair with an empty side can never apply (llama.cpp keeps it
+        // and never uses it); the BPE builder would refuse it
+        .filter(|(a, b)| !a.is_empty() && !b.is_empty())
+        .collect();
+
+    let mut vocab = Vocab::default();
+    vocab.extend(ids.into_iter().map(|(t, id)| (t, id as u32)));
+    let bpe = BPE::builder()
+        .vocab_and_merges(vocab, merges)
+        .build()
+        .map_err(|e| err(format!("building the BPE model: {e}")))?;
+    let mut steps = splits
+        .iter()
+        .map(|re| {
+            Split::new(
+                SplitPattern::Regex((*re).into()),
+                SplitDelimiterBehavior::Isolated,
+                false,
+            )
+            .map(PreTokenizerWrapper::Split)
+            .map_err(|e| err(format!("the pre-tokenizer regex: {e}")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    steps.push(PreTokenizerWrapper::ByteLevel(ByteLevel::new(
+        false, false, false,
+    )));
+    let mut tok = tokenizers::Tokenizer::new(bpe);
+    tok.with_pre_tokenizer(Some(PreTokenizerWrapper::Sequence(Sequence::new(steps))));
+    Ok(tok)
+}
+
+/// A SentencePiece vocabulary, tokenized as llama.cpp's
+/// `llm_tokenizer_spm_session`: start from single characters and keep
+/// merging the neighbouring pair whose joined text is the highest-scoring
+/// token; what never becomes a token is spelled out in byte tokens.
+struct Spm {
+    /// Every token by its text, special ones included (llama.cpp merges
+    /// into any of them).
+    ids: HashMap<String, Token>,
+    /// Scores by id (`tokenizer.ggml.scores`; all 0 when absent).
+    scores: Vec<f32>,
+    /// The token for each byte: `<0xXX>`, or else the byte's own text.
+    bytes: [Option<Token>; 256],
+    /// Put a "▁" in front of the text (`tokenizer.ggml.add_space_prefix`,
+    /// default on).
+    add_space_prefix: bool,
+    /// Only at the very start, and not if the text starts with one
+    /// (`tokenizer.ggml.metaspace.prepend_scheme = "first"`).
+    prepend_first: bool,
+}
+
+/// A run of the text being merged: `start..start + len` in bytes, in a
+/// linked list of the runs still standing. `len` 0 marks one merged away.
+#[derive(Clone, Copy)]
+struct Sym {
+    start: usize,
+    len: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// A candidate merge of neighbours `left` and `right`, whose joined text is
+/// `size` bytes and a token scoring `score`.
+struct Bigram {
+    score: f32,
+    left: usize,
+    right: usize,
+    size: usize,
+}
+
+impl Ord for Bigram {
+    /// llama.cpp's queue order: the higher score first, then the leftmost.
+    /// Scores compare as C++ floats do (0.0 equals -0.0).
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        let by_score = if self.score == o.score {
+            std::cmp::Ordering::Equal
+        } else {
+            self.score.total_cmp(&o.score)
+        };
+        by_score.then(o.left.cmp(&self.left))
+    }
+}
+
+impl PartialOrd for Bigram {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+impl PartialEq for Bigram {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o).is_eq()
+    }
+}
+
+impl Eq for Bigram {}
+
+impl Spm {
+    fn from_gguf(g: &Gguf, ids: HashMap<String, Token>) -> Result<Spm> {
+        let n = ids.len();
+        let scores = match g.get("tokenizer.ggml.scores").and_then(Value::as_array) {
+            None => vec![0.0; n],
+            Some(s) if s.len() >= n => s[..n]
+                .iter()
+                .map(|v| match *v {
+                    Value::F32(f) => Some(f),
+                    Value::I32(i) => Some(i as f32),
+                    _ => None,
+                })
+                .collect::<Option<_>>()
+                .ok_or_else(|| err("tokenizer.ggml.scores holds something other than f32/i32"))?,
+            Some(s) => {
+                return Err(err(format!("{} token scores for {n} tokens", s.len())));
+            }
+        };
+        let mut bytes = [None; 256];
+        for (b, slot) in bytes.iter_mut().enumerate() {
+            *slot = ids.get(&format!("<0x{b:02X}>")).copied().or_else(|| {
+                // the byte's own text, which only an ASCII byte has as a
+                // string on its own. Not for 0: llama.cpp looks it up as a C
+                // string, "", which is never a token
+                let c = char::from(u8::try_from(b).ok()?);
+                (0 < b && b < 0x80).then(|| ids.get(c.encode_utf8(&mut [0; 4]) as &str).copied())?
+            });
+        }
+        let prepend_first = match g.get_str("tokenizer.ggml.metaspace.prepend_scheme") {
+            None | Some("never" | "always") => false,
+            Some("first") => true,
+            Some(s) => return Err(err(format!("unknown metaspace prepend scheme {s:?}"))),
+        };
+        Ok(Spm {
+            ids,
+            scores,
+            bytes,
+            add_space_prefix: get_bool(g, "tokenizer.ggml.add_space_prefix").unwrap_or(true),
+            prepend_first,
+        })
+    }
+
+    /// Tokenize `text` (spaces already "▁") onto `out`.
+    fn encode(&self, text: &str, out: &mut Vec<Token>) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let starts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+        let mut syms: Vec<Sym> = starts
+            .iter()
+            .enumerate()
+            .map(|(k, &start)| Sym {
+                start,
+                len: starts.get(k + 1).unwrap_or(&text.len()) - start,
+                prev: k.checked_sub(1),
+                next: (k + 1 < starts.len()).then_some(k + 1),
+            })
+            .collect();
+
+        let mut queue = std::collections::BinaryHeap::new();
+        let push = |queue: &mut std::collections::BinaryHeap<Bigram>,
+                    syms: &[Sym],
+                    left: Option<usize>,
+                    right: Option<usize>| {
+            let (Some(l), Some(r)) = (left, right) else {
+                return;
+            };
+            let (a, b) = (syms[l], syms[r]);
+            let joined = &text[a.start..b.start + b.len];
+            if let Some(&t) = self.ids.get(joined) {
+                queue.push(Bigram {
+                    score: self.scores[t as usize],
+                    left: l,
+                    right: r,
+                    size: joined.len(),
+                });
+            }
+        };
+        for k in 1..syms.len() {
+            push(&mut queue, &syms, Some(k - 1), Some(k));
+        }
+        while let Some(bg) = queue.pop() {
+            let (l, r) = (syms[bg.left], syms[bg.right]);
+            // skip a pair one of whose sides has since merged
+            if l.len == 0 || r.len == 0 || l.len + r.len != bg.size {
+                continue;
+            }
+            syms[bg.left].len += r.len;
+            syms[bg.right].len = 0;
+            syms[bg.left].next = r.next;
+            if let Some(n) = r.next {
+                syms[n].prev = Some(bg.left);
+            }
+            push(&mut queue, &syms, l.prev, Some(bg.left));
+            push(&mut queue, &syms, Some(bg.left), r.next);
+        }
+
+        let mut at = Some(0);
+        while let Some(k) = at {
+            let s = syms[k];
+            let piece = &text[s.start..s.start + s.len];
+            match self.ids.get(piece) {
+                Some(&t) => out.push(t),
+                // a character that isn't a token: its bytes
+                None => {
+                    for b in piece.bytes() {
+                        let t = self.bytes[b as usize].ok_or_else(|| {
+                            err(format!("the vocabulary has no token for byte 0x{b:02X}"))
+                        })?;
+                        out.push(t);
+                    }
+                }
+            }
+            at = s.next;
+        }
+        Ok(())
     }
 }
 
@@ -667,6 +931,39 @@ mod tests {
         assert_eq!(t.tokenize("ab", false).unwrap(), [2]);
         // "Ġ b" (a two-byte first character) still merges: " b" is Ġb
         assert_eq!(t.tokenize(" b", false).unwrap(), [6]);
+    }
+
+    #[test]
+    fn what_llama_cpp_does_differently_is_refused() {
+        // Phi-3 strips spaces after its special tokens, whatever the kind
+        let mut bytes = Vec::new();
+        Writer::new()
+            .str("general.name", "My-Phi3-Merge")
+            .str("tokenizer.ggml.model", "gpt2")
+            .str("tokenizer.ggml.pre", "qwen2")
+            .write(&mut bytes)
+            .unwrap();
+        let e = Tokenizer::from_gguf(&Gguf::from_reader(&bytes[..]).unwrap())
+            .err()
+            .unwrap();
+        assert!(e.0.contains("Phi-3"), "{e}");
+        // BPE with a "▁" put in front
+        let mut bytes = Vec::new();
+        Writer::new()
+            .str("tokenizer.ggml.model", "gpt2")
+            .str("tokenizer.ggml.pre", "gpt-2")
+            .str("tokenizer.ggml.metaspace.prepend_scheme", "first")
+            .kv(
+                "tokenizer.ggml.tokens",
+                Value::Array(8, vec![Value::String("a".into())]),
+            )
+            .kv("tokenizer.ggml.merges", Value::Array(8, vec![]))
+            .write(&mut bytes)
+            .unwrap();
+        let e = Tokenizer::from_gguf(&Gguf::from_reader(&bytes[..]).unwrap())
+            .err()
+            .unwrap();
+        assert!(e.0.contains("prepend scheme"), "{e}");
     }
 
     #[test]
