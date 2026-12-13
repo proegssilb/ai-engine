@@ -1,7 +1,8 @@
 # Replacing llama.cpp
 
-**Status:** proposal (2026-12-12). Nothing here is built yet. If adopted, it
-becomes decision D7 and supersedes the "llama.cpp via FFI" part of D3 and the
+**Status:** adopted as decision D7 (2026-12-13), after the first local
+deployment on llama.cpp. Phase 0 is done; the rest is not built yet. It
+supersedes the "llama.cpp via FFI" part of D3 and the
 timing in D5. The boundary from D4 stays exactly as it is: **own the loader and
 the memory manager; borrow the compute kernels.** Only the kernel library
 changes.
@@ -236,12 +237,23 @@ split mode is experimental and doesn't combine with its auto-fit.
 Each phase leaves the app working and shippable. llama.cpp stays the default
 until phase 5.
 
-**Phase 0: a real backend seam.** The `Backend` trait in
-[architecture.md](architecture.md) is still a sketch: the worker calls
-`aie_llama` directly. Introduce the trait in the worker, move today's code
-behind a `LlamaBackend`, and move tokenization out of llama.cpp to the
-`tokenizers` crate (built from GGUF metadata). Test that our tokens match
-llama.cpp's on a corpus for each supported model. No behaviour change.
+**Phase 0: a real backend seam.** *Done.* The worker used to call
+`aie_llama` directly. Now:
+- `aie-backend` holds the seam: a `Model` trait (tokenize, render a token)
+  and a `Session` trait (context size, clear the cache, generate), plus the
+  engine-neutral types (`Sampling`, `Stop`, `Generation`, `Utf8Stream`).
+  `aie-llama` implements both by delegation, with no new `unsafe`; the
+  worker's serving path (tokenize, generate, streaming) goes through the
+  traits only. Loading, placement and the placement check stay
+  engine-specific until a second engine shows what they have in common.
+- `aie-tokenizer` rebuilds the tokenizer from the GGUF's own metadata on the
+  `tokenizers` crate, following llama.cpp's rules for special tokens and
+  rendering. It supports byte-level BPE with Qwen's pre-tokenizer (Qwen 2,
+  2.5, 3) and refuses anything else with a reason. It passes all of
+  llama.cpp's own Qwen tokenizer cases, and matches llama.cpp token for token
+  on a corpus and for every token of the vocabulary (both with and without
+  special tokens). The llama.cpp backend keeps tokenizing with llama.cpp; the
+  candle backend will use `aie-tokenizer`.
 
 **Phase 1: correctness and speed spike (go/no-go).** Under `spikes/candle/`,
 run Qwen3 dense and Qwen3-30B-A3B through candle on CPU and on one V100,

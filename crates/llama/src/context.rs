@@ -2,9 +2,10 @@
 
 use crate::model::Model;
 use crate::{Error, Token, sys};
+pub use aie_backend::{Generation, Sampling, Stop, Utf8Stream};
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Context settings.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -58,42 +59,6 @@ impl ContextParams {
     }
 }
 
-/// How to pick the next token.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Sampling {
-    /// 0 = greedy.
-    pub temperature: f32,
-    pub top_k: i32,
-    pub top_p: f32,
-    pub min_p: f32,
-    pub seed: u32,
-}
-
-impl Sampling {
-    pub fn greedy() -> Sampling {
-        Sampling {
-            temperature: 0.0,
-            top_k: 0,
-            top_p: 1.0,
-            min_p: 0.0,
-            seed: 0,
-        }
-    }
-}
-
-impl Default for Sampling {
-    /// llama.cpp's CLI defaults.
-    fn default() -> Self {
-        Sampling {
-            temperature: 0.8,
-            top_k: 40,
-            top_p: 0.95,
-            min_p: 0.05,
-            seed: 0xFFFF_FFFF,
-        }
-    }
-}
-
 struct Sampler(NonNull<sys::llama_sampler>);
 
 impl Sampler {
@@ -128,39 +93,6 @@ impl Drop for Sampler {
         // SAFETY: `self.0` is the chain created in `Sampler::new`, owned by this value and
         // freed only here.
         unsafe { sys::llama_sampler_free(self.0.as_ptr()) }
-    }
-}
-
-/// Why generation stopped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stop {
-    /// The model produced an end-of-generation token.
-    EndOfText,
-    /// `max_tokens` reached.
-    Length,
-    /// The token callback asked to stop (e.g. a stop string, a cancelled request).
-    Caller,
-    /// The context is full.
-    ContextFull,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Generation {
-    pub prompt_tokens: usize,
-    /// Prompt tokens already in the cache from the previous request (#18).
-    pub reused_tokens: usize,
-    pub tokens: Vec<Token>,
-    pub stop: Stop,
-    pub prefill: Duration,
-    pub decode: Duration,
-}
-
-impl Generation {
-    pub fn prefill_tps(&self) -> f64 {
-        (self.prompt_tokens - self.reused_tokens) as f64 / self.prefill.as_secs_f64().max(1e-9)
-    }
-    pub fn decode_tps(&self) -> f64 {
-        self.tokens.len().saturating_sub(1) as f64 / self.decode.as_secs_f64().max(1e-9)
     }
 }
 
@@ -404,62 +336,5 @@ impl Drop for Context {
         // and freed only in Drop. This is the only place it is freed; the Arc<Model> field is
         // dropped after, so the model outlives the context.
         unsafe { sys::llama_free(self.ptr.as_ptr()) }
-    }
-}
-
-/// Turns token bytes into text without splitting UTF-8 characters: bytes of
-/// an incomplete character wait for the next token.
-#[derive(Default)]
-pub struct Utf8Stream {
-    pending: Vec<u8>,
-}
-
-impl Utf8Stream {
-    /// Add bytes; returns whatever is complete text so far.
-    pub fn push(&mut self, bytes: &[u8]) -> String {
-        self.pending.extend_from_slice(bytes);
-        match std::str::from_utf8(&self.pending) {
-            Ok(s) => {
-                let s = s.to_string();
-                self.pending.clear();
-                s
-            }
-            Err(e) => {
-                let good = e.valid_up_to();
-                // An invalid (not just incomplete) sequence: emit it lossily.
-                let cut = if e.error_len().is_some() {
-                    self.pending.len()
-                } else {
-                    good
-                };
-                let s = String::from_utf8_lossy(&self.pending[..cut]).into_owned();
-                self.pending.drain(..cut);
-                s
-            }
-        }
-    }
-
-    /// Whatever's left at the end (lossily).
-    pub fn finish(&mut self) -> String {
-        let s = String::from_utf8_lossy(&self.pending).into_owned();
-        self.pending.clear();
-        s
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn utf8_stream_holds_partial_characters() {
-        let mut u = Utf8Stream::default();
-        let euro = "€".as_bytes(); // 3 bytes
-        assert_eq!(u.push(b"a"), "a");
-        assert_eq!(u.push(&euro[..2]), "");
-        assert_eq!(u.push(&euro[2..]), "€");
-        assert_eq!(u.push(&[0xff, b'b']), "\u{fffd}b");
-        assert_eq!(u.push(&euro[..1]), "");
-        assert_eq!(u.finish(), "\u{fffd}");
     }
 }

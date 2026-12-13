@@ -6,6 +6,24 @@ the product direction these serve.
 
 ---
 
+## D7 — Replace llama.cpp with our own engine on candle, in phases
+
+**Status:** adopted (2026-12-13); phase 0 done. Supersedes the "llama.cpp via
+FFI" part of D3 and the timing in D5.
+
+The kernel library changes from ggml (through llama.cpp's C API) to candle;
+the boundary from D4 stays: own the loader and the memory manager, borrow the
+compute kernels. llama.cpp stays the default until the last phase.
+
+**Why:** the llama.cpp boundary is most of the workspace's `unsafe` code,
+which the project can't review well; every placement leak we found was in
+llama.cpp's loader and scheduler, which we'd own; and real batching,
+per-expert placement and a chosen disk tier are memory-manager work the C API
+doesn't reach. Candidates, phases, gates and risks are in
+[backend-replacement.md](backend-replacement.md).
+
+---
+
 ## D6 — Users place by size and tier; the engine handles the rest
 
 **Status:** adopted (2026-11-15).
