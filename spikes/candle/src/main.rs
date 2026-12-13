@@ -123,6 +123,11 @@ fn main() -> Result<()> {
             }
             tiny_moe(Path::new(out), &shape)
         }
+        Some("moe-check") => qwen3_moe_cpu::moe_check(
+            Path::new(args.get(1).context("moe-check <model.gguf> [TOKENS]")?),
+            args.get(2).map_or(Ok(1), |a| a.parse())?,
+        )
+        .map_err(Into::into),
         Some("bench-matvec") => bench::matvec(args.get(1).map_or(Ok(1), |a| a.parse())?),
         Some("bench-moe") => bench::moe(
             args.get(1).map_or("Q4_K", String::as_str),
@@ -294,6 +299,7 @@ fn compare(
             eprintln!("  candle:    {:?}", text(&cd.tokens));
         }
     }
+    eprintln!("{name}: {}", qwen3_moe_cpu::dispatch_report());
     if let Some(prefix) = profile {
         prof_llama.write(prefix, "llama")?;
         prof_candle.write(prefix, "candle")?;

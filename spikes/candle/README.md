@@ -214,7 +214,67 @@ instead of `ConcatKvCache`, and decode folds the query heads of each KV head
 into the matmul rows instead of `repeat_kv(...).contiguous()` (which copied the
 whole cache 8x per layer per token for Qwen3-30B-A3B, 32 heads over 4 KV heads).
 
-New VM numbers (real model, old vs new): pending.
+VM numbers for 278cbdd (real Qwen3-30B-A3B Q4_K_M, 8 threads): candle decode
+10.2-10.7 t/s against llama.cpp 14.0-14.1 (old path 5.8-7.8); prefill 22.8-31.4
+against 32-42; warm-up 12.4 s against 25.8 s for the old path. With 9 candle
+threads on the 8 vCPUs the spinning pool oversubscribes the machine and decode
+collapses to 3.6 t/s, so keep `CANDLE_NUM_THREADS` at the core count. On that
+run the list prompt moved from 31 to 30 of 32 teacher-forced (widest miss
+gap 0.046 to 0.329) and diverged free-running at token 2; fact and code stayed
+32 of 32.
+
+New VM numbers for the round below: pending.
+
+### Where the samples go, and what the next round changed
+
+`--profile PREFIX` now also writes `PREFIX-candle-callers.txt` (for each top
+leaf function, its 5 most common caller chains) and `PREFIX-candle-main.txt`
+(inclusive samples of the non-pool-worker threads, i.e. the serial part).
+
+- **`copy_nonoverlapping::<u8>` is not a copy.** In the 4-layer Q4_K_M repro
+  every one of its chains is `_mm256_loadu_si256` inlined into
+  `vec_dot_q4k_q8k` / `vec_dot_q6k_q8k` (the weight loads, attributed to the
+  memcpy intrinsic). It is memory stalls in the dot kernels, and model code
+  cannot remove it. The only real copies on the decode path are small (KV
+  append, rope, the per-chunk output vectors).
+- **Waits are three things.** The pool's calling thread spins in
+  `BarrierGuard::drop` for the whole of every job (it sits out of `run_job`,
+  so one of N threads is always idle: 12.5% of samples on 8 threads); idle
+  workers spin in `BarrierPool::new::{closure}` between jobs; and Q6_K
+  matmuls (attn_v, ffn_down, the output matrix) wait in
+  `execute_static`. The two `run_job`s of `run_chunked` are the largest
+  callers, about 45% of the spin in the container profile.
+- **Dispatches per decode token** (counted: `run_job` plus `QMatMul` calls
+  at one row; one pool job each; 4-layer model, so per layer plus one for the
+  output matrix): before 6 per layer (q, k, v, o, MoE gate+up, MoE down) = 25
+  for 4 layers, 289 for 48. With `AIE_SPIKE_QKV=on` (q, k, v as one job over
+  row chunks): 4 per layer = 17, 193 for 48. It is opt-in because on the
+  container it was not faster: it uses the plain `vec_dot` kernels, which lost
+  to candle's repacked tile kernels (decode 35-39 against 41-51 t/s with the
+  tile level forced to AVX2, about equal at AVX-512). Try both on the VM.
+- Router: for one token, the 128-way gate matvec, softmax and top-k run as a
+  plain loop (no candle matmul, which goes through rayon/gemm threads that
+  compete with the spinning pool workers).
+- The per-run dispatch count is printed at the end of `compare`.
+
+### List-prompt drift: rounding, not a bug
+
+`candle-spike moe-check <model.gguf> [TOKENS]` runs the same input through
+each MoE layer with the old (`QMatMul` per expert matrix) and new (row-chunked)
+expert paths and an F64 reference on the dequantized weights with the same
+routing. On the 4-layer Q4_K_M model (also with `MISTRALRS_FORCE_AVX2=1`; 1, 5,
+11 and 40 tokens) the new and old outputs differ by 2e-7 to 6e-7 (max abs, outputs
+of size about 1) except one element in a few layers that differs by 1.9e-4,
+and both are 1.4e-2 to 2.1e-2 (max) and 3.3e-3 to 3.9e-3 (rms) from the
+reference, identical to 3-4 digits. Both paths quantize the activation to Q8_K
+the same way, once per call and row (the new path once per row chunk; same
+values), and sum the experts in the same order, so the only differences
+are the float summation order of the block dot products and rare flips of one
+Q8_K rounding step (that is the 1.9e-4). Neither is more accurate. The
+drift on the real model is therefore the same kind of tiny noise amplified by
+48 layers on a near-tie; this check uses random weights, so confirm on the
+real model on the VM (`moe-check` on it needs about 3x the model size in RAM
+for the dequantized reference).
 
 ### Reproducing the AVX2 case on an AVX-512 machine
 
