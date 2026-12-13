@@ -3,8 +3,9 @@
 
 use crate::{DEFAULT_ALIGNMENT, GgmlType, MAGIC, VERSION, Value, pad};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+#[derive(Clone)]
 struct Tensor {
     name: String,
     dims: Vec<u64>,
@@ -13,7 +14,7 @@ struct Tensor {
 }
 
 /// Builds a GGUF file.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Writer {
     kv: Vec<(String, Value)>,
     tensors: Vec<Tensor>,
@@ -137,6 +138,52 @@ impl Writer {
         w.flush()
     }
 
+    /// Write the model as `count` files, as llama.cpp's `gguf-split` does:
+    /// `{prefix}-00001-of-0000N.gguf` and so on, next to each other.
+    ///
+    /// The tensors are dealt out in runs of the original order, so reading
+    /// the shards one after the other gives the tensors back in file order.
+    /// The first file keeps all the metadata; the others only say which part
+    /// they are (`split.no`, `split.count`) and what the alignment is, which
+    /// the data layout of a file depends on. Returns the paths, first first.
+    ///
+    /// Only for tests: it makes it easy to build a split model that is
+    /// byte-for-byte the same weights as a whole one.
+    pub fn write_split(&self, prefix: &Path, count: u32) -> io::Result<Vec<PathBuf>> {
+        let bad = |m: String| io::Error::new(io::ErrorKind::InvalidInput, m);
+        if count == 0 || count as usize > self.tensors.len().max(1) {
+            return Err(bad(format!(
+                "can't split {} tensors into {count} files",
+                self.tensors.len()
+            )));
+        }
+        let name = prefix
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| bad(format!("{} has no file name", prefix.display())))?;
+        let first = prefix.with_file_name(format!("{name}-00001-of-{count:05}.gguf"));
+        let paths = crate::split::part_paths(&first, count)
+            .ok_or_else(|| bad("the part names don't parse".into()))?;
+        let per = self.tensors.len().div_ceil(count as usize).max(1);
+        let mut runs = self.tensors.chunks(per);
+        for (i, path) in paths.iter().enumerate() {
+            let mut shard = Writer {
+                kv: Vec::new(),
+                tensors: runs.next().map(<[Tensor]>::to_vec).unwrap_or_default(),
+            };
+            if i == 0 {
+                shard.kv = self.kv.clone();
+            } else if let Some((k, v)) = self.kv.iter().find(|(k, _)| k == "general.alignment") {
+                shard.kv.push((k.clone(), v.clone()));
+            }
+            shard = shard
+                .kv(crate::split::SPLIT_NO, Value::U16(i as u16))
+                .kv(crate::split::SPLIT_COUNT, Value::U16(count as u16));
+            shard.write_file(path)?;
+        }
+        Ok(paths)
+    }
+
     /// Write only the header: a file `Gguf::open_header` accepts and `Gguf::open` rejects
     /// as truncated. Lets tests describe full-size models cheaply.
     pub fn write_header_file(&self, path: impl AsRef<Path>) -> io::Result<()> {
@@ -209,5 +256,42 @@ fn put_value(h: &mut Vec<u8>, v: &Value) {
         Value::U64(x) => h.extend(x.to_le_bytes()),
         Value::I64(x) => h.extend(x.to_le_bytes()),
         Value::F64(x) => h.extend(x.to_le_bytes()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::split::open_shards;
+
+    #[test]
+    fn a_split_model_has_the_same_tensors_in_order_over_numbered_files() {
+        let dir = std::env::temp_dir().join(format!("aie-write-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut w = Writer::new().str("general.architecture", "llama");
+        for i in 0..5u8 {
+            w = w.tensor_data(
+                format!("t{i}"),
+                GgmlType::F32,
+                &[2],
+                vec![i; 8], // two f32s
+            );
+        }
+        let paths = w.write_split(&dir.join("m"), 3).unwrap();
+        assert_eq!(paths.len(), 3);
+        assert!(paths[2].ends_with("m-00003-of-00003.gguf"));
+        let shards = open_shards(&paths[0], true).unwrap();
+        assert_eq!(shards.len(), 3);
+        let names: Vec<&str> = shards
+            .iter()
+            .flat_map(|s| s.gguf.tensors.iter().map(|t| t.name.as_str()))
+            .collect();
+        assert_eq!(names, ["t0", "t1", "t2", "t3", "t4"]);
+        // only the first part carries the model's own metadata
+        assert_eq!(shards[0].gguf.architecture(), Some("llama"));
+        assert_eq!(shards[1].gguf.architecture(), None);
+        // more files than tensors makes no sense
+        assert!(w.write_split(&dir.join("n"), 6).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

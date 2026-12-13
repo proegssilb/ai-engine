@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod candle;
 pub mod fit;
 pub mod llama;
 mod planner;
