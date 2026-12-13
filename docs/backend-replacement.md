@@ -302,6 +302,18 @@ llama.cpp still the default. The planner's `aie_plan::llama` compile step gets
 a sibling that emits a candle placement map; the intent and plan formats don't
 change.
 
+*Status.* Phase 2 is split into steps:
+- **2b-1 (done): choose the backend per model.** `"backend": "candle"` in an
+  intent runs that model on `aie-candle`; absent means llama.cpp. CPU only,
+  one GGUF file, everything placed in RAM (anything else is refused with a
+  reason). No NUMA binding yet, and the memory table has one Host row
+  (weights plus an f32 KV cache) instead of llama.cpp's measured one. The
+  daemon sets `RAYON_NUM_THREADS` and `CANDLE_NUM_THREADS` when it starts a
+  candle worker, because candle reads them once per process.
+- **2b-2: MoE speed**, separately (the CPU expert kernel).
+- **2c: GPU and per-tensor placement**, split GGUF files, memory accounting
+  from our own allocations, and the planner's candle placement map.
+
 **Phase 3: batching and the prefix cache.** Block KV cache, continuous
 batching in the worker, the prefix cache under sticky sessions. Lifts the
 one-request-per-worker limit; this is what closes #19.

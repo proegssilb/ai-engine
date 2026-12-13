@@ -8,6 +8,14 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ## [Unreleased]
 
+### Added
+
+- Choose the engine per model: `"backend": "candle"` in a saved intent runs
+  the model on the pure-Rust candle backend instead of llama.cpp (the
+  default). For now it runs on the CPU only, from one GGUF file, with every
+  weight placed in RAM; other placements are refused with the reason.
+  See [docs/backend-replacement.md](docs/backend-replacement.md).
+
 ## [0.1.0] - 2026-12-13
 
 The first release: the MVP of
