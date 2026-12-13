@@ -150,6 +150,65 @@ fn errors() {
     assert_eq!(a.kv, None);
 }
 
+/// A two-file model the way gguf-split writes it: metadata in the first
+/// file, tensors in both, `split.count`/`split.no` (u16) in each (issue #8).
+#[test]
+fn split_model_reads_every_file() {
+    use aie_gguf::Value;
+    let dir = std::env::temp_dir().join(format!("aie-anatomy-split-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = dir.join("m-00001-of-00002.gguf");
+    Writer::new()
+        .str("general.architecture", "x")
+        .u32("x.block_count", 1)
+        .kv("split.count", Value::U16(2))
+        .kv("split.no", Value::U16(0))
+        .tensor("token_embd.weight", GgmlType::F32, &[8, 4])
+        .tensor("blk.0.attn_q.weight", GgmlType::F32, &[8, 8])
+        .write_header_file(&first)
+        .unwrap();
+    Writer::new()
+        .kv("split.count", Value::U16(2))
+        .kv("split.no", Value::U16(1))
+        .tensor("per_layer_token_embd.weight", GgmlType::F32, &[8, 100])
+        .write_header_file(dir.join("m-00002-of-00002.gguf"))
+        .unwrap();
+
+    let shards = aie_gguf::open_shards(&first, false).unwrap();
+    assert_eq!(shards.len(), 2);
+    let a = Anatomy::from_shards(&shards).unwrap();
+    assert_eq!(a.parts.len(), 3);
+    assert_eq!(a.total_bytes(), (8 * 4 + 8 * 8 + 8 * 100) * 4);
+    assert_eq!(
+        a.subsystem_bytes()[&Subsystem::Embeddings],
+        (8 * 4 + 8 * 100) * 4
+    );
+    // The first file alone is what was read before: shard 2 was missing.
+    let first_only = Anatomy::from_gguf(&Gguf::open_header(&first).unwrap()).unwrap();
+    assert_eq!(first_only.parts.len(), 2);
+
+    // Opening a later part, or with a part missing, is an error.
+    assert!(aie_gguf::open_shards(&dir.join("m-00002-of-00002.gguf"), false).is_err());
+    std::fs::remove_file(dir.join("m-00002-of-00002.gguf")).unwrap();
+    let e = aie_gguf::open_shards(&first, false)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("part 2 of 2"), "{e}");
+
+    // The same tensor in two files.
+    Writer::new()
+        .kv("split.count", Value::U16(2))
+        .kv("split.no", Value::U16(1))
+        .tensor("blk.0.attn_q.weight", GgmlType::F32, &[8, 8])
+        .write_header_file(dir.join("m-00002-of-00002.gguf"))
+        .unwrap();
+    let shards = aie_gguf::open_shards(&first, false).unwrap();
+    assert_eq!(
+        Anatomy::from_shards(&shards).unwrap_err(),
+        Error::DuplicateTensor("blk.0.attn_q.weight".into())
+    );
+}
+
 /// Qwen3-Next / Qwen 4 shape: a scalar `head_count_kv`, attention K/V in
 /// every 4th layer, gated delta nets (with their own fused `attn_qkv` and
 /// `ssm_*` tensors) in the rest (issue #9).
@@ -207,6 +266,65 @@ fn hybrid_counts_kv_only_in_attention_layers() {
     );
     assert_eq!(a.recurrent_bytes(0), state);
     assert_eq!(a.recurrent_bytes(3), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A multi-token-prediction head after the trunk (Qwen 4, GLM 4.5): the
+/// last `nextn_predict_layers` blocks, which llama.cpp skips unless it is
+/// asked for speculative decoding, have no parts or KV, but still count as
+/// layers.
+#[test]
+fn mtp_layers_are_left_out() {
+    use aie_gguf::Value;
+    let dir = std::env::temp_dir().join(format!("aie-anatomy-mtp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("mtp.gguf");
+    let mut w = Writer::new()
+        .str("general.architecture", "qwen4exp")
+        .u32("qwen4exp.block_count", 5)
+        .u32("qwen4exp.nextn_predict_layers", 1)
+        .u32("qwen4exp.embedding_length", 64)
+        .u32("qwen4exp.attention.head_count", 16)
+        // an entry per block, the MTP head's included
+        .kv(
+            "qwen4exp.attention.head_count_kv",
+            Value::Array(4, vec![Value::U32(2); 5]),
+        )
+        .u32("qwen4exp.attention.key_length", 256)
+        .u32("qwen4exp.attention.value_length", 256)
+        // llama.cpp needs it for qwen4exp, and so does the anatomy
+        .u32("qwen4exp.attention.indexer.key_length", 128);
+    for l in 0..5 {
+        for t in ["attn_q", "attn_k", "attn_v", "attn_output"] {
+            w = w.tensor(format!("blk.{l}.{t}.weight"), GgmlType::F32, &[4]);
+        }
+    }
+    w = w.tensor("blk.4.nextn.eh_proj.weight", GgmlType::F32, &[4]);
+    w.write_header_file(&p).unwrap();
+    let a = Anatomy::from_gguf(&Gguf::open_header(&p).unwrap()).unwrap();
+    // still a layer, as llama.cpp numbers layers for n_gpu_layers
+    assert_eq!(a.layers, 5);
+    assert!(
+        a.parts.iter().all(|p| !p.name.starts_with("blk.4.")),
+        "{:?}",
+        a.parts
+    );
+    assert_eq!(a.parts.len(), 16);
+    assert_eq!(a.kv_heads_by_layer, [2, 2, 2, 2]);
+    assert_eq!(a.kv.unwrap().layers, 4);
+    assert_eq!(a.kv_bytes(4, 1000, 2), 0);
+    assert_eq!(a.recurrent_bytes(4), 0);
+    // more MTP blocks than blocks is bad metadata
+    Writer::new()
+        .str("general.architecture", "qwen4exp")
+        .u32("qwen4exp.block_count", 2)
+        .u32("qwen4exp.nextn_predict_layers", 3)
+        .write_header_file(&p)
+        .unwrap();
+    assert!(matches!(
+        Anatomy::from_gguf(&Gguf::open_header(&p).unwrap()),
+        Err(Error::BadMetadata(_))
+    ));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -299,5 +417,84 @@ fn a_partial_tensor_table_keeps_every_layers_kv() {
     let a = Anatomy::from_gguf(&Gguf::open_header(&p).unwrap()).unwrap();
     assert_eq!(a.kv_heads_by_layer, [2, 2, 2, 2]);
     assert_eq!(a.kv_bytes_per_token(2), 4 * a.kv_bytes(0, 1, 2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Qwen 4 (`qwen4exp`) shape: QSA keeps an indexer key cache next to the
+/// KV cache of each attention layer. llama.cpp caches the raw key and, when
+/// the keys are pooled (a compress ratio above 0), the pooled key beside it.
+/// On the real Qwen4-35B-A3B at 262144 tokens llama.cpp reported a 5120 MiB
+/// KV cache and a 1280 MiB indexer cache over its 10 attention layers.
+#[test]
+fn qwen4_counts_the_indexer_key_cache() {
+    use aie_gguf::Value;
+    let dir = std::env::temp_dir().join(format!("aie-anatomy-qwen4-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let header = |name: &str, ratio: u32| {
+        let p = dir.join(name);
+        let mut w = Writer::new()
+            .str("general.architecture", "qwen4exp")
+            .u32("qwen4exp.block_count", 8)
+            .u32("qwen4exp.embedding_length", 2048)
+            .u32("qwen4exp.attention.head_count", 16)
+            .u32("qwen4exp.attention.head_count_kv", 2)
+            .u32("qwen4exp.attention.key_length", 256)
+            .u32("qwen4exp.attention.value_length", 256)
+            .u32("qwen4exp.attention.indexer.head_count", 4)
+            .u32("qwen4exp.attention.indexer.key_length", 128)
+            .kv(
+                "qwen4exp.attention.compress_ratios",
+                Value::Array(
+                    4,
+                    (0..8)
+                        .map(|l| Value::U32(if l % 4 == 3 { ratio } else { 0 }))
+                        .collect(),
+                ),
+            )
+            .u32("qwen4exp.ssm.conv_kernel", 4)
+            .u32("qwen4exp.ssm.inner_size", 4096)
+            .u32("qwen4exp.ssm.state_size", 128)
+            .u32("qwen4exp.ssm.group_count", 16);
+        for l in 0..8 {
+            let names: &[&str] = if l % 4 == 3 {
+                &["attn_q", "attn_k", "attn_v", "attn_output"]
+            } else {
+                &["attn_qkv", "attn_gate", "ssm_conv1d", "ssm_out"]
+            };
+            for t in names {
+                w = w.tensor(format!("blk.{l}.{t}.weight"), GgmlType::F32, &[4]);
+            }
+        }
+        w.write_header_file(&p).unwrap();
+        Anatomy::from_gguf(&Gguf::open_header(&p).unwrap()).unwrap()
+    };
+
+    let a = header("pooled.gguf", 4);
+    // 2 heads x (256 + 256) for K/V, plus 128 x 2 for the indexer
+    assert_eq!(a.indexer_kv_len, 256);
+    assert_eq!(a.kv_bytes(3, 1000, 2), (1024 + 256) * 2 * 1000);
+    assert_eq!(a.kv_bytes(0, 1000, 2), 0);
+    assert_eq!(a.kv_bytes_per_token(2), 2 * (1024 + 256) * 2);
+    // the real model: 10 attention layers at 262144 tokens, f16
+    assert_eq!(10 * a.kv_bytes(3, 262144, 2), (5120 + 1280) * 1024 * 1024);
+
+    let a = header("unpooled.gguf", 0);
+    assert_eq!(a.indexer_kv_len, 128);
+
+    // llama.cpp won't load a qwen4exp model without the indexer's key
+    // length, so neither does the anatomy
+    let p = dir.join("no-indexer.gguf");
+    Writer::new()
+        .str("general.architecture", "qwen4exp")
+        .u32("qwen4exp.block_count", 4)
+        .u32("qwen4exp.embedding_length", 2048)
+        .u32("qwen4exp.attention.head_count", 16)
+        .u32("qwen4exp.attention.head_count_kv", 2)
+        .write_header_file(&p)
+        .unwrap();
+    assert!(matches!(
+        Anatomy::from_gguf(&Gguf::open_header(&p).unwrap()),
+        Err(Error::BadMetadata(_))
+    ));
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -22,6 +22,11 @@ struct Cli {
         default_value = "127.0.0.1:11435"
     )]
     host: String,
+    /// The daemon's management address, when it has one: `pull`, `add`,
+    /// `rm` and `place` go there instead of --host. For `serve`, where to
+    /// put the web UI and model management (see README).
+    #[arg(long, global = true, env = "AIE_MANAGEMENT_HOST")]
+    management_host: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -29,10 +34,30 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the daemon (API on AIE_HOST; data in AIE_HOME, default ~/.ai-engine).
+    /// With --management-host / AIE_MANAGEMENT_HOST (or management_listen in
+    /// config.toml) set, the web UI and model management move to that
+    /// address, and AIE_HOST keeps only inference.
     Serve,
     /// Download a model: hf.co/OWNER/REPO[:TAG] or REGISTRY/REPO[:TAG].
     Pull {
         model: String,
+        /// Which store (disk) to put it in, by root path; default the first.
+        #[arg(long)]
+        store: Option<String>,
+    },
+    /// Add a GGUF file that's already on this machine to the store, as
+    /// local/NAME[:TAG]. A split model is added from its first part
+    /// (NAME-00001-of-0000N.gguf), the other parts with it. The file is
+    /// hard-linked into the store when it's on the store's disk, else copied.
+    Add {
+        path: PathBuf,
+        /// NAME or NAME:TAG (default: the file name, tag latest).
+        #[arg(long)]
+        name: Option<String>,
+        /// Copy even when a hard link would do, so the store doesn't share
+        /// the original file.
+        #[arg(long)]
+        copy: bool,
         /// Which store (disk) to put it in, by root path; default the first.
         #[arg(long)]
         store: Option<String>,
@@ -96,12 +121,30 @@ fn main() {
         .build()
         .expect("tokio runtime");
     let result = rt.block_on(async move {
+        // where model management goes: the management address if there is one
+        let mgmt = cli
+            .management_host
+            .clone()
+            .filter(|h| !h.trim().is_empty())
+            .unwrap_or_else(|| cli.host.clone());
         match cli.cmd {
             Cmd::Serve => {
                 let mut cfg = aie_daemon::Config::load()?;
                 if std::env::var_os("AIE_HOST").is_some() || cli.host != "127.0.0.1:11435" {
                     cfg.listen = aie_daemon::config::parse_host(&cli.host)
                         .ok_or(format!("bad --host {}", cli.host))?;
+                }
+                // the flag or AIE_MANAGEMENT_HOST overrides config.toml; an
+                // empty one means one address
+                if let Some(h) = &cli.management_host {
+                    cfg.management_listen = if h.trim().is_empty() {
+                        None
+                    } else {
+                        Some(
+                            aie_daemon::config::parse_host(h)
+                                .ok_or(format!("bad --management-host {h}"))?,
+                        )
+                    };
                 }
                 aie_daemon::serve(cfg).await
             }
@@ -125,11 +168,20 @@ fn main() {
                     .map_err(|e| format!("{}: {e}", config.display()))?;
                 aie_worker::run(cfg, &socket).await
             }
-            Cmd::Pull { model, store } => pull(&cli.host, &model, store).await,
+            Cmd::Pull { model, store } => {
+                let body = json!({ "model": model, "stream": true, "store": store });
+                progress_call(&mgmt, "/api/pull", body).await
+            }
+            Cmd::Add {
+                path,
+                name,
+                copy,
+                store,
+            } => add(&mgmt, &path, name, copy, store).await,
             Cmd::List => list(&cli.host).await,
             Cmd::Rm { model } => {
                 call(
-                    &cli.host,
+                    &mgmt,
                     reqwest::Method::DELETE,
                     "/api/delete",
                     Some(json!({ "model": model })),
@@ -145,7 +197,7 @@ fn main() {
                 set,
                 auto,
                 reload,
-            } => place(&cli.host, &model, set, auto, reload).await,
+            } => place(&mgmt, &model, set, auto, reload).await,
         }
     });
     if let Err(e) = result {
@@ -154,12 +206,51 @@ fn main() {
     }
 }
 
+/// An HTTP client for the daemon, sending `AIE_API_KEY` (if set) as the
+/// bearer key that a daemon with API keys asks for.
+fn client() -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Ok(k) = std::env::var("AIE_API_KEY")
+        && !k.trim().is_empty()
+        && let Ok(mut v) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", k.trim()))
+    {
+        v.set_sensitive(true);
+        headers.insert(reqwest::header::AUTHORIZATION, v);
+    }
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap_or_default()
+}
+
 fn url(host: &str, path: &str) -> String {
-    let h = host.trim_end_matches('/');
-    if h.starts_with("http") {
-        format!("{h}{path}")
+    format!("{}{path}", base_url(host))
+}
+
+/// The daemon's base URL from an address as `serve` takes it (`host:port`,
+/// `host`, `:port`), so --host and --management-host mean the same thing
+/// to both. A wildcard listen address (`0.0.0.0`, `::`) is reached on
+/// loopback; an `https://` URL is used as given.
+fn base_url(host: &str) -> String {
+    let h = host.trim().trim_end_matches('/');
+    if h.starts_with("https://") {
+        return h.to_string();
+    }
+    let bare = h.trim_start_matches("http://");
+    if let Some(mut a) = aie_daemon::config::parse_host(bare) {
+        if a.ip().is_unspecified() {
+            a.set_ip(match a.ip() {
+                std::net::IpAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+                std::net::IpAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+            });
+        }
+        return format!("http://{a}");
+    }
+    // a host name: the default port unless it has one
+    if bare.contains(':') {
+        format!("http://{bare}")
     } else {
-        format!("http://{h}{path}")
+        format!("http://{bare}:{}", aie_daemon::config::DEFAULT_PORT)
     }
 }
 
@@ -169,7 +260,7 @@ async fn call(
     path: &str,
     body: Option<Value>,
 ) -> Result<Value, String> {
-    let mut req = reqwest::Client::new().request(method, url(host, path));
+    let mut req = client().request(method, url(host, path));
     if let Some(b) = body {
         req = req.json(&b);
     }
@@ -197,13 +288,77 @@ fn human(b: u64) -> String {
     }
 }
 
-async fn pull(host: &str, model: &str, store: Option<String>) -> Result<(), String> {
-    let mut resp = reqwest::Client::new()
-        .post(url(host, "/api/pull"))
-        .json(&json!({ "model": model, "stream": true, "store": store }))
+/// The name `add` gives a file when none is given: its file name without
+/// `.gguf` and a split part's `-0000N-of-0000M`, with anything a model name
+/// can't hold replaced by `-`.
+fn default_add_name(path: &std::path::Path) -> String {
+    let file = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut stem = file.strip_suffix(".gguf").unwrap_or(&file).to_string();
+    if let Some((rest, of)) = stem.rsplit_once("-of-")
+        && let Some((name, idx)) = rest.rsplit_once('-')
+        && idx.len() == 5
+        && of.len() == 5
+        && idx.chars().chain(of.chars()).all(|c| c.is_ascii_digit())
+    {
+        stem = name.to_string();
+    }
+    let name: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "-_.".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let name = name.trim_matches('.').to_string();
+    if name.is_empty() {
+        "model".into()
+    } else {
+        name
+    }
+}
+
+async fn add(
+    host: &str,
+    path: &std::path::Path,
+    name: Option<String>,
+    copy: bool,
+    store: Option<String>,
+) -> Result<(), String> {
+    // The daemon reads the file, so send it an absolute path; not resolved
+    // through symlinks, so a split model's other parts are found beside the
+    // path as given.
+    let abs = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !abs.is_file() {
+        return Err(format!("{}: not a file", path.display()));
+    }
+    let name = name.unwrap_or_else(|| default_add_name(&abs));
+    let body = json!({ "path": abs, "name": name, "copy": copy, "store": store, "stream": true });
+    progress_call(host, "/api/aie/add", body).await
+}
+
+/// POST `body` to an endpoint that streams `/api/pull`-style progress, and
+/// show the progress on stderr.
+async fn progress_call(host: &str, path: &str, body: Value) -> Result<(), String> {
+    let mut resp = client()
+        .post(url(host, path))
+        .json(&body)
         .send()
         .await
         .map_err(|e| format!("can't reach the daemon at {host} ({e})"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let v: Value = resp.json().await.unwrap_or(Value::Null);
+        return Err(v["error"]
+            .as_str()
+            .map(String::from)
+            .unwrap_or_else(|| format!("HTTP {status}")));
+    }
     let mut buf = Vec::new();
     let mut progress = PullProgress::new(std::io::stderr().is_terminal());
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
@@ -350,7 +505,7 @@ impl PullProgress {
 /// stdout as it arrives, and a dim line on stderr says how many tokens and how
 /// fast. Returns the reply, so a conversation can keep its history.
 async fn chat_turn(host: &str, model: &str, history: &[Value]) -> Result<String, String> {
-    let mut resp = reqwest::Client::new()
+    let mut resp = client()
         .post(url(host, "/api/chat"))
         .json(&json!({ "model": model, "messages": history, "stream": true }))
         .send()
@@ -459,16 +614,17 @@ async fn list(host: &str) -> Result<(), String> {
 async fn ps(host: &str) -> Result<(), String> {
     let v = call(host, reqwest::Method::GET, "/api/ps", None).await?;
     println!(
-        "{:<55} {:>10} {:>10} {:>7}  UNTIL",
-        "NAME", "SIZE", "ON GPU", "CONTEXT"
+        "{:<55} {:>10} {:>10} {:>7} {:>6}  UNTIL",
+        "NAME", "SIZE", "ON GPU", "CONTEXT", "QUEUED"
     );
     for m in v["models"].as_array().into_iter().flatten() {
         println!(
-            "{:<55} {:>10} {:>10} {:>7}  {}",
+            "{:<55} {:>10} {:>10} {:>7} {:>6}  {}",
             m["name"].as_str().unwrap_or(""),
             human(m["size"].as_u64().unwrap_or(0)),
             human(m["size_vram"].as_u64().unwrap_or(0)),
             m["context_length"].as_u64().unwrap_or(0),
+            m["queued"].as_u64().unwrap_or(0),
             m["expires_at"].as_str().unwrap_or("")
         );
     }
@@ -553,6 +709,14 @@ async fn place(
         loaded["description"].as_str().unwrap_or(""),
         loaded["n_ctx"],
         match loaded["misplaced"].as_u64() {
+            // automatic placement records where the load put things (the
+            // loaded worker's mode, not the saved intent, which may be newer)
+            _ if loaded["plan_measured"] == true => match loaded["unmeasured"].as_u64() {
+                Some(0) | None => "placement as measured after loading".to_string(),
+                Some(n) => format!(
+                    "placement as measured after loading; {n} weights unmeasured, shown where llama.cpp predicted"
+                ),
+            },
             Some(0) => "every weight verified where planned".to_string(),
             Some(n) => format!("{n} WEIGHTS NOT WHERE PLANNED"),
             None => String::new(),
@@ -667,6 +831,32 @@ fn urlencode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_forms() {
+        assert_eq!(base_url("127.0.0.1:11436"), "http://127.0.0.1:11436");
+        assert_eq!(base_url(":11436"), "http://127.0.0.1:11436");
+        assert_eq!(base_url("0.0.0.0:11436"), "http://127.0.0.1:11436");
+        assert_eq!(base_url("[::]:11436"), "http://[::1]:11436");
+        assert_eq!(base_url("http://127.0.0.1:1/"), "http://127.0.0.1:1");
+        assert_eq!(base_url("mgmt-box"), "http://mgmt-box:11435");
+        assert_eq!(base_url("mgmt-box:9"), "http://mgmt-box:9");
+        assert_eq!(base_url("https://ai.example/"), "https://ai.example");
+    }
+
+    #[test]
+    fn add_names_a_file_after_itself() {
+        use std::path::Path;
+        let n = |p: &str| default_add_name(Path::new(p));
+        assert_eq!(n("/m/Qwen3-8B-Q4_K_M.gguf"), "Qwen3-8B-Q4_K_M");
+        assert_eq!(
+            n("/m/Qwen3.8-Flash-Next-IQ3_S-00001-of-00002.gguf"),
+            "Qwen3.8-Flash-Next-IQ3_S"
+        );
+        assert_eq!(n("/ollama/blobs/sha256-0123abcd"), "sha256-0123abcd");
+        assert_eq!(n("/m/my model (v2).gguf"), "my-model--v2-");
+        assert_eq!(n("/m/.gguf"), "model");
+    }
 
     #[test]
     fn pull_progress_off_a_terminal_prints_a_line_per_ten_percent() {

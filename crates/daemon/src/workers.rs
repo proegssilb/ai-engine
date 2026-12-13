@@ -94,6 +94,12 @@ impl Worker {
     pub fn is_busy(&self) -> bool {
         self.active.load(Ordering::SeqCst) > 0
     }
+
+    /// Requests waiting their turn: a copy serves one at a time, in the
+    /// order they arrive (#19), so every active request but one waits.
+    pub fn queued(&self) -> usize {
+        self.active.load(Ordering::SeqCst).saturating_sub(1)
+    }
 }
 
 /// Holds a worker busy for the length of a request; on drop it's marked used.
@@ -225,6 +231,15 @@ impl Manager {
         self.lease_for(spec, keep_alive, None).await
     }
 
+    /// A client session's key for `model`, as sent to the worker so that
+    /// only that session's requests reuse each other's cache. The session
+    /// id is the client's own string, so it works like a shared secret: two
+    /// clients that send the same id share a cache. The per-daemon random
+    /// seed only keeps the key itself unpredictable.
+    pub fn cache_key(&self, model: &str, session: &str) -> u64 {
+        self.session_hash.hash_one((model, session))
+    }
+
     /// [`Manager::lease`] for a client session: it goes back to the copy
     /// that served it last, whose cache most likely holds its conversation
     /// (#18), even if that copy is busy. A new session, or one whose copy
@@ -238,7 +253,7 @@ impl Manager {
         session: Option<&str>,
     ) -> Result<Lease, String> {
         // only a hash is kept, so long session ids cost no memory here
-        let key = session.map(|s| self.session_hash.hash_one((&spec.name, s)));
+        let key = session.map(|s| self.cache_key(&spec.name, s));
         let held = key.and_then(|k| self.sessions.lock().unwrap().get(&k).copied());
         let mut w = match held {
             Some(copy) => self.claim_copy(spec, copy).await,
@@ -419,6 +434,7 @@ impl Manager {
 
     fn worker_config(&self, spec: &LoadSpec) -> aie_worker::Config {
         aie_worker::Config {
+            reclaim: Default::default(),
             model: spec.path.clone(),
             placement: spec.placement.clone(),
             pin: aie_llama_pin_defaults(),
@@ -434,7 +450,13 @@ impl Manager {
 
     /// What loading `spec` would need, from llama.cpp's dry run in a short-lived
     /// process (the daemon doesn't link a GPU backend's state). Loads nothing.
-    pub async fn dry_run(&self, spec: &LoadSpec) -> Result<aie_worker::DryRun, String> {
+    /// `reclaim`: memory per device that will be free by the time it loads
+    /// (what the model's loaded copies hold), counted as free by its check.
+    pub async fn dry_run(
+        &self,
+        spec: &LoadSpec,
+        reclaim: &std::collections::BTreeMap<String, u64>,
+    ) -> Result<aie_worker::DryRun, String> {
         let run = self.cfg.home.join("run");
         tokio::fs::create_dir_all(&run)
             .await
@@ -445,8 +467,9 @@ impl Manager {
             sanitize(&spec.name),
             std::process::id()
         ));
-        let json =
-            serde_json::to_vec_pretty(&self.worker_config(spec)).map_err(|e| e.to_string())?;
+        let mut wcfg = self.worker_config(spec);
+        wcfg.reclaim = reclaim.clone();
+        let json = serde_json::to_vec_pretty(&wcfg).map_err(|e| e.to_string())?;
         tokio::fs::write(&cfg_path, json)
             .await
             .map_err(|e| e.to_string())?;

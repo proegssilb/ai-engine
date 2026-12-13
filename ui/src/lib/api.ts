@@ -151,6 +151,10 @@ export interface Placement {
     recurrent: { layers: number; bytes_per_layer: number } | null
     bytes: number
     subsystems: Record<string, number>
+    /** bytes of "other" in no layer: they stay in the model file; the rest follow their layer */
+    other_outside_layers?: number
+    /** what "other" holds, by tensor name with the layer number taken out, biggest first */
+    other_parts?: OtherPart[]
   }
   intent: Intent | null
   /** a saved placement that isn't loaded: subsystem -> tier key -> bytes it would use */
@@ -159,6 +163,10 @@ export interface Placement {
     description: string
     n_ctx: number
     misplaced: number
+    /** automatic placement: the plan is what the load check measured, so there's nothing to verify it against */
+    plan_measured: boolean
+    /** of those, weights the check never located, which keep llama.cpp's predicted tier */
+    unmeasured: number
     load_ms: number
     /** subsystem label -> tier key (gpu0, ram, disk) -> bytes */
     planned: Record<string, Record<string, number>>
@@ -232,8 +240,36 @@ export interface ApplyResult {
 
 export class ApiError extends Error {}
 
+const KEY = 'aie-api-key'
+
+/** The server's API key for this browser, if one was entered. */
+function authHeaders(): Record<string, string> {
+  const k = localStorage.getItem(KEY)
+  return k ? { authorization: `Bearer ${k}` } : {}
+}
+
+/**
+ * Fetch with the stored API key. On a 401 (the server has keys set and
+ * this browser has none, or a stale one), ask for the key once and try
+ * again; the key is kept only if the server accepts it.
+ */
+async function send(path: string, init: RequestInit): Promise<Response> {
+  const go = (extra: Record<string, string>) =>
+    fetch(path, { ...init, headers: { ...(init.headers as Record<string, string>), ...extra } })
+  const r = await go(authHeaders())
+  if (r.status !== 401) return r
+  // the stored key (if any) was refused: forget it
+  localStorage.removeItem(KEY)
+  const k = window.prompt('This server needs an API key for this action. Enter it:')?.trim()
+  if (!k) return r
+  const again = await go({ authorization: `Bearer ${k}` })
+  // keep the key only once the server has taken it
+  if (again.status !== 401) localStorage.setItem(KEY, k)
+  return again
+}
+
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const r = await fetch(path, {
+  const r = await send(path, {
     method,
     headers: body === undefined ? {} : { 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -265,7 +301,7 @@ export const api = {
 
   /** Pull with progress; resolves when done, rejects on error. */
   async pull(model: string, progress: (status: string, done?: number, total?: number) => void) {
-    const r = await fetch('/api/pull', { method: 'POST', body: JSON.stringify({ model, stream: true }) })
+    const r = await send('/api/pull', { method: 'POST', body: JSON.stringify({ model, stream: true }) })
     if (!r.ok || !r.body) throw new ApiError(`HTTP ${r.status}`)
     const reader = r.body.getReader()
     const dec = new TextDecoder()
@@ -310,4 +346,14 @@ export function tierLabel(key: string): string {
 export function tierFromKey(key: string): Tier {
   if (key.startsWith('gpu')) return { Gpu: Number(key.slice(3)) }
   return key === 'ram' ? 'Ram' : 'Disk'
+}
+
+/** One kind of tensor in a model's "other" group. */
+export interface OtherPart {
+  /** `blk.*.name.weight` for one in every layer */
+  name: string
+  tensors: number
+  bytes: number
+  /** inside layers, so it goes where the core layers go; else it stays in the model file */
+  in_layers: boolean
 }

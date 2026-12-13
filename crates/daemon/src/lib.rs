@@ -9,13 +9,14 @@ pub mod api;
 pub mod apply;
 pub mod config;
 pub mod memory;
+pub mod sampling;
 pub mod stores;
 pub mod workers;
 
 pub use config::Config;
 
 use aie_plan::Intent;
-use aie_proto::worker::{GenerateEvent, GenerateRequest, Sampling, generate_request::Input};
+use aie_proto::worker::{GenerateEvent, GenerateRequest, generate_request::Input};
 use aie_store::ModelRef;
 use aie_worker::Placement;
 use futures_util::{Stream, StreamExt};
@@ -34,6 +35,8 @@ pub struct Daemon {
     pub memory: memory::Sampler,
     /// One pull at a time (the store serialises per blob).
     pub pulling: tokio::sync::Mutex<()>,
+    /// Each model's own sampling defaults.
+    pub defaults: sampling::Cache,
 }
 
 /// An API error: HTTP status, message, and a machine-readable code for the
@@ -51,6 +54,9 @@ impl ApiError {
     }
     pub fn bad_request(m: impl Into<String>) -> Self {
         ApiError(400, m.into(), None)
+    }
+    pub fn conflict(m: impl Into<String>) -> Self {
+        ApiError(409, m.into(), None)
     }
     pub fn internal(m: impl Into<String>) -> Self {
         ApiError(500, m.into(), None)
@@ -84,9 +90,11 @@ pub struct Resolved {
 
 /// How a request wants to generate.
 pub struct GenOptions {
-    pub sampling: Sampling,
+    /// What the request set; the rest comes from the model ([`sampling`]).
+    pub sampling: sampling::Requested,
     pub max_tokens: u32,
-    pub stop: Vec<String>,
+    /// `None` = the model's stop list; `Some(vec![])` = no stop strings.
+    pub stop: Option<Vec<String>>,
     pub n_ctx: Option<u32>,
     /// `None` = stay loaded; `Some(0)` = unload right after.
     pub keep_alive: Option<Duration>,
@@ -107,6 +115,7 @@ impl Daemon {
             stores,
             hub,
             pulling: tokio::sync::Mutex::new(()),
+            defaults: Default::default(),
         }))
     }
 
@@ -128,10 +137,10 @@ impl Daemon {
                     manifest: None,
                 })
             }
-            ModelRef::Oci(o) => {
+            r @ (ModelRef::Oci(_) | ModelRef::Added(_)) => {
                 let m = self
                     .stores
-                    .get(&ModelRef::Oci(o))
+                    .get(&r)
                     .map_err(|e| ApiError::internal(e.to_string()))?
                     .ok_or_else(|| {
                         ApiError::not_found(format!("model {name} not found; pull it first"))
@@ -277,6 +286,10 @@ impl Daemon {
         ApiError,
     > {
         let r = self.resolve(model)?;
+        let defaults = self.defaults.get(&r).await;
+        let sampling = defaults.apply(&o.sampling);
+        // an omitted stop list takes the model's; an explicit [] means none
+        let stop = o.stop.unwrap_or_else(|| defaults.stop());
         let spec = self.load_spec(&r, o.n_ctx)?;
         let lease = self
             .workers
@@ -286,9 +299,18 @@ impl Daemon {
         let mut client = lease.client();
         let req = GenerateRequest {
             input: Some(input),
-            sampling: Some(o.sampling),
+            sampling: Some(sampling),
             max_tokens: o.max_tokens,
-            stop: o.stop,
+            stop,
+            cache_key: match o.session.as_deref() {
+                Some(s) => Some(self.workers.cache_key(&spec.name, s)),
+                None if self.cfg.anonymous_cache => None,
+                // a fresh random key: matches no other request's
+                None => Some(std::hash::BuildHasher::hash_one(
+                    &std::hash::RandomState::new(),
+                    (),
+                )),
+            },
         };
         let unload_after = o.keep_alive == Some(Duration::ZERO);
         let stream = match client.generate(req).await {
@@ -367,6 +389,13 @@ impl Drop for LeasedStream {
 /// Serve until Ctrl-C / SIGTERM, then stop every worker.
 pub async fn serve(cfg: Config) -> Result<(), String> {
     let listen = cfg.listen;
+    if let Some(m) = cfg.management_listen
+        && config::overlap(listen, m)
+    {
+        return Err(format!(
+            "management_listen ({m}) overlaps listen ({listen}): use another port, or leave it unset to serve everything on one address"
+        ));
+    }
     let d = Daemon::new(cfg)?;
     let reaper = d.workers.clone();
     let sampler = d.clone();
@@ -382,9 +411,19 @@ pub async fn serve(cfg: Config) -> Result<(), String> {
             reaper.reap().await;
         }
     });
+    // Bind both before serving either, so a taken port fails at start.
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .map_err(|e| format!("{listen}: {e}"))?;
+    let management = match d.cfg.management_listen {
+        Some(addr) => Some((
+            addr,
+            tokio::net::TcpListener::bind(addr)
+                .await
+                .map_err(|e| format!("management_listen {addr}: {e}"))?,
+        )),
+        None => None,
+    };
     eprintln!(
         "workers start {}",
         if d.workers.swap_free_scope() {
@@ -402,21 +441,75 @@ pub async fn serve(cfg: Config) -> Result<(), String> {
             .collect::<Vec<_>>()
             .join(", ")
     );
+    if let Some((addr, _)) = &management {
+        eprintln!(
+            "management and web UI on http://{addr}/ui/; http://{listen} serves inference only"
+        );
+    }
+    // One signal stops both servers; so does either one failing.
+    let stop = Arc::new(tokio::sync::watch::channel(false).0);
+    let on_signal = stop.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        on_signal.send_replace(true);
+    });
     let workers = d.workers.clone();
-    axum::serve(listener, api::router(d))
-        .with_graceful_shutdown(async {
-            let mut term =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                    .expect("signal");
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = term.recv() => {}
+    let result = match management {
+        None => run(listener, api::router(d), &stop).await,
+        Some((_, mgmt)) => {
+            let (a, b) = tokio::join!(
+                run(listener, api::inference_router(d.clone()), &stop),
+                run(mgmt, api::management_router(d), &stop),
+            );
+            a.and(b)
+        }
+    };
+    workers.shutdown().await;
+    result
+}
+
+/// Ctrl-C or SIGTERM. If neither can be watched the daemon runs until
+/// killed, rather than stopping as soon as it starts.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            eprintln!("can't watch for Ctrl-C: {e}");
+            std::future::pending::<()>().await;
+        }
+    };
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut t) => {
+                t.recv().await;
             }
+            Err(e) => {
+                eprintln!("can't watch for SIGTERM: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = term => {}
+    }
+}
+
+/// Serve one address until `stop` turns true. A server that fails sets it,
+/// so the other drains gracefully too rather than being cut off.
+async fn run(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    stop: &tokio::sync::watch::Sender<bool>,
+) -> Result<(), String> {
+    let mut rx = stop.subscribe();
+    let r = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = rx.wait_for(|s| *s).await;
         })
         .await
-        .map_err(|e| e.to_string())?;
-    workers.shutdown().await;
-    Ok(())
+        .map_err(|e| e.to_string());
+    stop.send_replace(true);
+    r
 }
 
 /// RFC 3339 UTC timestamp with microseconds, as ollama writes them.

@@ -48,15 +48,15 @@ Draft: stages marked **?** are open questions, not decisions.
 | OpenAI-compatible API: chat, completions, streaming | MVP |
 | Several models loaded at once, each with its own placement | MVP |
 | Load on first request, unload after idle (keep-alive) | MVP |
-| One request at a time per model; others queue. An MVP-only shortcut: nothing else may depend on it | MVP |
+| One request at a time per model copy; others queue in arrival order, and a request whose client hangs up while waiting is dropped without running. `ps` and `/api/aie/stats` show how many are waiting (`queued`). An MVP-only shortcut until batching (#19): nothing else may depend on it | MVP |
 | Several requests at once per model | v1 |
 | Several copies of a model, each its own worker, optionally one per GPU (`copies` in the placement). Requests go to an idle copy; extra copies load on demand when they fit, at most 16, all with the same placement. GPU numbers are the daemon's own, i.e. counted inside its `CUDA_VISIBLE_DEVICES` if set (#17) | MVP |
-| Prompt cache reuse: a request that continues the previous one on its copy decodes only the new tokens (`usage.prompt_tokens_details.cached_tokens`). A client session (`prompt_cache_key` or an `X-Session-Id` header) sticks to one copy, best effort: sessions sharing a copy share its one cache. The cache is shared by everyone using the daemon, which is single-tenant: the cached count shows how much of a prompt matched the previous one (#18) | MVP |
+| Prompt cache reuse: a request that continues the previous one on its copy decodes only the new tokens (`usage.prompt_tokens_details.cached_tokens`). A client session (`prompt_cache_key` or an `X-Session-Id` header) sticks to one copy, best effort: a request reuses the cache only if the previous request on that copy came from the same session, so the cached count never shows how much of a prompt matched another client's, unless both send the same session id (it acts as a shared secret). Requests without a session share one cache: they reuse each other's, never a session's, and a session never reuses theirs; `anonymous_cache = false` turns that sharing off (#18) | MVP |
 | Speech-to-text model (whisper.cpp), OpenAI-compatible transcription endpoint | v1 **?** |
 | ollama-compatible API, so existing ollama clients work unchanged | MVP |
 | Embeddings endpoint | v1 |
-| No built-in auth: listens on localhost by default, the listen address is an ordinary setting, and access control belongs in a gateway in front (as with vLLM, TGI and ollama deployments) | MVP |
-| API keys | later, if users ask |
+| Listens on localhost by default; the listen address is an ordinary setting. Optional second address for the web UI and model management (`management_listen`, `AIE_MANAGEMENT_HOST`): set, the main address serves only inference and model listing (for a gateway), and the management address serves everything; unset, everything is on one address. Optional API keys (`api_keys`, `AIE_API_KEY`): once one is set, the endpoints that pull, add or delete models or change placements need `Authorization: Bearer <key>` (the CLI sends `AIE_API_KEY`), and without one ollama's `keep_alive` can't unload or pin models. Access control for inference belongs in a gateway in front (as with vLLM, TGI and ollama deployments) | MVP |
+| API keys for inference too, several users with their own keys | later, if users ask |
 | Text-to-speech (the mockup's Kokoro) | v2 **?** |
 | Vision input (the mockup's vision encoders) | v2 **?** |
 
@@ -110,8 +110,10 @@ Decided (2026-11-15):
   Short names come from registries, not a catalog we maintain: Hugging Face
   shorthand, plus OCI registries anyone can host.
 
-- No built-in auth; localhost by default. Production engines offer at most one
-  shared key and are deployed behind gateways.
+- Localhost by default, and optional API keys only for the endpoints that
+  change models or placements (chosen 2026-12-12: open until a key is set).
+  Production engines offer at most one shared key and are deployed behind
+  gateways.
 
 Nothing open in this document; architecture questions are in
 [architecture.md](architecture.md).

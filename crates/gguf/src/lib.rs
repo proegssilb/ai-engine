@@ -12,10 +12,12 @@
 #![forbid(unsafe_code)]
 
 mod read;
+pub mod split;
 mod types;
 pub mod write;
 
 pub use read::Error;
+pub use split::{Shard, open_shards};
 pub use types::GgmlType;
 
 use std::collections::BTreeMap;

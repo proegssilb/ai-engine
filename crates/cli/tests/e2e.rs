@@ -65,6 +65,8 @@ async fn serve_load_chat_place() {
         .arg("serve")
         .env("AIE_HOME", &home)
         .env("AIE_HOST", format!("127.0.0.1:{port}"))
+        // this test runs without keys, whatever the developer's shell has
+        .env_remove("AIE_API_KEY")
         .spawn()
         .unwrap();
     let _d = Daemon(child, home.clone());
@@ -89,6 +91,53 @@ async fn serve_load_chat_place() {
     );
     assert_eq!(v["done"], true);
 
+    // ollama compatibility: the file's quant label, the template's
+    // capabilities, and an ollama version clients accept
+    let (code, v) = post(&c, &base, "/api/show", json!({ "model": MODEL })).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["details"]["quantization_level"], "Q8_0", "{v}");
+    // Qwen3's template has tool calls and thinking, both served (#11)
+    assert_eq!(
+        v["capabilities"],
+        json!(["completion", "tools", "thinking"])
+    );
+    let ver: Value = c
+        .get(format!("{base}/api/version"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // exactly the ollama release whose API shapes are followed (0.9.0:
+    // `think`), as a plain x.y.z that clients' version checks can parse
+    assert_eq!(ver["version"], "0.9.0", "{ver}");
+    let parts: Vec<u32> = ver["version"]
+        .as_str()
+        .unwrap()
+        .split('.')
+        .map(|p| p.parse().unwrap())
+        .collect();
+    assert_eq!(parts.len(), 3, "{ver}");
+    assert_eq!(ver["aie_version"], env!("CARGO_PKG_VERSION"), "{ver}");
+
+    // The worker log keeps llama.cpp's load lines after a successful load
+    // (issue #12): buffer sizes per device, KV cache, compute buffers.
+    // Only this model's log: logs/<model name with / and : replaced>.log.
+    let log_path = std::fs::read_dir(home.join("logs"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().contains("Qwen3-0.6B-GGUF"))
+        .expect("no worker log for the model");
+    let logs = std::fs::read_to_string(&log_path).unwrap();
+    for needle in ["model buffer size", "KV buffer size", "compute buffer size"] {
+        assert!(
+            logs.contains(needle),
+            "{needle:?} not in the worker log:\n{logs}"
+        );
+    }
+
     // OpenAI chat
     let (code, v) = post(
         &c,
@@ -103,6 +152,72 @@ async fn serve_load_chat_place() {
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["choices"][0]["finish_reason"], "length");
     assert_eq!(v["usage"]["completion_tokens"], 5);
+
+    // tools and thinking go through the model's own template (#11)
+    let tools = json!([{ "type": "function", "function": {
+        "name": "read_file", "description": "Read a file from disk",
+        "parameters": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] } } }]);
+    let (code, v) = post(
+        &c,
+        &base,
+        "/v1/chat/completions",
+        json!({
+            "model": MODEL, "temperature": 0, "max_tokens": 200, "reasoning_effort": "none", "tools": tools,
+            "messages": [{ "role": "user", "content": "Show me what is in src/main.rs" }]
+        }),
+    )
+    .await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{v}");
+    let call = &v["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(call["function"]["name"], "read_file", "{v}");
+    let args: Value =
+        serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args["path"], "src/main.rs", "{v}");
+    // thinking comes back separately, not mixed into the answer
+    let (code, v) = post(
+        &c,
+        &base,
+        "/v1/chat/completions",
+        json!({
+            "model": MODEL, "temperature": 0, "max_tokens": 400,
+            "messages": [{ "role": "user", "content": "What is 2+2? Answer with the number." }]
+        }),
+    )
+    .await;
+    assert_eq!(code, 200, "{v}");
+    let m = &v["choices"][0]["message"];
+    assert!(
+        !m["reasoning_content"].as_str().unwrap_or("").is_empty(),
+        "{v}"
+    );
+    assert!(!m["content"].as_str().unwrap().contains("<think>"), "{v}");
+    // more than one choice isn't supported: say so instead of returning one
+    let (code, v) = post(
+        &c,
+        &base,
+        "/v1/chat/completions",
+        json!({ "model": MODEL, "n": 2, "messages": [{ "role": "user", "content": "Hi" }] }),
+    )
+    .await;
+    assert_eq!(code, 400, "{v}");
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("n = 2"),
+        "{v}"
+    );
+    // a negative n and a malformed stop get the same 400
+    for bad in [
+        json!({ "n": -1 }),
+        json!({ "stop": 5 }),
+        json!({ "stop": [1] }),
+    ] {
+        let mut req = json!({ "model": MODEL, "messages": [{ "role": "user", "content": "Hi" }] });
+        req.as_object_mut()
+            .unwrap()
+            .extend(bad.as_object().unwrap().clone());
+        let (code, v) = post(&c, &base, "/v1/chat/completions", req).await;
+        assert_eq!(code, 400, "{bad}: {v}");
+    }
 
     // A prompt longer than the context (2048) is the client's error, with
     // OpenAI's code, and is refused before a stream starts (issue #13).
@@ -158,6 +273,46 @@ async fn serve_load_chat_place() {
     })).await;
     assert_eq!(code, 200, "{v}");
 
+    // Requests to a busy copy wait their turn, and ps says how many (#19).
+    let slow = json!({ "model": MODEL, "prompt": "Count to one hundred.", "stream": false,
+        "options": { "num_predict": 64, "temperature": 0 } });
+    let jobs: Vec<_> = (0..2)
+        .map(|_| {
+            let (c, base, body) = (c.clone(), base.clone(), slow.clone());
+            tokio::spawn(async move { post(&c, &base, "/api/generate", body).await })
+        })
+        .collect();
+    let mut seen = 0;
+    for _ in 0..200 {
+        let ps: Value = c
+            .get(format!("{base}/api/ps"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        seen = seen.max(ps["models"][0]["queued"].as_u64().unwrap_or(0));
+        if seen > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(seen, 1, "the second request never showed as queued");
+    for j in jobs {
+        let (code, v) = j.await.unwrap();
+        assert_eq!(code, 200, "{v}");
+    }
+    let ps: Value = c
+        .get(format!("{base}/api/ps"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ps["models"][0]["queued"], 0, "{ps}");
+
     // placement: auto, verified
     let p: Value = c
         .get(format!("{base}/api/aie/placement?model={MODEL}"))
@@ -168,6 +323,7 @@ async fn serve_load_chat_place() {
         .await
         .unwrap();
     assert_eq!(p["loaded"]["misplaced"], 0, "{p}");
+    assert_eq!(p["loaded"]["plan_measured"], true, "{p}");
     assert!(p["intent"].is_null());
 
     // save an intent (layers pinned in RAM, half the FFN on disk), reload, verify
@@ -200,6 +356,7 @@ async fn serve_load_chat_place() {
         .await
         .unwrap();
     assert_eq!(p["loaded"]["misplaced"], 0, "{p}");
+    assert_eq!(p["loaded"]["plan_measured"], false, "{p}");
     let ffn = &p["loaded"]["planned"]["dense ffn"];
     assert!(
         ffn["ram"].as_u64().unwrap() > 0 && ffn["disk"].as_u64().unwrap() > 0,
@@ -347,7 +504,7 @@ async fn serve_load_chat_place() {
     assert_eq!(copies, vec![0, 1], "{ps}");
     // sticky sessions (#18): session b is on copy 1, so the same chat twice
     // reuses all of its prompt but the last token; on copy 0 (session a's)
-    // the cache holds another conversation
+    // the cache holds another conversation of session a's own
     let chat = |key: &str| {
         json!({ "model": MODEL, "max_tokens": 2, "temperature": 0, "prompt_cache_key": key,
                 "messages": [{ "role": "user", "content": "Name three rivers in Europe." }] })
@@ -370,6 +527,33 @@ async fn serve_load_chat_place() {
     assert_eq!(code, 200, "{v}");
     let (prompt, cached) = usage(&v);
     assert!(cached < prompt - 1, "{v}");
+    // whichever copy a new session lands on, the cache there is another
+    // session's, which it may not reuse
+    let (code, v) = post(&c, &base, "/v1/chat/completions", chat("c")).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(usage(&v).1, 0, "{v}");
+    let mut anonymous = chat("");
+    anonymous
+        .as_object_mut()
+        .unwrap()
+        .remove("prompt_cache_key");
+    // requests without a session share one cache, but never a session's
+    // (idle copies are picked lowest first, so these all land on copy 0)
+    let (code, v) = post(&c, &base, "/v1/chat/completions", anonymous.clone()).await;
+    assert_eq!(code, 200, "{v}");
+    let (code, v) = post(&c, &base, "/v1/chat/completions", anonymous.clone()).await;
+    assert_eq!(code, 200, "{v}");
+    let (prompt, cached) = usage(&v);
+    assert_eq!(cached, prompt - 1, "{v}");
+    // a blank key is no session: it shares the anonymous cache
+    let (code, v) = post(&c, &base, "/v1/chat/completions", chat(" ")).await;
+    assert_eq!(code, 200, "{v}");
+    let (prompt, cached) = usage(&v);
+    assert_eq!(cached, prompt - 1, "{v}");
+    // and a session after it may not reuse what the anonymous requests left
+    let (code, v) = post(&c, &base, "/v1/chat/completions", chat("d")).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(usage(&v).1, 0, "{v}");
     // unloading the model stops every copy
     let r = c
         .put(format!("{base}/api/aie/placement"))
@@ -498,4 +682,96 @@ async fn serve_load_chat_place() {
     // unknown models are a clean 404
     let (code, v) = post(&c, &base, "/api/chat", json!({ "model": "hf.co/nobody/nothing:Q4_K_M", "messages": [{ "role": "user", "content": "x" }] })).await;
     assert_eq!(code, 404, "{v}");
+}
+
+/// With an API key set, the endpoints that change models or placements need
+/// it; reading and inference stay open. Needs no model.
+#[tokio::test(flavor = "multi_thread")]
+async fn api_key_guards_state_changing_endpoints() {
+    let home = std::env::temp_dir().join(format!("aie-e2e-auth-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.toml"), "api_keys = [\"from-config\"]\n").unwrap();
+    // a different port from the other test, which runs in the same process
+    let port = 40000 + (std::process::id() % 20000) as u16;
+    let base = format!("http://127.0.0.1:{port}");
+    let child = Command::new(env!("CARGO_BIN_EXE_ai-engine"))
+        .arg("serve")
+        .env("AIE_HOME", &home)
+        .env("AIE_HOST", format!("127.0.0.1:{port}"))
+        .env("AIE_API_KEY", "from-env")
+        .spawn()
+        .unwrap();
+    let _d = Daemon(child, home.clone());
+    let c = reqwest::Client::new();
+    for _ in 0..100 {
+        if c.get(&base).send().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let delete = |key: Option<&str>| {
+        let mut r = c
+            .delete(format!("{base}/api/delete"))
+            .json(&json!({ "model": "nobody/nothing" }));
+        if let Some(k) = key {
+            r = r.bearer_auth(k);
+        }
+        r.send()
+    };
+    // no key, a wrong key: refused before anything is looked at
+    let r = delete(None).await.unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+    assert_eq!(r.headers()["www-authenticate"], "Bearer");
+    assert_eq!(delete(Some("wrong")).await.unwrap().status().as_u16(), 401);
+    // either configured key gets through, to the handler's own answer
+    // about a model that isn't there
+    for k in ["from-config", "from-env"] {
+        let code = delete(Some(k)).await.unwrap().status().as_u16();
+        assert!(code == 400 || code == 404, "{k}: {code}");
+    }
+    for (path, body) in [
+        ("/api/pull", json!({ "model": "nobody/nothing" })),
+        (
+            "/api/aie/add",
+            json!({ "model": "x", "path": "/nonexistent" }),
+        ),
+        ("/api/aie/placement/apply", json!({ "edits": [] })),
+    ] {
+        let (code, v) = post(&c, &base, path, body).await;
+        assert_eq!(code, 401, "{path}: {v}");
+    }
+    let r = c
+        .put(format!("{base}/api/aie/placement"))
+        .json(&json!({ "model": "x", "intent": null }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+    // an explicit load or unload needs the key too; plain loading doesn't
+    let (code, v) = post(
+        &c,
+        &base,
+        "/api/chat",
+        json!({ "model": "nobody/nothing", "messages": [], "keep_alive": 0 }),
+    )
+    .await;
+    assert_eq!(code, 401, "{v}");
+    // the CLI sends AIE_API_KEY
+    let out = Command::new(env!("CARGO_BIN_EXE_ai-engine"))
+        .args(["--host", &base, "rm", "nobody/nothing"])
+        .env("AIE_API_KEY", "from-env")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("API key"), "{err}");
+    let out = Command::new(env!("CARGO_BIN_EXE_ai-engine"))
+        .args(["--host", &base, "rm", "nobody/nothing"])
+        .env_remove("AIE_API_KEY")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("API key"), "{err}");
+    // reading stays open
+    let r = c.get(format!("{base}/api/tags")).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
 }

@@ -26,9 +26,12 @@ pub const MAX_LAYERS: u64 = 4096;
     Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
 pub enum Subsystem {
-    /// Token embeddings (`token_embd`).
+    /// Token embeddings (`token_embd`, `per_layer_token_embd`).
     Embeddings,
-    /// Attention projections (`attn_q/k/v/output`).
+    /// The layer's token mixer: attention projections (`attn_q/k/v/output`),
+    /// a recurrent mixer's in its place (`ssm_*` as in gated DeltaNet or
+    /// Mamba, RWKV's `time_mix_*`, LFM2's `shortconv.*`), and a
+    /// sparse-attention indexer (`indexer.*`).
     Attention,
     /// Normalisation weights inside layers (`attn_norm`, `ffn_norm`, `attn_q_norm`, ...).
     Norms,
@@ -42,12 +45,17 @@ pub enum Subsystem {
     DenseFfn,
     /// Final norm and output projection (`output_norm`, `output`).
     OutputHead,
+    /// What carries the hidden state between a layer's blocks rather than
+    /// computing in them: hyper-connection streams (`hc_*`), per-layer
+    /// embedding injection (`ple_*`), and the MTP head's input projection
+    /// (`nextn.eh_proj`, `nextn.hc_*`). Small, and always with its layer.
+    Wiring,
     /// Anything else (rope tables, unknown tensors).
     Other,
 }
 
 impl Subsystem {
-    pub const ALL: [Subsystem; 9] = [
+    pub const ALL: [Subsystem; 10] = [
         Subsystem::Embeddings,
         Subsystem::Attention,
         Subsystem::Norms,
@@ -56,6 +64,7 @@ impl Subsystem {
         Subsystem::SharedExperts,
         Subsystem::DenseFfn,
         Subsystem::OutputHead,
+        Subsystem::Wiring,
         Subsystem::Other,
     ];
 
@@ -69,6 +78,7 @@ impl Subsystem {
             Subsystem::SharedExperts => "shared experts",
             Subsystem::DenseFfn => "dense ffn",
             Subsystem::OutputHead => "output head",
+            Subsystem::Wiring => "layer wiring",
             Subsystem::Other => "other",
         }
     }
@@ -94,16 +104,31 @@ pub fn classify(name: &str) -> (Subsystem, Option<u32>) {
             Subsystem::Router
         } else if base.contains("norm") {
             Subsystem::Norms
-        } else if base.starts_with("attn_") {
+        } else if base.starts_with("attn_")
+            || base.starts_with("ssm_")
+            || base.starts_with("time_mix")
+            || base.starts_with("shortconv")
+            || base.starts_with("indexer.")
+        {
             Subsystem::Attention
         } else if base.starts_with("ffn_") {
             Subsystem::DenseFfn
+        } else if base.starts_with("nextn.embed_tokens") {
+            Subsystem::Embeddings
+        } else if base.starts_with("nextn.shared_head") {
+            Subsystem::OutputHead
+        } else if base.starts_with("hc_") || base.starts_with("ple_") || base.starts_with("nextn.")
+        {
+            Subsystem::Wiring
         } else {
             Subsystem::Other
         };
         return (s, layer);
     }
-    let s = if name.starts_with("token_embd") {
+    // `per_layer_token_embd` (Gemma 3n, Qwen 4) is an input-side lookup
+    // like `token_embd`: a few rows read per token, so it belongs with the
+    // embeddings, typically in RAM.
+    let s = if name.starts_with("token_embd") || name.starts_with("per_layer_token_embd") {
         Subsystem::Embeddings
     } else if name.starts_with("output") {
         Subsystem::OutputHead
@@ -162,6 +187,8 @@ pub struct MoeShape {
 pub enum Error {
     NoArchitecture,
     MissingKey(String),
+    /// Two files of a split model hold a tensor of the same name.
+    DuplicateTensor(String),
     /// Metadata that can't describe a real model.
     BadMetadata(String),
     /// A tensor names a layer at or beyond `block_count`.
@@ -177,6 +204,7 @@ impl fmt::Display for Error {
         match self {
             Error::NoArchitecture => write!(f, "general.architecture is missing"),
             Error::MissingKey(k) => write!(f, "metadata key {k} is missing"),
+            Error::DuplicateTensor(t) => write!(f, "tensor {t} appears in more than one file"),
             Error::BadMetadata(m) => write!(f, "{m}"),
             Error::LayerOutOfRange {
                 tensor,
@@ -205,16 +233,33 @@ pub struct Anatomy {
     /// `None` if the metadata doesn't describe attention heads.
     pub kv: Option<KvShape>,
     /// KV heads per layer (index = layer); 0 where a layer has no KV cache.
-    /// Empty when `kv` is `None`.
+    /// Empty when `kv` is `None`, and shorter than `layers` when the last
+    /// blocks are skipped MTP heads, which have none.
     pub kv_heads_by_layer: Vec<u32>,
     /// Hybrid models: the state of the layers without a KV cache.
     pub recurrent: Option<RecurrentShape>,
+    /// Cache elements per token that a sparse-attention indexer keeps in
+    /// each layer with a KV cache, next to it (Qwen 4's QSA); 0 for models
+    /// without one.
+    pub indexer_kv_len: u32,
     /// Every tensor, in file order.
     pub parts: Vec<Part>,
 }
 
 impl Anatomy {
     pub fn from_gguf(g: &Gguf) -> Result<Anatomy, Error> {
+        Self::from_split(&[g])
+    }
+
+    /// A model split across several GGUF files ([`aie_gguf::open_shards`]):
+    /// the metadata comes from the first file, the tensors from all of them,
+    /// in file order.
+    pub fn from_shards(shards: &[aie_gguf::Shard]) -> Result<Anatomy, Error> {
+        Self::from_split(&shards.iter().map(|s| &s.gguf).collect::<Vec<_>>())
+    }
+
+    fn from_split(files: &[&Gguf]) -> Result<Anatomy, Error> {
+        let g = *files.first().ok_or(Error::NoArchitecture)?;
         let arch = g.architecture().ok_or(Error::NoArchitecture)?.to_string();
         let key = |s: &str| g.arch_u64(s);
         let layers =
@@ -225,6 +270,24 @@ impl Anatomy {
             )));
         }
         let layers = layers as u32;
+        // The last `nextn_predict_layers` blocks are multi-token-prediction
+        // heads (GLM 4.5, Qwen3-Next, Qwen 4). llama.cpp loads them only for
+        // speculative decoding, which this engine doesn't ask for, and gives
+        // them no KV cache or recurrent state; so their tensors are left out
+        // of the parts, the plan and the estimates. They still count in
+        // `layers`, as in llama.cpp's `n_gpu_layers` and `tensor_split`,
+        // which number layers over every block. A file that is all MTP
+        // blocks (no trunk) is taken as it is, as llama.cpp does.
+        let nextn = key("nextn_predict_layers").unwrap_or(0);
+        if nextn > u64::from(layers) {
+            return Err(Error::BadMetadata(format!(
+                "{arch}.nextn_predict_layers is {nextn}, more than the {layers} blocks"
+            )));
+        }
+        let trunk = match layers - nextn as u32 {
+            0 => layers,
+            t => t,
+        };
 
         let moe = match (key("expert_count"), key("expert_used_count")) {
             (Some(e), Some(u)) if e > 0 => Some(MoeShape {
@@ -234,9 +297,18 @@ impl Anatomy {
             _ => None,
         };
 
-        let mut parts = Vec::with_capacity(g.tensors.len());
-        for t in &g.tensors {
+        let mut parts = Vec::with_capacity(files.iter().map(|f| f.tensors.len()).sum());
+        let mut seen = std::collections::HashSet::new();
+        for t in files.iter().flat_map(|f| &f.tensors) {
+            if !seen.insert(t.name.as_str()) {
+                return Err(Error::DuplicateTensor(t.name.clone()));
+            }
             let (subsystem, layer) = classify(&t.name);
+            if let Some(l) = layer
+                && (trunk..layers).contains(&l)
+            {
+                continue;
+            }
             if let Some(l) = layer
                 && l >= layers
             {
@@ -255,12 +327,12 @@ impl Anatomy {
             });
         }
 
-        let (kv, kv_heads_by_layer) = match kv_layout(g, layers, &parts)? {
+        let (kv, kv_heads_by_layer) = match kv_layout(g, trunk, layers, &parts)? {
             Some((shape, by_layer)) => (Some(shape), by_layer),
             None => (None, Vec::new()),
         };
         let recurrent = kv.and_then(|kv| {
-            let layers = layers - kv.layers;
+            let layers = trunk - kv.layers;
             let bytes_per_layer = recurrent_state_bytes(g)?;
             (layers > 0).then_some(RecurrentShape {
                 layers,
@@ -268,6 +340,7 @@ impl Anatomy {
             })
         });
 
+        let indexer_kv_len = indexer_kv_len(g, &arch)?;
         Ok(Anatomy {
             architecture: arch,
             layers,
@@ -277,17 +350,24 @@ impl Anatomy {
             kv,
             kv_heads_by_layer,
             recurrent,
+            indexer_kv_len,
             parts,
         })
     }
 
     /// Bytes of KV cache that `layer` needs for `n_ctx` tokens with a cache
-    /// element of `elem_bytes`; 0 for a layer without one.
+    /// element of `elem_bytes`, the indexer's key cache included; 0 for a
+    /// layer without one.
     pub fn kv_bytes(&self, layer: u32, n_ctx: u64, elem_bytes: u64) -> u64 {
         let (Some(kv), Some(&heads)) = (self.kv, self.kv_heads_by_layer.get(layer as usize)) else {
             return 0;
         };
-        u64::from(heads) * u64::from(kv.key_len + kv.value_len) * elem_bytes * n_ctx
+        if heads == 0 {
+            return 0;
+        }
+        let per_token = u64::from(heads) * u64::from(kv.key_len + kv.value_len)
+            + u64::from(self.indexer_kv_len);
+        per_token * elem_bytes * n_ctx
     }
 
     /// Bytes of KV cache per token of context over all layers, each with its
@@ -381,7 +461,15 @@ fn layer_has_kv(names: &[&str]) -> bool {
 /// layer: a table that's missing layers (a partial header, the first file
 /// of a split model) says nothing about the missing ones, so then every
 /// layer keeps its cache.
-fn kv_layout(g: &Gguf, layers: u32, parts: &[Part]) -> Result<Option<(KvShape, Vec<u32>)>, Error> {
+/// `layers` is the trunk; a per-layer array may also have an entry for
+/// every block, MTP heads included (`all_layers`), and only the first
+/// `layers` count.
+fn kv_layout(
+    g: &Gguf,
+    layers: u32,
+    all_layers: u32,
+    parts: &[Part],
+) -> Result<Option<(KvShape, Vec<u32>)>, Error> {
     let key = |s: &str| g.arch_u64(s);
     let Some(arch) = g.architecture() else {
         return Ok(None);
@@ -394,13 +482,19 @@ fn kv_layout(g: &Gguf, layers: u32, parts: &[Part]) -> Result<Option<(KvShape, V
     let kv_key = g.get(&kv_name);
     let by_layer: Vec<u32> = match kv_key.and_then(|v| v.as_array()) {
         Some(a) => {
-            if a.len() != layers as usize {
+            if a.len() != layers as usize && a.len() != all_layers as usize {
+                let blocks = if all_layers == layers {
+                    String::new()
+                } else {
+                    format!(" (or {all_layers}, counting the MTP blocks)")
+                };
                 return Err(Error::BadMetadata(format!(
-                    "{kv_name} has {} entries for {layers} layers",
+                    "{kv_name} has {} entries for {layers} layers{blocks}",
                     a.len()
                 )));
             }
             a.iter()
+                .take(layers as usize)
                 .map(|v| v.as_u64().and_then(|h| u32::try_from(h).ok()))
                 .collect::<Option<Vec<u32>>>()
                 .ok_or_else(|| Error::BadMetadata(format!("{kv_name} has a non-integer entry")))?
@@ -431,6 +525,50 @@ fn kv_layout(g: &Gguf, layers: u32, parts: &[Part]) -> Result<Option<(KvShape, V
         },
         by_layer,
     )))
+}
+
+/// Cache elements per token of a sparse-attention indexer, per layer with a
+/// KV cache. As llama.cpp sizes it for `qwen4exp`: one key of
+/// `indexer.key_length` per token, and next to it the pooled key when the
+/// keys are pooled (any `attention.compress_ratios` above 0). Other
+/// architectures with an indexer cache it differently and aren't counted.
+///
+/// llama.cpp refuses a `qwen4exp` model without a nonzero
+/// `attention.indexer.key_length`, so that is bad metadata here too, as is
+/// a compress ratio that isn't an integer. A missing `compress_ratios`
+/// means unpooled keys, as in llama.cpp.
+fn indexer_kv_len(g: &Gguf, arch: &str) -> Result<u32, Error> {
+    if arch != "qwen4exp" {
+        return Ok(0);
+    }
+    let key_name = format!("{arch}.attention.indexer.key_length");
+    let key_len = match g.arch_u64("attention.indexer.key_length") {
+        Some(n) if n > 0 => n,
+        _ => {
+            return Err(Error::BadMetadata(format!(
+                "{key_name} is missing or 0; a {arch} model needs it"
+            )));
+        }
+    };
+    let ratios_name = format!("{arch}.attention.compress_ratios");
+    let pooled = match g.get(&ratios_name) {
+        None => false,
+        Some(v) => {
+            let ratios: Vec<Option<u64>> = match v.as_array() {
+                Some(a) => a.iter().map(|r| r.as_u64()).collect(),
+                None => vec![v.as_u64()],
+            };
+            if ratios.iter().any(Option::is_none) {
+                return Err(Error::BadMetadata(format!(
+                    "{ratios_name} has a non-integer entry"
+                )));
+            }
+            ratios.into_iter().flatten().any(|r| r > 0)
+        }
+    };
+    let rows = if pooled { 2 } else { 1 };
+    u32::try_from(key_len.saturating_mul(rows))
+        .map_err(|_| Error::BadMetadata(format!("{key_name} is {key_len}, too large to be real")))
 }
 
 /// Bytes of recurrent state per layer for one sequence, in f32, as
@@ -473,10 +611,83 @@ mod tests {
             ("blk.0.ffn_gate.weight", DenseFfn, Some(0)),
             ("output.weight", OutputHead, None),
             ("output_norm.weight", OutputHead, None),
+            ("per_layer_token_embd.weight", Embeddings, None),
             ("rope_freqs.weight", Other, None),
         ];
         for (name, s, l) in cases {
             assert_eq!(classify(name), (s, l), "{name}");
+        }
+    }
+
+    /// Every tensor `qwen4exp` loads (vendored llama.cpp,
+    /// `src/models/qwen4exp.cpp`), in a named group: none in "other".
+    #[test]
+    fn qwen4_tensors_all_have_a_group() {
+        use Subsystem::*;
+        let cases = [
+            ("token_embd.weight", Embeddings),
+            ("per_layer_token_embd.weight", Embeddings),
+            ("output.weight", OutputHead),
+            ("output_hc_norm.weight", OutputHead),
+            ("output_hc_down.weight", OutputHead),
+            ("output_hc_up.weight", OutputHead),
+            // full-attention (QSA) layers
+            ("blk.3.attn_q.weight", Attention),
+            ("blk.3.attn_output.weight", Attention),
+            ("blk.3.attn_q_norm.weight", Norms),
+            ("blk.3.indexer.q_proj.weight", Attention),
+            ("blk.3.indexer.k_proj.weight", Attention),
+            ("blk.3.indexer.k_norm.weight", Norms),
+            // gated DeltaNet layers
+            ("blk.0.attn_qkv_gate.weight", Attention),
+            ("blk.0.attn_qkv.weight", Attention),
+            ("blk.0.attn_gate.weight", Attention),
+            ("blk.0.ssm_beta_alpha.weight", Attention),
+            ("blk.0.ssm_beta.weight", Attention),
+            ("blk.0.ssm_conv1d.weight", Attention),
+            ("blk.0.ssm_dt.bias", Attention),
+            ("blk.0.ssm_a", Attention),
+            ("blk.0.ssm_norm.weight", Norms),
+            ("blk.0.ssm_out.weight", Attention),
+            // hyper-connection streams and per-layer embeddings
+            ("blk.0.hc_attn_norm.weight", Norms),
+            ("blk.0.hc_attn_up.weight", Wiring),
+            ("blk.0.hc_attn_down_inject.weight", Wiring),
+            ("blk.0.hc_attn_down.weight", Wiring),
+            ("blk.0.hc_attn_inject.weight", Wiring),
+            ("blk.0.hc_ffn_up.weight", Wiring),
+            ("blk.0.hc_ffn_down_inject.weight", Wiring),
+            ("blk.0.ple_key.weight", Wiring),
+            ("blk.0.ple_value.weight", Wiring),
+            ("blk.0.ple_conv1d.weight", Wiring),
+            ("blk.0.ple_norm_key.weight", Norms),
+            // MoE
+            ("blk.0.ffn_gate_inp.weight", Router),
+            ("blk.0.ffn_gate_up_exps.weight", RoutedExperts),
+            ("blk.0.ffn_down_exps.weight", RoutedExperts),
+            ("blk.0.ffn_gate_inp_shexp.weight", SharedExperts),
+            ("blk.0.ffn_up_shexp.weight", SharedExperts),
+            // the MTP head
+            ("blk.40.nextn.eh_proj.weight", Wiring),
+            ("blk.40.nextn.enorm.weight", Norms),
+            ("blk.40.nextn.hnorm.weight", Norms),
+            ("blk.40.nextn.hc_head_norm.weight", Norms),
+            ("blk.40.nextn.hc_head_down.weight", Wiring),
+            ("blk.40.nextn.hc_head_up.weight", Wiring),
+        ];
+        for (name, s) in cases {
+            assert_eq!(classify(name).0, s, "{name}");
+        }
+        // other models' MTP heads carry vocabulary-sized tensors: not wiring
+        let cases = [
+            ("blk.92.nextn.embed_tokens.weight", Embeddings),
+            ("blk.92.nextn.shared_head_head.weight", OutputHead),
+            ("blk.92.nextn.shared_head_norm.weight", Norms),
+            ("blk.0.shortconv.in_proj.weight", Attention),
+            ("blk.0.time_mix_key.weight", Attention),
+        ];
+        for (name, s) in cases {
+            assert_eq!(classify(name).0, s, "{name}");
         }
     }
 

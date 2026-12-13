@@ -21,9 +21,12 @@ pub struct ModelQuery {
     model: String,
 }
 
+/// The anatomy of the model whose first (or only) file is `path`, with every
+/// file of a split model read (issue #8).
 fn anatomy(path: &std::path::Path) -> Result<Anatomy, ApiError> {
-    let g = aie_gguf::Gguf::open_header(path).map_err(|e| ApiError::internal(e.to_string()))?;
-    Anatomy::from_gguf(&g).map_err(|e| ApiError::internal(e.to_string()))
+    let shards =
+        aie_gguf::open_shards(path, false).map_err(|e| ApiError::internal(e.to_string()))?;
+    Anatomy::from_shards(&shards).map_err(|e| ApiError::internal(e.to_string()))
 }
 
 fn tier_key(t: &Tier) -> String {
@@ -72,6 +75,7 @@ pub async fn stats(st: State) -> Json<Value> {
         let mut s = live_stats(&w).await;
         if let Value::Object(m) = &mut s {
             m.insert("copy".into(), json!(w.copy));
+            m.insert("queued".into(), json!(w.queued()));
         }
         match out.get_mut(&w.name) {
             // list() gives a model's copies together, lowest first
@@ -92,19 +96,91 @@ pub async fn stats(st: State) -> Json<Value> {
     Json(Value::Object(out))
 }
 
-/// Bytes of weights on GPUs, per the worker's plan.
+/// Bytes of weights on GPUs, as the load check measured them; per the
+/// worker's plan only for weights the check never saw.
 pub fn gpu_bytes(w: &Worker) -> u64 {
-    let Ok(plan) = serde_json::from_str::<Plan>(&w.status.plan_json) else {
-        return 0;
-    };
     let Ok(a) = anatomy(&w.model_path) else {
         return 0;
     };
-    plan.bytes_by_tier(&a)
+    status_gpu_bytes(&a, &w.status)
+}
+
+/// [`gpu_bytes`] from a worker's status, as it reports it.
+fn status_gpu_bytes(a: &Anatomy, status: &aie_proto::worker::StatusReply) -> u64 {
+    let plan = serde_json::from_str::<Plan>(&status.plan_json).ok();
+    let report = serde_json::from_str::<Value>(&status.placement_json).ok();
+    weights_on_gpus(a, plan.as_ref(), report.as_ref())
+}
+
+/// See [`gpu_bytes`]. A weight the check found on a tier counts as
+/// measured, and so does one seen only through copies (host memory); one in
+/// a buffer outside the tiers, or not seen, counts per the plan.
+fn weights_on_gpus(a: &Anatomy, plan: Option<&Plan>, report: Option<&Value>) -> u64 {
+    let measured = report
+        .and_then(|r| r.get("weights"))
+        .and_then(Value::as_object);
+    let planned_gpu = |name: &str| {
+        plan.and_then(|pl| pl.tensors.get(name))
+            .is_some_and(|t| matches!(t, Tier::Gpu(_)))
+    };
+    a.parts
         .iter()
-        .filter(|(t, _)| matches!(t, Tier::Gpu(_)))
-        .map(|(_, b)| b)
+        .filter(|p| {
+            let seen = measured.and_then(|m| m.get(&p.name));
+            match seen.and_then(|w| w.get("Tier")) {
+                Some(t) => serde_json::from_value::<Tier>(t.clone())
+                    .is_ok_and(|t| matches!(t, Tier::Gpu(_))),
+                None if seen.is_some_and(|w| w == "HostViaCopy") => false,
+                // a host buffer of llama.cpp's (CPU_REPACK, CUDA_Host) isn't VRAM
+                None if seen
+                    .and_then(|w| w.get("Buffer"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|b| b.starts_with("CPU") || b.ends_with("_Host")) =>
+                {
+                    false
+                }
+                None => planned_gpu(&p.name),
+            }
+        })
+        .map(|p| p.bytes)
         .sum()
+}
+
+/// Bytes of the "other" subsystem that belong to no layer.
+fn other_outside_layers(a: &Anatomy) -> u64 {
+    a.parts
+        .iter()
+        .filter(|p| p.layer.is_none() && p.subsystem == aie_anatomy::Subsystem::Other)
+        .map(|p| p.bytes)
+        .sum()
+}
+
+/// What's in the "other" subsystem, by tensor name with the layer number
+/// taken out (`blk.*.foo.weight`): how many tensors, how many bytes, and
+/// whether they're inside layers (and so follow them). Biggest first.
+fn other_parts(a: &Anatomy) -> Vec<Value> {
+    let mut by: BTreeMap<String, (u64, u64, bool)> = BTreeMap::new();
+    for p in &a.parts {
+        if p.subsystem != aie_anatomy::Subsystem::Other {
+            continue;
+        }
+        let family = match (p.layer, p.name.strip_prefix("blk.")) {
+            (Some(_), Some(rest)) => {
+                format!("blk.*.{}", rest.split_once('.').map_or("", |(_, r)| r))
+            }
+            _ => p.name.clone(),
+        };
+        let e = by.entry(family).or_insert((0, 0, p.layer.is_some()));
+        e.0 += 1;
+        e.1 += p.bytes;
+    }
+    let mut out: Vec<(String, (u64, u64, bool))> = by.into_iter().collect();
+    out.sort_by(|x, y| y.1.1.cmp(&x.1.1).then_with(|| x.0.cmp(&y.0)));
+    out.into_iter()
+        .map(|(name, (tensors, bytes, in_layers))| {
+            json!({ "name": name, "tensors": tensors, "bytes": bytes, "in_layers": in_layers })
+        })
+        .collect()
 }
 
 /// Bytes per subsystem per tier key, as a plan puts them.
@@ -188,10 +264,13 @@ fn misplaced_detail(a: &Anatomy, plan: &Plan, report: &Value) -> Vec<Value> {
         else {
             continue;
         };
-        if actual
-            .get("Tier")
-            .and_then(|t| serde_json::from_value::<Tier>(t.clone()).ok())
-            == Some(*planned)
+        // as `Where::is`: seen only through copies is the file mapping
+        let on_disk = actual.as_str() == Some("HostViaCopy") && *planned == Tier::Disk;
+        if on_disk
+            || actual
+                .get("Tier")
+                .and_then(|t| serde_json::from_value::<Tier>(t.clone()).ok())
+                == Some(*planned)
         {
             continue;
         }
@@ -235,6 +314,11 @@ pub async fn get_placement(
             "recurrent": a.recurrent,
             "bytes": a.total_bytes(),
             "subsystems": subsystems,
+            // "other" tensors outside any layer: the planner leaves them in
+            // the model file (disk tier); the rest follow their layer
+            "other_outside_layers": other_outside_layers(&a),
+            // what "other" holds, so an unfamiliar architecture explains itself
+            "other_parts": other_parts(&a),
         },
         "intent": st.0.saved_intent(&r.name)?,
         "loaded": Value::Null,
@@ -269,13 +353,18 @@ pub async fn get_placement(
             "description": w.status.description,
             "n_ctx": w.n_ctx,
             "misplaced": w.status.misplaced,
+            // automatic placement: `plan` is what was measured, so nothing
+            // can be misplaced; `unmeasured` weights keep llama.cpp's
+            // predicted tier
+            "plan_measured": w.status.plan_measured,
+            "unmeasured": w.status.unmeasured,
             "load_ms": w.status.load_ms,
             "warnings": w.status.warnings,
             "measured": serde_json::from_str::<Value>(&w.status.memory_json).unwrap_or(Value::Null),
             "planned": by_sub,
             // weights verify found elsewhere than planned, by subsystem
             "misplaced_detail": match (&plan, &report) {
-                (Some(p), Some(r)) => misplaced_detail(&a, p, r),
+                (Some(p), Some(r)) if !w.status.plan_measured => misplaced_detail(&a, p, r),
                 _ => vec![],
             },
             "expert_cache": expert_cache,
@@ -414,7 +503,12 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
             placement,
             n_ctx,
         };
-        match st.0.workers.dry_run(&spec).await {
+        match st
+            .0
+            .workers
+            .dry_run(&spec, p.loaded.as_ref().unwrap_or(&Default::default()))
+            .await
+        {
             Ok(d) => {
                 p.planned = json!(planned_by_subsystem(&a, &d.plan));
                 p.need = Ok(crate::apply::usage(&a, &d.plan, &d.measured));
@@ -665,12 +759,40 @@ mod tests {
             kv: None,
             kv_heads_by_layer: vec![],
             recurrent: None,
+            indexer_kv_len: 0,
             parts: vec![
                 part("a", Subsystem::Attention, 10),
                 part("b", Subsystem::Attention, 20),
                 part("c", Subsystem::DenseFfn, 40),
             ],
         }
+    }
+
+    #[test]
+    fn other_is_listed_by_tensor_name_across_layers() {
+        let mut a = anatomy();
+        let part = |name: &str, layer, bytes| Part {
+            name: name.into(),
+            subsystem: Subsystem::Other,
+            layer,
+            ty: aie_gguf::GgmlType::F32,
+            bytes,
+        };
+        a.parts.extend([
+            part("blk.0.altup_proj.weight", Some(0), 5),
+            part("blk.1.altup_proj.weight", Some(1), 5),
+            part("rope_freqs.weight", None, 3),
+            part("blk.1.laurel_l.weight", Some(1), 20),
+        ]);
+        assert_eq!(
+            json!(other_parts(&a)),
+            json!([
+                { "name": "blk.*.laurel_l.weight", "tensors": 1, "bytes": 20, "in_layers": true },
+                { "name": "blk.*.altup_proj.weight", "tensors": 2, "bytes": 10, "in_layers": true },
+                { "name": "rope_freqs.weight", "tensors": 1, "bytes": 3, "in_layers": false },
+            ])
+        );
+        assert_eq!(other_outside_layers(&a), 3);
     }
 
     #[test]
@@ -708,5 +830,56 @@ mod tests {
         // all where planned: nothing to report
         let ok = json!({ "weights": { "a": { "Tier": { "Gpu": 0 } }, "b": { "Tier": { "Gpu": 0 } }, "c": { "Tier": "Ram" } }});
         assert!(misplaced_detail(&a, &plan, &ok).is_empty());
+        // a disk-tier weight read only through a copy is where planned
+        let mut on_disk = plan.clone();
+        on_disk.tensors.insert("c".into(), Tier::Disk);
+        assert_eq!(misplaced_detail(&a, &on_disk, &report).len(), 1);
+    }
+
+    #[test]
+    fn gpu_bytes_follow_what_was_measured() {
+        let a = anatomy();
+        // the plan puts a on disk and b and c on GPU 0 ...
+        let plan = Plan {
+            layer_home: vec![Tier::Ram],
+            tensors: [
+                ("a".to_string(), Tier::Disk),
+                ("b".to_string(), Tier::Gpu(0)),
+                ("c".to_string(), Tier::Gpu(0)),
+            ]
+            .into(),
+            n_ctx: 1,
+            expert_cache_bytes: 0,
+            allow_repack: false,
+            host_node: None,
+        };
+        // ... the check found a on GPU 1, b in a buffer outside the tiers
+        // (so the plan's GPU 0 stands), and c only through copies (host)
+        let report = json!({ "weights": {
+            "a": { "Tier": { "Gpu": 1 } },
+            "b": { "Buffer": "CUDA_Split" },
+            "c": "HostViaCopy",
+        }});
+        // through the worker's status, as `gpu_bytes` reads it
+        let status = aie_proto::worker::StatusReply {
+            plan_json: serde_json::to_string(&plan).unwrap(),
+            placement_json: report.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(status_gpu_bytes(&a, &status), 10 + 20);
+        // b in a host buffer instead: host memory, whatever the plan says
+        let host = json!({ "weights": {
+            "a": { "Tier": { "Gpu": 1 } },
+            "b": { "Buffer": "CUDA_Host" },
+            "c": "HostViaCopy",
+        }});
+        assert_eq!(weights_on_gpus(&a, Some(&plan), Some(&host)), 10);
+        // with no report, the plan is all there is
+        let status = aie_proto::worker::StatusReply {
+            placement_json: String::new(),
+            ..status
+        };
+        assert_eq!(status_gpu_bytes(&a, &status), 20 + 40);
+        assert_eq!(weights_on_gpus(&a, None, None), 0);
     }
 }

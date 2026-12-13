@@ -53,6 +53,16 @@ impl Stores {
         Ok(None)
     }
 
+    /// The root of the first store holding `r`: the one requests resolve to.
+    pub fn holder(&self, r: &ModelRef) -> Result<Option<PathBuf>, Error> {
+        for s in &self.0 {
+            if s.get(r)?.is_some() {
+                return Ok(Some(s.root().to_path_buf()));
+            }
+        }
+        Ok(None)
+    }
+
     /// Every model in every store, with its store root.
     pub fn list_with_root(&self) -> Result<Vec<(Model, PathBuf)>, Error> {
         let mut out = Vec::new();

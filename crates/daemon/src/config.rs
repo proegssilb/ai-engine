@@ -11,6 +11,12 @@ pub struct Config {
     /// Where the API listens. Localhost by default; no built-in auth
     /// (features.md): put a gateway in front for anything else.
     pub listen: SocketAddr,
+    /// A second address for the web UI and model management (pull, add,
+    /// delete, placement, machine stats). Unset (the default), everything is
+    /// on `listen`. Set, `listen` keeps only inference and model listing, so
+    /// a gateway can reach it while the management address is firewalled
+    /// separately (see `api::inference_router`).
+    pub management_listen: Option<SocketAddr>,
     /// Everything the daemon keeps: store, placements, sockets, logs.
     pub home: PathBuf,
     /// Model store roots, one per disk (default `$AIE_HOME/store`). A model's
@@ -30,6 +36,16 @@ pub struct Config {
     /// Start workers with swap forbidden (systemd user scope) when possible,
     /// so the RAM tier stays in RAM without mlock.
     pub forbid_worker_swap: bool,
+    /// Whether requests without a session id share one prompt cache per
+    /// model copy (the default). Off, each such request starts from an
+    /// empty cache. A shared deployment should turn this off, or have its
+    /// gateway require a session id, so clients can't learn from
+    /// `cached_tokens` how much of their prompt matched another's.
+    pub anonymous_cache: bool,
+    /// API keys for the endpoints that change models or placements (see
+    /// `api::auth`). Empty: they are open. From `api_keys` in config.toml
+    /// plus `AIE_API_KEY`.
+    pub api_keys: Vec<String>,
     /// The executable to start workers with (`<exe> worker ...`); the daemon's own by default.
     pub worker_exe: PathBuf,
 }
@@ -39,6 +55,7 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 struct File {
     listen: Option<SocketAddr>,
+    management_listen: Option<SocketAddr>,
     store: Option<PathBuf>,
     stores: Option<Vec<PathBuf>>,
     keep_alive: Option<String>,
@@ -47,6 +64,8 @@ struct File {
     threads: Option<i32>,
     load_timeout: Option<String>,
     forbid_worker_swap: Option<bool>,
+    anonymous_cache: Option<bool>,
+    api_keys: Option<Vec<String>>,
 }
 
 pub const DEFAULT_PORT: u16 = 11435;
@@ -56,6 +75,7 @@ impl Config {
     pub fn new(home: PathBuf) -> Config {
         Config {
             listen: SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
+            management_listen: None,
             stores: vec![home.join("store")],
             home,
             keep_alive: Duration::from_secs(30 * 60),
@@ -64,11 +84,14 @@ impl Config {
             threads: 0,
             load_timeout: Duration::from_secs(1800),
             forbid_worker_swap: true,
+            anonymous_cache: true,
+            api_keys: Vec::new(),
             worker_exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ai-engine")),
         }
     }
 
-    /// `$AIE_HOME` (default `~/.ai-engine`), its `config.toml`, then `AIE_HOST`.
+    /// `$AIE_HOME` (default `~/.ai-engine`), its `config.toml`, then
+    /// `AIE_HOST` and `AIE_MANAGEMENT_HOST`.
     pub fn load() -> Result<Config, String> {
         let home = std::env::var_os("AIE_HOME")
             .map(PathBuf::from)
@@ -82,6 +105,9 @@ impl Config {
             let f: File = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
             if let Some(v) = f.listen {
                 c.listen = v;
+            }
+            if let Some(v) = f.management_listen {
+                c.management_listen = Some(v);
             }
             if let Some(v) = f.store {
                 c.stores = vec![v];
@@ -108,16 +134,48 @@ impl Config {
             if let Some(v) = f.forbid_worker_swap {
                 c.forbid_worker_swap = v;
             }
+            if let Some(v) = f.anonymous_cache {
+                c.anonymous_cache = v;
+            }
+            if let Some(v) = f.api_keys {
+                // a blank key would be one anybody could send
+                if v.iter().any(|k| k.trim().is_empty()) {
+                    return Err(format!("{}: api_keys has a blank key", path.display()));
+                }
+                c.api_keys = v.into_iter().map(|k| k.trim().to_string()).collect();
+            }
             if let Some(v) = f.load_timeout {
                 c.load_timeout =
                     parse_duration(&v).ok_or(format!("load_timeout: bad duration {v:?}"))?;
             }
         }
+        if let Ok(k) = std::env::var("AIE_API_KEY")
+            && !k.trim().is_empty()
+        {
+            c.api_keys.push(k.trim().to_string());
+        }
         if let Ok(h) = std::env::var("AIE_HOST") {
             c.listen = parse_host(&h).ok_or(format!("AIE_HOST: bad address {h:?}"))?;
         }
+        if let Ok(h) = std::env::var("AIE_MANAGEMENT_HOST") {
+            c.management_listen = if h.trim().is_empty() {
+                None
+            } else {
+                Some(parse_host(&h).ok_or(format!("AIE_MANAGEMENT_HOST: bad address {h:?}"))?)
+            };
+        }
         Ok(c)
     }
+}
+
+/// Whether two listen addresses would take the same socket: equal, or on
+/// the same port with one a wildcard that covers the other (`0.0.0.0`
+/// covers IPv4, `::` covers both). Port 0 picks a free port, so it never
+/// clashes.
+pub fn overlap(a: SocketAddr, b: SocketAddr) -> bool {
+    let covers =
+        |w: SocketAddr, o: SocketAddr| w.ip().is_unspecified() && (w.is_ipv6() || o.is_ipv4());
+    a.port() != 0 && a.port() == b.port() && (a.ip() == b.ip() || covers(a, b) || covers(b, a))
 }
 
 /// `host:port`, `host` (default port) or `:port`.
@@ -178,6 +236,21 @@ mod tests {
         assert_eq!(parse_duration("5x"), None);
         assert_eq!(parse_duration("5"), Some(Duration::from_secs(5)));
         assert_eq!(parse_duration("m"), None);
+    }
+
+    #[test]
+    fn overlapping_addresses() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        assert!(overlap(a("127.0.0.1:1"), a("127.0.0.1:1")));
+        assert!(overlap(a("0.0.0.0:1"), a("127.0.0.1:1")));
+        assert!(overlap(a("127.0.0.1:1"), a("[::]:1")));
+        assert!(overlap(a("[::]:1"), a("0.0.0.0:1")));
+        assert!(!overlap(a("127.0.0.1:1"), a("127.0.0.1:2")));
+        assert!(!overlap(a("0.0.0.0:1"), a("0.0.0.0:2")));
+        assert!(!overlap(a("127.0.0.1:1"), a("10.0.0.1:1")));
+        assert!(!overlap(a("0.0.0.0:1"), a("[::1]:1")));
+        assert!(overlap(a("[::1]:1"), a("[::]:1")));
+        assert!(!overlap(a("127.0.0.1:0"), a("127.0.0.1:0")));
     }
 
     #[test]

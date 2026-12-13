@@ -397,6 +397,8 @@ mod oci {
 #[tokio::test]
 async fn pulls_a_split_model_from_an_oci_registry_with_token_auth() {
     let (a, b, cfg) = (vec![5u8; 700], vec![6u8; 300], b"{}".to_vec());
+    // the model's default options (#15)
+    let params: &[u8] = br#"{"temperature":1,"top_k":20,"top_p":0.95}"#;
     let layer = |d: &[u8], media: &str, title: &str| {
         serde_json::json!({ "mediaType": media, "digest": format!("sha256:{}", sha256(d)), "size": d.len(),
             "annotations": { "org.opencontainers.image.title": title } })
@@ -409,6 +411,7 @@ async fn pulls_a_split_model_from_an_oci_registry_with_token_auth() {
         "layers": [
             layer(&b, "application/vnd.aie.model.gguf", "q-00002-of-00002.gguf"),
             layer(b"template", "application/vnd.ollama.image.template", "template"),
+            layer(params, "application/vnd.ollama.image.params", "params"),
             layer(&a, "application/vnd.aie.model.gguf", "q-00001-of-00002.gguf"),
         ]
     });
@@ -418,6 +421,7 @@ async fn pulls_a_split_model_from_an_oci_registry_with_token_auth() {
     };
     reg.blobs.insert(sha256(&a), a.clone());
     reg.blobs.insert(sha256(&b), b.clone());
+    reg.blobs.insert(sha256(params), params.to_vec());
     let addr = oci::serve(reg).await;
 
     let store = tmp_store("oci");
@@ -433,6 +437,20 @@ async fn pulls_a_split_model_from_an_oci_registry_with_token_auth() {
         b
     );
     assert_eq!(model.manifest.name, format!("{addr}/m/q:v1"));
+    assert_eq!(
+        serde_json::to_value(&model.manifest.params).unwrap(),
+        serde_json::json!({ "temperature": 1, "top_k": 20, "top_p": 0.95 })
+    );
+    // kept in the stored manifest
+    assert_eq!(
+        store
+            .get(&ModelRef::Oci(r.clone()))
+            .unwrap()
+            .unwrap()
+            .manifest
+            .params,
+        model.manifest.params
+    );
     assert!(store.get(&ModelRef::Oci(r.clone())).unwrap().is_some());
     assert_eq!(store.list().unwrap().len(), 1);
     assert_eq!(store.remove(&ModelRef::Oci(r)).unwrap(), 1000);
@@ -454,4 +472,36 @@ async fn oci_manifest_without_gguf_is_explained() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("no GGUF layer"), "{err}");
+}
+
+#[tokio::test]
+async fn a_params_layer_bigger_than_it_says_is_skipped_not_buffered() {
+    let (a, cfg) = (vec![5u8; 100], b"{}".to_vec());
+    // declared as tiny, served as far more than the 64 KiB cap
+    let big = format!("{{\"x\": \"{}\"}}", "a".repeat(200 << 10)).into_bytes();
+    let manifest = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": { "mediaType": "application/vnd.aie.config.v1+json", "digest": format!("sha256:{}", sha256(&cfg)), "size": 2 },
+        "layers": [
+            { "mediaType": "application/vnd.aie.model.gguf", "digest": format!("sha256:{}", sha256(&a)), "size": a.len() },
+            { "mediaType": "application/vnd.ollama.image.params", "digest": format!("sha256:{}", sha256(&big)), "size": 10 },
+        ]
+    });
+    let mut reg = oci::Reg {
+        manifest: manifest.to_string(),
+        ..Default::default()
+    };
+    reg.blobs.insert(sha256(&a), a.clone());
+    reg.blobs.insert(sha256(&big), big);
+    let addr = oci::serve(reg).await;
+    let store = tmp_store("oci-big-params");
+    let r = match ModelRef::parse(&format!("{addr}/m/q:v1")).unwrap() {
+        ModelRef::Oci(r) => r,
+        other => panic!("{other:?}"),
+    };
+    // the optional layer is dropped; the model is pulled
+    let model = store.pull_oci(&r, &mut noop()).await.unwrap();
+    assert!(model.manifest.params.is_empty());
+    assert_eq!(std::fs::read(&model.path).unwrap(), a);
 }

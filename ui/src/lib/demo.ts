@@ -190,6 +190,8 @@ for (const m of demoMachine.models) {
     description: 'demo fixture',
     n_ctx: 8192,
     misplaced: 0,
+    plan_measured: false,
+    unmeasured: 0,
     load_ms: 0,
     planned: m.planned ?? {},
     measured: m.memory ?? null,

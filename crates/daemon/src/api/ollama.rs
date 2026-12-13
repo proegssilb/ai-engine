@@ -1,12 +1,11 @@
 //! ollama-compatible API, so existing ollama clients work unchanged
 //! (features.md). Shapes follow ollama's docs/api.md.
 
-use super::{Body, State, content_text, default_sampling};
+use super::{Body, State};
 use crate::{ApiError, GenOptions, rfc3339};
 use aie_proto::worker::done::Reason;
 use aie_proto::worker::generate_event::Event;
 use aie_proto::worker::generate_request::Input;
-use aie_proto::worker::{Chat, ChatMessage};
 use aie_store::ModelRef;
 use axum::Json;
 use axum::body::Body as HttpBody;
@@ -18,8 +17,113 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
+/// The ollama release whose API shapes this compatibility layer follows.
+/// Clients compare `/api/version` against minimums of their own (Open WebUI
+/// refused old ollamas), so this is an ollama version, not ai-engine's.
+/// Going lower to claim only what is served isn't useful: `tools` arrived in
+/// 0.3.0, so any version clients accept implies features this API doesn't
+/// handle yet. Known gaps up to 0.9.0: `format` (structured output) and
+/// `images`; each model's `capabilities` in `/api/show` says what it really
+/// serves. 0.9.0 added `think`, which the chat endpoints handle (#11).
+pub const OLLAMA_API_VERSION: &str = "0.9.0";
+
 pub async fn version() -> Json<Value> {
-    Json(json!({ "version": env!("CARGO_PKG_VERSION") }))
+    Json(json!({
+        "version": OLLAMA_API_VERSION,
+        "aie_version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+/// `general.file_type` (llama.cpp's `llama_ftype`) as ollama names it.
+pub fn file_type_name(ft: u64) -> Option<&'static str> {
+    Some(match ft {
+        0 => "F32",
+        1 => "F16",
+        2 => "Q4_0",
+        3 => "Q4_1",
+        // legacy: Q4_1 with F16 output, and two formats llama.cpp dropped
+        4 => "Q4_1_F16",
+        5 => "Q4_2",
+        6 => "Q4_3",
+        7 => "Q8_0",
+        8 => "Q5_0",
+        9 => "Q5_1",
+        10 => "Q2_K",
+        11 => "Q3_K_S",
+        12 => "Q3_K_M",
+        13 => "Q3_K_L",
+        14 => "Q4_K_S",
+        15 => "Q4_K_M",
+        16 => "Q5_K_S",
+        17 => "Q5_K_M",
+        18 => "Q6_K",
+        19 => "IQ2_XXS",
+        20 => "IQ2_XS",
+        21 => "Q2_K_S",
+        22 => "IQ3_XS",
+        23 => "IQ3_XXS",
+        24 => "IQ1_S",
+        25 => "IQ4_NL",
+        26 => "IQ3_S",
+        27 => "IQ3_M",
+        28 => "IQ2_S",
+        29 => "IQ2_M",
+        30 => "IQ4_XS",
+        31 => "IQ1_M",
+        32 => "BF16",
+        // no longer written, but older files still carry them
+        33 => "Q4_0_4_4",
+        34 => "Q4_0_4_8",
+        35 => "Q4_0_8_8",
+        36 => "TQ1_0",
+        37 => "TQ2_0",
+        38 => "MXFP4",
+        39 => "NVFP4",
+        40 => "Q1_0",
+        41 => "Q2_0",
+        42 => "F8_E4M3",
+        _ => return None,
+    })
+}
+
+/// The capabilities this API actually serves. A capability is advertised
+/// only when the template has it *and* it is in this list, so clients never
+/// get a plain completion back for a feature they were told works. Tool
+/// calls and thinking are handled by the chat endpoints (#11); `insert`
+/// needs `suffix` on `/api/generate`; `vision` needs projector
+/// (mmproj) support, which ollama keys it on rather than the template.
+const SERVED: &[&str] = &["completion", "tools", "thinking"];
+
+/// ollama's `capabilities`, from what the chat templates can do (the
+/// default and any named variants), limited to what is in `SERVED`.
+pub fn capabilities<'a>(templates: impl IntoIterator<Item = &'a str>) -> Vec<&'static str> {
+    let mut out = vec!["completion"];
+    let templates: Vec<&str> = templates.into_iter().collect();
+    let any = |keys: &[&str]| templates.iter().any(|t| keys.iter().any(|k| t.contains(k)));
+    if any(&["tools", "tool_calls"]) {
+        out.push("tools");
+    }
+    if any(&["enable_thinking", "reasoning_content", "<think>"]) {
+        out.push("thinking");
+    }
+    if any(&["suffix"]) {
+        out.push("insert");
+    }
+    out.retain(|c| SERVED.contains(c));
+    out
+}
+
+/// Every chat template in the file: `tokenizer.chat_template` and the named
+/// variants (`tokenizer.chat_template.<name>`, e.g. `tool_use`), which is
+/// how llama.cpp's converter stores Hugging Face's list of templates.
+fn chat_templates(g: &aie_gguf::Gguf) -> Vec<&str> {
+    g.metadata
+        .iter()
+        .filter(|(k, _)| {
+            *k == "tokenizer.chat_template" || k.starts_with("tokenizer.chat_template.")
+        })
+        .filter_map(|(_, v)| v.as_str())
+        .collect()
 }
 
 #[derive(Deserialize, Default)]
@@ -58,24 +162,16 @@ fn gen_options(
     ka: &Option<Value>,
 ) -> Result<GenOptions, ApiError> {
     let o = o.unwrap_or_default();
-    let mut s = default_sampling();
-    if let Some(v) = o.temperature {
-        s.temperature = v;
-    }
-    if let Some(v) = o.top_k {
-        s.top_k = v;
-    }
-    if let Some(v) = o.top_p {
-        s.top_p = v;
-    }
-    if let Some(v) = o.min_p {
-        s.min_p = v;
-    }
-    if let Some(v) = o.seed
-        && v >= 0
-    {
-        s.seed = v as u32;
-    }
+    let s = crate::sampling::Requested {
+        temperature: o.temperature,
+        top_k: o.top_k,
+        top_p: o.top_p,
+        min_p: o.min_p,
+        // a negative seed asks for a random one (ollama's and llama.cpp's
+        // -1): llama.cpp's u32::MAX, not "unset", which a model's own seed
+        // would fill
+        seed: o.seed.map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
+    };
     Ok(GenOptions {
         sampling: s,
         max_tokens: o
@@ -83,7 +179,7 @@ fn gen_options(
             .filter(|n| *n > 0)
             .map(|n| n as u32)
             .unwrap_or(0),
-        stop: o.stop.unwrap_or_default(),
+        stop: o.stop,
         n_ctx: o.num_ctx,
         keep_alive: keep_alive(ka, d.cfg.keep_alive)?,
         session: None,
@@ -103,6 +199,10 @@ fn ndjson(stream: impl futures_util::Stream<Item = Value> + Send + 'static) -> R
     ([("content-type", "application/x-ndjson")], body).into_response()
 }
 
+/// Builds one response line from the message parts (`content`, and maybe
+/// `thinking` and `tool_calls`) and, on the last line, the final stats.
+type Wrap = fn(&str, &Value, Option<&Value>) -> Value;
+
 /// Shared by /api/chat and /api/generate: `wrap` builds each line from a
 /// piece of text (or the final line with stats).
 async fn run(
@@ -111,7 +211,7 @@ async fn run(
     input: Input,
     o: GenOptions,
     stream: bool,
-    wrap: fn(&str, &str, Option<&Value>) -> Value,
+    wrap: Wrap,
 ) -> Result<Response, ApiError> {
     let t0 = std::time::Instant::now();
     let (resolved, events) = st.0.generate(&model, input, o).await?;
@@ -131,29 +231,54 @@ async fn run(
     };
     if stream {
         let name2 = name.clone();
-        let lines = events.map(move |ev| match ev {
-            Ok(e) => match e.event {
-                Some(Event::Text(t)) => wrap(&name2, &t, None),
-                Some(Event::Done(d)) => wrap(
-                    &name2,
-                    "",
-                    Some(&finish(&d, t0.elapsed().as_nanos() as u64)),
-                ),
-                None => json!({}),
-            },
-            Err(e) => json!({ "error": e.1 }),
+        let lines = events.filter_map(move |ev| {
+            let line = match ev {
+                Ok(e) => match e.event {
+                    Some(Event::Text(t)) => Some(wrap(&name2, &json!({ "content": t }), None)),
+                    Some(Event::Reasoning(t)) => {
+                        Some(wrap(&name2, &json!({ "content": "", "thinking": t }), None))
+                    }
+                    Some(Event::ToolCallsJson(j)) => Some(match super::chat::tool_calls(&j) {
+                        Ok(calls) => wrap(
+                            &name2,
+                            &json!({ "content": "", "tool_calls": calls.iter().map(super::chat::ollama_tool_call).collect::<Vec<_>>() }),
+                            None,
+                        ),
+                        Err(e) => json!({ "error": e.1 }),
+                    }),
+                    Some(Event::Done(d)) => Some(wrap(
+                        &name2,
+                        &json!({ "content": "" }),
+                        Some(&finish(&d, t0.elapsed().as_nanos() as u64)),
+                    )),
+                    None => None,
+                },
+                Err(e) => Some(json!({ "error": e.1 })),
+            };
+            std::future::ready(line)
         });
         return Ok(ndjson(lines));
     }
     let mut text = String::new();
+    let mut thinking = String::new();
+    let mut calls = Vec::new();
     let mut events = Box::pin(events);
     while let Some(ev) = events.next().await {
         match ev?.event {
             Some(Event::Text(t)) => text.push_str(&t),
+            Some(Event::Reasoning(t)) => thinking.push_str(&t),
+            Some(Event::ToolCallsJson(j)) => calls = super::chat::tool_calls(&j)?,
             Some(Event::Done(d)) => {
+                let mut parts = json!({ "content": text });
+                if !thinking.is_empty() {
+                    parts["thinking"] = json!(thinking);
+                }
+                if !calls.is_empty() {
+                    parts["tool_calls"] = calls.iter().map(super::chat::ollama_tool_call).collect();
+                }
                 return Ok(Json(wrap(
                     &name,
-                    &text,
+                    &parts,
                     Some(&finish(&d, t0.elapsed().as_nanos() as u64)),
                 ))
                 .into_response());
@@ -172,6 +297,9 @@ pub struct ChatReq {
     stream: Option<bool>,
     options: Option<Options>,
     keep_alive: Option<Value>,
+    tools: Option<Value>,
+    /// true/false, or an effort level ("low", "medium", "high").
+    think: Option<Value>,
 }
 
 pub async fn chat(
@@ -179,19 +307,13 @@ pub async fn chat(
     headers: HeaderMap,
     Body(r): Body<ChatReq>,
 ) -> Result<Response, ApiError> {
-    let mut messages = Vec::new();
-    for m in &r.messages {
-        let role = m
-            .get("role")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| ApiError::bad_request("message without a role"))?;
-        messages.push(ChatMessage {
-            role: role.into(),
-            content: content_text(m.get("content").unwrap_or(&Value::Null))?,
-        });
-    }
-    if messages.is_empty() {
+    // without a key (when keys are set), keep_alive can't unload or pin
+    let may_keep = super::auth::authorized(&st.0.cfg.api_keys, &headers);
+    if r.messages.is_empty() {
         // ollama: an empty chat just loads the model
+        if !may_keep && r.keep_alive.is_some() {
+            return Ok(super::auth::unauthorized(&headers));
+        }
         let d = &st.0;
         let res = d.resolve(&r.model)?;
         let spec = d.load_spec(&res, None)?;
@@ -208,10 +330,17 @@ pub async fn chat(
         }
         return Ok(Json(json!({ "model": res.name, "created_at": rfc3339(SystemTime::now()), "message": { "role": "assistant", "content": "" }, "done": true, "done_reason": if ka == Some(Duration::ZERO) { "unload" } else { "load" } })).into_response());
     }
-    let mut o = gen_options(&st.0, r.options, &r.keep_alive)?;
+    // The model's own template, with tools and thinking (issue #11).
+    let req = super::chat::from_ollama(&r.messages, r.tools.as_ref(), r.think.as_ref())?;
+    let ka = if may_keep { r.keep_alive } else { None };
+    let mut o = gen_options(&st.0, r.options, &ka)?;
     o.session = super::session_header(&headers);
-    let wrap: fn(&str, &str, Option<&Value>) -> Value = |model, text, done| {
-        let mut v = json!({ "model": model, "created_at": rfc3339(SystemTime::now()), "message": { "role": "assistant", "content": text }, "done": false });
+    let wrap: Wrap = |model, parts, done| {
+        let mut message = json!({ "role": "assistant" });
+        if let (Value::Object(m), Value::Object(p)) = (&mut message, parts) {
+            m.extend(p.clone());
+        }
+        let mut v = json!({ "model": model, "created_at": rfc3339(SystemTime::now()), "message": message, "done": false });
         if let Some(Value::Object(d)) = done {
             v.as_object_mut().unwrap().extend(d.clone());
         }
@@ -220,7 +349,7 @@ pub async fn chat(
     run(
         st,
         r.model,
-        Input::Chat(Chat { messages }),
+        Input::ChatJson(req.to_string()),
         o,
         r.stream.unwrap_or(true),
         wrap,
@@ -239,6 +368,7 @@ pub struct GenerateReq {
     stream: Option<bool>,
     options: Option<Options>,
     keep_alive: Option<Value>,
+    think: Option<Value>,
 }
 
 pub async fn generate(
@@ -256,6 +386,8 @@ pub async fn generate(
                 stream: r.stream,
                 options: r.options,
                 keep_alive: r.keep_alive,
+                tools: None,
+                think: None,
             }),
         )
         .await;
@@ -265,21 +397,25 @@ pub async fn generate(
     } else {
         let mut messages = Vec::new();
         if let Some(s) = r.system {
-            messages.push(ChatMessage {
-                role: "system".into(),
-                content: s,
-            });
+            messages.push(json!({ "role": "system", "content": s }));
         }
-        messages.push(ChatMessage {
-            role: "user".into(),
-            content: r.prompt,
-        });
-        Input::Chat(Chat { messages })
+        messages.push(json!({ "role": "user", "content": r.prompt }));
+        let req = super::chat::from_ollama(&messages, None, r.think.as_ref())?;
+        Input::ChatJson(req.to_string())
     };
-    let mut o = gen_options(&st.0, r.options, &r.keep_alive)?;
+    // without a key (when keys are set), keep_alive can't unload or pin
+    let ka = if super::auth::authorized(&st.0.cfg.api_keys, &headers) {
+        r.keep_alive
+    } else {
+        None
+    };
+    let mut o = gen_options(&st.0, r.options, &ka)?;
     o.session = super::session_header(&headers);
-    let wrap: fn(&str, &str, Option<&Value>) -> Value = |model, text, done| {
-        let mut v = json!({ "model": model, "created_at": rfc3339(SystemTime::now()), "response": text, "done": false });
+    let wrap: Wrap = |model, parts, done| {
+        let mut v = json!({ "model": model, "created_at": rfc3339(SystemTime::now()), "response": parts["content"], "done": false });
+        if let Some(t) = parts.get("thinking") {
+            v["thinking"] = t.clone();
+        }
         if let Some(Value::Object(d)) = done {
             v.as_object_mut().unwrap().extend(d.clone());
         }
@@ -290,18 +426,40 @@ pub async fn generate(
 
 /// ollama's `details` for a model, from its GGUF header.
 pub fn details(path: &std::path::Path) -> Value {
-    let Ok(g) = aie_gguf::Gguf::open_header(path) else {
-        return json!({ "format": "gguf" });
+    // Every file of a split model: the later ones hold tensors too. A model
+    // that can't be read whole gets no details rather than partial ones;
+    // the reason goes to the daemon's log (loading it would fail the same way).
+    let shards = match aie_gguf::open_shards(path, false) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("details of {}: {e}", path.display());
+            return json!({ "format": "gguf" });
+        }
     };
-    let params: u64 = g.tensors.iter().map(|t| t.elements()).sum();
+    let g = &shards[0].gguf;
+    let mut seen = std::collections::HashSet::new();
+    let tensors: Vec<&aie_gguf::TensorInfo> = shards.iter().flat_map(|s| &s.gguf.tensors).collect();
+    if let Some(t) = tensors.iter().find(|t| !seen.insert(t.name.as_str())) {
+        eprintln!(
+            "details of {}: tensor {} appears in more than one file",
+            path.display(),
+            t.name
+        );
+        return json!({ "format": "gguf" });
+    }
+    let params: u64 = tensors.iter().map(|t| t.elements()).sum();
     let mut by_type: BTreeMap<String, u64> = BTreeMap::new();
-    for t in &g.tensors {
+    for t in &tensors {
         *by_type.entry(t.ty.to_string().to_uppercase()).or_default() += t.size;
     }
-    let quant = by_type
-        .into_iter()
-        .max_by_key(|(_, b)| *b)
-        .map(|(t, _)| t)
+    // the file's own label, as ollama reports it; the type holding the most
+    // bytes only when there's none (mixed quants rarely match it)
+    let quant = g
+        .get_u64("general.file_type")
+        // a value this table doesn't know is still the file's label:
+        // report it as ollama does rather than guess from the tensors
+        .map(|ft| file_type_name(ft).unwrap_or("unknown").to_string())
+        .or_else(|| by_type.into_iter().max_by_key(|(_, b)| *b).map(|(t, _)| t))
         .unwrap_or_default();
     let size = if params >= 1_000_000_000 {
         format!("{:.1}B", params as f64 / 1e9)
@@ -360,25 +518,29 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
         };
         info.insert(k.clone(), jv);
     }
+    // from the header read above, not a second read
+    let parameters = crate::sampling::with_header(&res, &g).ollama_text();
     let template = g
         .get_str("tokenizer.chat_template")
         .unwrap_or("")
         .to_string();
     Ok(Json(json!({
         "modelfile": "",
-        "parameters": "",
+        "parameters": parameters,
         "template": template,
         "details": details(&res.path),
         "model_info": info,
-        "capabilities": ["completion"],
+        "capabilities": capabilities(chat_templates(&g)),
         "modified_at": rfc3339(SystemTime::now()),
     })))
 }
 
 pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiError> {
     let target = ModelRef::parse(&r.model).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    if matches!(target, ModelRef::Local(_)) {
-        return Err(ApiError::bad_request("local files don't need pulling"));
+    if matches!(target, ModelRef::Local(_) | ModelRef::Added(_)) {
+        return Err(ApiError::bad_request(
+            "local files don't need pulling; serve one by its path, or add it to the store with `ai-engine add PATH`",
+        ));
     }
     st.0.stores
         .pick(r.store.as_deref())
@@ -412,7 +574,7 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
                     .pull_oci(o, &mut progress)
                     .await
             }
-            ModelRef::Local(_) => unreachable!(),
+            ModelRef::Local(_) | ModelRef::Added(_) => unreachable!(),
         };
         let _ = match result {
             Ok(_) => {
@@ -438,15 +600,130 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
     }
 }
 
+#[derive(Deserialize)]
+pub struct AddReq {
+    /// The GGUF file on the daemon's machine (for a split model, its first part).
+    path: String,
+    /// `NAME` or `NAME:TAG`; the model is then `local/NAME:TAG`.
+    name: String,
+    /// Copy the file even when it could be hard-linked.
+    #[serde(default)]
+    copy: bool,
+    /// Which store (disk) to put it in, by root path; default the first.
+    store: Option<String>,
+    stream: Option<bool>,
+}
+
+/// POST /api/aie/add: put a GGUF that's already on this machine into the
+/// store as `local/NAME:TAG`, streaming progress like /api/pull (issue #5).
+pub async fn add(st: State, Body(r): Body<AddReq>) -> Result<Response, ApiError> {
+    let (name, tag) = match r.name.split_once(':') {
+        Some((n, t)) => (n, Some(t)),
+        None => (r.name.as_str(), None),
+    };
+    let target = aie_store::LocalRef::new(
+        name.strip_prefix(aie_store::LocalRef::PREFIX)
+            .unwrap_or(name),
+        tag,
+    )
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let path = std::path::PathBuf::from(&r.path);
+    if !path.is_absolute() {
+        return Err(ApiError::bad_request(
+            "path must be absolute (it is read by the daemon, not the client)",
+        ));
+    }
+    let into =
+        st.0.stores
+            .pick(r.store.as_deref())
+            .map_err(ApiError::bad_request)?
+            .root()
+            .to_path_buf();
+    let mode = if r.copy {
+        aie_store::AddMode::Copy
+    } else {
+        aie_store::AddMode::LinkOrCopy
+    };
+    let (tx, rx) = tokio::sync::mpsc::channel::<Value>(256);
+    let d = st.0.clone();
+    let store = r.store.clone();
+    tokio::spawn(async move {
+        let _one = d.pulling.lock().await;
+        // Requests find the first store that has a name; adding it to
+        // another would leave the new files unreachable. Checked under the
+        // lock, so two adds of one name can't both pass it.
+        let held = d.stores.holder(&ModelRef::Added(target.clone()));
+        let refused = match held {
+            Err(e) => Some(e.to_string()),
+            Ok(Some(holder)) if holder != into => Some(format!(
+                "{target} is already in the store at {}; add it there, or remove it first",
+                holder.display()
+            )),
+            Ok(_) => None,
+        };
+        if let Some(e) = refused {
+            let _ = tx.send(json!({ "error": e })).await;
+            return;
+        }
+        let tx2 = tx.clone();
+        let mut last = std::time::Instant::now() - Duration::from_secs(1);
+        let mut progress = |p: aie_store::Progress| {
+            if p.done == p.total || last.elapsed() > Duration::from_millis(250) {
+                last = std::time::Instant::now();
+                let _ = tx2.try_send(json!({ "status": format!("adding {}", p.file), "total": p.total, "completed": p.done }));
+            }
+        };
+        let result = d
+            .stores
+            .pick(store.as_deref())
+            .expect("store checked before the add started")
+            .add(&path, &target, mode, &mut progress)
+            .await;
+        let _ = match result {
+            Ok(m) => {
+                // a worker still serving the files this replaced
+                d.workers.unload(&m.manifest.name).await;
+                let _ = tx
+                    .send(json!({ "status": format!("added {}", m.manifest.name) }))
+                    .await;
+                tx.send(json!({ "status": "success", "model": m.manifest.name }))
+                    .await
+            }
+            Err(e) => tx.send(json!({ "error": e.to_string() })).await,
+        };
+    });
+    let events = tokio_stream::wrappers::ReceiverStream::new(rx);
+    if r.stream.unwrap_or(true) {
+        return Ok(ndjson(events));
+    }
+    let all: Vec<Value> = events.collect().await;
+    match all.last() {
+        Some(v) if v.get("error").is_some() => Err(ApiError::bad_request(
+            v["error"].as_str().unwrap_or("").to_string(),
+        )),
+        Some(v) => Ok(Json(v.clone()).into_response()),
+        None => Err(ApiError::internal("add ended without a result")),
+    }
+}
+
 pub async fn delete(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiError> {
+    // Not while a pull or add is between placing blobs and committing its
+    // manifest: removal's garbage collection would take those blobs. Taken
+    // first, so the unload below is the last thing before the removal. A
+    // pull can take many minutes, so say so rather than wait behind it.
+    let Ok(_one) = st.0.pulling.try_lock() else {
+        return Err(ApiError::conflict(
+            "a pull or add is in progress; try again when it has finished",
+        ));
+    };
     let res = st.0.resolve(&r.model)?;
-    st.0.workers.unload(&res.name).await;
     let target = ModelRef::parse(&res.name).map_err(|e| ApiError::bad_request(e.to_string()))?;
     if matches!(target, ModelRef::Local(_)) {
         return Err(ApiError::bad_request(
             "local files aren't deleted; remove them yourself",
         ));
     }
+    st.0.workers.unload(&res.name).await;
     st.0.stores
         .remove(&target)
         .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -468,7 +745,83 @@ pub async fn ps(st: State) -> Json<Value> {
             "context_length": w.n_ctx,
             // which copy, when the placement serves several (#17)
             "copy": w.copy,
+            // requests waiting for this copy, which serves one at a time (#19)
+            "queued": w.queued(),
         }));
     }
     Json(json!({ "models": list }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aie_gguf::{GgmlType, Value as G};
+
+    fn gguf(name: &str, file_type: Option<u32>) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("aie-{name}-{}.gguf", std::process::id()));
+        let mut w = aie_gguf::write::Writer::new().str("general.architecture", "llama");
+        if let Some(ft) = file_type {
+            w = w.kv("general.file_type", G::U32(ft));
+        }
+        // most bytes in Q6_K, as in a mixed "Q4_K_M" quant
+        let w = w
+            .tensor("blk.0.ffn_down.weight", GgmlType::Q6_K, &[256, 64])
+            .tensor("blk.0.attn_q.weight", GgmlType::Q4_K, &[256, 16]);
+        w.write(std::fs::File::create(&path).unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn quantization_level_is_the_files_own_label() {
+        let p = gguf("ft", Some(15));
+        let d = details(&p);
+        std::fs::remove_file(&p).ok();
+        assert_eq!(d["quantization_level"], "Q4_K_M");
+        // without a label: the type holding the most bytes
+        let p = gguf("noft", None);
+        let d = details(&p);
+        std::fs::remove_file(&p).ok();
+        assert_eq!(d["quantization_level"], "Q6_K");
+        assert_eq!(file_type_name(26), Some("IQ3_S"));
+        assert_eq!(file_type_name(39), Some("NVFP4"));
+        assert_eq!(file_type_name(33), Some("Q4_0_4_4"));
+        assert_eq!(file_type_name(35), Some("Q4_0_8_8"));
+        // llama.h in vendor/llama.cpp: LLAMA_FTYPE_MOSTLY_F8_E4M3 = 42
+        assert_eq!(file_type_name(42), Some("F8_E4M3"));
+        assert_eq!(file_type_name(4), Some("Q4_1_F16"));
+        assert_eq!(file_type_name(6), Some("Q4_3"));
+        assert_eq!(file_type_name(1024), None);
+        // a label the table doesn't know is not replaced by a guess
+        let p = gguf("ftunknown", Some(999));
+        let d = details(&p);
+        std::fs::remove_file(&p).ok();
+        assert_eq!(d["quantization_level"], "unknown");
+    }
+
+    #[test]
+    fn capabilities_follow_the_chat_template() {
+        assert_eq!(capabilities([""]), vec!["completion"]);
+        let qwen = "{%- if tools %}...{%- if enable_thinking is defined %}<think>";
+        assert_eq!(
+            capabilities([qwen]),
+            vec!["completion", "tools", "thinking"]
+        );
+        // the template has it, but the API doesn't serve it yet
+        assert_eq!(
+            capabilities(["{{ prefix }}<fim>{{ suffix }}"]),
+            vec!["completion"]
+        );
+    }
+
+    #[test]
+    fn named_template_variants_are_read_too() {
+        let w = aie_gguf::write::Writer::new()
+            .str("tokenizer.chat_template", "{{ messages }}")
+            .str("tokenizer.chat_template.tool_use", "{% if tools %}")
+            .tensor("t", GgmlType::F32, &[1]);
+        let mut buf = Vec::new();
+        w.write(&mut buf).unwrap();
+        let g = aie_gguf::Gguf::from_reader(&buf[..]).unwrap();
+        assert_eq!(chat_templates(&g), vec!["{{ messages }}", "{% if tools %}"]);
+    }
 }

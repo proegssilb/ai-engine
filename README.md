@@ -56,6 +56,7 @@ cargo build --release -p ai-engine --features cuda  # NVIDIA; CUDA_ARCHITECTURES
 target/release/ai-engine serve &                    # API on 127.0.0.1:11435, data in ~/.ai-engine
 target/release/ai-engine pull hf.co/Qwen/Qwen3-8B-GGUF:Q4_K_M
 target/release/ai-engine pull registry.example.com/team/model:q4   # or any OCI registry
+target/release/ai-engine add ~/models/Model-Q4_K_M.gguf --name mymodel   # a GGUF already on disk, as local/mymodel:latest
 curl -s localhost:11435/api/chat -d '{"model":"hf.co/Qwen/Qwen3-8B-GGUF","messages":[{"role":"user","content":"Hi"}]}'
 target/release/ai-engine run hf.co/Qwen/Qwen3-8B-GGUF "Hi"   # one reply; without a prompt, a chat (Ctrl-D or /bye to leave)
 target/release/ai-engine place hf.co/Qwen/Qwen3-8B-GGUF   # where every weight really is
@@ -71,8 +72,63 @@ would put where and whether they fit together, without changing anything;
 `POST /api/aie/placement/apply` with the same body applies them all, or none
 if they don't fit.
 
-Settings go in `~/.ai-engine/config.toml` (`listen`, `stores` (one per disk), `keep_alive`,
-`n_ctx`, `n_batch`, `threads`, `load_timeout`) or `AIE_HOME` / `AIE_HOST`.
+Settings go in `~/.ai-engine/config.toml` (`listen`, `management_listen`, `stores` (one per disk),
+`keep_alive`, `n_ctx`, `n_batch`, `threads`, `load_timeout`, `anonymous_cache`, `api_keys`) or
+`AIE_HOME` / `AIE_HOST` / `AIE_MANAGEMENT_HOST` / `AIE_API_KEY`.
+
+### A separate management address
+
+By default everything, the web UI included, is on one address (`listen`).
+Set `management_listen` (or `AIE_MANAGEMENT_HOST`) to a second address to
+split them, for example to give a gateway the inference port and firewall
+the management port separately:
+
+| Route | `listen` (split) | `management_listen` |
+|---|---|---|
+| `/`, `GET /api/version`, `GET /api/tags`, `GET /api/ps`, `POST /api/show` | yes | yes |
+| `POST /api/chat`, `POST /api/generate` | yes | yes |
+| `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions` | yes | yes |
+| `POST /api/pull`, `DELETE /api/delete` | no | yes |
+| everything under `/api/aie/` (add, placement, machine, stats) | no | yes |
+| the web UI, `/ui/` | no | yes |
+
+The management address serves every route, because the web UI loads and
+unloads models through `/api/chat` and lists them with `/api/tags` and
+`/api/ps`. The CLI sends `pull`, `add`, `rm` and `place` to
+`--management-host` / `AIE_MANAGEMENT_HOST` when that is set, and
+everything else to `--host` / `AIE_HOST`, so the same two variables work
+for `serve` and for the client commands. On the inference address the
+management routes answer 404, with a message pointing to the management
+address.
+
+API keys apply the same way on both addresses. Without a key set, an
+inference client can still load, pin or unload models with ollama's
+`keep_alive` (an empty chat with `keep_alive: 0` unloads), so a split
+deployment should set one: then `keep_alive` needs the key on either
+address, and the gateway's clients can only run models. The two addresses
+must not overlap (the same address, or the same port with either one
+`0.0.0.0` / `::`), and the daemon won't start if either can't be bound.
+
+### API keys
+
+With no key set, every endpoint is open, as in ollama; the server listens on
+localhost by default. Once at least one key is set (`api_keys = ["..."]` in
+config.toml, and/or `AIE_API_KEY`), the endpoints that change what the
+server holds need `Authorization: Bearer <key>` and answer 401 without it:
+`POST /api/pull`, `DELETE /api/delete`, `POST /api/aie/add`,
+`PUT /api/aie/placement` and `POST /api/aie/placement/apply`. Reading and
+inference stay open, but without a key ollama's `keep_alive` is ignored and
+an explicit load or unload (an empty chat with `keep_alive`) is refused, so
+nobody can unload or pin models. The CLI sends `AIE_API_KEY` if it is set
+in its environment. The web UI asks for the key the first time it needs
+it and keeps it in the browser. Anything listening beyond localhost should
+set a key; access control for inference belongs in a gateway in front.
+
+Requests without a session id (`prompt_cache_key`, or an `X-Session-Id`
+header) share one prompt cache per model copy, so on a shared server one
+client's `cached_tokens` can show how much of its prompt matched another's.
+A real deployment should have its gateway require a session id, set
+`anonymous_cache = false`, or both.
 
 ## Status
 

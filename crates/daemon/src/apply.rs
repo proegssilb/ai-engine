@@ -247,6 +247,7 @@ mod tests {
             kv: None,
             kv_heads_by_layer: vec![],
             recurrent: None,
+            indexer_kv_len: 0,
             parts: vec![
                 part("blk.0.attn_q.weight", Some(0), 100),
                 part("blk.1.attn_q.weight", Some(1), 50),

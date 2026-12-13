@@ -3,7 +3,7 @@
 // GPUs and disks, and one chip per (model, subsystem) piece placed on a box.
 // Pure functions, so the real UI and the demo page share them.
 
-import { sockets, type Machine, type MachineModel, type ModelTag, type Placement } from './api'
+import { sockets, type Machine, type MachineModel, type ModelTag, type OtherPart, type Placement } from './api'
 import type { Role } from './pending'
 
 export const GiB = 1 << 30
@@ -87,6 +87,8 @@ export interface SubView {
   order?: number
   /** the part of an intent that places it, if the user can place it */
   edit?: Role
+  /** "other": the tensors it holds, so the row can say what they are */
+  contents?: OtherPart[]
 }
 
 export interface ModelView {
@@ -103,8 +105,8 @@ export interface ModelView {
   storeBox: string | null
   moe: boolean
   subs: SubView[]
-  /** verified placement: every weight where planned, N misplaced, or not loaded */
-  status: { kind: 'verified' | 'misplaced' | 'not loaded'; text: string }
+  /** verified placement: every weight where planned, N misplaced, measured (automatic placement, nothing planned to check against), or not loaded */
+  status: { kind: 'verified' | 'misplaced' | 'measured' | 'not loaded'; text: string }
   /** requests and speed, when loaded */
   statsLine: string | null
   /** shown on the card only when the RAM tier is not held by the OS */
@@ -150,7 +152,7 @@ export const KV: CatalogEntry = {
 const CORE: CatalogEntry = {
   id: 'core',
   label: 'Core layers',
-  desc: 'The always-on path: attention, norms, router and shared experts. Every token passes through it, so it wants the fastest memory.',
+  desc: 'The always-on path: attention (or its recurrent stand-in), norms, router, shared experts and the wiring between blocks. Every token passes through it, so it wants the fastest memory.',
   role: 'core',
   edit: 'layers',
 }
@@ -161,6 +163,7 @@ export const anatomyCatalog: Catalog = (label) => {
     case 'kv':
       return KV
     case 'attention':
+    case 'layer wiring':
     case 'norms':
     case 'router':
     case 'shared experts':
@@ -186,6 +189,13 @@ export const anatomyCatalog: Catalog = (label) => {
       return { id: 'embeddings', label: 'Embeddings', desc: 'Turns tokens into vectors: a lookup, never computed.', role: 'other', edit: 'embeddings' }
     case 'output head':
       return { id: 'head', label: 'Output head', desc: 'Final norm and the projection to the vocabulary.', role: 'other', edit: 'output' }
+    case 'other':
+      return {
+        id: 'other',
+        label: 'Other',
+        desc: "Tensors that fit none of the groups above. The ones inside a layer go wherever the core layers go (move the core layers to move them); any outside a layer stay in the model file.",
+        role: 'other',
+      }
     default:
       return { id: label, label: label.charAt(0).toUpperCase() + label.slice(1), desc: '', role: 'other' }
   }
@@ -395,6 +405,7 @@ export function buildView(input: ViewInput): View {
       }
       sv.bytes += sizes[label] ?? Object.values(planned?.[label] ?? {}).reduce((a, b) => a + b, 0)
       sv.members.push(label)
+      if (label === 'other' && p?.anatomy.other_parts?.length) sv.contents = p.anatomy.other_parts
       for (const [t, b] of Object.entries(planned?.[label] ?? {})) {
         if (b <= 0) continue
         const box = boxOf(t)
@@ -567,7 +578,13 @@ export function buildView(input: ViewInput): View {
       storeBox: disks.length ? `disk${diskIndex}` : null,
       moe,
       subs,
-      status: !ld ? { kind: 'not loaded', text: 'not loaded' } : ld.misplaced === 0 ? { kind: 'verified', text: 'verified' } : { kind: 'misplaced', text: `${ld.misplaced} misplaced` },
+      status: !ld
+        ? { kind: 'not loaded', text: 'not loaded' }
+        : ld.plan_measured
+          ? { kind: 'measured', text: ld.unmeasured ? `measured, ${ld.unmeasured} predicted` : 'measured' }
+          : ld.misplaced === 0
+            ? { kind: 'verified', text: 'verified' }
+            : { kind: 'misplaced', text: `${ld.misplaced} misplaced` },
       statsLine: st ? `${st.requests} request${st.requests === 1 ? '' : 's'}${st.requests > 0 ? ` · prompt ${st.prefill_tps.toFixed(0)} tok/s · generation ${st.decode_tps.toFixed(1)} tok/s` : ''}` : null,
       fixes: rt && !rt.held_by_os ? rt.fixes : [],
       warnings: [...new Set([...(host?.problems ?? []), ...(ld?.warnings ?? [])])],

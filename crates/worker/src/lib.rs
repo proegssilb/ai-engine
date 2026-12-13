@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod chat;
 pub mod numa;
 /// llama.cpp's dry-run memory row, for callers of [`dry_run`].
 pub use aie_llama::fit::Measured;
@@ -35,9 +36,11 @@ use tonic::{Request, Response, Status};
 /// How the worker decides where weights go.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Placement {
-    /// llama.cpp's own fit to the memory free right now (the MVP's auto-place),
-    /// resolved into a plan so it's shown and checked like any other. Runs in
-    /// the worker so the daemon never initialises CUDA.
+    /// llama.cpp's own fit to the memory free right now (the MVP's auto-place).
+    /// Its settings are resolved into a predicted plan for dry runs; a load
+    /// records where the weights were measured instead (see
+    /// [`measured_plan`]). Runs in the worker so the daemon never initialises
+    /// CUDA.
     Auto {
         /// Smallest context the fit may shrink to when the requested one doesn't fit.
         n_ctx_min: u32,
@@ -60,6 +63,12 @@ pub struct Config {
     /// How the RAM tier's pinned buffer behaves.
     pub pin: PinOptions,
     pub context: ContextParams,
+    /// Dry runs only: bytes per device (`CUDA0`, `RAM`) that will be free
+    /// by the time this placement loads, though they're in use now: what
+    /// the copies of this model that are loaded hold, since applying a new
+    /// placement unloads them first. A real load ignores it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub reclaim: std::collections::BTreeMap<String, u64>,
 }
 
 /// What `ai-engine probe` prints: the devices as llama.cpp sees them, host RAM
@@ -121,34 +130,74 @@ pub fn machine() -> aie_plan::fit::Machine {
     }
 }
 
-/// Resolve the placement mode into a plan and load settings.
-fn decide(cfg: &Config, anatomy: &aie_anatomy::Anatomy) -> Result<(Plan, Settings), String> {
+/// Plan an intent on `machine`, refuse it if it doesn't fit there, and
+/// compile it to load settings.
+fn plan_intent(
+    anatomy: &aie_anatomy::Anatomy,
+    intent: &aie_plan::Intent,
+    machine: &aie_plan::fit::Machine,
+) -> Result<(Plan, Settings), String> {
+    let gpus = machine.gpus.len() as u32;
+    let plan = aie_plan::plan(anatomy, intent, gpus).map_err(|e| e.to_string())?;
+    let report = aie_plan::fit::check(
+        anatomy,
+        &plan,
+        machine,
+        &aie_plan::fit::Overheads::default(),
+    );
+    if !report.fits() {
+        return Err(format!("this placement doesn't fit:\n{report}"));
+    }
+    let settings = aie_plan::llama::compile(anatomy, &plan, gpus).map_err(|e| e.to_string())?;
+    Ok((plan, settings))
+}
+
+/// The machine as it will be once `reclaim` is freed: each device's free
+/// memory plus what's reclaimed there, capped at its total.
+fn with_reclaimed(
+    mut m: aie_plan::fit::Machine,
+    reclaim: &std::collections::BTreeMap<String, u64>,
+) -> aie_plan::fit::Machine {
+    for c in m.gpus.iter_mut().chain(std::iter::once(&mut m.ram)) {
+        if let Some(b) = reclaim.get(&c.name) {
+            c.free = c.free.saturating_add(*b).min(c.total.max(c.free));
+        }
+    }
+    m
+}
+
+/// Resolve the placement mode into a plan and load settings, checking an
+/// intent against `machine`.
+fn decide(
+    cfg: &Config,
+    anatomy: &aie_anatomy::Anatomy,
+    machine: aie_plan::fit::Machine,
+) -> Result<(Plan, Settings), String> {
     match &cfg.placement {
         Placement::Planned { plan, settings } => Ok((plan.clone(), settings.clone())),
-        Placement::Intent { intent } => {
-            let machine = machine();
-            let gpus = machine.gpus.len() as u32;
-            let plan = aie_plan::plan(anatomy, intent, gpus).map_err(|e| e.to_string())?;
-            let report = aie_plan::fit::check(
-                anatomy,
-                &plan,
-                &machine,
-                &aie_plan::fit::Overheads::default(),
-            );
-            if !report.fits() {
-                return Err(format!("this placement doesn't fit:\n{report}"));
-            }
-            let settings =
-                aie_plan::llama::compile(anatomy, &plan, gpus).map_err(|e| e.to_string())?;
-            Ok((plan, settings))
-        }
+        Placement::Intent { intent } => plan_intent(anatomy, intent, &machine),
         Placement::Auto { n_ctx_min, margin } => {
             let fitted = aie_llama::fit::fit(&cfg.model, cfg.context.n_ctx, *n_ctx_min, *margin)
                 .map_err(|e| e.to_string())?;
             let s = fitted.settings;
-            let tensors = aie_plan::llama::resolve(anatomy, &s).map_err(|e| e.to_string())?;
+            // The prediction must split layers as llama.cpp will: with no
+            // split given (all zero, what the fit leaves when everything
+            // fits), it splits by each GPU's free memory. The settings
+            // passed to the load stay as the fit left them.
+            let mut predict = s.clone();
+            if predict.tensor_split.iter().all(|&x| x == 0.0) {
+                let free: Vec<f32> = aie_llama::devices()
+                    .iter()
+                    .filter(|d| d.is_gpu)
+                    .map(|d| d.free as f32)
+                    .collect();
+                if free.len() == predict.tensor_split.len() && free.iter().any(|&f| f > 0.0) {
+                    predict.tensor_split = free;
+                }
+            }
+            let tensors = aie_plan::llama::resolve(anatomy, &predict).map_err(|e| e.to_string())?;
             let plan = Plan {
-                layer_home: aie_plan::llama::resolve_layer_homes(anatomy, &s),
+                layer_home: aie_plan::llama::resolve_layer_homes(anatomy, &predict),
                 tensors,
                 n_ctx: s.n_ctx,
                 expert_cache_bytes: 0,
@@ -160,12 +209,84 @@ fn decide(cfg: &Config, anatomy: &aie_anatomy::Anatomy) -> Result<(Plan, Setting
     }
 }
 
+/// The plan as measured, for automatic placement, where nothing was asked
+/// for and so what happened is the plan: each weight on the tier the load
+/// check found it on, and each layer at home on the GPU holding most of its
+/// attention and norm bytes (else in RAM). Also returns how many weights keep
+/// their predicted tier because the check never located them: never read,
+/// seen only through run-time copies (host memory, but the file's mapping
+/// or a host buffer can't be told apart), or in a device buffer outside the
+/// planner's tiers.
+///
+/// A weight in a host buffer of llama.cpp's own (`CPU_REPACK`, `CUDA_Host`)
+/// is held in RAM, and is counted there: it uses host memory that a
+/// placement check must not take for free.
+fn measured_plan(
+    mut plan: Plan,
+    report: &verify::Report,
+    anatomy: &aie_anatomy::Anatomy,
+) -> (Plan, u32) {
+    use aie_anatomy::Subsystem;
+    use aie_plan::Tier;
+    use std::collections::BTreeMap;
+    use verify::Where;
+    let mut unmeasured = 0;
+    for p in &anatomy.parts {
+        let tier = match report.weights.get(&p.name) {
+            Some(Where::Tier(t)) => *t,
+            Some(Where::Buffer(b)) if host_buffer(b) => Tier::Ram,
+            // seen only through copies: in host memory, but whether the
+            // file's mapping or a host buffer of llama.cpp's (CUDA_Host,
+            // with a GPU) isn't known, so the prediction stands
+            Some(Where::HostViaCopy | Where::Buffer(_)) | None => {
+                unmeasured += 1;
+                continue;
+            }
+        };
+        plan.tensors.insert(p.name.clone(), tier);
+    }
+    for (layer, home) in plan.layer_home.iter_mut().enumerate() {
+        // bytes of the layer's attention and norm weights per place: where
+        // its KV cache and compute go with it
+        let mut bytes: BTreeMap<Tier, u64> = BTreeMap::new();
+        for p in anatomy.parts.iter().filter(|p| {
+            p.layer == Some(layer as u32)
+                && matches!(p.subsystem, Subsystem::Attention | Subsystem::Norms)
+        }) {
+            let at = match report.weights.get(&p.name) {
+                Some(Where::Tier(Tier::Gpu(g))) => Tier::Gpu(*g),
+                Some(Where::Tier(_) | Where::HostViaCopy) => Tier::Ram,
+                Some(Where::Buffer(b)) if host_buffer(b) => Tier::Ram,
+                Some(Where::Buffer(_)) | None => continue,
+            };
+            *bytes.entry(at).or_default() += p.bytes;
+        }
+        // most bytes wins; on a tie the first in Tier order (lowest GPU)
+        if let Some((t, _)) = bytes.into_iter().rev().max_by_key(|(_, b)| *b) {
+            *home = t;
+        }
+    }
+    (plan, unmeasured)
+}
+
+/// Whether a llama.cpp buffer, by name, is in host memory (`CPU`,
+/// `CPU_REPACK`, `CUDA_Host`) rather than on a device.
+fn host_buffer(name: &str) -> bool {
+    name.starts_with("CPU") || name.ends_with("_Host")
+}
+
 struct Loaded {
     ctx: Arc<Mutex<Context>>,
+    /// Whose request left the context's cache (`GenerateRequest.cache_key`);
+    /// changed only while `ctx` is locked.
+    cache_owner: std::sync::Mutex<Option<u64>>,
     model: Arc<Model>,
     status: pb::StatusReply,
-    /// File ranges (offset, length) of weights on the disk tier.
-    disk_ranges: Vec<(u64, u64)>,
+    /// File ranges (offset, length) of weights on the disk tier, per file
+    /// of the model.
+    disk_ranges: Vec<(PathBuf, Vec<(u64, u64)>)>,
+    /// Every file of the model (several for a split GGUF).
+    model_files: Vec<PathBuf>,
     stats: std::sync::Mutex<Stats>,
     /// Where the host side was pinned (see [`numa`]), and the machine's sockets.
     host: numa::Applied,
@@ -173,6 +294,76 @@ struct Loaded {
     threads: i32,
     /// What llama.cpp allocated on the host for this context (KV cache, scratch).
     host_alloc: numa::HostAlloc,
+    /// The model's Jinja chat template, or why there's none usable.
+    template: Result<Arc<chat::Template>, String>,
+    /// Its named `tool_use` variant, if it has one: what a request offering
+    /// tools is rendered with (as llama.cpp's server does). Other named
+    /// variants (`rag`, say) aren't chosen by anything in a request.
+    tool_template: Option<Arc<chat::Template>>,
+    /// The BOS token's id, if the file names one.
+    bos: Option<aie_llama::Token>,
+}
+
+/// A chat template from a GGUF's metadata, with its BOS and EOS texts: the
+/// default (`tokenizer.chat_template`), or a named variant
+/// (`tokenizer.chat_template.NAME`).
+fn chat_template(g: &aie_gguf::Gguf, variant: Option<&str>) -> Result<Arc<chat::Template>, String> {
+    let key = match variant {
+        Some(name) => format!("tokenizer.chat_template.{name}"),
+        None => "tokenizer.chat_template".to_string(),
+    };
+    let source = g.get_str(&key).ok_or("the model has no chat template")?;
+    let tokens = g
+        .get("tokenizer.ggml.tokens")
+        .and_then(|v| v.as_array())
+        .unwrap_or_default();
+    let text = |key: &str| {
+        g.get_u64(key)
+            .and_then(|id| tokens.get(usize::try_from(id).ok()?))
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    chat::Template::new(
+        source,
+        &text("tokenizer.ggml.bos_token_id"),
+        &text("tokenizer.ggml.eos_token_id"),
+    )
+    .map(Arc::new)
+}
+
+/// Render a chat template off the async runtime: a costly template can take
+/// seconds (up to its fuel cap), which would stall other RPCs on the thread.
+async fn render(t: Arc<chat::Template>, req: serde_json::Value) -> Result<chat::Rendered, Status> {
+    tokio::task::spawn_blocking(move || t.render(&req))
+        .await
+        .map_err(|e| Status::internal(format!("rendering the chat template: {e}")))?
+        .map_err(Status::invalid_argument)
+}
+
+/// Drop a doubled BOS at the start of a tokenized prompt.
+fn dedupe_bos(prompt: &mut Vec<aie_llama::Token>, bos: Option<aie_llama::Token>) {
+    if let Some(b) = bos
+        && prompt.len() >= 2
+        && prompt[0] == b
+        && prompt[1] == b
+    {
+        prompt.remove(0);
+    }
+}
+
+/// Streams a chat's parsed output as events.
+struct ChatStream {
+    parser: chat::Parser,
+}
+
+impl ChatStream {
+    fn events(outs: Vec<chat::Out>) -> impl Iterator<Item = Event> {
+        outs.into_iter().map(|o| match o {
+            chat::Out::Content(t) => Event::Text(t),
+            chat::Out::Reasoning(t) => Event::Reasoning(t),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -208,6 +399,52 @@ fn load_warnings() -> Vec<String> {
     out
 }
 
+/// The disk tier's weights as file ranges (offset, length), per file of the
+/// model: a tensor's offset is within its own file.
+fn disk_ranges(shards: &[aie_gguf::Shard], plan: &Plan) -> Vec<(PathBuf, Vec<(u64, u64)>)> {
+    shards
+        .iter()
+        .map(|s| {
+            let ranges = s
+                .gguf
+                .tensors
+                .iter()
+                .filter(|t| plan.tensors.get(&t.name) == Some(&aie_plan::Tier::Disk))
+                .map(|t| (s.gguf.file_offset(t), t.size))
+                .collect();
+            (s.path.clone(), ranges)
+        })
+        .filter(|(_, r): &(PathBuf, Vec<_>)| !r.is_empty())
+        .collect()
+}
+
+/// GPUs with much less free memory than they have, before this worker
+/// allocates anything: other processes, the display or the driver hold it,
+/// and an automatic placement will quietly put more on the host or disk
+/// (issue #12). A GiB is allowed for the CUDA context and other small change.
+/// Integrated GPUs are left out: their memory is the host's RAM, which is
+/// always partly in use, so the warning would be noise. Only GPUs this load
+/// puts something on (`used`, by name) are reported: another GPU being full
+/// is nothing to this model.
+fn busy_gpu_warnings(devices: &[aie_llama::Device], used: &[String]) -> Vec<String> {
+    const SLACK: u64 = 1 << 30;
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    devices
+        .iter()
+        .filter(|d| d.is_gpu && d.total > 0 && d.free.saturating_add(SLACK) < d.total)
+        .filter(|d| used.contains(&d.name))
+        .map(|d| {
+            format!(
+                "{}: {:.1} of {:.1} GiB free at load ({:.1} GiB already in use or reserved, by other processes or other models this engine has loaded)",
+                d.name,
+                gib(d.free),
+                gib(d.total),
+                gib(d.total - d.free)
+            )
+        })
+        .collect()
+}
+
 /// What a placement would need, without loading the model: the plan, and
 /// llama.cpp's own dry-run breakdown per device (the same numbers the load
 /// checks against). Nothing is pinned or allocated, so the daemon can ask
@@ -219,8 +456,8 @@ pub struct DryRun {
 }
 
 pub fn dry_run(cfg: &Config) -> Result<DryRun, String> {
-    let gguf = aie_gguf::Gguf::open(&cfg.model).map_err(|e| e.to_string())?;
-    let anatomy = aie_anatomy::Anatomy::from_gguf(&gguf).map_err(|e| e.to_string())?;
+    let shards = aie_gguf::open_shards(&cfg.model, true).map_err(|e| e.to_string())?;
+    let anatomy = aie_anatomy::Anatomy::from_shards(&shards).map_err(|e| e.to_string())?;
     let topo = numa::Topology::read(Path::new("/"));
     let requested = match &cfg.placement {
         Placement::Intent { intent } => intent.host_node,
@@ -228,7 +465,10 @@ pub fn dry_run(cfg: &Config) -> Result<DryRun, String> {
         Placement::Auto { .. } => None,
     };
     numa::choose(&topo, requested, &[], &[])?;
-    let (plan, settings) = decide(cfg, &anatomy)?;
+    // Checked against what will be free once this model's loaded copies
+    // are unloaded to apply it, not against now: they hold memory the new
+    // placement will reuse (the daemon says how much, in `reclaim`).
+    let (plan, settings) = decide(cfg, &anatomy, with_reclaimed(machine(), &cfg.reclaim))?;
     // Same buffer types as a real load, minus anything with side effects.
     let pin = aie_llama::pinned::PinOptions {
         numa_node: None,
@@ -244,8 +484,10 @@ pub fn dry_run(cfg: &Config) -> Result<DryRun, String> {
 
 /// Load the model and check its placement. Blocking; run before serving.
 fn load(cfg: &Config) -> Result<Loaded, String> {
-    let gguf = aie_gguf::Gguf::open(&cfg.model).map_err(|e| e.to_string())?;
-    let anatomy = aie_anatomy::Anatomy::from_gguf(&gguf).map_err(|e| e.to_string())?;
+    // Every file of a split model: tensors in later files are placed and
+    // checked like the rest (issue #8).
+    let shards = aie_gguf::open_shards(&cfg.model, true).map_err(|e| e.to_string())?;
+    let anatomy = aie_anatomy::Anatomy::from_shards(&shards).map_err(|e| e.to_string())?;
     // Refuse a socket that doesn't exist before doing anything expensive.
     let root = Path::new("/");
     let topo = numa::Topology::read(root);
@@ -255,7 +497,7 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
         Placement::Auto { .. } => None,
     };
     numa::choose(&topo, requested, &[], &[])?;
-    let (plan, settings) = decide(cfg, &anatomy)?;
+    let (plan, settings) = decide(cfg, &anatomy, machine())?;
 
     // Pin the host side to one socket before llama.cpp allocates or starts
     // threads: next to the GPU holding the layers, unless chosen.
@@ -289,6 +531,19 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
     // llama.cpp's own dry run: the authoritative check before allocating.
     let measured =
         aie_llama::fit::measure(&cfg.model, &opts, &context).map_err(|e| e.to_string())?;
+    // How much of each GPU others hold, sampled as late as it can be: after
+    // planning and the dry run (which free what they used), right before
+    // this worker allocates, so memory taken meanwhile is counted too.
+    // only the GPUs the dry run puts weights, cache or scratch on
+    let used: Vec<String> = measured
+        .iter()
+        .filter(|m| m.kind == "device" && m.model + m.context + m.compute > 0)
+        .map(|m| m.name.clone())
+        .collect();
+    let busy_gpus = busy_gpu_warnings(&aie_llama::devices(), &used);
+    for w in &busy_gpus {
+        eprintln!("warning: {w}");
+    }
     if matches!(cfg.placement, Placement::Intent { .. }) {
         let short: Vec<String> = measured
             .iter()
@@ -328,18 +583,29 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
         anatomy.parts.iter().map(|p| p.name.clone()),
     )
     .map_err(|e| e.to_string())?;
-    let misplaced = report.compare(&plan).len() as u32;
+    // Automatic placement predicted the plan from llama.cpp's fit before
+    // loading; record what the load did instead (#14). There's no plan to
+    // be misplaced against then.
+    let (plan, misplaced, plan_measured, unmeasured) = match cfg.placement {
+        Placement::Auto { .. } => {
+            let (measured, unmeasured) = measured_plan(plan, &report, &anatomy);
+            (measured, 0, true, unmeasured)
+        }
+        _ => {
+            let misplaced = report.compare(&plan).len() as u32;
+            (plan, misplaced, false, 0)
+        }
+    };
     let placement_json = serde_json::to_string(&report).map_err(|e| e.to_string())?;
     let plan_json = serde_json::to_string(&plan).map_err(|e| e.to_string())?;
 
-    let disk_ranges: Vec<(u64, u64)> = gguf
-        .tensors
-        .iter()
-        .filter(|t| plan.tensors.get(&t.name) == Some(&aie_plan::Tier::Disk))
-        .map(|t| (gguf.file_offset(t), t.size))
-        .collect();
-    let disk_tier_bytes = disk_ranges.iter().map(|r| r.1).sum();
+    let disk_ranges = disk_ranges(&shards, &plan);
+    let disk_tier_bytes = disk_ranges.iter().flat_map(|(_, r)| r).map(|r| r.1).sum();
+    let model_files: Vec<PathBuf> = shards.iter().map(|s| s.path.clone()).collect();
+    // the first file carries the model's metadata (tokenizer, chat template)
+    let meta = &shards.first().ok_or("the model has no files")?.gguf;
     let mut warnings = load_warnings();
+    warnings.extend(busy_gpus);
 
     let ctx = Context::new(model.clone(), context.clone()).map_err(|e| e.to_string())?;
     // Measure where things landed; on several sockets, say what isn't where promised.
@@ -366,7 +632,7 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
     } else {
         serde_json::to_string(&live).map_err(|e| e.to_string())?
     };
-    let hr = numa::report(&topo, &host, threads, &cfg.model, host_alloc);
+    let hr = numa::report(&topo, &host, threads, &model_files, host_alloc);
     for p in &hr.problems {
         if !warnings.contains(p) {
             warnings.push(p.clone());
@@ -384,18 +650,27 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
         disk_tier_bytes,
         warnings,
         memory_json,
+        plan_measured,
+        unmeasured,
         ..Default::default()
     };
     Ok(Loaded {
         ctx: Arc::new(Mutex::new(ctx)),
+        cache_owner: Default::default(),
         model,
         status,
         disk_ranges,
+        model_files,
         stats: Default::default(),
         host,
         topo,
         threads,
         host_alloc,
+        template: chat_template(meta, None),
+        tool_template: chat_template(meta, Some("tool_use")).ok(),
+        bos: meta
+            .get_u64("tokenizer.ggml.bos_token_id")
+            .and_then(|id| aie_llama::Token::try_from(id).ok()),
     })
 }
 
@@ -438,11 +713,15 @@ impl Worker for Service {
             &self.0.topo,
             &self.0.host,
             self.0.threads,
-            self.0.model.path(),
+            &self.0.model_files,
             self.0.host_alloc,
         );
-        st.disk_tier_resident =
-            aie_llama::residency::resident_file_bytes(self.0.model.path(), &self.0.disk_ranges);
+        st.disk_tier_resident = self
+            .0
+            .disk_ranges
+            .iter()
+            .map(|(path, ranges)| aie_llama::residency::resident_file_bytes(path, ranges))
+            .sum();
         Ok(Response::new(st))
     }
 
@@ -466,23 +745,48 @@ impl Worker for Service {
     ) -> Result<Response<Self::GenerateStream>, Status> {
         let req = r.into_inner();
         let model = self.0.model.clone();
+        let mut chat: Option<ChatStream> = None;
         let text = match req.input {
             Some(Input::Prompt(p)) => p,
+            // plain role and content messages: the same path, without tools
             Some(Input::Chat(c)) => {
-                let msgs: Vec<(String, String)> = c
+                let messages: Vec<serde_json::Value> = c
                     .messages
                     .into_iter()
-                    .map(|m| (m.role, m.content))
+                    .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
                     .collect();
-                model
-                    .apply_chat_template(&msgs, true)
-                    .map_err(|e| Status::invalid_argument(e.to_string()))?
+                let t = self.0.template.clone().map_err(Status::invalid_argument)?;
+                let r = render(t, serde_json::json!({ "messages": messages })).await?;
+                chat = Some(ChatStream {
+                    parser: chat::Parser::new(&r),
+                });
+                r.prompt
+            }
+            Some(Input::ChatJson(j)) => {
+                let v: serde_json::Value = serde_json::from_str(&j)
+                    .map_err(|e| Status::invalid_argument(format!("chat request: {e}")))?;
+                let offers_tools = v["tools"].as_array().is_some_and(|t| !t.is_empty())
+                    && v["tool_choice"] != "none";
+                let t = match &self.0.tool_template {
+                    Some(t) if offers_tools => t.clone(),
+                    _ => self.0.template.clone().map_err(Status::invalid_argument)?,
+                };
+                let r = render(t, v).await?;
+                chat = Some(ChatStream {
+                    parser: chat::Parser::new(&r),
+                });
+                r.prompt
             }
             None => return Err(Status::invalid_argument("no prompt or chat given")),
         };
-        let prompt = model
+        let mut prompt = model
             .tokenize(&text, true)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        // A template that writes `{{ bos_token }}` (Llama 3, Gemma, Mistral)
+        // plus the tokenizer adding the model's BOS gives two: keep one.
+        if chat.is_some() {
+            dedupe_bos(&mut prompt, self.0.bos);
+        }
         // Refuse an oversized prompt here, before the stream starts, so the
         // daemon can answer with a client error instead of a stream that
         // fails (issue #13). Context::generate keeps its own check.
@@ -496,12 +800,18 @@ impl Worker for Service {
         };
         let sampling = sampling(req.sampling);
         let stops = req.stop;
+        let cache_key = req.cache_key;
 
         let (tx, rx) = mpsc::channel(64);
         let loaded = self.0.clone();
         tokio::spawn(async move {
-            // One request at a time: wait for the context.
-            let mut ctx = loaded.ctx.clone().lock_owned().await;
+            // One request at a time: wait for the context. tokio's mutex is
+            // fair, so waiting requests run in the order they arrived (#19).
+            // One whose client hangs up while waiting leaves the queue.
+            let mut ctx = tokio::select! {
+                ctx = loaded.ctx.clone().lock_owned() => ctx,
+                _ = tx.closed() => return,
+            };
             let tx2 = tx.clone();
             let loaded2 = loaded.clone();
             let result = tokio::task::spawn_blocking(move || {
@@ -509,15 +819,53 @@ impl Worker for Service {
                 let mut scan = stop::StopScanner::new(stops);
                 let mut hit_stop = false;
                 let mut cancelled = false;
+                // Reuse the cache only within one client session: another
+                // client's could tell from cached_tokens how much of its
+                // prompt matched the last one.
+                // `ctx` is ours alone here, so the owner can be read, the
+                // cache cleared and the owner set in separate steps: the lock
+                // isn't held while clearing, and the new owner is recorded
+                // only once the old content is gone.
+                let owner = &loaded2.cache_owner;
+                let lock = || {
+                    owner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                };
+                if !reuses_cache(*lock(), cache_key) {
+                    ctx.clear();
+                }
+                *lock() = cache_key;
+                let send = |e: Event| {
+                    tx2.blocking_send(Ok(pb::GenerateEvent { event: Some(e) }))
+                        .is_ok()
+                };
+                // Plain text streams as it comes; a chat's text goes through
+                // its parser, which says what is answer and what reasoning.
+                let emit = |chat: &mut Option<ChatStream>, out: String| -> bool {
+                    if out.is_empty() {
+                        return true;
+                    }
+                    match chat {
+                        None => send(Event::Text(out)),
+                        Some(c) => ChatStream::events(c.parser.feed(&out)).all(&send),
+                    }
+                };
                 let g = ctx.generate(&prompt, max, &sampling, |t| {
-                    let (out, hit) = scan.push(&utf8.push(&model.piece(t)));
-                    if !out.is_empty()
-                        && tx2
-                            .blocking_send(Ok(pb::GenerateEvent {
-                                event: Some(Event::Text(out)),
-                            }))
-                            .is_err()
-                    {
+                    // a chat's tags (<think>, <tool_call>) can be special
+                    // tokens: show those, and no other special token
+                    let mut piece = model.piece(t);
+                    if chat.is_some() && piece.is_empty() {
+                        let special = model.piece_special(t, true);
+                        if chat::TAGS
+                            .iter()
+                            .any(|tag| tag.as_bytes() == special.as_slice())
+                        {
+                            piece = special;
+                        }
+                    }
+                    let (out, hit) = scan.push(&utf8.push(&piece));
+                    if !emit(&mut chat, out) {
                         cancelled = true;
                         return false;
                     }
@@ -527,10 +875,18 @@ impl Worker for Service {
                 if !hit_stop && !cancelled {
                     let (rest, _) = scan.push(&utf8.finish());
                     let rest = rest + &scan.finish();
-                    if !rest.is_empty() {
-                        let _ = tx2.blocking_send(Ok(pb::GenerateEvent {
-                            event: Some(Event::Text(rest)),
-                        }));
+                    emit(&mut chat, rest);
+                }
+                if let Some(c) = chat.as_mut()
+                    && !cancelled
+                {
+                    let (outs, calls) = c.parser.finish();
+                    for e in ChatStream::events(outs) {
+                        send(e);
+                    }
+                    if !calls.is_empty() {
+                        let calls = serde_json::to_string(&calls).expect("tool calls serialize");
+                        send(Event::ToolCallsJson(calls));
                     }
                 }
                 let reason = match (g.stop, hit_stop, cancelled) {
@@ -587,9 +943,16 @@ fn context_overflow(prompt_len: usize, n_ctx: u32) -> Option<Status> {
 
 /// Load, then serve on `socket` until the process is killed.
 pub async fn run(cfg: Config, socket: &Path) -> Result<(), String> {
+    // The worker's stderr is its log file (logs/<model>.log): keep
+    // llama.cpp's load lines there (buffer sizes per device, KV and compute
+    // buffers), not only when a load fails (issue #12).
+    aie_llama::log::set_echo_level(aie_llama::log::Level::Info);
     let loaded = tokio::task::spawn_blocking(move || load(&cfg))
         .await
         .map_err(|e| e.to_string())??;
+    // after the load, only what's worth a look: the log would otherwise grow
+    // with every request's routine lines
+    aie_llama::log::set_echo_level(aie_llama::log::Level::Warn);
     let _ = std::fs::remove_file(socket);
     let listener =
         tokio::net::UnixListener::bind(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
@@ -619,9 +982,274 @@ pub async fn connect(
     Ok(pb::worker_client::WorkerClient::new(channel))
 }
 
+/// Whether a request with `key` may reuse the cache that a request with
+/// `owner` left: only when both come from the same client session, or
+/// neither has one (requests without a session share one cache).
+fn reuses_cache(owner: Option<u64>, key: Option<u64>) -> bool {
+    owner == key
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_doubled_bos_is_dropped() {
+        let mut p = vec![1, 1, 5];
+        super::dedupe_bos(&mut p, Some(1));
+        assert_eq!(p, [1, 5]);
+        let mut p = vec![1, 5];
+        super::dedupe_bos(&mut p, Some(1));
+        assert_eq!(p, [1, 5]);
+        let mut p = vec![1, 1];
+        super::dedupe_bos(&mut p, None);
+        assert_eq!(p, [1, 1]);
+    }
+
     use super::*;
+    use aie_anatomy::{Anatomy, Part, Subsystem};
+    use aie_plan::Tier;
+    use verify::{Report, Where};
+
+    fn part(name: &str, subsystem: Subsystem, layer: Option<u32>, bytes: u64) -> Part {
+        Part {
+            name: name.into(),
+            subsystem,
+            layer,
+            ty: aie_gguf::GgmlType::F32,
+            bytes,
+        }
+    }
+
+    /// A model that half fills each of two 32 GiB GPUs, moved onto GPU 0
+    /// alone: 20 GiB of weights against the 16 GiB free while it's loaded.
+    #[test]
+    fn a_loaded_model_can_be_moved_into_the_memory_it_frees() {
+        const G: u64 = 1 << 30;
+        let a = Anatomy {
+            architecture: "t".into(),
+            layers: 2,
+            embedding_len: None,
+            context_train: None,
+            moe: None,
+            kv: None,
+            kv_heads_by_layer: Vec::new(),
+            recurrent: None,
+            indexer_kv_len: 0,
+            parts: vec![
+                part("blk.0.attn_q.weight", Subsystem::Attention, Some(0), 10 * G),
+                part("blk.1.attn_q.weight", Subsystem::Attention, Some(1), 10 * G),
+            ],
+        };
+        let cap = |name: &str, total: u64, free: u64| aie_plan::fit::Capacity {
+            name: name.into(),
+            total,
+            free,
+        };
+        let now = aie_plan::fit::Machine {
+            gpus: vec![cap("CUDA0", 32 * G, 16 * G), cap("CUDA1", 32 * G, 16 * G)],
+            ram: cap("RAM", 64 * G, 32 * G),
+        };
+        let intent = aie_plan::Intent::all_on(Tier::Gpu(0), 512);
+        // against what's free now, it doesn't fit
+        let err = plan_intent(&a, &intent, &now).unwrap_err();
+        assert!(err.contains("DOES NOT FIT"), "{err}");
+        // with the 15 GiB per GPU the loaded copy frees, it does
+        let reclaim = [("CUDA0".to_string(), 15 * G), ("CUDA1".to_string(), 15 * G)].into();
+        let then = with_reclaimed(now.clone(), &reclaim);
+        assert_eq!((then.gpus[0].free, then.ram.free), (31 * G, 32 * G));
+        let (plan, _) = plan_intent(&a, &intent, &then).unwrap();
+        assert_eq!(plan.layer_home, vec![Tier::Gpu(0); 2]);
+        // and never more than the device has
+        let too_much = [("CUDA0".to_string(), 64 * G)].into();
+        assert_eq!(with_reclaimed(now, &too_much).gpus[0].free, 32 * G);
+    }
+
+    #[test]
+    fn automatic_placement_records_what_was_measured() {
+        let a = Anatomy {
+            architecture: "t".into(),
+            layers: 3,
+            embedding_len: None,
+            context_train: None,
+            moe: None,
+            kv: None,
+            kv_heads_by_layer: Vec::new(),
+            recurrent: None,
+            indexer_kv_len: 0,
+            parts: vec![
+                part("token_embd", Subsystem::Embeddings, None, 10),
+                part("blk.0.attn_q", Subsystem::Attention, Some(0), 10),
+                part("blk.0.attn_norm", Subsystem::Norms, Some(0), 1),
+                part("blk.0.ffn_up", Subsystem::DenseFfn, Some(0), 10),
+                part("blk.1.attn_norm", Subsystem::Norms, Some(1), 1),
+                part("blk.1.rope_freqs", Subsystem::Other, Some(1), 10),
+                part("blk.1.ffn_up_exps", Subsystem::RoutedExperts, Some(1), 10),
+                part("blk.2.attn_q", Subsystem::Attention, Some(2), 10),
+                part("blk.2.ffn_up", Subsystem::DenseFfn, Some(2), 10),
+                part("output", Subsystem::OutputHead, None, 10),
+            ],
+        };
+        // The prediction: all on disk, every layer in RAM (issue #14, case 1).
+        let predicted = Plan {
+            layer_home: vec![Tier::Ram; 3],
+            tensors: a
+                .parts
+                .iter()
+                .map(|p| (p.name.clone(), Tier::Disk))
+                .collect(),
+            n_ctx: 1,
+            expert_cache_bytes: 0,
+            allow_repack: false,
+            host_node: None,
+        };
+        let report = Report {
+            weights: [
+                ("token_embd", Where::Tier(Tier::Disk)),
+                ("blk.0.attn_q", Where::Tier(Tier::Gpu(0))),
+                // split across GPUs: the layer goes where most bytes are
+                ("blk.0.attn_norm", Where::Tier(Tier::Gpu(1))),
+                ("blk.0.ffn_up", Where::HostViaCopy),
+                ("blk.1.attn_norm", Where::Tier(Tier::Gpu(1))),
+                // not attention or norms: doesn't move the layer
+                ("blk.1.rope_freqs", Where::Tier(Tier::Gpu(0))),
+                ("blk.1.ffn_up_exps", Where::Tier(Tier::Disk)),
+                ("blk.2.attn_q", Where::Buffer("CPU_REPACK".into())),
+                ("blk.2.ffn_up", Where::Buffer("CUDA_Split".into())),
+            ]
+            .into_iter()
+            .map(|(n, w)| (n.to_string(), w))
+            .collect(),
+            unseen: vec!["output".into()],
+            ..Default::default()
+        };
+        let (plan, unmeasured) = measured_plan(predicted, &report, &a);
+        assert_eq!(plan.tensors["blk.0.attn_q"], Tier::Gpu(0));
+        // seen only through a copy: where in host memory isn't known, so
+        // the prediction stands (and it counts as unmeasured)
+        assert_eq!(plan.tensors["blk.0.ffn_up"], Tier::Disk);
+        // a host buffer of llama.cpp's own (a repacked copy) is RAM it uses
+        assert_eq!(plan.tensors["blk.2.attn_q"], Tier::Ram);
+        // a device buffer outside the tiers and an unread weight keep the
+        // prediction, and say so
+        assert_eq!(plan.tensors["blk.2.ffn_up"], Tier::Disk);
+        assert_eq!(plan.tensors["output"], Tier::Disk);
+        assert_eq!(unmeasured, 3);
+        // layer 2's attention is in host memory: at home in RAM
+        assert_eq!(plan.layer_home, vec![Tier::Gpu(0), Tier::Gpu(1), Tier::Ram]);
+    }
+
+    #[test]
+    fn a_tie_between_gpus_goes_to_the_lowest() {
+        let a = Anatomy {
+            architecture: "t".into(),
+            layers: 1,
+            embedding_len: None,
+            context_train: None,
+            moe: None,
+            kv: None,
+            kv_heads_by_layer: Vec::new(),
+            recurrent: None,
+            indexer_kv_len: 0,
+            parts: vec![
+                part("blk.0.attn_q", Subsystem::Attention, Some(0), 5),
+                part("blk.0.attn_k", Subsystem::Attention, Some(0), 5),
+            ],
+        };
+        let predicted = Plan {
+            layer_home: vec![Tier::Ram],
+            tensors: Default::default(),
+            n_ctx: 1,
+            expert_cache_bytes: 0,
+            allow_repack: false,
+            host_node: None,
+        };
+        let report = Report {
+            weights: [
+                ("blk.0.attn_q".to_string(), Where::Tier(Tier::Gpu(1))),
+                ("blk.0.attn_k".to_string(), Where::Tier(Tier::Gpu(0))),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let (plan, _) = measured_plan(predicted, &report, &a);
+        assert_eq!(plan.layer_home, vec![Tier::Gpu(0)]);
+    }
+
+    fn shard(path: &str, tensors: &[&str]) -> aie_gguf::Shard {
+        let mut w = aie_gguf::write::Writer::new();
+        for t in tensors {
+            w = w.tensor(*t, aie_gguf::GgmlType::F32, &[8]);
+        }
+        let gguf = aie_gguf::Gguf::from_reader(&w.header().unwrap()[..]).unwrap();
+        aie_gguf::Shard {
+            path: path.into(),
+            gguf,
+        }
+    }
+
+    #[test]
+    fn disk_ranges_are_per_file_of_a_split_model() {
+        let shards = [shard("/m-1.gguf", &["a", "b"]), shard("/m-2.gguf", &["c"])];
+        let plan = Plan {
+            layer_home: vec![],
+            tensors: [("a", Tier::Gpu(0)), ("b", Tier::Disk), ("c", Tier::Disk)]
+                .into_iter()
+                .map(|(n, t)| (n.to_string(), t))
+                .collect(),
+            n_ctx: 0,
+            expert_cache_bytes: 0,
+            allow_repack: false,
+            host_node: None,
+        };
+        let r = disk_ranges(&shards, &plan);
+        let off = |s: &aie_gguf::Shard, n: &str| s.gguf.file_offset(s.gguf.tensor(n).unwrap());
+        assert_eq!(
+            r,
+            [
+                (PathBuf::from("/m-1.gguf"), vec![(off(&shards[0], "b"), 32)]),
+                (PathBuf::from("/m-2.gguf"), vec![(off(&shards[1], "c"), 32)]),
+            ]
+        );
+    }
+
+    fn dev(name: &str, gpu: bool, free_gib: f64, total_gib: f64) -> aie_llama::Device {
+        let b = |g: f64| (g * (1u64 << 30) as f64) as u64;
+        aie_llama::Device {
+            name: name.into(),
+            description: String::new(),
+            free: b(free_gib),
+            total: b(total_gib),
+            is_gpu: gpu,
+            pci_bus_id: None,
+        }
+    }
+
+    #[test]
+    fn warns_about_a_gpu_another_process_holds() {
+        let devices = [
+            dev("CPU", false, 1.0, 64.0),
+            dev("CUDA0", true, 5.7, 31.7),
+            dev("CUDA1", true, 31.2, 31.7),
+            dev("CUDA2", true, 2.0, 31.7),
+        ];
+        let used = ["CUDA0".to_string(), "CUDA1".to_string()];
+        let w = busy_gpu_warnings(&devices, &used);
+        // CUDA2 is full too, but this load puts nothing on it
+        assert_eq!(
+            w,
+            [
+                "CUDA0: 5.7 of 31.7 GiB free at load (26.0 GiB already in use or reserved, by other processes or other models this engine has loaded)"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_cache_is_reused_only_within_one_session() {
+        assert!(reuses_cache(Some(7), Some(7)));
+        assert!(!reuses_cache(Some(7), Some(8)));
+        assert!(!reuses_cache(None, Some(7)));
+        assert!(!reuses_cache(Some(7), None));
+        assert!(reuses_cache(None, None));
+    }
 
     #[test]
     fn a_prompt_must_leave_room_to_generate() {
