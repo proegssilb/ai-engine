@@ -54,6 +54,14 @@ SPIKE_GEMMA_FIX=1 ./target/release/candle-spike compare gemma-3-270m-it-q8_0.ggu
 ./target/release/candle-spike tiny-moe /tmp/a3b-4l.gguf a3b 4 && ./target/release/candle-spike compare /tmp/a3b-4l.gguf --tokens 32
 ```
 
+`tiny-moe` takes a quantization as a fifth argument (`f32`, `q8_0`, `q4_k`,
+`q4_k_m`; the last uses Q6_K for attn_v, ffn_down and token_embd), quantized by
+candle's own quantizer. `bench-matvec [rows]` times one `QMatMul` at the
+expert shapes for Q8_0, Q4_K and Q6_K, and `bench-moe [dtype] [tokens]` times
+the CPU MoE layer with a per-step breakdown. `CANDLE_NUM_THREADS=n` sets
+candle's thread count (it defaults to physical cores, llama.cpp uses all
+logical ones).
+
 `SPIKE_SHOW=1` also prints both engines' text.
 
 ## How agreement is judged

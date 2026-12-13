@@ -4,6 +4,8 @@
 //! - `compare <model.gguf>...`: for each model and each prompt, the first
 //!   `--tokens` greedy tokens of both engines (where they first differ, if
 //!   they do), and prompt and decode speed. Prints a Markdown table.
+//! - `bench-matvec [rows]`, `bench-moe [dtype] [tokens]`: kernel and MoE-layer
+//!   timings (see bench.rs).
 //! - `tiny-moe <out.gguf>`: write a small Qwen 3 MoE with random weights and
 //!   llama.cpp's Qwen 2 test vocabulary, to check candle's MoE path against
 //!   llama.cpp without downloading a 30B model.
@@ -11,13 +13,14 @@
 //! The candle side uses candle-transformers' own model code: this measures
 //! candle's kernels and its reference models, not code of ours yet.
 
+mod bench;
 mod gemma3_fixed;
 mod qwen3_moe_cpu;
 
 use aie_backend::Sampling;
 use aie_llama::{ContextParams, LoadOptions};
 use anyhow::{Context as _, Result, bail};
-use candle_core::quantized::gguf_file;
+use candle_core::quantized::{GgmlDType, QTensor, gguf_file};
 use candle_core::{DType, Device, Tensor};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -79,16 +82,30 @@ fn main() -> Result<()> {
         }
         Some("tiny-moe") => {
             let out = args.get(1).context("tiny-moe <out.gguf> [a3b LAYERS]")?;
-            let shape = match (args.get(2).map(String::as_str), args.get(3)) {
+            let mut shape = match (args.get(2).map(String::as_str), args.get(3)) {
                 (None, _) => Shape::TINY,
                 (Some("a3b"), Some(n)) => Shape::a3b(n.parse()?),
-                _ => bail!("tiny-moe <out.gguf> [a3b LAYERS]"),
+                _ => bail!("tiny-moe <out.gguf> [a3b LAYERS [q8_0|q4_k|q4_k_m]]"),
             };
+            if let Some(q) = args.get(4) {
+                shape.quant = match q.as_str() {
+                    "f32" => Quant::F32,
+                    "q8_0" => Quant::Q8_0,
+                    "q4_k" => Quant::Q4K,
+                    "q4_k_m" => Quant::Q4KM,
+                    _ => bail!("quantization: f32|q8_0|q4_k|q4_k_m"),
+                };
+            }
             tiny_moe(Path::new(out), &shape)
         }
+        Some("bench-matvec") => bench::matvec(args.get(1).map_or(Ok(1), |a| a.parse())?),
+        Some("bench-moe") => bench::moe(
+            args.get(1).map_or("Q4_K", String::as_str),
+            args.get(2).map_or(Ok(1), |a| a.parse())?,
+        ),
         _ => {
             bail!(
-                "usage: candle-spike compare <model.gguf>... [--tokens N] [--prompts short] | tiny-moe <out.gguf>"
+                "usage: candle-spike compare <model.gguf>... [--tokens N] [--prompts short] | tiny-moe <out.gguf> [a3b LAYERS [f32|q8_0|q4_k|q4_k_m]] | bench-matvec [ROWS] | bench-moe [Q8_0|Q4_K|Q6_K] [TOKENS]"
             )
         }
     }
@@ -364,8 +381,19 @@ struct Shape {
     used: u64,
     ff: u64,
     layers: u64,
-    /// Matrices as Q8_0 (else F32).
-    q8: bool,
+    quant: Quant,
+}
+
+/// How `tiny-moe` stores matrices (norms and the router stay F32).
+#[derive(Clone, Copy, PartialEq)]
+enum Quant {
+    F32,
+    Q8_0,
+    /// Q4_K everywhere, by candle's own quantizer.
+    Q4K,
+    /// Like Q4_K_M: Q6_K for attn_v, ffn_down(_exps) and token_embd (which
+    /// is also the output matrix here), Q4_K for the rest.
+    Q4KM,
 }
 
 impl Shape {
@@ -379,7 +407,7 @@ impl Shape {
         used: 2,
         ff: 96,
         layers: 2,
-        q8: false,
+        quant: Quant::F32,
     };
 
     /// Qwen3-30B-A3B's layer shape (128 experts, 8 used), Q8_0, with fewer
@@ -394,7 +422,7 @@ impl Shape {
             used: 8,
             ff: 768,
             layers,
-            q8: true,
+            quant: Quant::Q8_0,
         }
     }
 }
@@ -410,6 +438,13 @@ fn q8_0(values: &[f32]) -> Vec<u8> {
         out.extend(block.iter().map(|v| (v * inv).round() as i8 as u8));
     }
     out
+}
+
+/// `values` quantized by candle's own quantizer, as GGUF bytes.
+fn candle_quant(values: &[f32], dtype: GgmlDType) -> Vec<u8> {
+    let t = Tensor::from_slice(values, values.len(), &Device::Cpu).expect("tensor");
+    let q = QTensor::quantize(&t, dtype).expect("quantize");
+    q.data().expect("data").to_vec()
 }
 
 /// A Qwen 3 MoE with random weights and the vocabulary of llama.cpp's
@@ -433,7 +468,7 @@ fn tiny_moe(out: &Path, sh: &Shape) -> Result<()> {
         used,
         ff,
         layers,
-        q8,
+        quant,
     } = *sh;
     let a = "qwen3moe";
     let k = |s: &str| format!("{a}.{s}");
@@ -487,9 +522,16 @@ fn tiny_moe(out: &Path, sh: &Shape) -> Result<()> {
     let add = |w: Writer, tensors: &mut Vec<(String, Vec<u64>, Vec<f32>)>| -> Writer {
         let mut w = w;
         for (name, dims, data) in tensors.drain(..) {
-            // matrices (not norms, not the router) as Q8_0 when asked
-            if q8 && dims.len() > 1 && !name.contains("gate_inp") {
-                w = w.tensor_data(name, GgmlType(8), &dims, q8_0(&data));
+            // matrices (not norms, not the router) quantized when asked
+            if quant != Quant::F32 && dims.len() > 1 && !name.contains("gate_inp") {
+                let six = quant == Quant::Q4KM
+                    && (name.contains("attn_v") || name.contains("ffn_down") || name.contains("token_embd"));
+                let (id, bytes) = match (quant, six) {
+                    (Quant::Q8_0, _) => (8, q8_0(&data)),
+                    (_, true) => (14, candle_quant(&data, GgmlDType::Q6K)),
+                    _ => (12, candle_quant(&data, GgmlDType::Q4K)),
+                };
+                w = w.tensor_data(name, GgmlType(id), &dims, bytes);
             } else {
                 let bytes = data.iter().flat_map(|v| v.to_le_bytes()).collect();
                 w = w.tensor_data(name, GgmlType::F32, &dims, bytes);
