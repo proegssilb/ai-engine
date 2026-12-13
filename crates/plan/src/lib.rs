@@ -104,6 +104,27 @@ pub struct Intent {
     /// in a worker of its own (#17). Absent = one.
     #[serde(default, skip_serializing_if = "Copies::is_one")]
     pub copies: Copies,
+    /// Which engine runs the model. Absent = llama.cpp, so intents saved
+    /// before this field existed keep working.
+    #[serde(default, skip_serializing_if = "Backend::is_llama")]
+    pub backend: Backend,
+}
+
+/// The engine that runs a model. llama.cpp is the default; candle is the
+/// pure-Rust engine, which for now runs on the CPU only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    #[default]
+    Llama,
+    Candle,
+}
+
+impl Backend {
+    /// For `skip_serializing_if`: keeps llama intents byte-for-byte as before.
+    pub fn is_llama(&self) -> bool {
+        *self == Backend::Llama
+    }
 }
 
 /// Copies of one model, for serving requests side by side.
@@ -188,6 +209,7 @@ impl Intent {
             allow_repack: false,
             host_node: None,
             copies: Copies::default(),
+            backend: Backend::Llama,
         }
     }
 }
@@ -255,6 +277,30 @@ mod tests {
         i.host_node = Some(1);
         let back: Intent = serde_json::from_str(&serde_json::to_string(&i).unwrap()).unwrap();
         assert_eq!(back.host_node, Some(1));
+    }
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+
+    #[test]
+    fn old_intents_load_as_llama_and_llama_intents_serialise_unchanged() {
+        let i = Intent::all_on(Tier::Ram, 512);
+        let text = serde_json::to_string(&i).unwrap();
+        assert!(!text.contains("backend"));
+        let back: Intent = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.backend, Backend::Llama);
+    }
+
+    #[test]
+    fn candle_backend_parses_and_round_trips() {
+        let mut v = serde_json::to_value(Intent::all_on(Tier::Ram, 512)).unwrap();
+        v["backend"] = "candle".into();
+        let i: Intent = serde_json::from_value(v).unwrap();
+        assert_eq!(i.backend, Backend::Candle);
+        let text = serde_json::to_string(&i).unwrap();
+        assert!(text.contains(r#""backend":"candle""#));
     }
 }
 
