@@ -1,0 +1,257 @@
+//! The worker serving tiny random models with the candle backend, over a
+//! real Unix socket. No downloaded model is needed, only llama.cpp's test
+//! vocabularies (vendor/llama.cpp/models); a test skips itself without them.
+
+#![forbid(unsafe_code)]
+// The models are tiny but every thread is busy while one runs: tests take
+// turns (`serial`), and hold that lock across their awaits on purpose.
+#![allow(clippy::await_holding_lock)]
+
+#[path = "../../candle/tests/common/mod.rs"]
+mod common;
+
+use aie_plan::{Backend, Intent, Tier};
+use aie_proto::worker::generate_event::Event;
+use aie_proto::worker::generate_request::Input;
+use aie_proto::worker::worker_client::WorkerClient;
+use aie_proto::worker::{
+    Chat, ChatMessage, GenerateRequest, Sampling, StatusRequest, done::Reason,
+};
+use aie_worker::{Config, Placement, connect, run};
+use common::{Kind, Remove, Tweak, serial, tiny_with};
+use std::time::Duration;
+use tonic::transport::Channel;
+
+type Client = WorkerClient<Channel>;
+
+const CHATML: &str = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+
+fn candle_intent(n_ctx: u64) -> Intent {
+    let mut i = Intent::all_on(Tier::Ram, n_ctx);
+    i.backend = Backend::Candle;
+    i
+}
+
+fn config(model: std::path::PathBuf, intent: Intent) -> Config {
+    Config {
+        reclaim: Default::default(),
+        model,
+        context: aie_worker::ContextParams {
+            n_ctx: intent.n_ctx as u32,
+            threads: 2,
+            ..Default::default()
+        },
+        placement: Placement::Intent { intent },
+        pin: Default::default(),
+    }
+}
+
+/// A tiny model file that is deleted when the test ends.
+fn model_file(kind: Kind) -> Option<Remove> {
+    let tweak = Tweak {
+        chat_template: Some(CHATML),
+        ..Default::default()
+    };
+    tiny_with(kind, kind.default_vocab(), &tweak).map(Remove)
+}
+
+/// Start a worker in this process and wait until it answers Status.
+async fn start(cfg: Config, name: &str) -> (Client, Remove) {
+    let socket =
+        std::env::temp_dir().join(format!("aie-candle-{name}-{}.sock", std::process::id()));
+    let guard = Remove(socket.clone());
+    let s2 = socket.clone();
+    tokio::spawn(async move { run(cfg, &s2).await.unwrap() });
+    for _ in 0..300 {
+        if let Ok(mut c) = connect(&socket).await
+            && c.status(StatusRequest {}).await.is_ok()
+        {
+            return (c, guard);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("worker never became ready");
+}
+
+fn greedy() -> Option<Sampling> {
+    Some(Sampling {
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        min_p: 0.0,
+        seed: 0,
+    })
+}
+
+fn request(input: Input, max: u32, stop: Vec<String>, key: Option<u64>) -> GenerateRequest {
+    GenerateRequest {
+        input: Some(input),
+        sampling: greedy(),
+        max_tokens: max,
+        stop,
+        cache_key: key,
+    }
+}
+
+fn prompt(text: &str, max: u32) -> GenerateRequest {
+    request(Input::Prompt(text.into()), max, vec![], None)
+}
+
+async fn collect(client: &mut Client, req: GenerateRequest) -> (String, aie_proto::worker::Done) {
+    let mut stream = client.generate(req).await.unwrap().into_inner();
+    let mut text = String::new();
+    while let Some(ev) = stream.message().await.unwrap() {
+        match ev.event.unwrap() {
+            Event::Text(t) => text.push_str(&t),
+            Event::Done(d) => return (text, d),
+            Event::Reasoning(_) | Event::ToolCallsJson(_) => {}
+        }
+    }
+    panic!("stream ended without Done")
+}
+
+const TEXT: &str = "The capital of France is a city that many people visit";
+
+async fn serves(kind: Kind) {
+    let _serial = serial();
+    let Some(model) = model_file(kind) else {
+        return;
+    };
+    let (mut client, _socket) = start(config(model.0.clone(), candle_intent(256)), "serves").await;
+
+    // status: nothing to be misplaced, everything in RAM, the engine named
+    let st = client.status(StatusRequest {}).await.unwrap().into_inner();
+    assert_eq!(st.misplaced, 0);
+    assert!(st.description.contains("candle"), "{}", st.description);
+    assert!(st.plan_measured && st.n_ctx == 256 && st.weight_bytes > 0);
+    let plan: aie_plan::Plan = serde_json::from_str(&st.plan_json).unwrap();
+    assert!(plan.tensors.values().all(|t| *t == Tier::Ram));
+    let memory: Vec<aie_worker::Measured> = serde_json::from_str(&st.memory_json).unwrap();
+    assert_eq!(memory.len(), 1);
+    assert!(memory[0].model > 0 && memory[0].context > 0);
+
+    // greedy decoding gives the same text twice, and max_tokens is honoured
+    let (a, da) = collect(&mut client, prompt(TEXT, 6)).await;
+    let (b, db) = collect(&mut client, prompt(TEXT, 6)).await;
+    assert_eq!(a, b);
+    for d in [&da, &db] {
+        assert_eq!(Reason::try_from(d.reason).unwrap(), Reason::Length);
+        assert_eq!(d.completion_tokens, 6);
+    }
+
+    // a stop string cuts the text where it first appears
+    let (full, _) = collect(&mut client, prompt(TEXT, 12)).await;
+    let chars: Vec<char> = full.chars().collect();
+    assert!(chars.len() >= 5, "the tiny model said {full:?}");
+    let stop: String = chars[2..4].iter().collect();
+    let (cut, done) = collect(
+        &mut client,
+        request(Input::Prompt(TEXT.into()), 12, vec![stop.clone()], None),
+    )
+    .await;
+    assert_eq!(Reason::try_from(done.reason).unwrap(), Reason::StopString);
+    assert!(
+        !cut.contains(&stop) && full.starts_with(&cut),
+        "{cut:?} {full:?}"
+    );
+
+    // a chat goes through the model's template
+    let messages = vec![ChatMessage {
+        role: "user".into(),
+        content: "Hello there".into(),
+    }];
+    let (_, chat_done) = collect(
+        &mut client,
+        request(Input::Chat(Chat { messages }), 4, vec![], None),
+    )
+    .await;
+    assert!(chat_done.prompt_tokens > 3 && chat_done.completion_tokens > 0);
+
+    // dropping a stream cancels it; the next request still works
+    let mut s = client
+        .generate(prompt(TEXT, 200))
+        .await
+        .unwrap()
+        .into_inner();
+    let _ = s.message().await.unwrap();
+    drop(s);
+    let (_, done) = tokio::time::timeout(
+        Duration::from_secs(60),
+        collect(&mut client, prompt("Hi", 3)),
+    )
+    .await
+    .expect("worker stuck");
+    assert_eq!(done.completion_tokens, 3);
+
+    // a prompt that fills the context is refused, not run
+    let long = "hello ".repeat(400);
+    let err = match client.generate(prompt(&long, 4)).await {
+        Err(e) => e,
+        Ok(r) => r.into_inner().message().await.unwrap_err(),
+    };
+    assert_eq!(err.code(), tonic::Code::OutOfRange, "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serves_a_dense_model() {
+    serves(Kind::Qwen3).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serves_a_mixture_of_experts_model() {
+    serves(Kind::Qwen3Moe).await;
+}
+
+/// Within one client session (the same cache key) a request reuses what the
+/// last one cached; another key starts from scratch. Our own model code (the
+/// default for qwen3moe on the CPU) can cut its cache at any length, so a
+/// repeated prompt reuses nearly all of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_cache_is_reused_only_within_one_session() {
+    let _serial = serial();
+    let Some(model) = model_file(Kind::Qwen3Moe) else {
+        return;
+    };
+    let (mut client, _socket) = start(config(model.0.clone(), candle_intent(256)), "cache").await;
+    let with_key = |k| request(Input::Prompt(TEXT.into()), 3, vec![], Some(k));
+    let (_, first) = collect(&mut client, with_key(1)).await;
+    assert_eq!(first.cached_tokens, 0);
+    let (_, same) = collect(&mut client, with_key(1)).await;
+    assert!(same.cached_tokens > 0, "{same:?}");
+    let (_, other) = collect(&mut client, with_key(2)).await;
+    assert_eq!(other.cached_tokens, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn placements_candle_cannot_honour_are_refused_with_a_reason() {
+    let _serial = serial();
+    let Some(model) = model_file(Kind::Qwen3) else {
+        return;
+    };
+
+    let gpu = Intent {
+        backend: Backend::Candle,
+        ..Intent::all_on(Tier::Gpu(0), 128)
+    };
+    let e = aie_worker::dry_run(&config(model.0.clone(), gpu)).unwrap_err();
+    assert!(e.to_lowercase().contains("gpu"), "{e}");
+
+    // a weight on disk: the planner allows it, the candle backend doesn't
+    let mut disk = candle_intent(128);
+    disk.embeddings = Some(Tier::Disk);
+    let e = aie_worker::dry_run(&config(model.0.clone(), disk.clone())).unwrap_err();
+    assert!(e.contains("place everything in RAM"), "{e}");
+    // and a load says the same, instead of starting a worker
+    let socket =
+        std::env::temp_dir().join(format!("aie-candle-refused-{}.sock", std::process::id()));
+    let e = run(config(model.0.clone(), disk), &socket)
+        .await
+        .unwrap_err();
+    assert!(e.contains("place everything in RAM"), "{e}");
+
+    // the dry run of a good placement is all RAM, with its one memory row
+    let ok = aie_worker::dry_run(&config(model.0.clone(), candle_intent(128))).unwrap();
+    assert!(ok.plan.tensors.values().all(|t| *t == Tier::Ram));
+    assert_eq!(ok.measured.len(), 1);
+    assert!(ok.measured[0].model > 0 && ok.measured[0].context > 0);
+}

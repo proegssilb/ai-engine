@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["crates/*"]
 # Spikes are throwaway experiments with their own lockfiles.
-exclude = ["spikes/placement", "spikes/memory"]
+exclude = ["spikes/placement", "spikes/memory", "spikes/candle"]
 
 [workspace.package]
 version = "0.1.0"

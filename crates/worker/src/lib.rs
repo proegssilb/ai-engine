@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+mod candle_backend;
 pub mod chat;
 pub mod numa;
 /// llama.cpp's dry-run memory row, for callers of [`dry_run`].
@@ -70,6 +71,18 @@ pub struct Config {
     /// placement unloads them first. A real load ignores it.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub reclaim: std::collections::BTreeMap<String, u64>,
+}
+
+impl Config {
+    /// The engine that runs this model: what the intent asks for. A plan the
+    /// daemon compiled for llama.cpp, and automatic placement (llama.cpp's
+    /// own fit), are llama.cpp's.
+    pub fn backend(&self) -> aie_plan::Backend {
+        match &self.placement {
+            Placement::Intent { intent } => intent.backend,
+            Placement::Auto { .. } | Placement::Planned { .. } => aie_plan::Backend::Llama,
+        }
+    }
 }
 
 /// What `ai-engine probe` prints: the devices as llama.cpp sees them, host RAM
@@ -297,6 +310,14 @@ struct Loaded {
     threads: i32,
     /// What llama.cpp allocated on the host for this context (KV cache, scratch).
     host_alloc: numa::HostAlloc,
+    /// Chat templates and BOS, read from the file's metadata.
+    chat: ChatMeta,
+}
+
+/// What the serving path needs from a GGUF's metadata to render chats.
+/// Read the same way whichever engine loaded the model, so both go through
+/// [`ChatMeta::read`].
+struct ChatMeta {
     /// The model's Jinja chat template, or why there's none usable.
     template: Result<Arc<chat::Template>, String>,
     /// Its named `tool_use` variant, if it has one: what a request offering
@@ -305,6 +326,18 @@ struct Loaded {
     tool_template: Option<Arc<chat::Template>>,
     /// The BOS token's id, if the file names one.
     bos: Option<aie_backend::Token>,
+}
+
+impl ChatMeta {
+    fn read(meta: &aie_gguf::Gguf) -> ChatMeta {
+        ChatMeta {
+            template: chat_template(meta, None),
+            tool_template: chat_template(meta, Some("tool_use")).ok(),
+            bos: meta
+                .get_u64("tokenizer.ggml.bos_token_id")
+                .and_then(|id| aie_backend::Token::try_from(id).ok()),
+        }
+    }
 }
 
 /// A chat template from a GGUF's metadata, with its BOS and EOS texts: the
@@ -458,7 +491,15 @@ pub struct DryRun {
     pub measured: Vec<aie_llama::fit::Measured>,
 }
 
+/// [`DryRun`] for the engine the config asks for.
 pub fn dry_run(cfg: &Config) -> Result<DryRun, String> {
+    match cfg.backend() {
+        aie_plan::Backend::Llama => dry_run_llama(cfg),
+        aie_plan::Backend::Candle => candle_backend::dry_run_candle(cfg),
+    }
+}
+
+fn dry_run_llama(cfg: &Config) -> Result<DryRun, String> {
     let shards = aie_gguf::open_shards(&cfg.model, true).map_err(|e| e.to_string())?;
     let anatomy = aie_anatomy::Anatomy::from_shards(&shards).map_err(|e| e.to_string())?;
     let topo = numa::Topology::read(Path::new("/"));
@@ -485,8 +526,17 @@ pub fn dry_run(cfg: &Config) -> Result<DryRun, String> {
     Ok(DryRun { plan, measured })
 }
 
-/// Load the model and check its placement. Blocking; run before serving.
+/// Load the model with the engine the config asks for. Blocking; run before
+/// serving.
 fn load(cfg: &Config) -> Result<Loaded, String> {
+    match cfg.backend() {
+        aie_plan::Backend::Llama => load_llama(cfg),
+        aie_plan::Backend::Candle => candle_backend::load_candle(cfg),
+    }
+}
+
+/// Load the model with llama.cpp and check its placement.
+fn load_llama(cfg: &Config) -> Result<Loaded, String> {
     // Every file of a split model: tensors in later files are placed and
     // checked like the rest (issue #8).
     let shards = aie_gguf::open_shards(&cfg.model, true).map_err(|e| e.to_string())?;
@@ -669,11 +719,7 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
         topo,
         threads,
         host_alloc,
-        template: chat_template(meta, None),
-        tool_template: chat_template(meta, Some("tool_use")).ok(),
-        bos: meta
-            .get_u64("tokenizer.ggml.bos_token_id")
-            .and_then(|id| aie_backend::Token::try_from(id).ok()),
+        chat: ChatMeta::read(meta),
     })
 }
 
@@ -758,7 +804,12 @@ impl Worker for Service {
                     .into_iter()
                     .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
                     .collect();
-                let t = self.0.template.clone().map_err(Status::invalid_argument)?;
+                let t = self
+                    .0
+                    .chat
+                    .template
+                    .clone()
+                    .map_err(Status::invalid_argument)?;
                 let r = render(t, serde_json::json!({ "messages": messages })).await?;
                 chat = Some(ChatStream {
                     parser: chat::Parser::new(&r),
@@ -770,9 +821,14 @@ impl Worker for Service {
                     .map_err(|e| Status::invalid_argument(format!("chat request: {e}")))?;
                 let offers_tools = v["tools"].as_array().is_some_and(|t| !t.is_empty())
                     && v["tool_choice"] != "none";
-                let t = match &self.0.tool_template {
+                let t = match &self.0.chat.tool_template {
                     Some(t) if offers_tools => t.clone(),
-                    _ => self.0.template.clone().map_err(Status::invalid_argument)?,
+                    _ => self
+                        .0
+                        .chat
+                        .template
+                        .clone()
+                        .map_err(Status::invalid_argument)?,
                 };
                 let r = render(t, v).await?;
                 chat = Some(ChatStream {
@@ -788,7 +844,7 @@ impl Worker for Service {
         // A template that writes `{{ bos_token }}` (Llama 3, Gemma, Mistral)
         // plus the tokenizer adding the model's BOS gives two: keep one.
         if chat.is_some() {
-            dedupe_bos(&mut prompt, self.0.bos);
+            dedupe_bos(&mut prompt, self.0.chat.bos);
         }
         // Refuse an oversized prompt here, before the stream starts, so the
         // daemon can answer with a client error instead of a stream that
@@ -994,6 +1050,37 @@ fn reuses_cache(owner: Option<u64>, key: Option<u64>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_backend_comes_from_the_intent_and_defaults_to_llama() {
+        use super::{Config, Placement};
+        use aie_plan::{Backend, Intent, Tier};
+        let with = |placement| Config {
+            model: "m.gguf".into(),
+            placement,
+            pin: Default::default(),
+            context: Default::default(),
+            reclaim: Default::default(),
+        };
+        let mut intent = Intent::all_on(Tier::Ram, 128);
+        assert_eq!(
+            with(Placement::Intent {
+                intent: intent.clone()
+            })
+            .backend(),
+            Backend::Llama
+        );
+        intent.backend = Backend::Candle;
+        assert_eq!(
+            with(Placement::Intent { intent }).backend(),
+            Backend::Candle
+        );
+        let auto = Placement::Auto {
+            n_ctx_min: 1,
+            margin: 0,
+        };
+        assert_eq!(with(auto).backend(), Backend::Llama);
+    }
+
     #[test]
     fn a_doubled_bos_is_dropped() {
         let mut p = vec![1, 1, 5];

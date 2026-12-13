@@ -72,6 +72,19 @@ would put where and whether they fit together, without changing anything;
 `POST /api/aie/placement/apply` with the same body applies them all, or none
 if they don't fit.
 
+To run a model on the candle backend (CPU only, one GGUF file, everything in
+RAM; llama.cpp stays the default), save an intent with `"backend": "candle"`:
+
+```sh
+cat > intent.json <<'EOF'
+{"n_ctx": 4096, "backend": "candle",
+ "layers": [{"tier": "Ram", "amount": "Rest"}],
+ "subsystems": {}, "embeddings": null, "output": null,
+ "expert_cache_bytes": 0, "allow_repack": false}
+EOF
+target/release/ai-engine place hf.co/Qwen/Qwen3-8B-GGUF --set intent.json
+```
+
 Settings go in `~/.ai-engine/config.toml` (`listen`, `management_listen`, `stores` (one per disk),
 `keep_alive`, `n_ctx`, `n_batch`, `threads`, `load_timeout`, `anonymous_cache`, `api_keys`) or
 `AIE_HOME` / `AIE_HOST` / `AIE_MANAGEMENT_HOST` / `AIE_API_KEY`.

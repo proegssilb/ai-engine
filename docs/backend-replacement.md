@@ -270,6 +270,30 @@ single sequence. Gates:
   experts run on the CPU, which is where ggml is strongest. If candle is far
   behind, stop and reassess (see risks).
 
+*Status (2026-12-13): CPU gate passed after fixes, with a known remaining gap
+(about 0.75 times llama.cpp decode)*
+([spikes/candle/README.md](../spikes/candle/README.md)). Qwen 3, SmolLM2 and
+Gemma 3 (all Q8_0) and the real Qwen3-30B-A3B (Q4_K_M) match llama.cpp up to
+near-ties, on CPU and GPU, once a candle bug is fixed (its quantized Gemma 3
+uses SiLU where Gemma uses GELU) and the qwen3moe dtype F16 fix is in. candle
+has no CPU MoE (its fused MoE is CUDA-only), so the spike adds a simple one
+that runs all selected experts of a layer as two pool jobs. On an AVX-512 VNNI
+machine candle's CPU MoE decodes at about 1.1 to 1.3 times llama.cpp. On a
+Ryzen 7 5800X (AVX2 only) with the real 30B at Q4_K_M, the fixes moved decode
+from about 0.45 to about 0.75 times llama.cpp, prefill from 0.15 to 0.6 to 1.0
+times, and warm-up from 26 s to 12 s. The new MoE path is as accurate as the
+old one against an F64 reference. On one V100-class GPU the 30B decodes at
+about 0.45 times llama.cpp. llama.cpp stays the default until phase 5.
+
+Carried into phase 2b as tracked work:
+1. Idle-worker and caller-thread barrier waits: the calling thread sits out of
+   jobs, so use fewer, larger jobs and fuse QKV.
+2. Cache the thread count instead of calling `num_cpus` on every call (a
+   candidate upstream candle issue).
+3. Route Q4_K matmuls through the repacked tile kernels, or quantize the
+   activations once per token.
+4. Faster AVX2 kernels later, if still needed.
+
 **Phase 2: `aie-candle` backend, one sequence.** Dense and MoE, per-tensor
 placement across GPUs and RAM, split GGUF through `aie-gguf`, verification by
 construction, memory accounting from our own allocations plus CUDA's free
@@ -277,6 +301,18 @@ memory. Selectable per model (`backend = "candle"` in the saved placement),
 llama.cpp still the default. The planner's `aie_plan::llama` compile step gets
 a sibling that emits a candle placement map; the intent and plan formats don't
 change.
+
+*Status.* Phase 2 is split into steps:
+- **2b-1 (done): choose the backend per model.** `"backend": "candle"` in an
+  intent runs that model on `aie-candle`; absent means llama.cpp. CPU only,
+  one GGUF file, everything placed in RAM (anything else is refused with a
+  reason). No NUMA binding yet, and the memory table has one Host row
+  (weights plus an f32 KV cache) instead of llama.cpp's measured one. The
+  daemon sets `RAYON_NUM_THREADS` and `CANDLE_NUM_THREADS` when it starts a
+  candle worker, because candle reads them once per process.
+- **2b-2 (in review): MoE speed**, see below.
+- **2c: GPU and per-tensor placement**, split GGUF files, memory accounting
+  from our own allocations, and the planner's candle placement map.
 
 **Phase 2b-2: faster CPU MoE (done in `aie-candle`).** The expert weights are
 cut into row chunks, and a layer step runs as two thread-pool jobs (gate/up,

@@ -137,6 +137,32 @@ impl LoadSpec {
             _ => aie_plan::Copies::default(),
         }
     }
+
+    /// The engine that will run it (llama.cpp unless an intent says otherwise).
+    pub fn backend(&self) -> aie_plan::Backend {
+        match &self.placement {
+            Placement::Intent { intent } => intent.backend,
+            _ => aie_plan::Backend::Llama,
+        }
+    }
+}
+
+/// Environment for a worker that runs `backend` on `threads` threads.
+///
+/// candle sizes its thread pool from `RAYON_NUM_THREADS` and `CANDLE_NUM_THREADS`
+/// and reads them once per process, and without `CANDLE_NUM_THREADS` it asks
+/// the OS for the CPU count on every matrix product. Setting both when the
+/// worker starts is the only safe way to pin and cache the count (the worker
+/// forbids unsafe code, and `std::env::set_var` is unsafe). llama.cpp
+/// needs neither.
+pub fn candle_env(backend: aie_plan::Backend, threads: usize) -> Vec<(&'static str, String)> {
+    match backend {
+        aie_plan::Backend::Llama => Vec::new(),
+        aie_plan::Backend::Candle => vec![
+            ("RAYON_NUM_THREADS", threads.to_string()),
+            ("CANDLE_NUM_THREADS", threads.to_string()),
+        ],
+    }
 }
 
 /// Sessions remembered at once; past this the map starts over.
@@ -432,7 +458,23 @@ impl Manager {
         }
     }
 
+    /// Threads for a candle worker: the configured count, else one per
+    /// available CPU. (llama.cpp's worker picks its own default per socket.)
+    fn candle_threads(&self) -> usize {
+        if self.cfg.threads > 0 {
+            self.cfg.threads as usize
+        } else {
+            std::thread::available_parallelism().map_or(1, |n| n.get())
+        }
+    }
+
     fn worker_config(&self, spec: &LoadSpec) -> aie_worker::Config {
+        // The same number goes to the worker's config and, for candle, to its
+        // environment (see [`candle_env`]), so they can't disagree.
+        let threads = match spec.backend() {
+            aie_plan::Backend::Llama => self.cfg.threads.max(0),
+            aie_plan::Backend::Candle => self.candle_threads() as i32,
+        };
         aie_worker::Config {
             reclaim: Default::default(),
             model: spec.path.clone(),
@@ -442,7 +484,7 @@ impl Manager {
                 n_ctx: spec.n_ctx,
                 n_batch: self.cfg.n_batch,
                 // 0 = the worker uses one thread per CPU of its socket.
-                threads: self.cfg.threads.max(0),
+                threads,
                 ..Default::default()
             },
         }
@@ -554,6 +596,9 @@ impl Manager {
                 let inherited = std::env::var(var).ok();
                 cmd.env(var, narrow(inherited.as_deref(), gpus)?);
             }
+        }
+        for (key, value) in candle_env(spec.backend(), self.candle_threads()) {
+            cmd.env(key, value);
         }
         let mut child = cmd
             .arg("worker")
@@ -807,6 +852,20 @@ fn error_reason(stderr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_candle_worker_gets_thread_variables() {
+        use aie_plan::Backend;
+        assert!(candle_env(Backend::Llama, 8).is_empty());
+        let env = candle_env(Backend::Candle, 8);
+        assert_eq!(
+            env,
+            [
+                ("RAYON_NUM_THREADS", "8".to_string()),
+                ("CANDLE_NUM_THREADS", "8".to_string())
+            ]
+        );
+    }
 
     #[test]
     fn copy_gpus_go_through_the_daemons_own_visible_devices() {

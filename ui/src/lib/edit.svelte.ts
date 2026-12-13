@@ -3,7 +3,7 @@
 // in pending.ts. Nothing is saved until "Apply placement".
 
 import type { Placement } from './api'
-import { bulkTiers, layerTiers, newState, tierKey, tierOfBox, toIntent, toPercents, type Copies, type Ctx, type EditState, type Intent, type Pct } from './pending'
+import { bulkTiers, layerTiers, newState, tierKey, tierOfBox, toIntent, toPercents, type Backend, type Copies, type Ctx, type EditState, type Intent, type Pct } from './pending'
 import type { ModelView } from './view'
 
 export { tierOfBox }
@@ -18,6 +18,7 @@ export class ModelEdit implements EditState {
   /** socket for the host side; null = automatic (next to its GPU) */
   hostNode = $state<number | null>(null)
   copies = $state<Copies | undefined>(undefined)
+  backend = $state<Backend | undefined>(undefined)
   embeddings = $state<string | null>(null)
   output = $state<string | null>(null)
   /** edited since the saved placement was loaded: refreshes keep their hands off */
@@ -41,6 +42,7 @@ export class ModelEdit implements EditState {
       this.nCtx = i.n_ctx
       this.hostNode = i.host_node ?? null
       this.copies = i.copies
+      this.backend = i.backend
       this.cacheGiB = i.expert_cache_bytes / (1 << 30)
       this.layerPct = toPercents(i.layers, lt, layerBytes)
       const bulkTotal = p.anatomy.subsystems[bulkLabel] ?? 0
@@ -52,6 +54,7 @@ export class ModelEdit implements EditState {
     this.mode = 'auto'
     this.hostNode = null
     this.copies = undefined
+    this.backend = undefined
     this.embeddings = null
     this.output = null
     this.nCtx = p.loaded?.n_ctx ?? 4096
@@ -86,6 +89,7 @@ export class ModelEdit implements EditState {
       cacheGiB: this.cacheGiB,
       hostNode: this.hostNode,
       copies: this.copies,
+      backend: this.backend,
       layerPct: { ...this.layerPct },
       bulkPct: { ...this.bulkPct },
       embeddings: this.embeddings,

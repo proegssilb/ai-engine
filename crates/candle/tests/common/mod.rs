@@ -101,6 +101,8 @@ pub struct Tweak {
     pub extra_tensor: Option<&'static str>,
     /// An extra metadata key (without the architecture prefix).
     pub extra_kv: Option<(&'static str, Value)>,
+    /// A chat template (`tokenizer.chat_template`), for the worker's chat input.
+    pub chat_template: Option<&'static str>,
 }
 
 /// [`tiny`] with `tweak` applied.
@@ -171,8 +173,13 @@ pub fn tiny_with(kind: Kind, vocab: &str, tweak: &Tweak) -> Option<PathBuf> {
     if let Some((key, val)) = &tweak.extra_kv {
         w = w.kv(k(key), val.clone());
     }
+    if let Some(t) = tweak.chat_template {
+        w = w.str("tokenizer.chat_template", t);
+    }
     for (key, val) in &v.metadata {
-        if key.starts_with("tokenizer.") {
+        if key.starts_with("tokenizer.")
+            && !(tweak.chat_template.is_some() && key == "tokenizer.chat_template")
+        {
             w = w.kv(key.clone(), val.clone());
         }
     }

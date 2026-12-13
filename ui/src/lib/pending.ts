@@ -26,7 +26,10 @@ export interface Intent {
   allow_repack: boolean
   host_node?: number | null
   copies?: Copies
+  /** engine; absent = llama.cpp. Kept as saved so a UI save doesn't switch it back. */
+  backend?: Backend
 }
+export type Backend = 'llama' | 'candle'
 /** Copies of the model served side by side (#17); no editor yet, kept as saved. */
 export interface Copies {
   count: number
@@ -46,6 +49,7 @@ export interface EditState {
   output: string | null
   /** carried over from the saved intent */
   copies?: Copies
+  backend?: Backend
 }
 
 export function newState(): EditState {
@@ -123,6 +127,7 @@ export function toIntent(st: EditState, ctx: Ctx): Intent | null {
     allow_repack: false,
     host_node: ctx.sockets > 1 ? st.hostNode : null,
     ...(st.copies ? { copies: st.copies } : {}),
+    ...(st.backend ? { backend: st.backend } : {}),
   }
 }
 

@@ -250,6 +250,18 @@ impl Model {
         }
     }
 
+    /// A one-line summary for status pages: architecture, layer count and
+    /// engine, like llama.cpp's model description.
+    pub fn description(&self) -> String {
+        let arch = match self.cfg.arch {
+            Arch::Qwen3 => "qwen3",
+            Arch::Qwen3Moe => "qwen3moe",
+            Arch::Llama => "llama",
+            Arch::Gemma3 => "gemma3",
+        };
+        format!("{arch}, {} layers, candle", self.cfg.n_layer)
+    }
+
     pub fn config(&self) -> &Config {
         &self.cfg
     }
