@@ -79,8 +79,10 @@ the llama.cpp backend.
 - No request batching yet (#19): each model copy serves one request at a time.
 - Not yet supported: embeddings, `/api/create`, image input, structured output,
   the Anthropic Messages API, KV cache placement, Prometheus metrics.
-- GPUs newer than sm 89 (Blackwell) aren't covered by the CUDA 12.4 builds;
-  build from source with a newer toolkit.
+- The CUDA builds carry native code for sm 70 to 89 only. Newer GPUs (Hopper,
+  Blackwell) fall back to JIT-compiling the sm 89 PTX, which is slow on first
+  load and can't use their newer instructions; build from source with a newer
+  toolkit for those.
 
 [Unreleased]: https://github.com/proegssilb/ai-engine/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/proegssilb/ai-engine/releases/tag/v0.1.0

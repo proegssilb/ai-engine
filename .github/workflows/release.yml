@@ -43,7 +43,7 @@ jobs:
               echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $crate"
               exit 1
             fi
-            grep -q "^## \[$version\]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no section for $version"; exit 1; }
+            awk -v h="## [$version]" 'index($0, h) == 1 { f = 1 } END { exit !f }' CHANGELOG.md || { echo "::error::CHANGELOG.md has no section for $version"; exit 1; }
           else
             version="$crate-dev.$(git rev-parse --short HEAD)"
           fi
@@ -66,7 +66,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libclang-dev protobuf-compiler
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libclang-dev
+      - name: protoc (22.04's 3.12 rejects proto3 optional fields)
+        run: |
+          curl -fsSLO https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-linux-x86_64.zip
+          echo "3e866620c5be27664f3d2fa2d656b5f3e09b5152b42f1bedbf427b333e90021a  protoc-29.3-linux-x86_64.zip" | sha256sum -c -
+          sudo unzip -q -o protoc-29.3-linux-x86_64.zip -d /usr/local bin/protoc 'include/*'
+          rm protoc-29.3-linux-x86_64.zip
+          protoc --version
       - name: CUDA 12.4 toolkit (compiler, runtime, cuBLAS and the driver stub; no driver)
         if: matrix.cuda
         run: |
@@ -140,7 +147,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           # This version's CHANGELOG.md section, without its heading.
-          awk -v h="## [$VERSION]" 'index($0, h) == 1 { on = 1; next } on && /^## \[/ { exit } on' CHANGELOG.md > notes.md
+          awk -v h="## [$VERSION]" 'index($0, h) == 1 { on = 1; next } on && (/^## \[/ || /^\[[^]]*\]: /) { exit } on' CHANGELOG.md > notes.md
           cd dist
           sha256sum ./*.tar.gz | sed 's| \./| |' > SHA256SUMS
           cat SHA256SUMS
