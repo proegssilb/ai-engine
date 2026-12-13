@@ -185,3 +185,29 @@ fn end_of_generation_tokens_match_llama_cpp() {
         eprintln!("{vocab}: {eog} end-of-generation tokens, all as in llama.cpp");
     }
 }
+
+/// The two ways to run the experts of a Qwen 3 MoE (one job over chunks, one
+/// `QMatMul` per expert matrix) are the same math: greedy output must match.
+#[test]
+fn moe_modes_agree() {
+    let _serial = serial();
+    let Some(path) = tiny(Kind::Qwen3Moe, Kind::Qwen3Moe.default_vocab()) else {
+        return;
+    };
+    let _remove = Remove(path.clone());
+    let load = |moe| {
+        let opts = LoadOptions {
+            moe,
+            ..LoadOptions::with_threads(2)
+        };
+        aie_candle::Model::load(&path, &opts).expect("candle loads")
+    };
+    let one_job = load(aie_candle::MoeMode::OneJob);
+    let per_expert = load(aie_candle::MoeMode::PerExpert);
+    for text in PROMPTS {
+        let prompt = one_job.tokenize(text, true).unwrap();
+        let a = candle_greedy(&one_job, &prompt, 32);
+        let b = candle_greedy(&per_expert, &prompt, 32);
+        assert_eq!(a, b, "prompt {text:?}");
+    }
+}

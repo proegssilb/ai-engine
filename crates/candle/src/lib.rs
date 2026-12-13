@@ -118,6 +118,20 @@ pub struct LoadOptions {
     /// Where the model runs (the CPU unless the `cuda` feature is on and a
     /// CUDA device is given; only the CPU is tested).
     pub device: Device,
+    /// How the experts of a Qwen 3 MoE run on the CPU (our own code only).
+    pub moe: MoeMode,
+}
+
+/// How a mixture-of-experts layer runs on the CPU. Chosen when loading,
+/// because it decides how the expert weights are laid out in memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MoeMode {
+    /// The experts' rows are cut into chunks and a layer step runs as two
+    /// pool jobs (see `moe.rs`).
+    #[default]
+    OneJob,
+    /// One `QMatMul` per expert matrix, run one after the other.
+    PerExpert,
 }
 
 impl Default for LoadOptions {
@@ -126,6 +140,7 @@ impl Default for LoadOptions {
             threads: None,
             model_code: None,
             device: Device::Cpu,
+            moe: MoeMode::default(),
         }
     }
 }
@@ -173,7 +188,7 @@ impl Model {
         let at = |e: &dyn std::fmt::Display| Error(format!("{}: {e}", path.display()));
         let (engine, n_vocab) = match code {
             ModelCode::Own => {
-                let w = weights::Weights::load(path, &header, cfg.clone(), &opts.device)
+                let w = weights::Weights::load(path, &header, cfg.clone(), &opts.device, opts.moe)
                     .map_err(|e| at(&e))?;
                 let n = w.n_vocab();
                 (Engine::Own(w), n)

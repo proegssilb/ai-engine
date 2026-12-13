@@ -11,10 +11,16 @@
 //! - [`run_job`]: runs `n` work items on candle's thread pool as one job.
 //! - [`run_chunked`]: the two jobs of one layer step.
 //! - [`Moe`]: the router and the experts of one layer.
+//!
+//! [`MoeMode::PerExpert`] keeps the plain way (three `QMatMul`s per expert,
+//! no chunks) selectable, to compare the two on one machine.
 
+use crate::MoeMode;
 use crate::config::Activation;
-use candle_core::quantized::{GgmlDType, QTensor, QuantizedType};
-use candle_core::{Result, Tensor};
+use crate::ops;
+use candle_core::quantized::ggml_file::qtensor_from_ggml;
+use candle_core::quantized::{GgmlDType, QMatMul, QTensor, QuantizedType};
+use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{Linear, Module};
 use std::borrow::Cow;
 use std::sync::OnceLock;
@@ -289,26 +295,52 @@ pub struct Moe {
     /// candle matmul that small would go through the thread pools, which
     /// costs more than the product).
     router_rows: Vec<f32>,
-    experts: Vec<Expert>,
+    experts: Experts,
     n_used: usize,
 }
 
+/// The experts of one layer, in the form [`MoeMode`] asked for.
+enum Experts {
+    Chunked(Vec<Expert>),
+    Plain(Vec<(QMatMul, QMatMul, QMatMul)>),
+}
+
+impl Experts {
+    fn len(&self) -> usize {
+        match self {
+            Experts::Chunked(v) => v.len(),
+            Experts::Plain(v) => v.len(),
+        }
+    }
+}
+
 impl Moe {
-    /// `gate`, `up` and `down` hold the chunks of each expert's matrices.
+    /// `gate`, `up` and `down` hold each expert's matrix, all in one mode.
     pub fn new(
         router: Tensor,
-        gate: Vec<ChunkedMatHandle>,
-        up: Vec<ChunkedMatHandle>,
-        down: Vec<ChunkedMatHandle>,
+        gate: ExpertSet,
+        up: ExpertSet,
+        down: ExpertSet,
         n_used: usize,
     ) -> Result<Moe> {
         let router_rows = router.flatten_all()?.to_vec1::<f32>()?;
-        let experts = gate
-            .into_iter()
-            .zip(up)
-            .zip(down)
-            .map(|((g, u), d)| (g.0, u.0, d.0))
-            .collect();
+        let experts = match (gate.0, up.0, down.0) {
+            (Sets::Chunked(g), Sets::Chunked(u), Sets::Chunked(d)) => Experts::Chunked(
+                g.into_iter()
+                    .zip(u)
+                    .zip(d)
+                    .map(|((g, u), d)| (g, u, d))
+                    .collect(),
+            ),
+            (Sets::Plain(g), Sets::Plain(u), Sets::Plain(d)) => Experts::Plain(
+                g.into_iter()
+                    .zip(u)
+                    .zip(d)
+                    .map(|((g, u), d)| (g, u, d))
+                    .collect(),
+            ),
+            _ => candle_core::bail!("the experts of a layer must all be loaded in one mode"),
+        };
         Ok(Moe {
             router: Linear::new(router, None),
             router_rows,
@@ -348,27 +380,82 @@ impl Moe {
                 routed[e].1.push(w);
             }
         }
-        let xv: Vec<f32> = x.flatten_all()?.to_vec1()?;
-        let out = run_chunked(&self.experts, routed, &xv, n_embd, act);
-        Tensor::from_vec(out, (n, n_embd), x.device())
+        match &self.experts {
+            Experts::Chunked(experts) => {
+                let xv: Vec<f32> = x.flatten_all()?.to_vec1()?;
+                let out = run_chunked(experts, routed, &xv, n_embd, act);
+                Tensor::from_vec(out, (n, n_embd), x.device())
+            }
+            Experts::Plain(experts) => run_per_expert(experts, routed, x, act),
+        }
     }
 }
 
-/// A [`ChunkedMat`] handed from the loader to [`Moe::new`] (the type itself
-/// stays private to this module).
-pub struct ChunkedMatHandle(ChunkedMat);
+/// The experts of one layer, as a plain loop: each expert that got tokens
+/// runs three `QMatMul`s on just those tokens. `routed[e]` holds the tokens
+/// sent to expert `e` and their weights.
+fn run_per_expert(
+    experts: &[(QMatMul, QMatMul, QMatMul)],
+    routed: Vec<(Vec<usize>, Vec<f32>)>,
+    x: &Tensor,
+    act: Activation,
+) -> Result<Tensor> {
+    let (n, n_embd) = x.dims2()?;
+    let mut out = Tensor::zeros((n, n_embd), DType::F32, x.device())?;
+    for (e, (tokens, weights)) in routed.into_iter().enumerate() {
+        if tokens.is_empty() {
+            continue;
+        }
+        let m = tokens.len();
+        let tokens: Vec<u32> = tokens.into_iter().map(|t| t as u32).collect();
+        let idx = Tensor::from_vec(tokens, m, x.device())?;
+        let w = Tensor::from_vec(weights, (m, 1), x.device())?;
+        let xe = x.index_select(&idx, 0)?;
+        let (gate, up, down) = &experts[e];
+        let hidden = (ops::activate(&gate.forward(&xe)?, act)? * up.forward(&xe)?)?;
+        let y = down.forward(&hidden)?.broadcast_mul(&w)?;
+        out = out.index_add(&idx, &y, 0)?;
+    }
+    Ok(out)
+}
+
+/// The matrices of one kind (gate, up or down) of every expert of a layer,
+/// handed from the loader to [`Moe::new`].
+pub struct ExpertSet(Sets);
+
+enum Sets {
+    Chunked(Vec<ChunkedMat>),
+    Plain(Vec<QMatMul>),
+}
 
 /// Cut the experts out of a stacked `(experts, rows, cols)` tensor, which is
 /// dropped when this returns.
 ///
-/// The chunks hold their own copy of the weights, so a stack kept next to
-/// them would double the memory of the experts (tens of GB on a real model).
-/// Callers pass the stack by value and load the next one only afterwards.
-pub fn chunk_experts(stack: QTensor) -> Result<Vec<ChunkedMatHandle>> {
-    Ok(ChunkedMat::from_stack(stack, CHUNK_WEIGHTS)?
-        .into_iter()
-        .map(ChunkedMatHandle)
-        .collect())
+/// In [`MoeMode::OneJob`] the chunks hold their own copy of the weights, so a
+/// stack kept next to them would double the memory of the experts (tens of
+/// GB on a real model). Callers pass the stack by value and load the next one
+/// only afterwards. [`MoeMode::PerExpert`] builds no chunks, only one
+/// `QMatMul` per expert.
+pub fn split_experts(stack: QTensor, mode: MoeMode, device: &Device) -> Result<ExpertSet> {
+    match mode {
+        MoeMode::OneJob => Ok(ExpertSet(Sets::Chunked(ChunkedMat::from_stack(
+            stack,
+            CHUNK_WEIGHTS,
+        )?))),
+        MoeMode::PerExpert => {
+            let (n, rows, cols) = stack.shape().dims3()?;
+            let data = stack.data()?;
+            let size = data.len() / n;
+            let one = |e: usize| {
+                let bytes = &data[e * size..(e + 1) * size];
+                let q = qtensor_from_ggml(stack.dtype(), bytes, vec![rows, cols], device)?;
+                QMatMul::from_qtensor(q)
+            };
+            Ok(ExpertSet(Sets::Plain(
+                (0..n).map(one).collect::<Result<_>>()?,
+            )))
+        }
+    }
 }
 
 #[cfg(test)]

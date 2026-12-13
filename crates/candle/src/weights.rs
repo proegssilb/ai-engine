@@ -1,8 +1,9 @@
 //! The model's weights and the forward pass.
 
+use crate::MoeMode;
 use crate::config::{Arch, Config};
 use crate::kv::LayerCache;
-use crate::moe::{Moe, chunk_experts};
+use crate::moe::{Moe, split_experts};
 use crate::ops;
 use aie_gguf::Gguf;
 use candle_core::quantized::{QMatMul, QTensor, ggml_file::qtensor_from_ggml, gguf_file};
@@ -104,7 +105,13 @@ pub struct Weights {
 }
 
 impl Weights {
-    pub fn load(path: &Path, header: &Gguf, cfg: Config, device: &Device) -> Result<Weights> {
+    pub fn load(
+        path: &Path,
+        header: &Gguf,
+        cfg: Config,
+        device: &Device,
+        moe: MoeMode,
+    ) -> Result<Weights> {
         // Things this engine would silently get wrong: refuse them.
         for t in &header.tensors {
             if t.name.starts_with("rope_factors_") {
@@ -179,14 +186,20 @@ impl Weights {
                 // straight away and drop it before reading the next one.
                 // Holding a stack next to its chunks would double the memory
                 // of the experts.
-                let gate = chunk_experts(
+                let gate = split_experts(
                     l.checked(&name("ffn_gate_exps.weight"), &[c.n_expert, ff, c.n_embd])?,
+                    moe,
+                    device,
                 )?;
-                let up = chunk_experts(
+                let up = split_experts(
                     l.checked(&name("ffn_up_exps.weight"), &[c.n_expert, ff, c.n_embd])?,
+                    moe,
+                    device,
                 )?;
-                let down = chunk_experts(
+                let down = split_experts(
                     l.checked(&name("ffn_down_exps.weight"), &[c.n_expert, c.n_embd, ff])?,
+                    moe,
+                    device,
                 )?;
                 Ffn::Moe(Moe::new(router, gate, up, down, c.n_expert_used)?)
             } else {
