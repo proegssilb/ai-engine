@@ -193,7 +193,7 @@ export const anatomyCatalog: Catalog = (label) => {
       return {
         id: 'other',
         label: 'Other',
-        desc: "Tensors ai-engine doesn't know for this model's architecture. The ones inside a layer go wherever the core layers go (move the core layers to move them); any outside a layer stay in the model file.",
+        desc: "Tensors that fit none of the groups above. The ones inside a layer go wherever the core layers go (move the core layers to move them); any outside a layer stay in the model file.",
         role: 'other',
       }
     default:

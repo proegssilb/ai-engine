@@ -29,8 +29,9 @@ pub enum Subsystem {
     /// Token embeddings (`token_embd`, `per_layer_token_embd`).
     Embeddings,
     /// The layer's token mixer: attention projections (`attn_q/k/v/output`),
-    /// a recurrent mixer's in its place (`ssm_*`, e.g. gated DeltaNet), and
-    /// a sparse-attention indexer (`indexer.*`).
+    /// a recurrent mixer's in its place (`ssm_*` as in gated DeltaNet or
+    /// Mamba, RWKV's `time_mix_*`, LFM2's `shortconv.*`), and a
+    /// sparse-attention indexer (`indexer.*`).
     Attention,
     /// Normalisation weights inside layers (`attn_norm`, `ffn_norm`, `attn_q_norm`, ...).
     Norms,
@@ -105,11 +106,17 @@ pub fn classify(name: &str) -> (Subsystem, Option<u32>) {
             Subsystem::Norms
         } else if base.starts_with("attn_")
             || base.starts_with("ssm_")
+            || base.starts_with("time_mix")
+            || base.starts_with("shortconv")
             || base.starts_with("indexer.")
         {
             Subsystem::Attention
         } else if base.starts_with("ffn_") {
             Subsystem::DenseFfn
+        } else if base.starts_with("nextn.embed_tokens") {
+            Subsystem::Embeddings
+        } else if base.starts_with("nextn.shared_head") {
+            Subsystem::OutputHead
         } else if base.starts_with("hc_") || base.starts_with("ple_") || base.starts_with("nextn.")
         {
             Subsystem::Wiring
@@ -667,6 +674,17 @@ mod tests {
             ("blk.40.nextn.hc_head_norm.weight", Norms),
             ("blk.40.nextn.hc_head_down.weight", Wiring),
             ("blk.40.nextn.hc_head_up.weight", Wiring),
+        ];
+        for (name, s) in cases {
+            assert_eq!(classify(name).0, s, "{name}");
+        }
+        // other models' MTP heads carry vocabulary-sized tensors: not wiring
+        let cases = [
+            ("blk.92.nextn.embed_tokens.weight", Embeddings),
+            ("blk.92.nextn.shared_head_head.weight", OutputHead),
+            ("blk.92.nextn.shared_head_norm.weight", Norms),
+            ("blk.0.shortconv.in_proj.weight", Attention),
+            ("blk.0.time_mix_key.weight", Attention),
         ];
         for (name, s) in cases {
             assert_eq!(classify(name).0, s, "{name}");
