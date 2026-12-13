@@ -270,6 +270,17 @@ single sequence. Gates:
   experts run on the CPU, which is where ggml is strongest. If candle is far
   behind, stop and reassess (see risks).
 
+*Status (2026-12-13): CPU half done, go so far*
+([spikes/candle/README.md](../spikes/candle/README.md)). Qwen 3, SmolLM2 and
+Gemma 3 (all Q8_0) match llama.cpp up to near-ties, once a candle bug is
+fixed (its quantized Gemma 3 uses SiLU where Gemma uses GELU). candle has no
+CPU MoE (its fused MoE is CUDA-only), so the spike adds a simple one. It
+matches llama.cpp exactly on a random-weight MoE. At Qwen3-30B-A3B's real
+layer shapes, it decodes at 1.1 to 1.5 times llama.cpp's speed on the CPU.
+Prompt processing is behind: 0.7 times on long prompts and far less on short
+MoE prompts. Phase 2 has to close that with batched expert matmuls. Still to
+run, on the VM: one V100, and the real Qwen3-30B-A3B at Q4_K_M.
+
 **Phase 2: `aie-candle` backend, one sequence.** Dense and MoE, per-tensor
 placement across GPUs and RAM, split GGUF through `aie-gguf`, verification by
 construction, memory accounting from our own allocations plus CUDA's free
