@@ -190,7 +190,7 @@ export const anatomyCatalog: Catalog = (label) => {
       return {
         id: 'other',
         label: 'Other',
-        desc: "Leftover pieces of each layer (not attention, norms or feed-forward). They go wherever the core layers go: move the core layers to move them.",
+        desc: "Tensors that fit no other group. The ones inside a layer go wherever the core layers go (move the core layers to move them); the few outside any layer stay in the model file.",
         role: 'other',
       }
     default:

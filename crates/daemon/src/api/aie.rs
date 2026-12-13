@@ -146,6 +146,15 @@ fn weights_on_gpus(a: &Anatomy, plan: Option<&Plan>, report: Option<&Value>) -> 
         .sum()
 }
 
+/// Bytes of the "other" subsystem that belong to no layer.
+fn other_outside_layers(a: &Anatomy) -> u64 {
+    a.parts
+        .iter()
+        .filter(|p| p.layer.is_none() && p.subsystem == aie_anatomy::Subsystem::Other)
+        .map(|p| p.bytes)
+        .sum()
+}
+
 /// Bytes per subsystem per tier key, as a plan puts them.
 fn planned_by_subsystem(a: &Anatomy, plan: &Plan) -> BTreeMap<String, BTreeMap<String, u64>> {
     let mut by_sub: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
@@ -277,6 +286,9 @@ pub async fn get_placement(
             "recurrent": a.recurrent,
             "bytes": a.total_bytes(),
             "subsystems": subsystems,
+            // "other" tensors outside any layer: the planner leaves them in
+            // the model file (disk tier); the rest follow their layer
+            "other_outside_layers": other_outside_layers(&a),
         },
         "intent": st.0.saved_intent(&r.name)?,
         "loaded": Value::Null,
@@ -461,7 +473,12 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
             placement,
             n_ctx,
         };
-        match st.0.workers.dry_run(&spec).await {
+        match st
+            .0
+            .workers
+            .dry_run(&spec, p.loaded.as_ref().unwrap_or(&Default::default()))
+            .await
+        {
             Ok(d) => {
                 p.planned = json!(planned_by_subsystem(&a, &d.plan));
                 p.need = Ok(crate::apply::usage(&a, &d.plan, &d.measured));

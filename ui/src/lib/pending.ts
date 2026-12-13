@@ -220,10 +220,11 @@ export interface PlanLabel {
   bytes: number
   edit?: Role
   /**
-   * Not placed on its own, but goes with the core layers: the planner puts a
-   * layer's leftover tensors ("other") at the layer's home.
+   * Not placed on its own ("other"): the planner puts the part inside a
+   * layer at the layer's home, and the part outside any layer (these bytes)
+   * in the model file (disk).
    */
-  followsLayers?: boolean
+  outsideLayers?: number
   current: Record<string, number>
 }
 
@@ -247,8 +248,13 @@ export function localPlan(labels: PlanLabel[], st: EditState): Record<string, Re
   }
   for (const l of labels) {
     if (st.mode !== 'custom') out[l.label] = l.current
-    else if (l.edit === 'layers' || (!l.edit && l.followsLayers)) out[l.label] = spread(l.bytes, st.layerPct)
-    else if (!l.edit) out[l.label] = l.current
+    else if (l.edit === 'layers') out[l.label] = spread(l.bytes, st.layerPct)
+    else if (!l.edit && l.outsideLayers !== undefined) {
+      const outside = Math.min(l.outsideLayers, l.bytes)
+      const r = spread(l.bytes - outside, st.layerPct)
+      if (outside > 0) r.disk = (r.disk ?? 0) + outside
+      out[l.label] = r
+    } else if (!l.edit) out[l.label] = l.current
     else if (l.edit === 'bulk') out[l.label] = spread(l.bytes, st.bulkPct)
     else out[l.label] = st[l.edit] ? { [st[l.edit]!]: l.bytes } : l.current
   }

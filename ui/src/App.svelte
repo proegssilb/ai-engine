@@ -103,7 +103,7 @@
         continue
       }
       const cur = currentPlanned(name)
-      const labels: PlanLabel[] = Object.entries(p.anatomy.subsystems).map(([label, b]) => ({ label, bytes: b, edit: catalog(label, name).edit, followsLayers: label === 'other', current: cur[label] ?? {} }))
+      const labels: PlanLabel[] = Object.entries(p.anatomy.subsystems).map(([label, b]) => ({ label, bytes: b, edit: catalog(label, name).edit, outsideLayers: label === 'other' ? (p.anatomy.other_outside_layers ?? 0) : undefined, current: cur[label] ?? {} }))
       const extra = curExtra
       const planned = localPlan(labels, e.plain())
       // the KV cache follows the layers: shared out over the tiers the layers go to

@@ -151,6 +151,8 @@ export interface Placement {
     recurrent: { layers: number; bytes_per_layer: number } | null
     bytes: number
     subsystems: Record<string, number>
+    /** bytes of "other" in no layer: they stay in the model file; the rest follow their layer */
+    other_outside_layers?: number
   }
   intent: Intent | null
   /** a saved placement that isn't loaded: subsystem -> tier key -> bytes it would use */
