@@ -192,3 +192,85 @@ fn sampling_with_a_seed_repeats() {
     assert_eq!(run(7), run(7));
     assert_ne!(run(7), run(8));
 }
+
+fn load_tweaked(kind: Kind, tweak: &common::Tweak) -> Result<Arc<aie_candle::Model>, Error> {
+    let path = common::tiny_with(kind, kind.default_vocab(), tweak).expect("vocabulary file");
+    let _remove = Remove(path.clone());
+    aie_candle::Model::load(&path, Some(2))
+}
+
+/// Padding rows in the embedding matrix don't get logits; a vocabulary
+/// larger than the matrix is refused.
+#[test]
+fn logits_cover_the_vocabulary_only() {
+    let _serial = serial();
+    let plain = load(Kind::Qwen3);
+    let n = plain.tokenizer().n_vocab();
+    let tokens = plain.tokenize("Hello world", true).unwrap();
+    let l = plain
+        .forward_logits(&mut plain.new_session(64), &tokens)
+        .unwrap();
+    assert_eq!(l.len(), n);
+
+    let tweak = common::Tweak {
+        pad_rows: 7,
+        ..Default::default()
+    };
+    let padded = load_tweaked(Kind::Qwen3, &tweak).expect("padded model loads");
+    let l = padded
+        .forward_logits(&mut padded.new_session(64), &tokens)
+        .unwrap();
+    assert_eq!(l.len(), n);
+    let g = greedy(&mut padded.new_session(64), &tokens, 8);
+    assert!(g.tokens.iter().all(|&t| (t as usize) < n));
+
+    let tweak = common::Tweak {
+        drop_rows: 1,
+        ..Default::default()
+    };
+    let e = load_tweaked(Kind::Qwen3, &tweak).err().expect("refused");
+    assert!(e.0.contains("embedding matrix"), "{e}");
+}
+
+/// LongRoPE factors aren't implemented: the file is refused.
+#[test]
+fn longrope_is_refused() {
+    let _serial = serial();
+    for name in ["rope_factors_long.weight", "rope_factors_short.weight"] {
+        let tweak = common::Tweak {
+            extra_tensor: Some(name),
+            ..Default::default()
+        };
+        let e = load_tweaked(Kind::Llama, &tweak).err().expect("refused");
+        assert!(e.0.contains("LongRoPE"), "{e}");
+    }
+}
+
+/// A per-layer array for the sliding-window pattern is read; a wrong
+/// length is refused.
+#[test]
+fn sliding_window_pattern_array() {
+    use aie_gguf::Value;
+    let _serial = serial();
+    let flags = |n: usize| Value::Array(7, (0..n).map(|i| Value::Bool(i % 6 != 5)).collect());
+    let tweak = common::Tweak {
+        extra_kv: Some(("attention.sliding_window_pattern", flags(6))),
+        ..Default::default()
+    };
+    let m = load_tweaked(Kind::Gemma3, &tweak).expect("loads");
+    let plain = load(Kind::Gemma3);
+    let t = plain
+        .tokenize("The capital of France is a city", true)
+        .unwrap();
+    // the array equals the default pattern
+    assert_eq!(
+        greedy(&mut m.new_session(64), &t, 6).tokens,
+        greedy(&mut plain.new_session(64), &t, 6).tokens
+    );
+    let tweak = common::Tweak {
+        extra_kv: Some(("attention.sliding_window_pattern", flags(5))),
+        ..Default::default()
+    };
+    let e = load_tweaked(Kind::Gemma3, &tweak).err().expect("refused");
+    assert!(e.0.contains("sliding_window_pattern"), "{e}");
+}

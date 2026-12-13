@@ -87,6 +87,24 @@ impl Random {
 /// llama.cpp's `ggml-vocab-{vocab}.gguf`, written to the temp directory.
 /// `None` (and a note) if the vocabulary file isn't there.
 pub fn tiny(kind: Kind, vocab: &str) -> Option<PathBuf> {
+    tiny_with(kind, vocab, &Tweak::default())
+}
+
+/// Changes to a tiny model that a test wants.
+#[derive(Default)]
+pub struct Tweak {
+    /// Rows the embedding matrix has beyond the vocabulary.
+    pub pad_rows: u64,
+    /// Rows it lacks of the vocabulary.
+    pub drop_rows: u64,
+    /// An extra tensor of this name (one value).
+    pub extra_tensor: Option<&'static str>,
+    /// An extra metadata key (without the architecture prefix).
+    pub extra_kv: Option<(&'static str, Value)>,
+}
+
+/// [`tiny`] with `tweak` applied.
+pub fn tiny_with(kind: Kind, vocab: &str, tweak: &Tweak) -> Option<PathBuf> {
     let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
         "../../vendor/llama.cpp/models/ggml-vocab-{vocab}.gguf"
     ));
@@ -98,6 +116,7 @@ pub fn tiny(kind: Kind, vocab: &str) -> Option<PathBuf> {
         .get("tokenizer.ggml.tokens")
         .and_then(Value::as_array)
         .map_or(0, |t| t.len()) as u64;
+    let n_rows = n_vocab + tweak.pad_rows - tweak.drop_rows;
     let a = kind.arch();
     let k = |s: &str| format!("{a}.{s}");
 
@@ -149,6 +168,9 @@ pub fn tiny(kind: Kind, vocab: &str) -> Option<PathBuf> {
             }
         }
     };
+    if let Some((key, val)) = &tweak.extra_kv {
+        w = w.kv(k(key), val.clone());
+    }
     for (key, val) in &v.metadata {
         if key.starts_with("tokenizer.") {
             w = w.kv(key.clone(), val.clone());
@@ -167,13 +189,13 @@ pub fn tiny(kind: Kind, vocab: &str) -> Option<PathBuf> {
 
     add(
         "token_embd.weight".into(),
-        vec![embd, n_vocab],
-        rnd.values(embd * n_vocab, 1.0),
+        vec![embd, n_rows],
+        rnd.values(embd * n_rows, 1.0),
     );
     add("output_norm.weight".into(), vec![embd], rnd.norm(embd));
     // Qwen 3 has its own output matrix; the others share the embeddings
     if matches!(kind, Kind::Qwen3) {
-        let (n, d, v) = matrix(&mut rnd, "output.weight".into(), embd, n_vocab);
+        let (n, d, v) = matrix(&mut rnd, "output.weight".into(), embd, n_rows);
         add(n, d, v);
     }
     for l in 0..layers {
@@ -222,14 +244,21 @@ pub fn tiny(kind: Kind, vocab: &str) -> Option<PathBuf> {
             }
         }
     }
+    if let Some(name) = tweak.extra_tensor {
+        add(name.into(), vec![1], vec![1.0]);
+    }
     for (name, dims, values) in tensors {
         let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         w = w.tensor_data(name, GgmlType::F32, &dims, bytes);
     }
     let out = std::env::temp_dir().join(format!(
-        "aie-candle-tiny-{a}-{}-{vocab}-{}.gguf",
+        "aie-candle-tiny-{a}-{}-{vocab}-{}-{}.gguf",
         matches!(kind, Kind::Gemma3Scaled) as u8,
-        std::process::id()
+        std::process::id(),
+        tweak.pad_rows * 1000
+            + tweak.drop_rows * 10
+            + tweak.extra_tensor.is_some() as u64
+            + tweak.extra_kv.is_some() as u64 * 2
     ));
     w.write_file(&out).expect("tiny model writes");
     Some(out)

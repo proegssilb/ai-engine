@@ -3,7 +3,7 @@
 //! Each key and default follows llama.cpp's loader (`llama-model.cpp` and
 //! `src/models/*.cpp`), so a file means the same thing in both engines.
 
-use aie_gguf::Gguf;
+use aie_gguf::{Gguf, Value};
 
 /// The architectures this engine runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,8 +47,9 @@ pub struct Config {
 
     /// Sliding window size in tokens, if the model has sliding-window layers.
     pub sliding_window: Option<usize>,
-    /// Every `swa_pattern`-th layer is a full-attention one (Gemma 3: 6).
-    pub swa_pattern: usize,
+    /// Per layer: whether it is a sliding-window one (Gemma 3: five sliding
+    /// layers, then a full one). Only read when `sliding_window` is set.
+    pub swa_layers: Vec<bool>,
 
     /// Multiplier for the queries (Gemma 3), else the usual `1/sqrt(head_dim)`
     /// applied to the scores: either way, `attn_scale`.
@@ -67,7 +68,15 @@ pub struct Config {
 impl Config {
     /// Whether layer `il` attends only to the last `sliding_window` tokens.
     pub fn is_sliding(&self, il: usize) -> bool {
-        self.sliding_window.is_some() && il % self.swa_pattern < self.swa_pattern - 1
+        self.sliding_window.is_some() && self.swa_layers.get(il).copied().unwrap_or(false)
+    }
+
+    /// llama.cpp's `set_swa_pattern` (without dense-first): pattern 0 makes
+    /// every layer sliding, else every `n_pattern`-th one is a full one.
+    pub fn swa_pattern_layers(n_layer: usize, n_pattern: usize) -> Vec<bool> {
+        (0..n_layer)
+            .map(|il| n_pattern == 0 || il % n_pattern < n_pattern - 1)
+            .collect()
     }
 
     pub fn from_gguf(g: &Gguf) -> Result<Config, String> {
@@ -86,6 +95,13 @@ impl Config {
                 ));
             }
         };
+        for t in ["rope_factors_long.weight", "rope_factors_short.weight"] {
+            if g.tensor(t).is_some() {
+                return Err(format!(
+                    "the file has {t} (LongRoPE), which the candle backend doesn't implement"
+                ));
+            }
+        }
         let key = |suffix: &str| format!("{name}.{suffix}");
         let need = |suffix: &str| -> Result<usize, String> {
             g.arch_u64(suffix)
@@ -159,7 +175,7 @@ impl Config {
             rope_base_swa: rope_base,
             rope_scale_swa: rope_scale,
             sliding_window: None,
-            swa_pattern: 1,
+            swa_layers: Vec::new(),
             attn_scale: 1.0 / (head_dim as f32).sqrt(),
             embed_scale: None,
             logit_softcap: None,
@@ -195,11 +211,35 @@ impl Config {
                 && w > 0
             {
                 c.sliding_window = Some(w as usize);
-                // 5 sliding layers, then a full one, unless the file says otherwise
-                c.swa_pattern = g
-                    .arch_u64("attention.sliding_window_pattern")
-                    .map_or(6, |v| v as usize)
-                    .max(1);
+                // llama.cpp: an array holds one flag per layer; otherwise a
+                // number (6 when absent) gives the pattern
+                let pat = key("attention.sliding_window_pattern");
+                c.swa_layers = match g.get(&pat) {
+                    Some(v) if v.as_array().is_some() => {
+                        let a = v.as_array().unwrap_or_default();
+                        if a.len() != n_layer {
+                            return Err(format!(
+                                "{pat} has {} entries for {n_layer} layers",
+                                a.len()
+                            ));
+                        }
+                        a.iter()
+                            .map(|e| match e {
+                                Value::Bool(b) => Ok(*b),
+                                e => e.as_u64().map(|n| n != 0).ok_or_else(|| {
+                                    format!("{pat} holds something other than flags")
+                                }),
+                            })
+                            .collect::<Result<Vec<_>, _>>()?
+                    }
+                    Some(v) => {
+                        let n = v
+                            .as_u64()
+                            .ok_or_else(|| format!("{pat} isn't a non-negative integer"))?;
+                        Config::swa_pattern_layers(n_layer, n as usize)
+                    }
+                    None => Config::swa_pattern_layers(n_layer, 6),
+                };
                 // the sliding layers' own base (10000 by default) and no scaling
                 c.rope_base_swa = float("rope.freq_base_swa")
                     .or_else(|| float("rope.local_freq_base"))
@@ -208,5 +248,23 @@ impl Config {
             }
         }
         Ok(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn swa_pattern_follows_llama_cpp() {
+        // 5 sliding, then a full one
+        assert_eq!(
+            Config::swa_pattern_layers(7, 6),
+            [true, true, true, true, true, false, true]
+        );
+        // 0: all sliding
+        assert_eq!(Config::swa_pattern_layers(3, 0), [true; 3]);
+        // 1: none
+        assert_eq!(Config::swa_pattern_layers(3, 1), [false; 3]);
     }
 }

@@ -116,8 +116,8 @@ impl Model {
         if session.cached.len() + tokens.len() > session.n_ctx as usize {
             return Err(Error("the context is full".into()));
         }
-        let logits = self.forward_chunks(session, tokens, true);
-        logits?.ok_or_else(|| Error("no logits".into()))
+        self.forward_chunks(session, tokens, true)?
+            .ok_or_else(|| Error("no logits".into()))
     }
 
     /// Run `f` on our thread pool, if we have one.
@@ -141,7 +141,7 @@ impl Model {
         let mut ids = Vec::with_capacity(tokens.len());
         for &t in tokens {
             match u32::try_from(t) {
-                Ok(id) if (id as usize) < self.weights.n_vocab() => ids.push(id),
+                Ok(id) if (id as usize) < self.tokenizer.n_vocab() => ids.push(id),
                 _ => return Err(Error(format!("token {t} is outside the vocabulary"))),
             }
         }
@@ -166,7 +166,12 @@ impl Model {
                 .cached
                 .extend_from_slice(&tokens[from..from + chunk.len()]);
         }
-        Ok(logits)
+        // The embedding matrix may have padding rows past the vocabulary
+        // (llama.cpp sizes the logits to the vocabulary): drop their logits.
+        Ok(logits.map(|mut l: Vec<f32>| {
+            l.truncate(self.tokenizer.n_vocab());
+            l
+        }))
     }
 }
 

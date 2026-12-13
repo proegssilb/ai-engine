@@ -172,6 +172,9 @@ impl Weights {
     pub fn load(path: &Path, header: &Gguf, cfg: Config, device: &Device) -> Result<Weights> {
         // Things this engine would silently get wrong: refuse them.
         for t in &header.tensors {
+            if t.name.starts_with("rope_factors_") {
+                bail!("tensor {:?}: LongRoPE isn't supported", t.name);
+            }
             if t.name.ends_with(".bias")
                 || t.name.contains("attn_qkv")
                 || t.name.contains("ffn_gate_up")
