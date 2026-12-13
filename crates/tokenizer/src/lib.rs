@@ -24,7 +24,7 @@
 
 use aie_backend::{Error, Result, Token};
 use aie_gguf::{Gguf, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tokenizers::models::bpe::{BPE, Vocab};
 use tokenizers::pre_tokenizers::byte_level::ByteLevel;
 use tokenizers::pre_tokenizers::sequence::Sequence;
@@ -256,6 +256,66 @@ fn correct_attrs(g: &Gguf, texts: &[String], attrs: &mut [u32]) {
     }
 }
 
+/// The tokens that end generation, as llama.cpp collects them
+/// (`llama_vocab::impl::load`): the pad, repo and separator tokens of
+/// fill-in-the-middle, every token whose text is in [`EOG_TEXTS`], and the
+/// EOS, EOT and EOM tokens, whether the file names them or they are found by
+/// text. Then its two corrections: `<|end|>` is not one next to
+/// `<|return|>` and `<|call|>`, and `</s>` is not one in vocabularies that
+/// use it as ordinary text.
+fn eog_ids(g: &Gguf, texts: &[String], eos: Option<Token>) -> HashSet<Token> {
+    let ids: HashMap<&str, Token> = texts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.as_str(), i as Token))
+        .collect();
+    let mut eog = HashSet::new();
+    eog.extend(eos);
+    for name in EOG_TEXTS {
+        eog.extend(ids.get(name).copied());
+    }
+    // the ids the file names, else the tokens found by their text
+    for key in [
+        "tokenizer.ggml.eot_token_id",
+        "tokenizer.ggml.eom_token_id",
+        "tokenizer.ggml.fim_pad_token_id",
+        "tokenizer.ggml.fim_rep_token_id",
+        "tokenizer.ggml.fim_sep_token_id",
+    ] {
+        match g.get_u64(key) {
+            Some(i) => eog.extend(
+                Token::try_from(i)
+                    .ok()
+                    .filter(|&t| (t as usize) < texts.len()),
+            ),
+            None => {
+                let names = DETECTED
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map_or(&[][..], |d| d.1);
+                for name in names {
+                    eog.extend(ids.get(name).copied());
+                }
+            }
+        }
+    }
+    let has = |t: &str| ids.contains_key(t);
+    let call = has("<|call|>") || has("<|calls|>");
+    if let Some(&end) = ids.get("<|end|>")
+        && ((has("<|return|>") && call) || (call && has("<|flush|>")))
+    {
+        eog.remove(&end);
+    }
+    let eos_text = eos.and_then(|t| texts.get(t as usize)).map(String::as_str);
+    let normal_s = has("<rfl:parameter name=\"")
+        || has("<|tool_response>")
+        || eos_text == Some("<|plamo:eos|>");
+    if normal_s && let Some(&s) = ids.get("</s>") {
+        eog.remove(&s);
+    }
+    eog
+}
+
 /// A tokenizer built from one GGUF's metadata.
 pub struct Tokenizer {
     /// How text between special tokens becomes tokens.
@@ -271,6 +331,8 @@ pub struct Tokenizer {
     eos: Option<Token>,
     add_bos: bool,
     add_eos: bool,
+    /// Tokens that end generation (llama.cpp's `special_eog_ids`).
+    eog: HashSet<Token>,
 }
 
 /// The two tokenizer kinds.
@@ -406,6 +468,8 @@ impl Tokenizer {
             return Err(err("the model asks for an EOS token but names none"));
         }
 
+        let eog = eog_ids(g, &texts, eos);
+
         Ok(Tokenizer {
             kind,
             texts,
@@ -415,7 +479,16 @@ impl Tokenizer {
             eos,
             add_bos,
             add_eos,
+            eog,
         })
+    }
+
+    /// Whether `t` ends generation: llama.cpp's `llama_vocab_is_eog`. The set
+    /// is the EOS, EOT and EOM tokens the file names, the fill-in-the-middle
+    /// pad, repo and separator tokens, and every token whose text is one of
+    /// the markers in `EOG_TEXTS`.
+    pub fn is_eog(&self, t: Token) -> bool {
+        self.eog.contains(&t)
     }
 
     /// How many tokens the vocabulary has.

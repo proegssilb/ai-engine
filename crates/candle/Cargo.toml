@@ -1,0 +1,26 @@
+[package]
+name = "aie-candle"
+description = "candle backend: GGUF models (Qwen 3, Qwen 3 MoE, Llama, Gemma 3) in safe Rust, on the CPU"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# candle on CUDA (needs nvcc). Not built or tested yet.
+cuda = ["candle-core/cuda", "candle-nn/cuda"]
+
+[dependencies]
+aie-backend = { path = "../backend" }
+aie-gguf = { path = "../gguf" }
+aie-tokenizer = { path = "../tokenizer" }
+candle-core = "0.11"
+candle-nn = "0.11"
+# candle runs its CPU kernels on rayon's pool; a pool of our own sets the thread count.
+rayon = "1"
+
+[dev-dependencies]
+aie-llama = { path = "../llama" }
+
+[lints]
+workspace = true
