@@ -1,12 +1,13 @@
 //! The model's weights and the forward pass.
 
-use crate::config::{Activation, Arch, Config};
+use crate::config::{Arch, Config};
 use crate::kv::LayerCache;
+use crate::moe::{Moe, chunk_experts};
 use crate::ops;
 use aie_gguf::Gguf;
 use candle_core::quantized::{QMatMul, QTensor, ggml_file::qtensor_from_ggml, gguf_file};
 use candle_core::{DType, Device, Error, Result, Tensor, bail};
-use candle_nn::{Linear, Module};
+use candle_nn::Module;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
@@ -86,72 +87,6 @@ struct Layer {
     ffn: Ffn,
     /// And the feed-forward output.
     ffn_post_norm: Option<Tensor>,
-}
-
-/// A mixture-of-experts feed-forward block, run on the CPU: each token goes
-/// to its top experts, and each expert that got tokens runs on just those
-/// tokens, as three quantized matrix products.
-struct Moe {
-    /// Router: `(n_expert, n_embd)`.
-    router: Linear,
-    /// (gate, up, down) of each expert, cut out of the stacked tensors.
-    experts: Vec<(QMatMul, QMatMul, QMatMul)>,
-    n_used: usize,
-}
-
-/// Expert `e` of a stacked `(experts, rows, cols)` tensor as a matrix of its
-/// own (one expert's bytes are contiguous).
-fn expert_matmul(stack: &QTensor, e: usize, device: &Device) -> Result<QMatMul> {
-    let (n, rows, cols) = stack.shape().dims3()?;
-    let data = stack.data()?;
-    let size = data.len() / n;
-    let one = qtensor_from_ggml(
-        stack.dtype(),
-        &data[e * size..(e + 1) * size],
-        vec![rows, cols],
-        device,
-    )?;
-    QMatMul::from_qtensor(one)
-}
-
-impl Moe {
-    /// `x` is `(n, n_embd)`.
-    fn forward(&self, x: &Tensor, act: Activation) -> Result<Tensor> {
-        let (n, n_embd) = x.dims2()?;
-        // The router's softmax over all experts, then the top ones of each
-        // token, their weights renormalized to sum to 1 (Qwen 3 MoE).
-        let probs = candle_nn::ops::softmax_last_dim(&self.router.forward(x)?)?;
-        let probs: Vec<Vec<f32>> = probs.to_vec2()?;
-        // for each expert: the tokens sent to it and their weights
-        let mut routed: Vec<(Vec<u32>, Vec<f32>)> = vec![(vec![], vec![]); self.experts.len()];
-        for (token, p) in probs.iter().enumerate() {
-            let mut order: Vec<usize> = (0..p.len()).collect();
-            // best first; equal probabilities keep the lower expert first
-            order.sort_by(|&a, &b| p[b].total_cmp(&p[a]));
-            let top = &order[..self.n_used];
-            // llama.cpp clamps the sum away from zero
-            let sum = top.iter().map(|&e| p[e]).sum::<f32>().max(6.103_515_6e-5);
-            for &e in top {
-                routed[e].0.push(token as u32);
-                routed[e].1.push(p[e] / sum);
-            }
-        }
-        let mut out = Tensor::zeros((n, n_embd), DType::F32, x.device())?;
-        for (e, (tokens, weights)) in routed.into_iter().enumerate() {
-            if tokens.is_empty() {
-                continue;
-            }
-            let m = tokens.len();
-            let idx = Tensor::from_vec(tokens, m, x.device())?;
-            let w = Tensor::from_vec(weights, (m, 1), x.device())?;
-            let xe = x.index_select(&idx, 0)?;
-            let (gate, up, down) = &self.experts[e];
-            let hidden = (ops::activate(&gate.forward(&xe)?, act)? * up.forward(&xe)?)?;
-            let y = down.forward(&hidden)?.broadcast_mul(&w)?;
-            out = out.index_add(&idx, &y, 0)?;
-        }
-        Ok(out)
-    }
 }
 
 /// A loaded model: the weights, read-only and shared by every session.
@@ -239,23 +174,21 @@ impl Weights {
             let ffn = if c.arch == Arch::Qwen3Moe {
                 let ff = c.n_ff_exp;
                 let router = l.f32(&name("ffn_gate_inp.weight"), &[c.n_expert, c.n_embd])?;
-                let gate = l.checked(&name("ffn_gate_exps.weight"), &[c.n_expert, ff, c.n_embd])?;
-                let up = l.checked(&name("ffn_up_exps.weight"), &[c.n_expert, ff, c.n_embd])?;
-                let down = l.checked(&name("ffn_down_exps.weight"), &[c.n_expert, c.n_embd, ff])?;
-                let experts = (0..c.n_expert)
-                    .map(|e| {
-                        Ok((
-                            expert_matmul(&gate, e, device)?,
-                            expert_matmul(&up, e, device)?,
-                            expert_matmul(&down, e, device)?,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Ffn::Moe(Moe {
-                    router: Linear::new(router, None),
-                    experts,
-                    n_used: c.n_expert_used,
-                })
+                // The chunks hold their own copy of the weights (candle builds
+                // typed blocks from raw bytes), so chunk each stacked tensor
+                // straight away and drop it before reading the next one.
+                // Holding a stack next to its chunks would double the memory
+                // of the experts.
+                let gate = chunk_experts(
+                    l.checked(&name("ffn_gate_exps.weight"), &[c.n_expert, ff, c.n_embd])?,
+                )?;
+                let up = chunk_experts(
+                    l.checked(&name("ffn_up_exps.weight"), &[c.n_expert, ff, c.n_embd])?,
+                )?;
+                let down = chunk_experts(
+                    l.checked(&name("ffn_down_exps.weight"), &[c.n_expert, c.n_embd, ff])?,
+                )?;
+                Ffn::Moe(Moe::new(router, gate, up, down, c.n_expert_used)?)
             } else {
                 // the width is whatever the gate matrix says
                 let gate_info = header.tensor(&name("ffn_gate.weight")).ok_or_else(|| {

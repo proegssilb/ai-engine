@@ -18,7 +18,7 @@
 //! | `qwen3` | upstream (`quantized_qwen3`) | |
 //! | `llama` | upstream (`quantized_llama`) | unless the file has `rope_freqs.weight` (Llama 3.1 and later): upstream ignores it, so our own code runs |
 //! | `gemma3` | our own | upstream's `quantized_gemma3` uses SiLU in the feed-forward block where Gemma 3 uses GELU; still unfixed on candle main as of 2026-12-13 |
-//! | `qwen3moe` | our own on the CPU, upstream (`quantized_qwen3_moe`) on CUDA | upstream's fused expert kernel exists on CUDA only; forcing upstream on the CPU is an error |
+//! | `qwen3moe` | our own on the CPU (one-job expert chunks, `moe.rs`), upstream (`quantized_qwen3_moe`) on CUDA | upstream's fused expert kernel exists on CUDA only; forcing upstream on the CPU is an error |
 //!
 //! The two differ in how sessions reuse work. Our own code can cut its KV
 //! cache back to any length, so a new prompt reuses the longest start it
@@ -42,6 +42,7 @@
 
 mod config;
 mod kv;
+mod moe;
 mod ops;
 mod sampler;
 mod upstream;
@@ -104,6 +105,12 @@ pub fn default_model_code(arch: Arch, device: &Device, rope_freqs: bool) -> Mode
 pub struct LoadOptions {
     /// How many threads the matrix products use; `None` leaves it to rayon
     /// (one per core).
+    ///
+    /// Candle's own global thread pool (the "barrier pool" that runs the
+    /// quantized matmuls and the MoE jobs) and its matmul thread count are
+    /// fixed at process start, from `CANDLE_NUM_THREADS` / `RAYON_NUM_THREADS`
+    /// in the environment. The daemon sets them; without them everything still
+    /// works, only slower (the pool may not match the cores).
     pub threads: Option<usize>,
     /// Force one model code for the file's architecture; `None` takes the
     /// default ([`default_model_code`]).
