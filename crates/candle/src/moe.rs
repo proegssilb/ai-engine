@@ -601,4 +601,88 @@ mod tests {
         assert_eq!(m.chunks.len(), 3);
         assert_eq!(m.range(2), (8, 10));
     }
+
+    /// Every chunk of a matrix, including a short last one, gives the same
+    /// numbers as the whole matrix, for block types with wide blocks.
+    #[test]
+    fn chunks_match_the_whole_matrix_for_every_block_size() {
+        for (dtype, cols) in [
+            (GgmlDType::Q4_0, 64),
+            (GgmlDType::Q5_0, 64),
+            (GgmlDType::Q8_0, 64),
+            (GgmlDType::Q4K, 256),
+            (GgmlDType::Q5K, 512),
+            (GgmlDType::Q6K, 256),
+        ] {
+            for (rows, n_tokens) in [(10, 1), (10, 3), (13, 2), (3, 1)] {
+                let q = matrix(dtype, rows, cols, 7);
+                let whole = QMatMul::from_arc(Arc::new(matrix(dtype, rows, cols, 7))).unwrap();
+                let m = ChunkedMat::new(dtype, &q.data().unwrap(), rows, cols, 4 * cols);
+                let x = noise(n_tokens * cols, 3);
+                let xt = Tensor::from_vec(x.clone(), (n_tokens, cols), &Device::Cpu).unwrap();
+                let want: Vec<f32> = whole
+                    .forward(&xt)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1()
+                    .unwrap();
+                let scale = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+                for c in 0..m.chunks.len() {
+                    let (r0, r1) = m.range(c);
+                    let got = m.matmul_chunk(c, n_tokens, &x);
+                    for t in 0..n_tokens {
+                        for r in r0..r1 {
+                            let (g, w) = (got[t * (r1 - r0) + r - r0], want[t * rows + r]);
+                            assert!(
+                                (g - w).abs() <= 1e-3 * scale,
+                                "{dtype:?} rows {rows} tokens {n_tokens} chunk {c}: {g} vs {w}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn run_job_runs_each_item_once() {
+        let n = 1000;
+        let counts: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+        run_job(n, |i| {
+            counts[i].fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(counts.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+        run_job(0, |_| panic!("no items"));
+    }
+
+    /// Several threads running jobs (with candle matmuls inside) at once.
+    #[test]
+    fn run_job_from_several_threads() {
+        let (rows, cols) = (16, 64);
+        let q = matrix(GgmlDType::Q8_0, rows, cols, 1);
+        let m = ChunkedMat::new(GgmlDType::Q8_0, &q.data().unwrap(), rows, cols, 4 * cols);
+        let x = noise(cols, 2);
+        let want = (0..m.chunks.len())
+            .flat_map(|c| m.matmul_chunk(c, 1, &x))
+            .collect::<Vec<_>>();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..50 {
+                        let parts: Vec<OnceLock<Vec<f32>>> =
+                            (0..m.chunks.len()).map(|_| OnceLock::new()).collect();
+                        run_job(parts.len(), |i| {
+                            parts[i].set(m.matmul_chunk(i, 1, &x)).unwrap();
+                        });
+                        let got: Vec<f32> = parts
+                            .iter()
+                            .flat_map(|p| p.get().unwrap().clone())
+                            .collect();
+                        assert_eq!(got, want);
+                    }
+                });
+            }
+        });
+    }
 }
