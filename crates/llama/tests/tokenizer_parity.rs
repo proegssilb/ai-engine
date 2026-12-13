@@ -4,7 +4,7 @@
 //! model would see a different prompt there.
 //!
 //! Uses `AIE_TEST_MODEL` like `real_model.rs` (default: Qwen3-0.6B Q8_0 in
-//! ~/aie-store). Without one, it builds a tiny Qwen 3 model around the
+//! ~/aie-store). Without either, it builds a tiny Qwen 3 model around the
 //! vocabulary in llama.cpp's own test file (`vendor/llama.cpp/models/
 //! ggml-vocab-qwen2.gguf`), with zero weights: enough for llama.cpp to load
 //! it and tokenize, which is all this test asks of it.
@@ -13,10 +13,9 @@ use aie_llama::{LoadOptions, Model};
 use aie_tokenizer::Tokenizer;
 use std::path::PathBuf;
 
-fn model_path() -> Option<PathBuf> {
-    if std::env::var_os("AIE_TEST_MODEL").is_none() {
-        return tiny_qwen3();
-    }
+/// The model to compare on, and whether it's the tiny one made for this run
+/// (removed when the test ends, pass or fail).
+fn model_path() -> Option<(PathBuf, Option<Remove>)> {
     let p = std::env::var_os("AIE_TEST_MODEL")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -24,13 +23,22 @@ fn model_path() -> Option<PathBuf> {
                 .join("aie-store/models/hf.co/Qwen/Qwen3-0.6B-GGUF/Q8_0/Qwen3-0.6B-Q8_0.gguf")
         });
     if p.exists() {
-        Some(p)
-    } else {
-        eprintln!(
-            "skipping: no test model at {} (set AIE_TEST_MODEL)",
-            p.display()
-        );
-        None
+        return Some((p, None));
+    }
+    eprintln!(
+        "no test model at {} (set AIE_TEST_MODEL): using a tiny one",
+        p.display()
+    );
+    let tiny = tiny_qwen3()?;
+    Some((tiny.clone(), Some(Remove(tiny))))
+}
+
+/// Removes a file when dropped, so a failing test leaves nothing behind.
+struct Remove(PathBuf);
+
+impl Drop for Remove {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -110,15 +118,13 @@ const CORPUS: &[&str] = &[
 
 #[test]
 fn rust_tokenizer_matches_llama_cpp() {
-    let Some(path) = model_path() else { return };
+    let Some((path, _remove)) = model_path() else {
+        return;
+    };
     aie_llama::init();
     let model = Model::load(&path, &LoadOptions::cpu()).expect("model loads");
     let g = aie_gguf::Gguf::open_header(&path).expect("header reads");
     let tok = Tokenizer::from_gguf(&g).expect("tokenizer builds");
-    if std::env::var_os("AIE_TEST_MODEL").is_none() {
-        // the tiny model is ours; the mapping stays valid once it's unlinked
-        let _ = std::fs::remove_file(&path);
-    }
 
     assert_eq!(tok.n_vocab(), model.n_vocab(), "vocabulary sizes");
     let mut checked = 0;
