@@ -48,8 +48,14 @@ fn config(model: std::path::PathBuf, intent: Intent) -> Config {
 
 /// A tiny model file that is deleted when the test ends.
 fn model_file(kind: Kind) -> Option<Remove> {
+    split_model_file(kind, None)
+}
+
+/// A tiny model in `split` files (the first is returned), or one file.
+fn split_model_file(kind: Kind, split: Option<u32>) -> Option<Remove> {
     let tweak = Tweak {
         chat_template: Some(CHATML),
+        split,
         ..Default::default()
     };
     tiny_with(kind, kind.default_vocab(), &tweak).map(Remove)
@@ -234,24 +240,70 @@ async fn placements_candle_cannot_honour_are_refused_with_a_reason() {
         ..Intent::all_on(Tier::Gpu(0), 128)
     };
     let e = aie_worker::dry_run(&config(model.0.clone(), gpu)).unwrap_err();
-    assert!(e.to_lowercase().contains("gpu"), "{e}");
+    assert!(e.contains("no GPU support yet (phase 2c-2)"), "{e}");
 
     // a weight on disk: the planner allows it, the candle backend doesn't
     let mut disk = candle_intent(128);
     disk.embeddings = Some(Tier::Disk);
     let e = aie_worker::dry_run(&config(model.0.clone(), disk.clone())).unwrap_err();
-    assert!(e.contains("place everything in RAM"), "{e}");
+    assert!(e.contains("can't serve from disk until phase 4"), "{e}");
     // and a load says the same, instead of starting a worker
     let socket =
         std::env::temp_dir().join(format!("aie-candle-refused-{}.sock", std::process::id()));
     let e = run(config(model.0.clone(), disk), &socket)
         .await
         .unwrap_err();
-    assert!(e.contains("place everything in RAM"), "{e}");
+    assert!(e.contains("can't serve from disk until phase 4"), "{e}");
 
     // the dry run of a good placement is all RAM, with its one memory row
     let ok = aie_worker::dry_run(&config(model.0.clone(), candle_intent(128))).unwrap();
     assert!(ok.plan.tensors.values().all(|t| *t == Tier::Ram));
     assert_eq!(ok.measured.len(), 1);
     assert!(ok.measured[0].model > 0 && ok.measured[0].context > 0);
+}
+
+/// A model in several files is served like a whole one, from the first
+/// file's name: same text, the files' sizes added up, one memory row, and a
+/// dry run that predicts exactly what the load measures.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serves_a_split_model_like_a_whole_one() {
+    let _serial = serial();
+    let (Some(whole), Some(split)) = (
+        model_file(Kind::Qwen3Moe),
+        split_model_file(Kind::Qwen3Moe, Some(3)),
+    ) else {
+        return;
+    };
+    assert!(split.0.to_str().unwrap().ends_with("-00001-of-00003.gguf"));
+    let dry = aie_worker::dry_run(&config(split.0.clone(), candle_intent(256))).unwrap();
+
+    let (mut a, _s1) = start(config(whole.0.clone(), candle_intent(256)), "whole").await;
+    let (mut b, _s2) = start(config(split.0.clone(), candle_intent(256)), "split").await;
+    let (text_a, _) = collect(&mut a, prompt(TEXT, 8)).await;
+    let (text_b, _) = collect(&mut b, prompt(TEXT, 8)).await;
+    assert_eq!(text_a, text_b);
+
+    let st = b.status(StatusRequest {}).await.unwrap().into_inner();
+    let files: u64 = (1..=3)
+        .map(|i| {
+            let name = split
+                .0
+                .to_str()
+                .unwrap()
+                .replace("-00001-", &format!("-{i:05}-"));
+            std::fs::metadata(name).unwrap().len()
+        })
+        .sum();
+    assert_eq!(st.weight_bytes, files);
+    assert_eq!(st.misplaced, 0);
+    // every tensor of every file is reported, in RAM
+    let plan: aie_plan::Plan = serde_json::from_str(&st.plan_json).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&st.placement_json).unwrap();
+    assert_eq!(
+        report["weights"].as_object().unwrap().len(),
+        plan.tensors.len()
+    );
+    // the dry run's prediction is what the load counted
+    let memory: Vec<aie_worker::Measured> = serde_json::from_str(&st.memory_json).unwrap();
+    assert_eq!(memory, dry.measured);
 }
