@@ -43,7 +43,9 @@ pub fn matvec(rows: usize) -> Result<()> {
         .or_else(|_| std::env::var("RAYON_NUM_THREADS"))
         .unwrap_or_else(|_| "default".into());
     println!("threads={threads} rows={rows}");
-    println!("| dtype | shape (n x k) | weights | first call us | us/call | GFLOP/s | weight GB/s |");
+    println!(
+        "| dtype | shape (n x k) | weights | first call us | us/call | GFLOP/s | weight GB/s |"
+    );
     println!("|---|---|---|---|---|---|---|");
     for (name, dt) in DTYPES {
         for (n, k) in [(768usize, 2048usize), (2048, 768)] {
@@ -56,8 +58,8 @@ pub fn matvec(rows: usize) -> Result<()> {
                 ms[0].forward(&x)?;
                 let first = t0.elapsed();
                 let iters = if pool == 1 { 2000 } else { 4 * pool };
-                for i in 0..pool.min(iters) {
-                    ms[i].forward(&x)?; // repack every matrix before timing
+                for m in ms.iter().take(pool.min(iters)) {
+                    m.forward(&x)?; // repack every matrix before timing
                 }
                 let t0 = Instant::now();
                 for i in 0..iters {
@@ -187,7 +189,10 @@ pub fn moe(dt_name: &str, rows: usize) -> Result<()> {
     let per = |d: Duration| d.as_secs_f64() * 1e6 / iters as f64;
     println!("{dt_name} CpuMoe forward, {rows} token(s), 8 of 128 experts, us per layer-call:");
     println!("  total        {:8.1}", per(total));
-    println!("  router (gate matmul, softmax, to_vec2, sort) {:8.1}", per(p.router));
+    println!(
+        "  router (gate matmul, softmax, to_vec2, sort) {:8.1}",
+        per(p.router)
+    );
     println!("  idx/weight tensor creation  {:8.1}", per(p.other));
     println!("  index_select {:8.1}", per(p.index_select));
     println!("  gate+up matmuls {:8.1}", per(p.gate_up));
@@ -202,6 +207,9 @@ pub fn moe(dt_name: &str, rows: usize) -> Result<()> {
         cold[2].as_secs_f64() * 1e6 / 50.0,
         cold[3].as_secs_f64() * 1e6 / 50.0
     );
-    println!("  (matmuls only, 8 experts back to back: {:.1})", per(ideal));
+    println!(
+        "  (matmuls only, 8 experts back to back: {:.1})",
+        per(ideal)
+    );
     Ok(())
 }

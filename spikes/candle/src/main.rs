@@ -53,6 +53,7 @@ fn main() -> Result<()> {
             let mut tokens = 64;
             let mut models = Vec::new();
             let mut short_only = false;
+            let mut warm_long = false;
             let mut it = args[1..].iter();
             while let Some(a) = it.next() {
                 if a == "--tokens" {
@@ -63,20 +64,34 @@ fn main() -> Result<()> {
                         Some("all") => short_only = false,
                         _ => bail!("--prompts short|all"),
                     }
+                } else if a == "--warm" {
+                    match it.next().map(String::as_str) {
+                        Some("long") => warm_long = true,
+                        Some("short") => warm_long = false,
+                        _ => bail!("--warm short|long"),
+                    }
                 } else {
                     models.push(PathBuf::from(a));
                 }
             }
             if models.is_empty() {
-                bail!("compare <model.gguf>... [--tokens N] [--prompts short]");
+                bail!("compare <model.gguf>... [--tokens N] [--prompts short] [--warm long]");
             }
             aie_llama::init();
+            let candle_threads = ["CANDLE_NUM_THREADS", "RAYON_NUM_THREADS"]
+                .iter()
+                .find_map(|k| std::env::var(k).ok().map(|v| format!("{v} (from {k})")))
+                .unwrap_or_else(|| format!("{} (physical cores)", num_cpus::get_physical()));
+            eprintln!(
+                "threads: candle {candle_threads}, llama.cpp {}",
+                ContextParams::default().threads
+            );
             println!(
                 "| model | prompt | prompt tok | free-running agree (of {tokens}) | teacher-forced agree | llama.cpp pp t/s | candle pp t/s | llama.cpp tg t/s | candle tg t/s |"
             );
             println!("|---|---|---|---|---|---|---|---|---|");
             for m in &models {
-                compare(m, tokens, short_only)?;
+                compare(m, tokens, short_only, warm_long)?;
             }
             Ok(())
         }
@@ -105,7 +120,7 @@ fn main() -> Result<()> {
         ),
         _ => {
             bail!(
-                "usage: candle-spike compare <model.gguf>... [--tokens N] [--prompts short] | tiny-moe <out.gguf> [a3b LAYERS [f32|q8_0|q4_k|q4_k_m]] | bench-matvec [ROWS] | bench-moe [Q8_0|Q4_K|Q6_K] [TOKENS]"
+                "usage: candle-spike compare <model.gguf>... [--tokens N] [--prompts short] [--warm long] | tiny-moe <out.gguf> [a3b LAYERS [f32|q8_0|q4_k|q4_k_m]] | bench-matvec [ROWS] | bench-moe [Q8_0|Q4_K|Q6_K] [TOKENS]"
             )
         }
     }
@@ -118,7 +133,7 @@ struct Run {
     decode: Duration,
 }
 
-fn compare(path: &Path, n: usize, short_only: bool) -> Result<()> {
+fn compare(path: &Path, n: usize, short_only: bool, warm_long: bool) -> Result<()> {
     let g = aie_gguf::Gguf::open_header(path)?;
     let tok = aie_tokenizer::Tokenizer::from_gguf(&g).map_err(|e| anyhow::anyhow!("{e}"))?;
     let arch = g
@@ -136,8 +151,19 @@ fn compare(path: &Path, n: usize, short_only: bool) -> Result<()> {
     }
     // one engine at a time, so only one copy of the model is resident:
     // llama.cpp runs every prompt first and is dropped before candle loads
+    // --warm long warms with the long prompt, so candle's lazily repacked
+    // expert matrices are mostly built before anything is timed
+    let warm_text = if warm_long {
+        prompts()
+            .into_iter()
+            .find(|(label, _)| *label == "long")
+            .context("no long prompt")?
+            .1
+    } else {
+        "warm up".to_string()
+    };
     let warm = tok
-        .tokenize("warm up", true)
+        .tokenize(&warm_text, true)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut prompt_set = prompts();
     if short_only {
@@ -155,8 +181,16 @@ fn compare(path: &Path, n: usize, short_only: bool) -> Result<()> {
     {
         let model = Arc::new(aie_llama::Model::load(path, &opts)?);
         {
-            let mut ctx = aie_llama::Context::new(model.clone(), ContextParams::default())?;
+            let t = Instant::now();
+            let mut ctx = aie_llama::Context::new(
+                model.clone(),
+                ContextParams {
+                    n_ctx: 2048,
+                    ..ContextParams::default()
+                },
+            )?;
             ctx.generate(&warm, 4, &Sampling::greedy(), |_| true)?;
+            eprintln!("{name}: llama.cpp warm-up took {:.2?}", t.elapsed());
         }
         for (_, prompt) in &tokenized {
             let mut ctx = aie_llama::Context::new(
@@ -184,7 +218,9 @@ fn compare(path: &Path, n: usize, short_only: bool) -> Result<()> {
         // model drops here (the contexts are gone, so this is the last Arc)
     }
     let mut cand = Candle::load(path, &arch)?;
+    let t = Instant::now();
     cand.greedy(&warm, 4)?;
+    eprintln!("{name}: candle warm-up took {:.2?}", t.elapsed());
     for ((label, prompt), (ll, ll_passes)) in tokenized.iter().zip(lls) {
         let (label, prompt, ll_passes) = (*label, prompt.as_slice(), ll_passes);
         // candle generates as many as llama.cpp did (it stops at end of
@@ -266,15 +302,20 @@ impl Candle {
         let mut f = std::fs::File::open(path)?;
         let ct = gguf_file::Content::read(&mut f)?;
         use candle_transformers::models as m;
+        // activation dtype of the MoE blocks: candle 0.11.1's moe_gemm_gguf
+        // prefill path (CUDA) accepts only F16/BF16 and a V100 has no BF16, so
+        // F16 there; F32 on the CPU
+        let moe_dtype = if device.is_cuda() {
+            DType::F16
+        } else {
+            DType::F32
+        };
         let model = match arch {
             "qwen3" => Arch::Qwen3(m::quantized_qwen3::ModelWeights::from_gguf(
                 ct, &mut f, &device,
             )?),
             "qwen3moe" => Arch::Qwen3Moe(qwen3_moe_cpu::GGUFQWenMoE::from_gguf(
-                ct,
-                &mut f,
-                &device,
-                DType::F32,
+                ct, &mut f, &device, moe_dtype,
             )?),
             "llama" => Arch::Llama(m::quantized_llama::ModelWeights::from_gguf(
                 ct, &mut f, &device,
@@ -525,7 +566,9 @@ fn tiny_moe(out: &Path, sh: &Shape) -> Result<()> {
             // matrices (not norms, not the router) quantized when asked
             if quant != Quant::F32 && dims.len() > 1 && !name.contains("gate_inp") {
                 let six = quant == Quant::Q4KM
-                    && (name.contains("attn_v") || name.contains("ffn_down") || name.contains("token_embd"));
+                    && (name.contains("attn_v")
+                        || name.contains("ffn_down")
+                        || name.contains("token_embd"));
                 let (id, bytes) = match (quant, six) {
                     (Quant::Q8_0, _) => (8, q8_0(&data)),
                     (_, true) => (14, candle_quant(&data, GgmlDType::Q6K)),

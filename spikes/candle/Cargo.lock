@@ -258,6 +258,7 @@ dependencies = [
  "candle-nn",
  "candle-transformers",
  "half",
+ "num_cpus",
  "tracing",
 ]
 
