@@ -1,0 +1,16 @@
+[package]
+name = "aie-tokenizer"
+description = "Tokenize in Rust from a GGUF's own vocabulary, matching llama.cpp token for token"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+aie-backend = { path = "../backend" }
+aie-gguf = { path = "../gguf" }
+# fancy-regex instead of the default onig: pure Rust, no C regex library.
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+
+[lints]
+workspace = true

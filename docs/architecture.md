@@ -83,6 +83,13 @@ buffer-type code takes down one model, not the control plane (D3).
 
 ## The `Backend` trait (sketch)
 
+The serving half of this exists as `aie-backend` (phase 0 of
+[backend-replacement.md](backend-replacement.md)): a `Model` trait
+(tokenize, render a token) and a `Session` trait (context size, clear,
+generate), which the worker serves through. The placement half below is
+still a sketch: loading, compiling a plan and checking it are llama.cpp code
+in the worker until a second engine needs them.
+
 ```rust
 trait Backend {
     /// What this backend can place, and how finely (whole layers, cache size, ...).

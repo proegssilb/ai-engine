@@ -14,11 +14,12 @@ pub use aie_llama::fit::Measured;
 pub mod ram_tier;
 pub mod stop;
 
+use aie_backend::Sampling;
+pub use aie_backend::{Stop, Utf8Stream};
 pub use aie_llama::ContextParams;
-pub use aie_llama::context::{Stop, Utf8Stream};
 pub use aie_llama::pinned::PinOptions;
 use aie_llama::verify;
-use aie_llama::{Context, LoadOptions, Model, Sampling};
+use aie_llama::{Context, LoadOptions, Model};
 use aie_plan::Plan;
 use aie_plan::llama::Settings;
 use aie_proto::worker::generate_event::Event;
@@ -276,11 +277,13 @@ fn host_buffer(name: &str) -> bool {
 }
 
 struct Loaded {
-    ctx: Arc<Mutex<Context>>,
+    /// The running context, through the engine-neutral seam
+    /// (`aie-backend`): the serving path below never names llama.cpp.
+    ctx: Arc<Mutex<Box<dyn aie_backend::Session>>>,
     /// Whose request left the context's cache (`GenerateRequest.cache_key`);
     /// changed only while `ctx` is locked.
     cache_owner: std::sync::Mutex<Option<u64>>,
-    model: Arc<Model>,
+    model: Arc<dyn aie_backend::Model>,
     status: pb::StatusReply,
     /// File ranges (offset, length) of weights on the disk tier, per file
     /// of the model.
@@ -301,7 +304,7 @@ struct Loaded {
     /// variants (`rag`, say) aren't chosen by anything in a request.
     tool_template: Option<Arc<chat::Template>>,
     /// The BOS token's id, if the file names one.
-    bos: Option<aie_llama::Token>,
+    bos: Option<aie_backend::Token>,
 }
 
 /// A chat template from a GGUF's metadata, with its BOS and EOS texts: the
@@ -342,7 +345,7 @@ async fn render(t: Arc<chat::Template>, req: serde_json::Value) -> Result<chat::
 }
 
 /// Drop a doubled BOS at the start of a tokenized prompt.
-fn dedupe_bos(prompt: &mut Vec<aie_llama::Token>, bos: Option<aie_llama::Token>) {
+fn dedupe_bos(prompt: &mut Vec<aie_backend::Token>, bos: Option<aie_backend::Token>) {
     if let Some(b) = bos
         && prompt.len() >= 2
         && prompt[0] == b
@@ -655,7 +658,7 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
         ..Default::default()
     };
     Ok(Loaded {
-        ctx: Arc::new(Mutex::new(ctx)),
+        ctx: Arc::new(Mutex::new(Box::new(ctx))),
         cache_owner: Default::default(),
         model,
         status,
@@ -670,7 +673,7 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
         tool_template: chat_template(meta, Some("tool_use")).ok(),
         bos: meta
             .get_u64("tokenizer.ggml.bos_token_id")
-            .and_then(|id| aie_llama::Token::try_from(id).ok()),
+            .and_then(|id| aie_backend::Token::try_from(id).ok()),
     })
 }
 
@@ -851,12 +854,12 @@ impl Worker for Service {
                         Some(c) => ChatStream::events(c.parser.feed(&out)).all(&send),
                     }
                 };
-                let g = ctx.generate(&prompt, max, &sampling, |t| {
+                let g = ctx.generate(&prompt, max, &sampling, &mut |t| {
                     // a chat's tags (<think>, <tool_call>) can be special
                     // tokens: show those, and no other special token
-                    let mut piece = model.piece(t);
+                    let mut piece = model.piece(t, false);
                     if chat.is_some() && piece.is_empty() {
-                        let special = model.piece_special(t, true);
+                        let special = model.piece(t, true);
                         if chat::TAGS
                             .iter()
                             .any(|tag| tag.as_bytes() == special.as_slice())
@@ -908,7 +911,7 @@ impl Worker for Service {
                     s.last_prefill_tps = g.prefill_tps() as f32;
                     s.last_decode_tps = g.decode_tps() as f32;
                 }
-                Ok::<_, aie_llama::Error>(pb::Done {
+                Ok::<_, aie_backend::Error>(pb::Done {
                     reason: reason as i32,
                     prompt_tokens: g.prompt_tokens as u32,
                     cached_tokens: g.reused_tokens as u32,

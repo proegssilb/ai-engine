@@ -11,6 +11,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod backend;
 pub mod context;
 pub mod fit;
 pub mod log;
@@ -41,7 +42,7 @@ use std::ffi::CStr;
 use std::fmt;
 use std::sync::Once;
 
-pub type Token = i32;
+pub type Token = aie_backend::Token;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {

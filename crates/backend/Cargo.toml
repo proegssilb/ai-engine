@@ -1,0 +1,13 @@
+[package]
+name = "aie-backend"
+description = "The seam between the worker and an inference engine: what a loaded model and a running context must do"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[lints]
+workspace = true

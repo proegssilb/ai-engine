@@ -1,0 +1,708 @@
+//! Tokenize in Rust from a GGUF's own vocabulary, matching llama.cpp.
+//!
+//! Today llama.cpp tokenizes for the worker. A second engine needs the same
+//! token ids for the same text, or the model sees a different prompt. This
+//! crate rebuilds llama.cpp's tokenizer from the GGUF metadata
+//! (`tokenizer.ggml.*`) on the Hugging Face `tokenizers` crate, and follows
+//! llama.cpp's rules where the two differ: which tokens are special, how
+//! special tokens are split out of the text, and what a token renders as.
+//!
+//! Nothing here is per model: the vocabulary, merges, token types and
+//! special tokens all come from the file. Two things limit which files it
+//! takes. The tokenizer kind: byte-level BPE (`tokenizer.ggml.model =
+//! "gpt2"`), which Qwen, Llama 3 and most recent families use; SentencePiece
+//! vocabularies (Llama 2, Gemma) would need a second kind. And the
+//! pre-tokenizer, one table entry per family ([`pre_tokenizer`]): only
+//! Qwen's (`tokenizer.ggml.pre = "qwen2"`, Qwen 2, 2.5 and 3) is in it so
+//! far. Anything else is refused with a reason when the tokenizer is built,
+//! never tokenized differently.
+//!
+//! The rules followed are those of llama.cpp's `src/llama-vocab.cpp` at the
+//! vendored revision; the tests check them against llama.cpp's own
+//! tokenizer test files and, with a real model, against llama.cpp itself.
+
+#![forbid(unsafe_code)]
+
+use aie_backend::{Error, Result, Token};
+use aie_gguf::{Gguf, Value};
+use std::collections::HashMap;
+use tokenizers::models::bpe::{BPE, Vocab};
+use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+use tokenizers::pre_tokenizers::sequence::Sequence;
+use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
+use tokenizers::{PreTokenizerWrapper, SplitDelimiterBehavior};
+
+/// Qwen 2's pre-tokenizer, as llama.cpp writes it (`LLAMA_VOCAB_PRE_TYPE_QWEN2`):
+/// the regex from Qwen's `tokenizer.json` with the case-insensitive group
+/// spelled out.
+const QWEN2_SPLIT: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// The pre-tokenizer for a `tokenizer.ggml.pre` value: the regexes llama.cpp
+/// splits text with before BPE, applied in order (llama.cpp's
+/// `regex_exprs`). One entry per family: adding a family is adding its
+/// `pre` names and regexes from llama.cpp's table here, plus a vocabulary
+/// test from `vendor/llama.cpp/models`.
+fn pre_tokenizer(pre: &str) -> Option<&'static [&'static str]> {
+    match pre {
+        "qwen2" | "deepseek-r1-qwen" => Some(&[QWEN2_SPLIT]),
+        _ => None,
+    }
+}
+
+/// Token attributes, as llama.cpp's `llama_token_attr` bits.
+#[allow(dead_code)] // UNUSED is kept to mirror llama.cpp's table
+mod attr {
+    pub const UNKNOWN: u32 = 1 << 0;
+    pub const UNUSED: u32 = 1 << 1;
+    pub const NORMAL: u32 = 1 << 2;
+    pub const CONTROL: u32 = 1 << 3;
+    pub const USER_DEFINED: u32 = 1 << 4;
+    pub const BYTE: u32 = 1 << 5;
+}
+
+/// A GGUF token type (`tokenizer.ggml.token_type`) as attribute bits, as
+/// llama.cpp maps them.
+fn attr_of_type(ty: u64) -> u32 {
+    match ty {
+        1 => attr::NORMAL,
+        2 => attr::UNKNOWN,
+        3 => attr::CONTROL,
+        4 => attr::USER_DEFINED,
+        5 => attr::UNUSED,
+        6 => attr::BYTE,
+        _ => 0,
+    }
+}
+
+/// End-of-generation markers llama.cpp finds by their text and always treats
+/// as control tokens, whatever the file says.
+const EOG_TEXTS: &[&str] = &[
+    "<|eot_id|>",
+    "<|eot|>",
+    "<|im_end|>",
+    "<|end|>",
+    "<|return|>",
+    "<|call|>",
+    "<|flush|>",
+    "<|calls|>",
+    "<end_of_turn>",
+    "<|endoftext|>",
+    "</s>",
+    "<|eom_id|>",
+    "<EOT>",
+    "_<EOT>",
+    "[EOT]",
+    "[EOS]",
+    "<|end_of_text|>",
+    "<end_of_utterance>",
+    "<eos>",
+    "<turn|>",
+    "<|tool_response>",
+    "<｜end▁of▁sentence｜>",
+    "[e~[",
+    "<|ifm|im_end|>",
+];
+
+/// Special tokens llama.cpp finds by their text when the file doesn't name
+/// them: the metadata key, and the texts that make a token that one. A token
+/// found this way becomes a control token.
+const DETECTED: &[(&str, &[&str])] = &[
+    (
+        "tokenizer.ggml.eot_token_id",
+        &[
+            "<|eot_id|>",
+            "<|im_end|>",
+            "<|end|>",
+            "<end_of_turn>",
+            "<|endoftext|>",
+            "<|end_of_text|>",
+            "<EOT>",
+            "_<EOT>",
+            "[EOT]",
+            "<｜end▁of▁sentence｜>",
+            "<end_of_utterance>",
+        ],
+    ),
+    ("tokenizer.ggml.eom_token_id", &["<|eom_id|>"]),
+    (
+        "tokenizer.ggml.fim_pre_token_id",
+        &[
+            "<|fim_prefix|>",
+            "<fim-prefix>",
+            "<fim_prefix>",
+            "<｜fim▁begin｜>",
+            "<PRE>",
+            "▁<PRE>",
+            "<|code_prefix|>",
+            "<|prefix|>",
+            "<|plamo:fim_prefix|>",
+        ],
+    ),
+    (
+        "tokenizer.ggml.fim_suf_token_id",
+        &[
+            "<|fim_suffix|>",
+            "<fim-suffix>",
+            "<fim_suffix>",
+            "<｜fim▁hole｜>",
+            "<SUF>",
+            "▁<SUF>",
+            "<|code_suffix|>",
+            "<|suffix|>",
+            "<|plamo:fim_suffix|>",
+        ],
+    ),
+    (
+        "tokenizer.ggml.fim_mid_token_id",
+        &[
+            "<|fim_middle|>",
+            "<fim-middle>",
+            "<fim_middle>",
+            "<｜fim▁end｜>",
+            "<MID>",
+            "▁<MID>",
+            "<|code_middle|>",
+            "<|middle|>",
+            "<|plamo:fim_middle|>",
+        ],
+    ),
+    (
+        "tokenizer.ggml.fim_pad_token_id",
+        &["<|fim_pad|>", "<fim-pad>", "<fim_pad>", "<PAD>", "[PAD]"],
+    ),
+    (
+        "tokenizer.ggml.fim_rep_token_id",
+        &[
+            "<|fim_repo|>",
+            "<|repo_name|>",
+            "<fim-repo>",
+            "<REPO>",
+            "<reponame>",
+        ],
+    ),
+    (
+        "tokenizer.ggml.fim_sep_token_id",
+        &["<|file_sep|>", "<|plamo:file_separator|>"],
+    ),
+];
+
+/// Tokens llama.cpp always renders, as user-defined tokens (gpt-oss's chat
+/// markers).
+const ALWAYS_RENDERED: &[&str] = &["<|channel|>", "<|message|>", "<|start|>", "<|constrain|>"];
+
+/// llama.cpp's corrections to the file's token types, in its order
+/// (`llama_vocab::impl::load`, after the token list is read): tokens it
+/// detects by text become control tokens, gpt-oss's markers become
+/// user-defined, `<|end|>` stops being special next to `<|return|>` and
+/// `<|call|>`, and `</s>` is ordinary text in vocabularies that use it as
+/// such.
+///
+/// Where several texts of one detected kind are in a vocabulary, llama.cpp
+/// marks whichever its hash map lists first; this marks them all. Real
+/// vocabularies hold one of each.
+fn correct_attrs(g: &Gguf, texts: &[String], attrs: &mut [u32]) {
+    let ids: HashMap<&str, usize> = texts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.as_str(), i))
+        .collect();
+    for (key, names) in DETECTED {
+        if g.get_u64(key).is_some() {
+            continue;
+        }
+        for name in *names {
+            if let Some(&i) = ids.get(name) {
+                attrs[i] |= attr::CONTROL;
+            }
+        }
+    }
+    for name in EOG_TEXTS {
+        if let Some(&i) = ids.get(name) {
+            attrs[i] |= attr::CONTROL;
+        }
+    }
+    for name in ALWAYS_RENDERED {
+        if let Some(&i) = ids.get(name) {
+            attrs[i] = attr::USER_DEFINED;
+        }
+    }
+    let has = |t: &str| ids.contains_key(t);
+    let call = has("<|call|>") || has("<|calls|>");
+    if let Some(&end) = ids.get("<|end|>")
+        && ((has("<|return|>") && call) || (call && has("<|flush|>")))
+    {
+        attrs[end] = attr::USER_DEFINED;
+    }
+    let eos_text = g
+        .get_u64("tokenizer.ggml.eos_token_id")
+        .and_then(|i| texts.get(usize::try_from(i).ok()?))
+        .map(String::as_str);
+    let normal_s = has("<rfl:parameter name=\"")
+        || has("<|tool_response>")
+        || eos_text == Some("<|plamo:eos|>");
+    if normal_s && let Some(&s) = ids.get("</s>") {
+        attrs[s] = attr::NORMAL;
+    }
+}
+
+/// A tokenizer built from one GGUF's metadata.
+pub struct Tokenizer {
+    /// Byte-level BPE with the pre-tokenizer, and no special tokens: those
+    /// are split out first, by llama.cpp's rules.
+    bpe: tokenizers::Tokenizer,
+    /// Token texts by id, as the file has them.
+    texts: Vec<String>,
+    /// Attribute bits by id ([`attr`]).
+    attrs: Vec<u32>,
+    /// Tokens split out of text before BPE (control, user-defined and
+    /// unknown), longest text first, as llama.cpp orders them.
+    specials: Vec<Token>,
+    bos: Option<Token>,
+    eos: Option<Token>,
+    add_bos: bool,
+    add_eos: bool,
+}
+
+fn err(msg: impl Into<String>) -> Error {
+    Error(msg.into())
+}
+
+fn get_bool(g: &Gguf, key: &str) -> Option<bool> {
+    match g.get(key) {
+        Some(Value::Bool(b)) => Some(*b),
+        _ => None,
+    }
+}
+
+impl Tokenizer {
+    /// Build the tokenizer a GGUF describes. Refuses, with the reason, a
+    /// tokenizer it doesn't support rather than tokenizing differently from
+    /// llama.cpp.
+    pub fn from_gguf(g: &Gguf) -> Result<Tokenizer> {
+        let model = g
+            .get_str("tokenizer.ggml.model")
+            .ok_or_else(|| err("the model has no tokenizer (tokenizer.ggml.model)"))?;
+        if model != "gpt2" {
+            return Err(err(format!(
+                "tokenizer type {model:?} isn't supported yet (only byte-level BPE, \"gpt2\")"
+            )));
+        }
+        let pre = g.get_str("tokenizer.ggml.pre").unwrap_or("default");
+        let splits = pre_tokenizer(pre).ok_or_else(|| {
+            err(format!(
+                "pre-tokenizer {pre:?} isn't supported yet (only Qwen's, \"qwen2\")"
+            ))
+        })?;
+        for key in [
+            "tokenizer.ggml.normalizer.nfc",
+            "tokenizer.ggml.normalizer.lowercase",
+            "tokenizer.ggml.normalizer.strip_accents",
+        ] {
+            if get_bool(g, key) == Some(true) {
+                return Err(err(format!("{key} isn't supported yet")));
+            }
+        }
+
+        let mut texts: Vec<String> = g
+            .get("tokenizer.ggml.tokens")
+            .and_then(Value::as_array)
+            .ok_or_else(|| err("the model has no token list (tokenizer.ggml.tokens)"))?
+            .iter()
+            .map(|v| v.as_str().map(str::to_string))
+            .collect::<Option<_>>()
+            .ok_or_else(|| err("tokenizer.ggml.tokens holds something other than text"))?;
+        if texts.is_empty() || Token::try_from(texts.len()).is_err() {
+            return Err(err(format!("a vocabulary of {} tokens", texts.len())));
+        }
+        // llama.cpp names an empty token by its id
+        for (i, t) in texts.iter_mut().enumerate() {
+            if t.is_empty() {
+                *t = format!("[EMPTY_{i}]");
+            }
+        }
+        let mut attrs = match g.get("tokenizer.ggml.token_type").and_then(Value::as_array) {
+            None => vec![attr::NORMAL; texts.len()],
+            Some(types) if types.len() == texts.len() => types
+                .iter()
+                .map(|v| v.as_u64().map_or(0, attr_of_type))
+                .collect(),
+            Some(types) => {
+                return Err(err(format!(
+                    "{} token types for {} tokens",
+                    types.len(),
+                    texts.len()
+                )));
+            }
+        };
+        correct_attrs(g, &texts, &mut attrs);
+
+        let merges: Vec<(String, String)> = g
+            .get("tokenizer.ggml.merges")
+            .and_then(Value::as_array)
+            .ok_or_else(|| err("the model has no BPE merges (tokenizer.ggml.merges)"))?
+            .iter()
+            .map(|v| {
+                let m = v.as_str()?;
+                // "a b", split as llama.cpp does: at the first space after
+                // the first character, so a left token that is itself a
+                // space survives; no space gives an empty pair
+                // (bytes, as llama.cpp's strchr: the first character may be
+                // several bytes long, and a space is never inside one)
+                let at = m
+                    .as_bytes()
+                    .iter()
+                    .skip(1)
+                    .position(|&b| b == b' ')
+                    .map(|p| p + 1);
+                Some(match at {
+                    Some(at) => (m[..at].to_string(), m[at + 1..].to_string()),
+                    None => (String::new(), String::new()),
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| err("tokenizer.ggml.merges holds something other than text"))?
+            .into_iter()
+            // a pair with an empty side can never apply (llama.cpp keeps it
+            // and never uses it); the BPE builder would refuse it
+            .filter(|(a, b)| !a.is_empty() && !b.is_empty())
+            .collect();
+
+        // llama.cpp refuses (asserts on) a text listed twice, so this does too
+        let mut vocab = Vocab::default();
+        for (id, t) in texts.iter().enumerate() {
+            if vocab.insert(t.clone(), id as u32).is_some() {
+                return Err(err(format!("token {t:?} is in the vocabulary twice")));
+            }
+        }
+        let bpe = BPE::builder()
+            .vocab_and_merges(vocab, merges)
+            .build()
+            .map_err(|e| err(format!("building the BPE model: {e}")))?;
+        let mut steps = splits
+            .iter()
+            .map(|re| {
+                Split::new(
+                    SplitPattern::Regex((*re).into()),
+                    SplitDelimiterBehavior::Isolated,
+                    false,
+                )
+                .map(PreTokenizerWrapper::Split)
+                .map_err(|e| err(format!("the pre-tokenizer regex: {e}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        steps.push(PreTokenizerWrapper::ByteLevel(ByteLevel::new(
+            false, false, false,
+        )));
+        let mut tok = tokenizers::Tokenizer::new(bpe);
+        tok.with_pre_tokenizer(Some(PreTokenizerWrapper::Sequence(Sequence::new(steps))));
+
+        let mut specials: Vec<Token> = (0..texts.len())
+            .filter(|&i| attrs[i] & (attr::CONTROL | attr::USER_DEFINED | attr::UNKNOWN) != 0)
+            .filter(|&i| !texts[i].is_empty())
+            .map(|i| i as Token)
+            .collect();
+        // longest first, as llama.cpp. Its sort leaves the order of equal
+        // lengths unspecified; this keeps id order. The two differ only for
+        // equal-length specials that overlap in the text ("ab" and "ba" in
+        // "aba"), which real vocabularies don't have: the parity test checks
+        // every special token of a real one against llama.cpp.
+        specials.sort_by_key(|&t| std::cmp::Reverse(texts[t as usize].len()));
+
+        let id = |key: &str| -> Result<Option<Token>> {
+            match g.get_u64(key) {
+                None => Ok(None),
+                Some(v) if (v as usize) < texts.len() => Ok(Some(v as Token)),
+                Some(v) => Err(err(format!("{key} = {v} is outside the vocabulary"))),
+            }
+        };
+        let bos = id("tokenizer.ggml.bos_token_id")?;
+        let eos = id("tokenizer.ggml.eos_token_id")?;
+        // llama.cpp's default for these tokenizers is to add neither
+        let add_bos = get_bool(g, "tokenizer.ggml.add_bos_token").unwrap_or(false);
+        let add_eos = get_bool(g, "tokenizer.ggml.add_eos_token").unwrap_or(false);
+        if add_bos && bos.is_none() {
+            return Err(err("the model asks for a BOS token but names none"));
+        }
+        if add_eos && eos.is_none() {
+            return Err(err("the model asks for an EOS token but names none"));
+        }
+
+        Ok(Tokenizer {
+            bpe: tok,
+            texts,
+            attrs,
+            specials,
+            bos,
+            eos,
+            add_bos,
+            add_eos,
+        })
+    }
+
+    /// How many tokens the vocabulary has.
+    pub fn n_vocab(&self) -> usize {
+        self.texts.len()
+    }
+
+    /// Text to tokens, as llama.cpp's `llama_tokenize` with `add_special`
+    /// and `parse_special` both set to `special`: with it, BOS/EOS are added
+    /// as the model asks and control tokens written in the text are read as
+    /// themselves. User-defined tokens (Qwen 3's `<think>`) are always read
+    /// as themselves, as in llama.cpp and Hugging Face.
+    pub fn tokenize(&self, text: &str, special: bool) -> Result<Vec<Token>> {
+        let mut out = Vec::new();
+        if special && self.add_bos {
+            out.extend(self.bos);
+        }
+        for frag in self.partition(text, special) {
+            match frag {
+                Fragment::Token(t) => out.push(t),
+                Fragment::Text(s) => {
+                    let enc = self
+                        .bpe
+                        .encode(s, false)
+                        .map_err(|e| err(format!("tokenizing: {e}")))?;
+                    out.extend(enc.get_ids().iter().map(|&i| i as Token));
+                }
+            }
+        }
+        if special && self.add_eos {
+            out.extend(self.eos);
+        }
+        Ok(out)
+    }
+
+    /// Split special tokens out of `text`, as llama.cpp's
+    /// `tokenizer_st_partition`: each special token in turn, longest first,
+    /// is cut out of every stretch of text not yet cut. Control and unknown
+    /// tokens only when `parse_special`.
+    fn partition<'t>(&self, text: &'t str, parse_special: bool) -> Vec<Fragment<'t>> {
+        let mut frags = if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![Fragment::Text(text)]
+        };
+        for &t in &self.specials {
+            let a = self.attrs[t as usize];
+            if !parse_special && a & (attr::CONTROL | attr::UNKNOWN) != 0 {
+                continue;
+            }
+            let needle = self.texts[t as usize].as_str();
+            if !frags
+                .iter()
+                .any(|f| matches!(f, Fragment::Text(s) if s.contains(needle)))
+            {
+                continue;
+            }
+            let mut next = Vec::with_capacity(frags.len() + 2);
+            for f in frags {
+                let Fragment::Text(mut rest) = f else {
+                    next.push(f);
+                    continue;
+                };
+                while let Some(at) = rest.find(needle) {
+                    if at > 0 {
+                        next.push(Fragment::Text(&rest[..at]));
+                    }
+                    next.push(Fragment::Token(t));
+                    rest = &rest[at + needle.len()..];
+                }
+                if !rest.is_empty() {
+                    next.push(Fragment::Text(rest));
+                }
+            }
+            frags = next;
+        }
+        frags
+    }
+
+    /// One token's bytes, as llama.cpp's `llama_token_to_piece` with no
+    /// stripping: control and unknown tokens give nothing unless `special`;
+    /// control, unknown and user-defined tokens render as their text;
+    /// ordinary tokens are decoded from byte-level BPE's characters back to
+    /// bytes; byte tokens (`<0x0A>`) give their byte. An id outside the
+    /// vocabulary gives nothing.
+    pub fn piece(&self, t: Token, special: bool) -> Vec<u8> {
+        let Some(i) = usize::try_from(t).ok().filter(|&i| i < self.texts.len()) else {
+            return Vec::new();
+        };
+        let a = self.attrs[i];
+        let text = &self.texts[i];
+        if !special && a & (attr::CONTROL | attr::UNKNOWN) != 0 {
+            return Vec::new();
+        }
+        if a & (attr::CONTROL | attr::UNKNOWN | attr::USER_DEFINED) != 0 {
+            return text.as_bytes().to_vec();
+        }
+        if a & attr::NORMAL != 0 {
+            return decode_byte_level(text);
+        }
+        if a & attr::BYTE != 0 {
+            // `<0xXX>`: the byte, read as llama.cpp's `token_to_byte` does
+            // (characters 3 and 4 as hex, 0 if they aren't)
+            let hex = text.get(3..5).unwrap_or("");
+            return vec![u8::from_str_radix(hex, 16).unwrap_or(0)];
+        }
+        // unused and undefined tokens render as nothing
+        Vec::new()
+    }
+}
+
+/// A stretch of input: text still to be BPE-tokenized, or a special token
+/// already cut out.
+#[derive(Debug, PartialEq)]
+enum Fragment<'t> {
+    Text(&'t str),
+    Token(Token),
+}
+
+/// GPT-2's byte-to-character table, reversed: byte-level BPE writes each
+/// byte as a printable character; this gives the byte back.
+fn char_to_byte(c: char) -> Option<u8> {
+    let c = c as u32;
+    let printable = |b: u32| {
+        (0x21..=0x7e).contains(&b) || (0xa1..=0xac).contains(&b) || (0xae..=0xff).contains(&b)
+    };
+    if c <= 0xff && printable(c) {
+        return Some(c as u8);
+    }
+    // the other bytes, in order, map to 256, 257, ...
+    let n = c.checked_sub(256)?;
+    (0u32..=0xff)
+        .filter(|&b| !printable(b))
+        .nth(n as usize)
+        .map(|b| b as u8)
+}
+
+/// A byte-level BPE token's text back to its bytes, as llama.cpp's
+/// `llama_decode_text`, including its marker for a character that isn't in
+/// the table.
+fn decode_byte_level(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        match char_to_byte(c) {
+            Some(b) => out.push(b),
+            None => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(b"[UNK_BYTE_0x");
+                for b in c.encode_utf8(&mut buf).bytes() {
+                    out.extend_from_slice(format!("{b:02x}").as_bytes());
+                }
+                out.extend_from_slice(text.as_bytes());
+                out.push(b']');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use aie_gguf::write::Writer;
+
+    /// A tiny byte-level vocabulary: the given tokens (text, type), merges,
+    /// and the Qwen settings.
+    fn vocab(tokens: &[(&str, i32)], merges: &[&str]) -> Gguf {
+        let w = Writer::new()
+            .str("tokenizer.ggml.model", "gpt2")
+            .str("tokenizer.ggml.pre", "qwen2")
+            .kv(
+                "tokenizer.ggml.tokens",
+                Value::Array(
+                    8,
+                    tokens.iter().map(|t| Value::String(t.0.into())).collect(),
+                ),
+            )
+            .kv(
+                "tokenizer.ggml.token_type",
+                Value::Array(5, tokens.iter().map(|t| Value::I32(t.1)).collect()),
+            )
+            .kv(
+                "tokenizer.ggml.merges",
+                Value::Array(
+                    8,
+                    merges.iter().map(|m| Value::String((*m).into())).collect(),
+                ),
+            );
+        let mut bytes = Vec::new();
+        w.write(&mut bytes).unwrap();
+        Gguf::from_reader(&bytes[..]).unwrap()
+    }
+
+    #[test]
+    fn a_byte_token_renders_its_byte() {
+        let t = Tokenizer::from_gguf(&vocab(&[("a", 1), ("<0x0A>", 6)], &[])).unwrap();
+        assert_eq!(t.piece(1, false), b"\n");
+    }
+
+    #[test]
+    fn a_text_twice_is_refused_and_an_empty_one_named() {
+        let e = Tokenizer::from_gguf(&vocab(&[("a", 1), ("a", 1)], &[]))
+            .err()
+            .unwrap();
+        assert!(e.0.contains("twice"), "{e}");
+        let t = Tokenizer::from_gguf(&vocab(&[("a", 1), ("", 4)], &[])).unwrap();
+        assert_eq!(t.piece(1, false), b"[EMPTY_1]");
+    }
+
+    #[test]
+    fn merges_split_after_the_first_character_as_llama_cpp() {
+        // left token "Ġ" is fine either way; a left token that is a space
+        // must survive, and a merge with no space is ignored
+        let t = Tokenizer::from_gguf(&vocab(
+            &[
+                ("a", 1),
+                ("b", 1),
+                ("ab", 1),
+                (" ", 1),
+                (" b", 1),
+                ("Ġ", 1),
+                ("Ġb", 1),
+            ],
+            &["a b", "  b", "ab", "Ġ b"],
+        ))
+        .unwrap();
+        assert_eq!(t.tokenize("ab", false).unwrap(), [2]);
+        // "Ġ b" (a two-byte first character) still merges: " b" is Ġb
+        assert_eq!(t.tokenize(" b", false).unwrap(), [6]);
+    }
+
+    #[test]
+    fn detected_specials_follow_the_metadata() {
+        // `<|fim_prefix|>` typed user-defined becomes control when the file
+        // names no FIM prefix token, as in llama.cpp
+        let g = vocab(&[("a", 1), ("<|fim_prefix|>", 4)], &[]);
+        let t = Tokenizer::from_gguf(&g).unwrap();
+        assert_eq!(t.piece(1, false), b"");
+        // so it is read as itself only when special tokens are asked for
+        assert!(!t.tokenize("<|fim_prefix|>", false).unwrap().contains(&1));
+        assert_eq!(t.tokenize("<|fim_prefix|>", true).unwrap(), [1]);
+    }
+
+    #[test]
+    fn the_byte_table_round_trips() {
+        // 'Ġ' (U+0120) is the space, 'Ċ' (U+010A) the newline
+        assert_eq!(char_to_byte('Ġ'), Some(b' '));
+        assert_eq!(char_to_byte('Ċ'), Some(b'\n'));
+        assert_eq!(char_to_byte('a'), Some(b'a'));
+        assert_eq!(char_to_byte('\u{0}'), None);
+        let mut seen = [false; 256];
+        for c in (0x21u32..0x200).filter_map(char::from_u32) {
+            if let Some(b) = char_to_byte(c) {
+                assert!(!seen[b as usize], "byte {b} twice");
+                seen[b as usize] = true;
+            }
+        }
+        assert!(seen.iter().all(|&s| s), "every byte has a character");
+    }
+
+    #[test]
+    fn an_unknown_character_is_marked_as_llama_cpp_does() {
+        assert_eq!(
+            decode_byte_level("€"),
+            b"[UNK_BYTE_0xe282ac\xe2\x82\xac]".to_vec()
+        );
+    }
+}
