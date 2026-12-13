@@ -11,8 +11,11 @@
 //! is then fed the prompt and llama.cpp's tokens one at a time ("teacher
 //! forced"), and at each step we check that its own top token is the one
 //! llama.cpp chose. Quantized models are not bit-identical between engines
-//! (the sums run in a different order), so a near tie can go either way:
-//! at least 60 of 64 steps must agree.
+//! (the sums run in a different order), so a near tie can go either way.
+//! What tells a near tie from a real difference is the gap: how far below
+//! candle's top logit candle puts llama.cpp's token. Every miss must be a
+//! near tie (gap under `MAX_GAP`), and at least 56 of 64 steps must agree.
+//! (The Gemma 3 bug the spike found gave misses of 3 to 12 logits.)
 
 mod common;
 
@@ -27,7 +30,9 @@ const PROMPTS: &[&str] = &[
 ];
 
 const TOKENS: usize = 64;
-const REQUIRED: usize = 60;
+const REQUIRED: usize = 56;
+/// A miss wider than this, in logits, is a real difference, not a tie.
+const MAX_GAP: f32 = 0.5;
 
 #[test]
 fn teacher_forced_agreement_on_real_models() {
@@ -108,6 +113,11 @@ fn compare(path: &Path, failures: &mut Vec<String>) {
         );
         if hits + (TOKENS - REQUIRED) < n {
             failures.push(format!("{name}, {text:?}: only {hits} of {n} tokens agree"));
+        }
+        if worst_gap >= MAX_GAP {
+            failures.push(format!(
+                "{name}, {text:?}: a miss {worst_gap:.3} logits wide is more than a near tie"
+            ));
         }
     }
 }
