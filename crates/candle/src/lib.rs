@@ -1,0 +1,518 @@
+//! A GGUF inference engine on candle, in safe Rust, running on the CPU.
+//!
+//! It implements [`aie_backend::Model`] and [`aie_backend::Session`] for
+//! four architectures: `qwen3`, `qwen3moe`, `llama` and `gemma3`.
+//!
+//! # Whose model code runs
+//!
+//! There are two sets of model code. **By default the upstream code of
+//! `candle-transformers` runs** ([`ModelCode::Upstream`]), because it is
+//! maintained by others and used by many. **Our own code** ([`ModelCode::Own`],
+//! the modules here; every choice of math follows llama.cpp's graph, so the
+//! same file gives the same text in both engines) is kept as a backup door:
+//! it is used by default only where upstream is wrong or missing, and a caller
+//! can pick either one with [`LoadOptions::model_code`].
+//!
+//! | architecture | default | why |
+//! |---|---|---|
+//! | `qwen3` | upstream (`quantized_qwen3`) | |
+//! | `llama` | upstream (`quantized_llama`) | unless the file has `rope_freqs.weight` (Llama 3.1 and later): upstream ignores it, so our own code runs |
+//! | `gemma3` | our own | upstream's `quantized_gemma3` uses SiLU in the feed-forward block where Gemma 3 uses GELU; still unfixed on candle main as of 2026-12-13 |
+//! | `qwen3moe` | our own on the CPU, upstream (`quantized_qwen3_moe`) on CUDA | upstream's fused expert kernel exists on CUDA only; forcing upstream on the CPU is an error |
+//!
+//! The two differ in how sessions reuse work. Our own code can cut its KV
+//! cache back to any length, so a new prompt reuses the longest start it
+//! shares with the old one. Upstream models can only drop the whole cache, so
+//! a prompt reuses the cache only when it starts with *all* the cached tokens
+//! (a conversation going on); any other prompt is run from scratch.
+//!
+//! ```no_run
+//! # use aie_backend::{Model as _, Sampling, Session as _};
+//! let model = aie_candle::Model::load(
+//!     std::path::Path::new("model.gguf"),
+//!     &aie_candle::LoadOptions::default(),
+//! )?;
+//! let mut session = model.new_session(4096);
+//! let prompt = model.tokenize("The capital of France is", true)?;
+//! let out = session.generate(&prompt, 32, &Sampling::greedy(), &mut |_| true)?;
+//! # Ok::<(), aie_backend::Error>(())
+//! ```
+
+#![forbid(unsafe_code)]
+
+mod config;
+mod kv;
+mod ops;
+mod sampler;
+mod upstream;
+mod weights;
+
+use aie_backend::{Error, Generation, Result, Sampling, Stop, Token};
+use aie_tokenizer::Tokenizer;
+use candle_core::Device;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+pub use config::{Arch, Config};
+pub use sampler::Sampler;
+
+/// The longest run of prompt tokens given to our own model code in one
+/// forward pass. A longer prompt is cut into pieces of this size, which
+/// bounds the attention scores held at once; the result is the same.
+/// (Upstream models get the whole prompt in one call.)
+const PREFILL_CHUNK: usize = 512;
+
+fn err(e: impl std::fmt::Display) -> Error {
+    Error(e.to_string())
+}
+
+/// Whose model code runs an architecture. See the crate docs for the
+/// defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelCode {
+    /// The code of `candle-transformers`.
+    ///
+    /// Forcing it for `gemma3` is allowed but gives wrong text: upstream's
+    /// `quantized_gemma3` uses SiLU where Gemma 3 uses GELU. Forcing it for
+    /// `qwen3moe` is an error on the CPU (upstream's kernel is CUDA only).
+    Upstream,
+    /// Our own code (the backup door): follows llama.cpp's graph, and can
+    /// cut the KV cache back to any length.
+    Own,
+}
+
+/// The model code an architecture gets when the caller doesn't say.
+/// `rope_freqs` is whether the file has a `rope_freqs.weight` tensor.
+pub fn default_model_code(arch: Arch, device: &Device, rope_freqs: bool) -> ModelCode {
+    match arch {
+        Arch::Qwen3 => ModelCode::Upstream,
+        // upstream's quantized_llama ignores the per-frequency divisors
+        Arch::Llama if rope_freqs => ModelCode::Own,
+        Arch::Llama => ModelCode::Upstream,
+        // upstream's quantized_gemma3 has SiLU in its MLP, Gemma 3 has GELU
+        // (still so on candle main, 2026-12-13)
+        Arch::Gemma3 => ModelCode::Own,
+        // upstream's FusedMoeGGUF / moe_gemm_gguf is CUDA only
+        Arch::Qwen3Moe if device.is_cpu() => ModelCode::Own,
+        Arch::Qwen3Moe => ModelCode::Upstream,
+    }
+}
+
+/// How to load a model.
+#[derive(Clone, Debug)]
+pub struct LoadOptions {
+    /// How many threads the matrix products use; `None` leaves it to rayon
+    /// (one per core).
+    pub threads: Option<usize>,
+    /// Force one model code for the file's architecture; `None` takes the
+    /// default ([`default_model_code`]).
+    pub model_code: Option<ModelCode>,
+    /// Where the model runs (the CPU unless the `cuda` feature is on and a
+    /// CUDA device is given; only the CPU is tested).
+    pub device: Device,
+}
+
+impl Default for LoadOptions {
+    fn default() -> Self {
+        LoadOptions {
+            threads: None,
+            model_code: None,
+            device: Device::Cpu,
+        }
+    }
+}
+
+impl LoadOptions {
+    /// The defaults with `threads` threads.
+    pub fn with_threads(threads: usize) -> LoadOptions {
+        LoadOptions {
+            threads: Some(threads),
+            ..Default::default()
+        }
+    }
+}
+
+enum Engine {
+    Own(weights::Weights),
+    /// A model with an empty cache that sessions copy.
+    Upstream(upstream::Upstream),
+}
+
+/// A loaded model: weights and vocabulary, shared by all sessions.
+pub struct Model {
+    engine: Engine,
+    cfg: Config,
+    device: Device,
+    path: PathBuf,
+    tokenizer: Tokenizer,
+    /// Our own thread pool when a thread count was asked for.
+    pool: Option<rayon::ThreadPool>,
+}
+
+impl Model {
+    /// Load a GGUF file.
+    pub fn load(path: &Path, opts: &LoadOptions) -> Result<Arc<Model>> {
+        let header = aie_gguf::Gguf::open(path).map_err(err)?;
+        let cfg = Config::from_gguf(&header).map_err(Error)?;
+        let tokenizer = Tokenizer::from_gguf(&header)?;
+        let code = opts.model_code.unwrap_or_else(|| {
+            default_model_code(
+                cfg.arch,
+                &opts.device,
+                header.tensor("rope_freqs.weight").is_some(),
+            )
+        });
+        let at = |e: &dyn std::fmt::Display| Error(format!("{}: {e}", path.display()));
+        let (engine, n_vocab) = match code {
+            ModelCode::Own => {
+                let w = weights::Weights::load(path, &header, cfg.clone(), &opts.device)
+                    .map_err(|e| at(&e))?;
+                let n = w.n_vocab();
+                (Engine::Own(w), n)
+            }
+            ModelCode::Upstream => {
+                let m =
+                    upstream::Upstream::load(cfg.arch, path, &opts.device).map_err(|e| at(&e))?;
+                // GGUF lists a matrix's dimensions innermost first: (width, rows)
+                let n = header
+                    .tensor("token_embd.weight")
+                    .and_then(|t| t.dims.get(1).copied())
+                    .ok_or_else(|| at(&"no token_embd.weight"))? as usize;
+                (Engine::Upstream(m), n)
+            }
+        };
+        if tokenizer.n_vocab() > n_vocab {
+            return Err(Error(format!(
+                "the vocabulary has {} tokens but the embedding matrix {} rows",
+                tokenizer.n_vocab(),
+                n_vocab
+            )));
+        }
+        let pool = match opts.threads {
+            Some(n) => Some(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(n.max(1))
+                    .build()
+                    .map_err(err)?,
+            ),
+            None => None,
+        };
+        Ok(Arc::new(Model {
+            engine,
+            cfg,
+            device: opts.device.clone(),
+            path: path.to_path_buf(),
+            tokenizer,
+            pool,
+        }))
+    }
+
+    /// Whose model code this model runs.
+    pub fn model_code(&self) -> ModelCode {
+        match self.engine {
+            Engine::Own(_) => ModelCode::Own,
+            Engine::Upstream(_) => ModelCode::Upstream,
+        }
+    }
+
+    /// An empty session with room for `n_ctx` tokens.
+    pub fn new_session(self: &Arc<Self>, n_ctx: u32) -> Session {
+        Session {
+            model: self.clone(),
+            n_ctx,
+            caches: Vec::new(),
+            up: None,
+            single_steps: false,
+            cached: Vec::new(),
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    pub fn tokenizer(&self) -> &Tokenizer {
+        &self.tokenizer
+    }
+
+    /// Whether `t` ends generation.
+    pub fn is_eog(&self, t: Token) -> bool {
+        self.tokenizer.is_eog(t)
+    }
+
+    /// Feed `tokens` to `session` after whatever it holds, and return the
+    /// logits for the token after the last one (one value per vocabulary
+    /// entry). For tests and tools; [`Session::generate`] is the normal way
+    /// in. The tokens join the session's cache.
+    pub fn forward_logits(&self, session: &mut Session, tokens: &[Token]) -> Result<Vec<f32>> {
+        if tokens.is_empty() {
+            return Err(Error("no tokens".into()));
+        }
+        if session.cached.len() + tokens.len() > session.n_ctx as usize {
+            return Err(Error("the context is full".into()));
+        }
+        self.forward_chunks(session, tokens)
+    }
+
+    /// Run `f` on our thread pool, if we have one.
+    fn run<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        match &self.pool {
+            Some(pool) => pool.install(f),
+            None => f(),
+        }
+    }
+
+    /// Run `tokens` through the model, adding them to the session's cache,
+    /// and return the logits after the last one. If anything fails, the
+    /// session is cleared: what its cache holds is no longer known.
+    fn forward_chunks(&self, session: &mut Session, tokens: &[Token]) -> Result<Vec<f32>> {
+        let mut ids = Vec::with_capacity(tokens.len());
+        for &t in tokens {
+            match u32::try_from(t) {
+                Ok(id) if (id as usize) < self.tokenizer.n_vocab() => ids.push(id),
+                _ => return Err(Error(format!("token {t} is outside the vocabulary"))),
+            }
+        }
+        let mut logits = match &self.engine {
+            Engine::Own(w) => self.forward_own(w, session, &ids, tokens)?,
+            Engine::Upstream(template) => self.forward_upstream(template, session, &ids, tokens)?,
+        };
+        // The embedding matrix may have padding rows past the vocabulary
+        // (llama.cpp sizes the logits to the vocabulary): drop their logits.
+        if logits.len() < self.tokenizer.n_vocab() {
+            session.keep(0);
+            return Err(Error(format!(
+                "the model gave {} logits for a vocabulary of {}",
+                logits.len(),
+                self.tokenizer.n_vocab()
+            )));
+        }
+        logits.truncate(self.tokenizer.n_vocab());
+        Ok(logits)
+    }
+
+    fn forward_own(
+        &self,
+        w: &weights::Weights,
+        session: &mut Session,
+        ids: &[u32],
+        tokens: &[Token],
+    ) -> Result<Vec<f32>> {
+        let mut logits = None;
+        let max_len = session.n_ctx as usize;
+        for (i, chunk) in ids.chunks(PREFILL_CHUNK).enumerate() {
+            let last = (i + 1) * PREFILL_CHUNK >= ids.len();
+            let caches = &mut session.caches;
+            let r = self.run(|| w.forward(caches, chunk, max_len, last));
+            match r {
+                Ok(l) => logits = l.or(logits),
+                Err(e) => {
+                    session.keep(0);
+                    return Err(err(e));
+                }
+            }
+            let from = i * PREFILL_CHUNK;
+            session
+                .cached
+                .extend_from_slice(&tokens[from..from + chunk.len()]);
+        }
+        logits.ok_or_else(|| Error("no logits".into()))
+    }
+
+    /// Upstream models take the whole run in one call (their causal masks
+    /// are built for one call per run).
+    fn forward_upstream(
+        &self,
+        template: &upstream::Upstream,
+        session: &mut Session,
+        ids: &[u32],
+        tokens: &[Token],
+    ) -> Result<Vec<f32>> {
+        if session.up.is_none() {
+            session.up = Some(
+                template
+                    .fresh(self.cfg.arch, &self.path, &self.device)
+                    .map_err(err)?,
+            );
+        }
+        // quantized_qwen3 on the CPU has two caches, one of which a
+        // single-token step skips: after such a step, a run of several
+        // tokens must go one at a time.
+        let up = session.up.as_mut().expect("just made");
+        let one_by_one =
+            ids.len() > 1 && session.single_steps && !up.batch_after_single_steps(&self.device);
+        session.single_steps |= ids.len() == 1;
+        let r = self.run(|| {
+            let mut offset = session.cached.len();
+            if one_by_one {
+                let mut out = Vec::new();
+                for id in ids {
+                    out = up.forward(&[*id], offset, &self.device)?;
+                    offset += 1;
+                }
+                Ok(out)
+            } else {
+                up.forward(ids, offset, &self.device)
+            }
+        });
+        match r {
+            Ok(l) => {
+                session.cached.extend_from_slice(tokens);
+                Ok(l)
+            }
+            Err(e) => {
+                session.keep(0);
+                Err(err(e))
+            }
+        }
+    }
+}
+
+impl aie_backend::Model for Model {
+    fn tokenize(&self, text: &str, special: bool) -> Result<Vec<Token>> {
+        self.tokenizer.tokenize(text, special)
+    }
+
+    fn piece(&self, token: Token, special: bool) -> Vec<u8> {
+        self.tokenizer.piece(token, special)
+    }
+}
+
+/// One conversation's KV cache and generation state.
+pub struct Session {
+    model: Arc<Model>,
+    n_ctx: u32,
+    /// Our own code: one cache per layer; empty until the first forward pass.
+    caches: Vec<kv::LayerCache>,
+    /// Upstream code: this session's copy of the model, which holds the cache.
+    up: Option<upstream::Upstream>,
+    /// Whether a single-token step has run since the cache was last cleared.
+    single_steps: bool,
+    /// The tokens whose keys and values are in the cache, in order from
+    /// position 0: the next prompt that starts the same reuses them.
+    cached: Vec<Token>,
+}
+
+impl Session {
+    /// How many tokens are in the cache.
+    pub fn cached_len(&self) -> usize {
+        self.cached.len()
+    }
+
+    /// Keep the first `n` cached tokens and drop the rest. Only our own
+    /// code can cut at any `n`; for upstream models `n` is 0 or everything.
+    fn keep(&mut self, n: usize) {
+        if n > 0 && n >= self.cached.len() {
+            return;
+        }
+        debug_assert!(n == 0 || !self.is_upstream());
+        self.cached.truncate(n);
+        for c in &mut self.caches {
+            c.truncate(n);
+        }
+        if n == 0 {
+            self.single_steps = false;
+            if let Some(up) = &mut self.up
+                && !up.clear()
+            {
+                // no way to clear it: a new copy is made on the next run
+                self.up = None;
+            }
+        }
+    }
+
+    fn is_upstream(&self) -> bool {
+        matches!(self.model.engine, Engine::Upstream(_))
+    }
+}
+
+impl aie_backend::Session for Session {
+    fn n_ctx(&self) -> u32 {
+        self.n_ctx
+    }
+
+    fn clear(&mut self) {
+        self.keep(0);
+    }
+
+    fn generate(
+        &mut self,
+        prompt: &[Token],
+        max_tokens: usize,
+        sampling: &Sampling,
+        on_token: &mut dyn FnMut(Token) -> bool,
+    ) -> Result<Generation> {
+        let n_ctx = self.n_ctx as usize;
+        if prompt.is_empty() {
+            return Err(Error("empty prompt".into()));
+        }
+        if prompt.len() >= n_ctx {
+            return Err(Error(format!(
+                "prompt is {} tokens, context is {n_ctx}",
+                prompt.len()
+            )));
+        }
+        let shared = self
+            .cached
+            .iter()
+            .zip(prompt)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let reused = if self.is_upstream() {
+            // The cache can't be cut: it is kept only when the prompt starts
+            // with all of it and has more (the last prompt token is always
+            // run, for its logits). Otherwise everything is run again.
+            if shared == self.cached.len() && shared < prompt.len() {
+                shared
+            } else {
+                0
+            }
+        } else {
+            // The longest start the prompt shares with the cache is kept; at
+            // least the last prompt token is run again, for its logits.
+            shared.min(prompt.len() - 1)
+        };
+        self.keep(reused);
+
+        let model = self.model.clone();
+        let mut sampler = Sampler::new(sampling);
+        let t0 = Instant::now();
+        let mut logits = model.forward_chunks(self, &prompt[reused..])?;
+        let prefill = t0.elapsed();
+
+        let t1 = Instant::now();
+        let mut out = Vec::new();
+        let mut stop = Stop::Length;
+        let mut pos = prompt.len();
+        while out.len() < max_tokens {
+            let t = sampler.sample(&logits);
+            if model.is_eog(t) {
+                stop = Stop::EndOfText;
+                break;
+            }
+            out.push(t);
+            if !on_token(t) {
+                stop = Stop::Caller;
+                break;
+            }
+            if out.len() == max_tokens {
+                break;
+            }
+            if pos + 1 >= n_ctx {
+                stop = Stop::ContextFull;
+                break;
+            }
+            logits = model.forward_chunks(self, &[t])?;
+            pos += 1;
+        }
+        Ok(Generation {
+            prompt_tokens: prompt.len(),
+            reused_tokens: reused,
+            tokens: out,
+            stop,
+            prefill,
+            decode: t1.elapsed(),
+        })
+    }
+}
