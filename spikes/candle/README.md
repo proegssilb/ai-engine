@@ -5,9 +5,13 @@ is a go/no-go check before any engine code is written on candle. It asks two
 things. Does candle compute the same model as llama.cpp? And is it fast
 enough, above all on the CPU, where hybrid placement runs the MoE experts?
 
-**CPU gate: not passed on the user's Ryzen.** Correctness passes. Speed
-on the user's Ryzen 7 5800X (AVX2/FMA/F16C, no AVX-512, VNNI or AMX) with the
-real Qwen3-30B-A3B Q4_K_M does not.
+**CPU gate: passed after fixes, with known remaining gap (~0.75x decode).**
+
+On the Ryzen 7 5800X (AVX2 only) with the real Qwen3-30B-A3B Q4_K_M, candle
+decode went from about 0.45 times llama.cpp to about 0.75 times, prefill from
+0.15 times to 0.6 to 1.0 times, and warm-up from 26 s to 12 s. Correctness
+passes. The spike moves on to phase 2b and carries the remaining CPU work
+with it (list below). llama.cpp stays the default until phase 5.
 
 1. **Correctness: yes, once a candle bug is fixed.** Qwen 3 and SmolLM2 differ
    from llama.cpp only at near-ties. candle's quantized Gemma 3 uses the wrong
@@ -16,19 +20,23 @@ real Qwen3-30B-A3B Q4_K_M does not.
    fix. The real 30B-A3B also agrees, on CPU and on GPU (tables below).
 2. **candle has no CPU MoE.** Its quantized Qwen 3 MoE model (`FusedMoeGGUF`,
    `moe_gemm_gguf`) runs only on CUDA. This spike adds a simple CPU version
-   (route, then each expert as three quantized matmuls on its tokens). It
-   matches llama.cpp token for token on a random-weight MoE.
-3. **Speed on the Ryzen CPU: decode is about 0.4 to 0.55 times llama.cpp,
-   prompt processing about 0.1 to 0.25 times,** after warm-up. In this
-   container (AVX-512 VNNI, synthetic 30B-A3B shapes) warmed decode is about
-   0.8 to 0.9 times, and forcing candle onto its AVX2 kernels did not slow it
-   down. So the cause of the VM gap is not pinned down yet: AVX2 kernels on
-   AMD, memory bandwidth and per-expert overhead are all still candidates.
+   (route, then all selected experts as two pool jobs per layer). It matches
+   llama.cpp on a random-weight MoE and is as accurate as the old per-expert
+   path on the real 30B (see "Final VM round").
+3. **Speed on the Ryzen CPU:** decode about 0.7 to 0.8 times llama.cpp, prompt
+   processing about 0.6 to 1.0 times (final round below).
 4. **GPU (V100-class): correct, but behind.** Decode on the 30B is about 0.45
    times llama.cpp, prefill about 0.2 times.
 
-Options are in the plan's risks section: fix candle's CPU kernels, write our
-own pulp kernels, or keep llama.cpp for CPU-heavy placements.
+### Carried into phase 2b
+
+1. Idle-worker and caller-thread barrier waits: the calling thread sits out
+   of jobs, so use fewer, larger jobs and fuse QKV.
+2. Cache the thread count instead of calling `num_cpus` on every call (a
+   candidate upstream candle issue).
+3. Route Q4_K matmuls through the repacked tile kernels, or quantize the
+   activations once per token.
+4. Faster AVX2 kernels later, if still needed.
 
 ## What was run
 
@@ -223,7 +231,51 @@ run the list prompt moved from 31 to 30 of 32 teacher-forced (widest miss
 gap 0.046 to 0.329) and diverged free-running at token 2; fact and code stayed
 32 of 32.
 
-New VM numbers for the round below: pending.
+### Final VM round (68026ce)
+
+Ryzen 7 5800X, 8 vCPUs, AVX2, real Qwen3-30B-A3B Q4_K_M, `--tokens 32
+--prompts short --warm long`, 8 threads on both engines. Prompts fact / code /
+list. t/s.
+
+| run | engine | pp | tg |
+|---|---|---|---|
+| default | candle | 22.7 / 31.2 / 29.2 | 10.2 / 10.9 / 11.2 |
+| default | llama.cpp | 23.2 / 45.9 / 39.4 | 15.0 / 14.5 / 13.4 |
+| `AIE_SPIKE_QKV=on` | candle | 21.9 / 30.9 / 29.0 | 10.9 / 11.5 / 11.5 |
+| `AIE_SPIKE_QKV=on` | llama.cpp | 32.0 / 54.4 / 39.5 | 14.6 / 14.4 / 14.3 |
+
+Warm-up: candle 12.4 s, llama.cpp 4.0 s. Pool jobs per decode token: 289
+by default (96 of our own and 193 `QMatMul`), 193 with QKV fused (144 own and
+49 `QMatMul`).
+
+Agreement: code 32 of 32. Fact: free-running 2, then it diverges (token 15920
+against 576); teacher-forced 31 of 32, gap 0.297 (0.083 with QKV on). List:
+free-running 2 (369 against 25); teacher-forced 30 of 32, gap 0.167 (0.233
+with QKV on). Every miss is under the 0.5-logit bar. At 278cbdd fact was 32 of
+32. The change in 68026ce, most likely the plain-loop router's different
+summation order flipping near-ties, is not a correctness bug, but it is noted.
+
+`moe-check` on the real 30B (all 48 layers, 11 tokens): the new and old MoE
+paths differ by 4e-7 to 1.9e-3. Both are the same distance from an F64
+dequantized reference (max 1.1e-2 to 7.1e-2, rms about 2.4e-3 to 4.0e-3,
+equal to 4 digits). The new MoE path is as accurate as the old one.
+
+Profile of the final build:
+
+- `_mm_pause` is 39.9% of samples. Idle workers spin between jobs (983
+  samples), and the main thread waits in `BarrierGuard::drop` during MoE jobs
+  (58% of main-thread samples).
+- `copy_nonoverlapping` is 19.7%, all of it unaligned SIMD weight loads inside
+  `q4k_tile_avx2`, `vec_dot_q4k_q8k` and `vec_dot_q6k_q8k`. These are memory
+  reads, not copies.
+- `BlockQ8K::from_float` (4.3%) and `round` (1.9%) come mostly from the
+  non-repacked `k_quants::matmul<BlockQ4K>`, which quantizes the activations
+  on every call.
+- 2.1% of main-thread time is `candle_core::utils::get_num_threads`, which
+  calls `num_cpus::get_physical` and reads `/proc/cpuinfo` on every call.
+
+Summary: decode 0.45 times to about 0.75 times llama.cpp, prefill 0.15 times
+to 0.6 to 1.0 times, warm-up 26 s to 12 s.
 
 ### Where the samples go, and what the next round changed
 
