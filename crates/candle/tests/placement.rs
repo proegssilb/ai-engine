@@ -266,3 +266,15 @@ fn scratch_estimate_grows_with_the_context() {
     let big = aie_candle::scratch_bytes(&cfg, 4096);
     assert!(small > 0 && big > small);
 }
+
+#[test]
+fn an_output_head_left_off_the_map_must_still_be_with_the_output_norm() {
+    let _serial = serial();
+    let file = make(Kind::Qwen3, None);
+    let cfg = load(&file.0, None, None).config().clone();
+    let mut p = mixed(&cfg, Some(Place::Cuda(1)));
+    // the head falls back to the default place (the CPU), the norm is on CUDA1
+    p.by_tensor.remove("output.weight");
+    let e = Model::load(&file.0, &options(Some(p), None)).err().unwrap();
+    assert!(e.0.contains("output.weight is placed on CPU"), "{e}");
+}

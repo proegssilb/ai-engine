@@ -253,12 +253,17 @@ impl Weights {
         }
         let embd_place = placement.of("token_embd.weight");
         let out_place = placement.of("output_norm.weight");
-        if let Some(p) = placement
-            .by_tensor
-            .get("output.weight")
-            .filter(|p| **p != out_place)
+        // `of`, not the map: an output head the placement does not list is on
+        // the default place, which may not be where the norm is
+        if shards
+            .iter()
+            .any(|s| s.gguf.tensor("output.weight").is_some())
+            && placement.of("output.weight") != out_place
         {
-            bail!("output.weight is placed on {p} but output_norm.weight on {out_place}");
+            bail!(
+                "output.weight is placed on {} but output_norm.weight on {out_place}",
+                placement.of("output.weight")
+            );
         }
         let mut places: BTreeMap<Place, Device> = BTreeMap::new();
         for p in homes.iter().chain([&embd_place, &out_place, &Place::Cpu]) {

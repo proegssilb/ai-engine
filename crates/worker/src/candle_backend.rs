@@ -102,7 +102,7 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
         .chain(intent.layers.iter().map(|s| s.tier))
         .chain(intent.subsystems.values().flatten().map(|s| s.tier))
         .filter_map(|t| match t {
-            Tier::Gpu(n) => Some(n + 1),
+            Tier::Gpu(n) => Some(n.saturating_add(1)),
             _ => None,
         })
         .max()
