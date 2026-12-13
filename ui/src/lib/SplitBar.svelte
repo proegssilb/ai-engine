@@ -93,6 +93,14 @@
     onedit()
   }
 
+  // a row left at 0% goes away once focus leaves it (not when tabbing
+  // between its own two fields), hand-added ones included
+  function leave(e: FocusEvent, k: string) {
+    const row = e.currentTarget as HTMLElement
+    if (row.contains(e.relatedTarget as Node | null)) return
+    if ((pct[k] ?? 0) <= 0) added = added.filter((a) => a !== k)
+  }
+
   function setPct(k: string, v: number) {
     pct[k] = v
   }
@@ -124,7 +132,7 @@
     <summary>Edit by size or share</summary>
   <div class="fields">
     {#each fields as k (k)}
-      <label>
+      <label onfocusout={(e) => leave(e, k)}>
         <span class="n">{name(k)}</span>
         <input type="number" min="0" max="100" step="1" value={fieldValue(`${k}%`, round1(pct[k] ?? 0))} oninput={(e) => input(e, `${k}%`, k, 100, 1, (v) => setPct(k, v))} onblur={() => (typing = null)} aria-label="{name(k)} share in percent" />%
         <input type="number" min="0" step="0.5" value={fieldValue(`${k}G`, +((((pct[k] ?? 0) / 100) * total) / div).toFixed(unit === 'GiB' ? 2 : 0))} oninput={(e) => input(e, `${k}G`, k, total / div, unit === 'GiB' ? 2 : 0, (v) => setGiB(k, v))} onblur={() => (typing = null)} aria-label="{name(k)} size in {unit}" />{unit}
