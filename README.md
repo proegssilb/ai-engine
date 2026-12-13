@@ -138,19 +138,24 @@ busy). Against the MVP list in [features.md](docs/features.md):
 
 | Area | Done | Not yet |
 |---|---|---|
-| Install | one binary (daemon, worker, CLI); config file; CUDA build (links; GPU run pending); systemd unit (`contrib/systemd`); portable CPU builds (x86-64 v2/v3/v4, `AIE_CPU_TARGET`); `tools/release.sh` and `install.sh` (see below for what is verified) | CUDA release asset never built end to end; v4 build compiled but not run (no AVX-512 here) |
+| Install | one binary (daemon, worker, CLI); config file; CUDA build (links; GPU run pending); systemd unit (`contrib/systemd`); portable CPU builds (x86-64 v2/v3/v4, `AIE_CPU_TARGET`); `tools/release.sh` and `install.sh` (see below for what is verified) | CUDA release builds not yet run on a GPU; v4 build compiled but not run (no AVX-512 here) |
 | Models | pull by Hugging Face shorthand and from OCI registries (verified, resumable, split models); local GGUF files; list, remove; several stores, one per disk, chosen at pull (`--store`) | registry credentials (v1) |
 | Serving | ollama and OpenAI APIs with streaming; several models at once; keep-alive; one request at a time per model copy, with optional copies per model (#17) | |
 | Placement | anatomy; auto-place (llama.cpp's fit); intents by share per tier; fit check by our estimate, then llama.cpp's dry run before loading; apply on reload; every load verified weight by weight; web UI with machine view and placement editor (`/ui/`) | KV cache placement (v1) |
 | Monitoring | per model: requests, tokens, prompt and generation speed, disk-tier residency (`/api/aie/stats`, UI); per device: free memory and what each model holds (`/api/aie/machine`); the machine view's RAM bar shows the last minute of host memory (ours, free, other, disk cache; blurred by how much each border moved), per NUMA node on multi-socket machines (verified on a one-node machine only); placement panel shows per-device weights/KV/scratch, expert cache split and disk-tier residency | Prometheus (v1) |
 
-Release tooling, verified so far: a non-native (`x86-64-v3`) build passes the
-end-to-end test; `tools/release.sh` produces tarballs and `SHA256SUMS`;
-`install.sh` is shellcheck-clean and tested against a local mirror (detection,
-checksum, upgrade in place). Not verified: the `--service` path on a real
-systemd host, the CUDA variant build, running the v2 and v4 builds, and
-downloading from GitHub itself (no release exists yet).
-CI (`.github/workflows/`: fmt, clippy, tests, UI check and build on every push and PR; a release workflow on `v*` tags builds the CPU levels and uploads them with `SHA256SUMS`) has never run: it is untested until first pushed, and the CUDA release build is a TODO there.
+Release tooling: tagging `vX.Y.Z` (matching the workspace version in
+`Cargo.toml` and a `CHANGELOG.md` section) runs `.github/workflows/release.yml`,
+which builds every CPU level, plain and CUDA, on Ubuntu 22.04 (glibc 2.35),
+smoke-tests the CPU binaries, and publishes them with `SHA256SUMS` and the
+changelog section as release notes. Pull requests that change the release
+tooling run the same builds without publishing. `install.sh` is
+shellcheck-clean and tested against a local mirror (detection, checksum,
+upgrade in place). Not verified: the `--service` path on a real systemd host,
+running the CUDA builds made in CI on a GPU, and running the v4 build.
+CI (`.github/workflows/ci.yml`: fmt, clippy, tests, UI check and build) runs
+on every push to main and every PR. The tests that need a real model skip
+themselves there, so CI doesn't exercise inference.
 
 ## Layout
 

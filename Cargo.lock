@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "ai-engine"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "aie-daemon",
  "aie-sys",
@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "aie-anatomy"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "aie-gguf",
  "serde",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "aie-daemon"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "aie-anatomy",
  "aie-gguf",
@@ -57,11 +57,11 @@ dependencies = [
 
 [[package]]
 name = "aie-gguf"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "aie-llama"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "aie-anatomy",
  "aie-gguf",
@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "aie-plan"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "aie-anatomy",
  "aie-gguf",
@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "aie-proto"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "prost",
  "tonic",
@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "aie-store"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "aie-gguf",
  "axum",
@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "aie-sys"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "libc",
  "rustix",
@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "aie-worker"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "aie-anatomy",
  "aie-gguf",
