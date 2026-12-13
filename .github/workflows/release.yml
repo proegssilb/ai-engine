@@ -74,7 +74,7 @@ jobs:
           sudo unzip -q -o protoc-29.3-linux-x86_64.zip -d /usr/local bin/protoc 'include/*'
           rm protoc-29.3-linux-x86_64.zip
           protoc --version
-      - name: CUDA 12.4 toolkit (compiler, runtime, cuBLAS and the driver stub; no driver)
+      - name: CUDA 12.4 toolkit (compiler, runtime, cuBLAS, NVML header and the driver stub; no driver)
         if: matrix.cuda
         run: |
           curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
@@ -82,7 +82,8 @@ jobs:
           rm cuda-keyring_1.1-1_all.deb
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cuda-nvcc-12-4 cuda-cccl-12-4 cuda-cudart-dev-12-4 libcublas-dev-12-4 cuda-driver-dev-12-4
+            cuda-nvcc-12-4 cuda-cccl-12-4 cuda-cudart-dev-12-4 libcublas-dev-12-4 cuda-driver-dev-12-4 \
+            cuda-nvml-dev-12-4
           # build.rs looks in /usr/local/cuda/lib64.
           [ -e /usr/local/cuda ] || sudo ln -s /usr/local/cuda-12.4 /usr/local/cuda
           echo /usr/local/cuda/bin >> "$GITHUB_PATH"
