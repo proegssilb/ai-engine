@@ -32,7 +32,9 @@ export class ModelEdit implements EditState {
     const bulkKey = p.anatomy.moe ? 'RoutedExperts' : 'DenseFfn'
     const layerBytes = Object.entries(p.anatomy.subsystems)
       .filter(([k]) => !['embeddings', 'output head', 'other', bulkLabel].includes(k))
-      .reduce((s, [, b]) => s + b, 0)
+      .reduce((s, [, b]) => s + b, 0) +
+      // in-layer "other" goes with the layers, and the planner counts it with them
+      Math.max(0, (p.anatomy.subsystems['other'] ?? 0) - (p.anatomy.other_outside_layers ?? 0))
     const i = p.intent
     if (i) {
       this.mode = 'custom'

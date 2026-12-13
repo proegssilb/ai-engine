@@ -153,6 +153,8 @@ export interface Placement {
     subsystems: Record<string, number>
     /** bytes of "other" in no layer: they stay in the model file; the rest follow their layer */
     other_outside_layers?: number
+    /** what "other" holds, by tensor name with the layer number taken out, biggest first */
+    other_parts?: OtherPart[]
   }
   intent: Intent | null
   /** a saved placement that isn't loaded: subsystem -> tier key -> bytes it would use */
@@ -344,4 +346,14 @@ export function tierLabel(key: string): string {
 export function tierFromKey(key: string): Tier {
   if (key.startsWith('gpu')) return { Gpu: Number(key.slice(3)) }
   return key === 'ram' ? 'Ram' : 'Disk'
+}
+
+/** One kind of tensor in a model's "other" group. */
+export interface OtherPart {
+  /** `blk.*.name.weight` for one in every layer */
+  name: string
+  tensors: number
+  bytes: number
+  /** inside layers, so it goes where the core layers go; else it stays in the model file */
+  in_layers: boolean
 }

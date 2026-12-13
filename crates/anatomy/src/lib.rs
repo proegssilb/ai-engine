@@ -28,7 +28,10 @@ pub const MAX_LAYERS: u64 = 4096;
 pub enum Subsystem {
     /// Token embeddings (`token_embd`, `per_layer_token_embd`).
     Embeddings,
-    /// Attention projections (`attn_q/k/v/output`).
+    /// The layer's token mixer: attention projections (`attn_q/k/v/output`),
+    /// a recurrent mixer's in its place (`ssm_*` as in gated DeltaNet or
+    /// Mamba, RWKV's `time_mix_*`, LFM2's `shortconv.*`), and a
+    /// sparse-attention indexer (`indexer.*`).
     Attention,
     /// Normalisation weights inside layers (`attn_norm`, `ffn_norm`, `attn_q_norm`, ...).
     Norms,
@@ -42,12 +45,17 @@ pub enum Subsystem {
     DenseFfn,
     /// Final norm and output projection (`output_norm`, `output`).
     OutputHead,
+    /// What carries the hidden state between a layer's blocks rather than
+    /// computing in them: hyper-connection streams (`hc_*`), per-layer
+    /// embedding injection (`ple_*`), and the MTP head's input projection
+    /// (`nextn.eh_proj`, `nextn.hc_*`). Small, and always with its layer.
+    Wiring,
     /// Anything else (rope tables, unknown tensors).
     Other,
 }
 
 impl Subsystem {
-    pub const ALL: [Subsystem; 9] = [
+    pub const ALL: [Subsystem; 10] = [
         Subsystem::Embeddings,
         Subsystem::Attention,
         Subsystem::Norms,
@@ -56,6 +64,7 @@ impl Subsystem {
         Subsystem::SharedExperts,
         Subsystem::DenseFfn,
         Subsystem::OutputHead,
+        Subsystem::Wiring,
         Subsystem::Other,
     ];
 
@@ -69,6 +78,7 @@ impl Subsystem {
             Subsystem::SharedExperts => "shared experts",
             Subsystem::DenseFfn => "dense ffn",
             Subsystem::OutputHead => "output head",
+            Subsystem::Wiring => "layer wiring",
             Subsystem::Other => "other",
         }
     }
@@ -94,10 +104,22 @@ pub fn classify(name: &str) -> (Subsystem, Option<u32>) {
             Subsystem::Router
         } else if base.contains("norm") {
             Subsystem::Norms
-        } else if base.starts_with("attn_") {
+        } else if base.starts_with("attn_")
+            || base.starts_with("ssm_")
+            || base.starts_with("time_mix")
+            || base.starts_with("shortconv")
+            || base.starts_with("indexer.")
+        {
             Subsystem::Attention
         } else if base.starts_with("ffn_") {
             Subsystem::DenseFfn
+        } else if base.starts_with("nextn.embed_tokens") {
+            Subsystem::Embeddings
+        } else if base.starts_with("nextn.shared_head") {
+            Subsystem::OutputHead
+        } else if base.starts_with("hc_") || base.starts_with("ple_") || base.starts_with("nextn.")
+        {
+            Subsystem::Wiring
         } else {
             Subsystem::Other
         };
@@ -594,6 +616,78 @@ mod tests {
         ];
         for (name, s, l) in cases {
             assert_eq!(classify(name), (s, l), "{name}");
+        }
+    }
+
+    /// Every tensor `qwen4exp` loads (vendored llama.cpp,
+    /// `src/models/qwen4exp.cpp`), in a named group: none in "other".
+    #[test]
+    fn qwen4_tensors_all_have_a_group() {
+        use Subsystem::*;
+        let cases = [
+            ("token_embd.weight", Embeddings),
+            ("per_layer_token_embd.weight", Embeddings),
+            ("output.weight", OutputHead),
+            ("output_hc_norm.weight", OutputHead),
+            ("output_hc_down.weight", OutputHead),
+            ("output_hc_up.weight", OutputHead),
+            // full-attention (QSA) layers
+            ("blk.3.attn_q.weight", Attention),
+            ("blk.3.attn_output.weight", Attention),
+            ("blk.3.attn_q_norm.weight", Norms),
+            ("blk.3.indexer.q_proj.weight", Attention),
+            ("blk.3.indexer.k_proj.weight", Attention),
+            ("blk.3.indexer.k_norm.weight", Norms),
+            // gated DeltaNet layers
+            ("blk.0.attn_qkv_gate.weight", Attention),
+            ("blk.0.attn_qkv.weight", Attention),
+            ("blk.0.attn_gate.weight", Attention),
+            ("blk.0.ssm_beta_alpha.weight", Attention),
+            ("blk.0.ssm_beta.weight", Attention),
+            ("blk.0.ssm_conv1d.weight", Attention),
+            ("blk.0.ssm_dt.bias", Attention),
+            ("blk.0.ssm_a", Attention),
+            ("blk.0.ssm_norm.weight", Norms),
+            ("blk.0.ssm_out.weight", Attention),
+            // hyper-connection streams and per-layer embeddings
+            ("blk.0.hc_attn_norm.weight", Norms),
+            ("blk.0.hc_attn_up.weight", Wiring),
+            ("blk.0.hc_attn_down_inject.weight", Wiring),
+            ("blk.0.hc_attn_down.weight", Wiring),
+            ("blk.0.hc_attn_inject.weight", Wiring),
+            ("blk.0.hc_ffn_up.weight", Wiring),
+            ("blk.0.hc_ffn_down_inject.weight", Wiring),
+            ("blk.0.ple_key.weight", Wiring),
+            ("blk.0.ple_value.weight", Wiring),
+            ("blk.0.ple_conv1d.weight", Wiring),
+            ("blk.0.ple_norm_key.weight", Norms),
+            // MoE
+            ("blk.0.ffn_gate_inp.weight", Router),
+            ("blk.0.ffn_gate_up_exps.weight", RoutedExperts),
+            ("blk.0.ffn_down_exps.weight", RoutedExperts),
+            ("blk.0.ffn_gate_inp_shexp.weight", SharedExperts),
+            ("blk.0.ffn_up_shexp.weight", SharedExperts),
+            // the MTP head
+            ("blk.40.nextn.eh_proj.weight", Wiring),
+            ("blk.40.nextn.enorm.weight", Norms),
+            ("blk.40.nextn.hnorm.weight", Norms),
+            ("blk.40.nextn.hc_head_norm.weight", Norms),
+            ("blk.40.nextn.hc_head_down.weight", Wiring),
+            ("blk.40.nextn.hc_head_up.weight", Wiring),
+        ];
+        for (name, s) in cases {
+            assert_eq!(classify(name).0, s, "{name}");
+        }
+        // other models' MTP heads carry vocabulary-sized tensors: not wiring
+        let cases = [
+            ("blk.92.nextn.embed_tokens.weight", Embeddings),
+            ("blk.92.nextn.shared_head_head.weight", OutputHead),
+            ("blk.92.nextn.shared_head_norm.weight", Norms),
+            ("blk.0.shortconv.in_proj.weight", Attention),
+            ("blk.0.time_mix_key.weight", Attention),
+        ];
+        for (name, s) in cases {
+            assert_eq!(classify(name).0, s, "{name}");
         }
     }
 

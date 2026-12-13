@@ -155,6 +155,34 @@ fn other_outside_layers(a: &Anatomy) -> u64 {
         .sum()
 }
 
+/// What's in the "other" subsystem, by tensor name with the layer number
+/// taken out (`blk.*.foo.weight`): how many tensors, how many bytes, and
+/// whether they're inside layers (and so follow them). Biggest first.
+fn other_parts(a: &Anatomy) -> Vec<Value> {
+    let mut by: BTreeMap<String, (u64, u64, bool)> = BTreeMap::new();
+    for p in &a.parts {
+        if p.subsystem != aie_anatomy::Subsystem::Other {
+            continue;
+        }
+        let family = match (p.layer, p.name.strip_prefix("blk.")) {
+            (Some(_), Some(rest)) => {
+                format!("blk.*.{}", rest.split_once('.').map_or("", |(_, r)| r))
+            }
+            _ => p.name.clone(),
+        };
+        let e = by.entry(family).or_insert((0, 0, p.layer.is_some()));
+        e.0 += 1;
+        e.1 += p.bytes;
+    }
+    let mut out: Vec<(String, (u64, u64, bool))> = by.into_iter().collect();
+    out.sort_by(|x, y| y.1.1.cmp(&x.1.1).then_with(|| x.0.cmp(&y.0)));
+    out.into_iter()
+        .map(|(name, (tensors, bytes, in_layers))| {
+            json!({ "name": name, "tensors": tensors, "bytes": bytes, "in_layers": in_layers })
+        })
+        .collect()
+}
+
 /// Bytes per subsystem per tier key, as a plan puts them.
 fn planned_by_subsystem(a: &Anatomy, plan: &Plan) -> BTreeMap<String, BTreeMap<String, u64>> {
     let mut by_sub: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
@@ -289,6 +317,8 @@ pub async fn get_placement(
             // "other" tensors outside any layer: the planner leaves them in
             // the model file (disk tier); the rest follow their layer
             "other_outside_layers": other_outside_layers(&a),
+            // what "other" holds, so an unfamiliar architecture explains itself
+            "other_parts": other_parts(&a),
         },
         "intent": st.0.saved_intent(&r.name)?,
         "loaded": Value::Null,
@@ -736,6 +766,33 @@ mod tests {
                 part("c", Subsystem::DenseFfn, 40),
             ],
         }
+    }
+
+    #[test]
+    fn other_is_listed_by_tensor_name_across_layers() {
+        let mut a = anatomy();
+        let part = |name: &str, layer, bytes| Part {
+            name: name.into(),
+            subsystem: Subsystem::Other,
+            layer,
+            ty: aie_gguf::GgmlType::F32,
+            bytes,
+        };
+        a.parts.extend([
+            part("blk.0.altup_proj.weight", Some(0), 5),
+            part("blk.1.altup_proj.weight", Some(1), 5),
+            part("rope_freqs.weight", None, 3),
+            part("blk.1.laurel_l.weight", Some(1), 20),
+        ]);
+        assert_eq!(
+            json!(other_parts(&a)),
+            json!([
+                { "name": "blk.*.laurel_l.weight", "tensors": 1, "bytes": 20, "in_layers": true },
+                { "name": "blk.*.altup_proj.weight", "tensors": 2, "bytes": 10, "in_layers": true },
+                { "name": "rope_freqs.weight", "tensors": 1, "bytes": 3, "in_layers": false },
+            ])
+        );
+        assert_eq!(other_outside_layers(&a), 3);
     }
 
     #[test]

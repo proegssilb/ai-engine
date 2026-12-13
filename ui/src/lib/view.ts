@@ -3,7 +3,7 @@
 // GPUs and disks, and one chip per (model, subsystem) piece placed on a box.
 // Pure functions, so the real UI and the demo page share them.
 
-import { sockets, type Machine, type MachineModel, type ModelTag, type Placement } from './api'
+import { sockets, type Machine, type MachineModel, type ModelTag, type OtherPart, type Placement } from './api'
 import type { Role } from './pending'
 
 export const GiB = 1 << 30
@@ -87,6 +87,8 @@ export interface SubView {
   order?: number
   /** the part of an intent that places it, if the user can place it */
   edit?: Role
+  /** "other": the tensors it holds, so the row can say what they are */
+  contents?: OtherPart[]
 }
 
 export interface ModelView {
@@ -150,7 +152,7 @@ export const KV: CatalogEntry = {
 const CORE: CatalogEntry = {
   id: 'core',
   label: 'Core layers',
-  desc: 'The always-on path: attention, norms, router and shared experts. Every token passes through it, so it wants the fastest memory.',
+  desc: 'The always-on path: attention (or its recurrent stand-in), norms, router, shared experts and the wiring between blocks. Every token passes through it, so it wants the fastest memory.',
   role: 'core',
   edit: 'layers',
 }
@@ -161,6 +163,7 @@ export const anatomyCatalog: Catalog = (label) => {
     case 'kv':
       return KV
     case 'attention':
+    case 'layer wiring':
     case 'norms':
     case 'router':
     case 'shared experts':
@@ -190,7 +193,7 @@ export const anatomyCatalog: Catalog = (label) => {
       return {
         id: 'other',
         label: 'Other',
-        desc: "Tensors that fit no other group. The ones inside a layer go wherever the core layers go (move the core layers to move them); the few outside any layer stay in the model file.",
+        desc: "Tensors that fit none of the groups above. The ones inside a layer go wherever the core layers go (move the core layers to move them); any outside a layer stay in the model file.",
         role: 'other',
       }
     default:
@@ -402,6 +405,7 @@ export function buildView(input: ViewInput): View {
       }
       sv.bytes += sizes[label] ?? Object.values(planned?.[label] ?? {}).reduce((a, b) => a + b, 0)
       sv.members.push(label)
+      if (label === 'other' && p?.anatomy.other_parts?.length) sv.contents = p.anatomy.other_parts
       for (const [t, b] of Object.entries(planned?.[label] ?? {})) {
         if (b <= 0) continue
         const box = boxOf(t)
