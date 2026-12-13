@@ -10,6 +10,7 @@
 mod common;
 
 use aie_backend::Model as _;
+use aie_candle::{LoadOptions, ModelCode};
 use common::{Kind, LlamaCpp, Remove, candle_greedy, serial, tiny};
 
 const PROMPTS: &[&str] = &[
@@ -20,24 +21,87 @@ const PROMPTS: &[&str] = &[
 ];
 
 fn check(kind: Kind, vocab: &str) {
+    check_with(kind, vocab, None);
+}
+
+/// With `code` forced if given; otherwise the default code of the arch.
+fn check_with(kind: Kind, vocab: &str, code: Option<ModelCode>) {
     let _serial = serial();
     let Some(path) = tiny(kind, vocab) else {
         return;
     };
     let _remove = Remove(path.clone());
     let llama = LlamaCpp::load(&path);
-    let model = aie_candle::Model::load(&path, Some(2)).expect("candle loads");
+    let opts = LoadOptions {
+        model_code: code,
+        ..LoadOptions::with_threads(2)
+    };
+    let model = aie_candle::Model::load(&path, &opts).expect("candle loads");
     for text in PROMPTS {
         let prompt = model.tokenize(text, true).unwrap();
         let want = llama.greedy(&prompt, 32);
         let got = candle_greedy(&model, &prompt, 32);
         assert_eq!(
-            got, want,
-            "{kind:?} with the {vocab} vocabulary, prompt {text:?}"
+            got,
+            want,
+            "{kind:?} ({:?}) with the {vocab} vocabulary, prompt {text:?}",
+            model.model_code()
         );
         eprintln!(
-            "{kind:?}/{vocab} {text:?}: {} tokens agree",
+            "{kind:?}/{vocab}/{:?} {text:?}: {} tokens agree",
+            model.model_code(),
             got.tokens.len()
+        );
+    }
+}
+
+/// The default code (upstream) and our own, forced: both must match.
+/// The widest gap, in logits, by which the default (upstream) code may
+/// prefer another token than llama.cpp did.
+const TOLERANCE: f32 = 0.01;
+
+/// Teacher-forced agreement for the default code: llama.cpp generates, and at
+/// each step candle's own top token must be llama.cpp's, or else within
+/// [`TOLERANCE`] logits of it (a near tie). Prints how many steps missed.
+fn check_teacher_forced(kind: Kind, vocab: &str) {
+    let _serial = serial();
+    let Some(path) = tiny(kind, vocab) else {
+        return;
+    };
+    let _remove = Remove(path.clone());
+    let llama = LlamaCpp::load(&path);
+    let model =
+        aie_candle::Model::load(&path, &LoadOptions::with_threads(2)).expect("candle loads");
+    for text in PROMPTS {
+        let prompt = model.tokenize(text, true).unwrap();
+        let want = llama.greedy(&prompt, 32);
+        let mut session = model.new_session(1024);
+        let mut logits = model.forward_logits(&mut session, &prompt).unwrap();
+        let (mut misses, mut worst) = (0, 0f32);
+        for (i, &t) in want.tokens.iter().enumerate() {
+            let top = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            if top as i32 != t {
+                misses += 1;
+                worst = worst.max(logits[top] - logits[t as usize]);
+            }
+            if i + 1 < want.tokens.len() {
+                logits = model.forward_logits(&mut session, &[t]).unwrap();
+            }
+        }
+        eprintln!(
+            "{kind:?}/{vocab}/{:?} {text:?}: teacher-forced {}/{} agree, widest miss gap {worst:.5} logits",
+            model.model_code(),
+            want.tokens.len() - misses,
+            want.tokens.len()
+        );
+        assert!(
+            worst < TOLERANCE,
+            "{kind:?}/{vocab}, {text:?}: {misses} misses, the widest {worst} logits"
         );
     }
 }
@@ -48,6 +112,11 @@ fn qwen3_matches_llama_cpp() {
 }
 
 #[test]
+fn qwen3_own_code_matches_llama_cpp() {
+    check_with(Kind::Qwen3, "qwen2", Some(ModelCode::Own));
+}
+
+#[test]
 fn qwen3moe_matches_llama_cpp() {
     check(Kind::Qwen3Moe, "qwen2");
 }
@@ -55,6 +124,11 @@ fn qwen3moe_matches_llama_cpp() {
 #[test]
 fn llama_matches_llama_cpp() {
     check(Kind::Llama, "llama-spm");
+}
+
+#[test]
+fn llama_own_code_matches_llama_cpp() {
+    check_with(Kind::Llama, "llama-spm", Some(ModelCode::Own));
 }
 
 #[test]
@@ -71,8 +145,12 @@ fn gemma3_with_rope_scaling_matches_llama_cpp() {
 /// ids and in which tokens end generation.
 #[test]
 fn other_vocabularies_match_llama_cpp() {
-    check(Kind::Qwen3, "llama-spm");
-    check(Kind::Llama, "qwen2");
+    check_with(Kind::Qwen3, "llama-spm", Some(ModelCode::Own));
+    check_with(Kind::Llama, "qwen2", Some(ModelCode::Own));
+    // Upstream rounds nothing to f16 where llama.cpp does, so two nearly
+    // tied tokens can go either way here: see `check_teacher_forced`.
+    check_teacher_forced(Kind::Qwen3, "llama-spm");
+    check_teacher_forced(Kind::Llama, "qwen2");
 }
 
 /// `Tokenizer::is_eog` against llama.cpp's end-of-generation set, over every

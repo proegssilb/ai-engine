@@ -5,6 +5,8 @@
 //! `--release` and `-- --nocapture` to see the numbers: the models are real
 //! sizes.
 //!
+//! Each model runs with its default model code (see the crate docs).
+//!
 //! For each model and prompt: llama.cpp generates 64 tokens greedily; candle
 //! is then fed the prompt and llama.cpp's tokens one at a time ("teacher
 //! forced"), and at each step we check that its own top token is the one
@@ -34,15 +36,35 @@ fn teacher_forced_agreement_on_real_models() {
         return;
     };
     let _serial = serial();
+    let mut failures = Vec::new();
     for path in std::env::split_paths(&list).filter(|p| !p.as_os_str().is_empty()) {
-        compare(&path);
+        compare(&path, &mut failures);
+    }
+    // every prompt is reported before the test fails
+    assert!(
+        failures.is_empty(),
+        "below {REQUIRED}/{TOKENS}: {failures:#?}"
+    );
+}
+
+/// `AIE_CANDLE_TEST_CODE=own` or `upstream` forces the model code (to compare
+/// the two); unset, every model runs its default.
+fn forced_code() -> Option<aie_candle::ModelCode> {
+    match std::env::var("AIE_CANDLE_TEST_CODE").as_deref() {
+        Ok("own") => Some(aie_candle::ModelCode::Own),
+        Ok("upstream") => Some(aie_candle::ModelCode::Upstream),
+        _ => None,
     }
 }
 
-fn compare(path: &Path) {
+fn compare(path: &Path, failures: &mut Vec<String>) {
     let name = path.file_name().unwrap().to_string_lossy().to_string();
     let llama = LlamaCpp::load(path);
-    let model = aie_candle::Model::load(path, None).expect("candle loads the model");
+    let opts = aie_candle::LoadOptions {
+        model_code: forced_code(),
+        ..Default::default()
+    };
+    let model = aie_candle::Model::load(path, &opts).expect("candle loads the model");
     for text in PROMPTS {
         let prompt = model.tokenize(text, true).unwrap();
         let want = llama.greedy(&prompt, TOKENS);
@@ -80,12 +102,12 @@ fn compare(path: &Path) {
             .take_while(|(a, b)| a == b)
             .count();
         eprintln!(
-            "{name} | {text:?} | teacher-forced {hits}/{n} (widest miss gap {worst_gap:.3}) | \
-             free-running identical for {together}/{n}"
+            "{name} ({:?} code) | {text:?} | teacher-forced {hits}/{n} (widest miss gap {worst_gap:.3}) | \
+             free-running identical for {together}/{n}",
+            model.model_code()
         );
-        assert!(
-            hits + (TOKENS - REQUIRED) >= n,
-            "{name}, {text:?}: only {hits} of {n} tokens agree"
-        );
+        if hits + (TOKENS - REQUIRED) < n {
+            failures.push(format!("{name}, {text:?}: only {hits} of {n} tokens agree"));
+        }
     }
 }

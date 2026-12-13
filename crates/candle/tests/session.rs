@@ -4,14 +4,25 @@
 mod common;
 
 use aie_backend::{Error, Model as _, Sampling, Session as _, Stop, Token};
+use aie_candle::ModelCode;
 use common::{Kind, Remove, serial, tiny};
 use std::sync::Arc;
 
-/// A tiny model of `kind` (deleted from disk once loaded).
+/// A tiny model of `kind` with the default model code (deleted from disk
+/// once loaded).
 fn load(kind: Kind) -> Arc<aie_candle::Model> {
+    load_code(kind, None)
+}
+
+/// A tiny model of `kind` with the model code forced, if given.
+fn load_code(kind: Kind, code: Option<ModelCode>) -> Arc<aie_candle::Model> {
     let path = tiny(kind, kind.default_vocab()).expect("vocabulary file");
     let _remove = Remove(path.clone());
-    aie_candle::Model::load(&path, Some(2)).expect("tiny model loads")
+    let opts = aie_candle::LoadOptions {
+        model_code: code,
+        ..aie_candle::LoadOptions::with_threads(2)
+    };
+    aie_candle::Model::load(&path, &opts).expect("tiny model loads")
 }
 
 fn greedy(s: &mut aie_candle::Session, prompt: &[Token], n: usize) -> aie_backend::Generation {
@@ -19,14 +30,16 @@ fn greedy(s: &mut aie_candle::Session, prompt: &[Token], n: usize) -> aie_backen
         .expect("generates")
 }
 
-/// Generating twice with a shared start gives what a fresh session gives,
-/// and the second run says how much it reused.
+/// Our own code cuts its cache at any length: generating twice with a
+/// shared start gives what a fresh session gives, and the second run says
+/// how much it reused.
 #[test]
-fn prefix_reuse_gives_the_same_tokens_as_a_fresh_session() {
+fn own_code_prefix_reuse_gives_the_same_tokens_as_a_fresh_session() {
     let _serial = serial();
     // Gemma has sliding-window layers: the cut must work for them too
-    for kind in [Kind::Qwen3, Kind::Gemma3, Kind::Qwen3Moe] {
-        let model = load(kind);
+    for kind in [Kind::Qwen3, Kind::Llama, Kind::Gemma3, Kind::Qwen3Moe] {
+        let model = load_code(kind, Some(ModelCode::Own));
+        assert_eq!(model.model_code(), ModelCode::Own);
         let a = model
             .tokenize(
                 "The capital of France is a city that many people visit",
@@ -80,11 +93,125 @@ fn prefix_reuse_gives_the_same_tokens_as_a_fresh_session() {
     }
 }
 
+/// Upstream models can't cut their cache: a prompt that extends all of it
+/// reuses it, any other prompt is run from scratch. Both give what a fresh
+/// session gives.
+#[test]
+fn upstream_prefix_extension_reuses_and_divergence_falls_back() {
+    let _serial = serial();
+    for kind in [Kind::Qwen3, Kind::Llama] {
+        let model = load_code(kind, Some(ModelCode::Upstream));
+        assert_eq!(model.model_code(), ModelCode::Upstream);
+        let a = model
+            .tokenize(
+                "The capital of France is a city that many people visit",
+                true,
+            )
+            .unwrap();
+        let fresh = greedy(&mut model.new_session(256), &a, 12);
+        assert_eq!(fresh.reused_tokens, 0);
+
+        // a conversation going on: the first prompt, what was run of its
+        // answer, and more. The answer was decoded token by token, then a
+        // run of several tokens follows.
+        let mut s = model.new_session(256);
+        let first = greedy(&mut s, &a[..7], 5);
+        let held = s.cached_len();
+        assert!(held > 7, "{kind:?}");
+        let mut next = a[..7].to_vec();
+        next.extend(&first.tokens[..held - 7]);
+        next.extend(model.tokenize(" Tell me more.", false).unwrap());
+        let cont = greedy(&mut s, &next, 12);
+        let want = greedy(&mut model.new_session(256), &next, 12);
+        assert_eq!(cont.reused_tokens, held, "{kind:?}: extension");
+        assert_eq!(cont.tokens, want.tokens, "{kind:?}: extension output");
+
+        // and once more, to extend what an extension left in the cache
+        let held = s.cached_len();
+        let mut third = next.clone();
+        third.extend(&cont.tokens[..held - next.len()]);
+        third.extend(model.tokenize(" And then?", false).unwrap());
+        let cont3 = greedy(&mut s, &third, 6);
+        let want3 = greedy(&mut model.new_session(256), &third, 6);
+        assert_eq!(cont3.reused_tokens, held, "{kind:?}: second extension");
+        assert_eq!(
+            cont3.tokens, want3.tokens,
+            "{kind:?}: second extension output"
+        );
+
+        // a prompt that shares a start but then differs: all run again
+        let mut b = a[..7].to_vec();
+        b.extend(
+            model
+                .tokenize(" and other places in Europe", false)
+                .unwrap(),
+        );
+        let div = greedy(&mut s, &b, 8);
+        let want = greedy(&mut model.new_session(256), &b, 8);
+        assert_eq!(div.reused_tokens, 0, "{kind:?}: divergent");
+        assert_eq!(div.tokens, want.tokens, "{kind:?}: divergent output");
+
+        // the same prompt again is not an extension: run again, same text
+        let again = greedy(&mut s, &b, 8);
+        assert_eq!(again.reused_tokens, 0, "{kind:?}: same prompt");
+        assert_eq!(again.tokens, want.tokens);
+
+        // a prompt shorter than the cache (a prefix of it): run again
+        let short = greedy(&mut s, &b[..5], 4);
+        assert_eq!(short.reused_tokens, 0);
+        assert_eq!(
+            short.tokens,
+            greedy(&mut model.new_session(256), &b[..5], 4).tokens
+        );
+
+        // after clear, nothing is shared
+        s.clear();
+        assert_eq!(s.cached_len(), 0);
+        let cleared = greedy(&mut s, &a, 12);
+        assert_eq!(cleared.reused_tokens, 0);
+        assert_eq!(cleared.tokens, fresh.tokens);
+    }
+}
+
+/// The table of defaults, and the overrides.
+#[test]
+fn model_code_defaults_and_overrides() {
+    let _serial = serial();
+    for (kind, want) in [
+        (Kind::Qwen3, ModelCode::Upstream),
+        (Kind::Llama, ModelCode::Upstream),
+        (Kind::Gemma3, ModelCode::Own),
+        (Kind::Gemma3Scaled, ModelCode::Own),
+        (Kind::Qwen3Moe, ModelCode::Own),
+    ] {
+        assert_eq!(load(kind).model_code(), want, "{kind:?}");
+    }
+    // upstream's Qwen 3 MoE has no CPU kernel: a clear error
+    let path = tiny(Kind::Qwen3Moe, Kind::Qwen3Moe.default_vocab()).unwrap();
+    let _remove = Remove(path.clone());
+    let opts = aie_candle::LoadOptions {
+        model_code: Some(ModelCode::Upstream),
+        ..Default::default()
+    };
+    let e = aie_candle::Model::load(&path, &opts)
+        .err()
+        .expect("refused");
+    assert!(
+        e.0.contains("CUDA") && e.0.contains("ModelCode::Own"),
+        "{e}"
+    );
+    // upstream's Gemma 3 may be forced (its text is wrong, it loads and runs)
+    let g = load_code(Kind::Gemma3, Some(ModelCode::Upstream));
+    assert_eq!(g.model_code(), ModelCode::Upstream);
+    let t = g.tokenize("hello there", true).unwrap();
+    assert!(greedy(&mut g.new_session(64), &t, 3).tokens.len() <= 3);
+}
+
 /// The logits after reused and after fresh tokens agree to rounding.
 #[test]
 fn logits_after_a_cut_equal_logits_from_scratch() {
     let _serial = serial();
-    let model = load(Kind::Llama);
+    let model = load_code(Kind::Llama, Some(ModelCode::Own));
     let toks = model.tokenize("one two three four five six", true).unwrap();
     let mut s = model.new_session(128);
     let full = model.forward_logits(&mut s, &toks).unwrap();
@@ -162,7 +289,9 @@ fn another_architecture_is_refused_with_the_reason() {
         .str("general.architecture", "mamba")
         .write_file(&path)
         .unwrap();
-    let err = aie_candle::Model::load(&path, None).err().expect("refused");
+    let err = aie_candle::Model::load(&path, &Default::default())
+        .err()
+        .expect("refused");
     assert!(
         err.0.contains("\"mamba\"") && err.0.contains("qwen3, qwen3moe, llama and gemma3"),
         "{err}"
@@ -196,7 +325,7 @@ fn sampling_with_a_seed_repeats() {
 fn load_tweaked(kind: Kind, tweak: &common::Tweak) -> Result<Arc<aie_candle::Model>, Error> {
     let path = common::tiny_with(kind, kind.default_vocab(), tweak).expect("vocabulary file");
     let _remove = Remove(path.clone());
-    aie_candle::Model::load(&path, Some(2))
+    aie_candle::Model::load(&path, &aie_candle::LoadOptions::with_threads(2))
 }
 
 /// Padding rows in the embedding matrix don't get logits; a vocabulary

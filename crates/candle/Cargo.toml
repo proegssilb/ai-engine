@@ -8,7 +8,7 @@ publish.workspace = true
 
 [features]
 # candle on CUDA (needs nvcc). Not built or tested yet.
-cuda = ["candle-core/cuda", "candle-nn/cuda"]
+cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
 
 [dependencies]
 aie-backend = { path = "../backend" }
@@ -16,6 +16,7 @@ aie-gguf = { path = "../gguf" }
 aie-tokenizer = { path = "../tokenizer" }
 candle-core = "0.11"
 candle-nn = "0.11"
+candle-transformers = "0.11"
 # candle runs its CPU kernels on rayon's pool; a pool of our own sets the thread count.
 rayon = "1"
 
