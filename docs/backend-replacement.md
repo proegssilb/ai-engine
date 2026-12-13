@@ -310,9 +310,20 @@ change.
   (weights plus an f32 KV cache) instead of llama.cpp's measured one. The
   daemon sets `RAYON_NUM_THREADS` and `CANDLE_NUM_THREADS` when it starts a
   candle worker, because candle reads them once per process.
-- **2b-2: MoE speed**, separately (the CPU expert kernel).
+- **2b-2 (in review): MoE speed**, see below.
 - **2c: GPU and per-tensor placement**, split GGUF files, memory accounting
   from our own allocations, and the planner's candle placement map.
+
+**Phase 2b-2: faster CPU MoE (done in `aie-candle`).** The expert weights are
+cut into row chunks, and a layer step runs as two thread-pool jobs (gate/up,
+then down) instead of three matrix products per expert, which took candle's
+CPU decode on Qwen3-30B-A3B Q4_K_M from about 0.45x to 0.75x llama.cpp and
+prefill from about 0.15x to 0.6-1.0x in the spike. Routing is unchanged.
+Candle's pool size comes from `CANDLE_NUM_THREADS` / `RAYON_NUM_THREADS`,
+which the daemon must set. Still carried on the CPU: the calling thread sits
+out jobs and idle workers spin, the activation is quantized per work item
+(instead of once per token, or with Q4_K repacked tiles), and the AVX2
+kernels are slower than ggml's. Fused QKV is deferred.
 
 **Phase 3: batching and the prefix cache.** Block KV cache, continuous
 batching in the worker, the prefix cache under sticky sessions. Lifts the
