@@ -5,7 +5,7 @@ is a go/no-go check before any engine code is written on candle. It asks two
 things. Does candle compute the same model as llama.cpp? And is it fast
 enough, above all on the CPU, where hybrid placement runs the MoE experts?
 
-**CPU gate: not passed on AVX2-only hardware.** Correctness passes. Speed
+**CPU gate: not passed on the user's Ryzen.** Correctness passes. Speed
 on the user's Ryzen 7 5800X (AVX2/FMA/F16C, no AVX-512, VNNI or AMX) with the
 real Qwen3-30B-A3B Q4_K_M does not.
 
@@ -19,9 +19,11 @@ real Qwen3-30B-A3B Q4_K_M does not.
    (route, then each expert as three quantized matmuls on its tokens). It
    matches llama.cpp token for token on a random-weight MoE.
 3. **Speed on the Ryzen CPU: decode is about 0.4 to 0.55 times llama.cpp,
-   prompt processing about 0.1 to 0.25 times,** after warm-up. On AVX-512 VNNI
-   machines (this container) candle is on par or ahead at Q8_0 and close at
-   Q4_K, so the gap is specific to the AVX2 kernels.
+   prompt processing about 0.1 to 0.25 times,** after warm-up. In this
+   container (AVX-512 VNNI, synthetic 30B-A3B shapes) warmed decode is about
+   0.8 to 0.9 times, and forcing candle onto its AVX2 kernels did not slow it
+   down. So the cause of the VM gap is not pinned down yet: AVX2 kernels on
+   AMD, memory bandwidth and per-expert overhead are all still candidates.
 4. **GPU (V100-class): correct, but behind.** Decode on the 30B is about 0.45
    times llama.cpp, prefill about 0.2 times.
 
@@ -162,7 +164,7 @@ Warm-up took 27 s for candle and 4 s for llama.cpp.
 Agreement: fact and code 32 of 32. List: 13 free-running, then a near-tie.
 Teacher-forced 31 of 32, gap 0.046.
 
-### Why candle is slow on AVX2
+### Why candle is slow on the Ryzen (candidates, not confirmed)
 
 - **Lazy expert repacking.** candle repacks each quantized matrix into its
   CPU kernel layout the first time it is used. That costs about 1 ms per
@@ -170,10 +172,13 @@ Teacher-forced 31 of 32, gap 0.046.
   this inside the timed run. A long warm-up touches every expert and about
   doubled candle's speed (run a to run b). The repack should move to load
   time, or happen on a background thread.
-- **AVX2 kernels behind ggml's.** candle's AVX2 Q4_K and Q6_K dot products are
-  slower than ggml's. After warm-up decode is 0.4 to 0.55 times. On AVX-512
-  VNNI machines candle's repacked kernels are on par or ahead, so the AVX2
-  tier is the weak part, and AVX2 is what most consumer CPUs have.
+- **AVX2 kernels behind ggml's (unconfirmed).** candle's AVX2 Q4_K and Q6_K
+  dot products may be slower than ggml's. The container repro below did not
+  show it: candle forced to AVX2 was not slower than its VNNI run. A profile
+  on the Ryzen (needs `perf`, not installed there) would settle it.
+- **Memory bandwidth (unconfirmed).** The real 30B touches far more weight
+  bytes per token than the 4-layer synthetic model, so a less cache-friendly
+  layout would hurt more on the VM than in the container.
 - **Per-expert prefill overhead.** The CPU MoE runs experts one at a time.
   With 5 to 22 tokens spread over 128 experts, each expert sees about one
   token, so prefill is a pile of tiny matmuls. That gives 0.1 to 0.25 times.
