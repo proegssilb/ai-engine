@@ -137,7 +137,10 @@ How to read it:
 
 - **GPU (V100) and the real Qwen3-30B-A3B at Q4_K_M.** That model doesn't
   fit this container (15 GB RAM, no GPU). The run needs the VM:
-  `cargo build --release --features cuda`, then `compare` on the model. On
+  `cargo build --release --features cuda`, then `compare` on the model
+  (`--prompts short` skips the long prompt). The engines run one after the
+  other (llama.cpp on every prompt, dropped, then candle), so only one copy
+  of the model is resident at a time and an 18 GB model fits one 32 GB GPU. On
   CUDA, candle's own fused MoE kernel is used instead of the CPU one. With
   `--features cuda`, llama.cpp also offloads all layers to the GPU, so the run
   compares GPU with GPU.

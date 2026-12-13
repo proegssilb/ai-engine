@@ -49,16 +49,23 @@ fn main() -> Result<()> {
         Some("compare") => {
             let mut tokens = 64;
             let mut models = Vec::new();
+            let mut short_only = false;
             let mut it = args[1..].iter();
             while let Some(a) = it.next() {
                 if a == "--tokens" {
                     tokens = it.next().context("--tokens N")?.parse()?;
+                } else if a == "--prompts" {
+                    match it.next().map(String::as_str) {
+                        Some("short") => short_only = true,
+                        Some("all") => short_only = false,
+                        _ => bail!("--prompts short|all"),
+                    }
                 } else {
                     models.push(PathBuf::from(a));
                 }
             }
             if models.is_empty() {
-                bail!("compare <model.gguf>... [--tokens N]");
+                bail!("compare <model.gguf>... [--tokens N] [--prompts short]");
             }
             aie_llama::init();
             println!(
@@ -66,7 +73,7 @@ fn main() -> Result<()> {
             );
             println!("|---|---|---|---|---|---|---|---|---|");
             for m in &models {
-                compare(m, tokens)?;
+                compare(m, tokens, short_only)?;
             }
             Ok(())
         }
@@ -80,7 +87,9 @@ fn main() -> Result<()> {
             tiny_moe(Path::new(out), &shape)
         }
         _ => {
-            bail!("usage: candle-spike compare <model.gguf>... [--tokens N] | tiny-moe <out.gguf>")
+            bail!(
+                "usage: candle-spike compare <model.gguf>... [--tokens N] [--prompts short] | tiny-moe <out.gguf>"
+            )
         }
     }
 }
@@ -92,7 +101,7 @@ struct Run {
     decode: Duration,
 }
 
-fn compare(path: &Path, n: usize) -> Result<()> {
+fn compare(path: &Path, n: usize, short_only: bool) -> Result<()> {
     let g = aie_gguf::Gguf::open_header(path)?;
     let tok = aie_tokenizer::Tokenizer::from_gguf(&g).map_err(|e| anyhow::anyhow!("{e}"))?;
     let arch = g
@@ -108,41 +117,62 @@ fn compare(path: &Path, n: usize) -> Result<()> {
     {
         opts.settings.n_gpu_layers = 999;
     }
-    let model = Arc::new(aie_llama::Model::load(path, &opts)?);
-    let mut cand = Candle::load(path, &arch)?;
-    // warm both up, so first-call costs don't land in the first row
-    {
-        let p = tok
-            .tokenize("warm up", true)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let mut ctx = aie_llama::Context::new(model.clone(), ContextParams::default())?;
-        ctx.generate(&p, 4, &Sampling::greedy(), |_| true)?;
-        cand.greedy(&p, 4)?;
+    // one engine at a time, so only one copy of the model is resident:
+    // llama.cpp runs every prompt first and is dropped before candle loads
+    let warm = tok
+        .tokenize("warm up", true)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut prompt_set = prompts();
+    if short_only {
+        prompt_set.retain(|(label, _)| *label != "long");
     }
-    for (label, text) in prompts() {
+    let mut tokenized = Vec::new();
+    for (label, text) in prompt_set {
         let prompt = tok
             .tokenize(&text, true)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let mut ctx = aie_llama::Context::new(
-            model.clone(),
-            ContextParams {
-                n_ctx: 2048,
-                ..ContextParams::default()
-            },
-        )?;
-        let out = ctx.generate(&prompt, n, &Sampling::greedy(), |_| true)?;
-        // llama.cpp's forward passes after the prompt: one per token but the
-        // last, plus one more when it went on to sample an end token
-        let ll_passes = out.tokens.len().saturating_sub(1)
-            + usize::from(out.stop == aie_backend::Stop::EndOfText);
-        let ll = Run {
-            tokens: out.tokens.clone(),
-            prefill: out.prefill,
-            decode: out.decode,
-        };
+        tokenized.push((label, prompt));
+    }
+    // per prompt: llama.cpp's run and its decode pass count
+    let mut lls: Vec<(Run, usize)> = Vec::new();
+    {
+        let model = Arc::new(aie_llama::Model::load(path, &opts)?);
+        {
+            let mut ctx = aie_llama::Context::new(model.clone(), ContextParams::default())?;
+            ctx.generate(&warm, 4, &Sampling::greedy(), |_| true)?;
+        }
+        for (_, prompt) in &tokenized {
+            let mut ctx = aie_llama::Context::new(
+                model.clone(),
+                ContextParams {
+                    n_ctx: 2048,
+                    ..ContextParams::default()
+                },
+            )?;
+            let out = ctx.generate(prompt, n, &Sampling::greedy(), |_| true)?;
+            // llama.cpp's forward passes after the prompt: one per token but
+            // the last, plus one more when it went on to sample an end token
+            let ll_passes = out.tokens.len().saturating_sub(1)
+                + usize::from(out.stop == aie_backend::Stop::EndOfText);
+            lls.push((
+                Run {
+                    tokens: out.tokens.clone(),
+                    prefill: out.prefill,
+                    decode: out.decode,
+                },
+                ll_passes,
+            ));
+            // ctx drops here, before the next one
+        }
+        // model drops here (the contexts are gone, so this is the last Arc)
+    }
+    let mut cand = Candle::load(path, &arch)?;
+    cand.greedy(&warm, 4)?;
+    for ((label, prompt), (ll, ll_passes)) in tokenized.iter().zip(lls) {
+        let (label, prompt, ll_passes) = (*label, prompt.as_slice(), ll_passes);
         // candle generates as many as llama.cpp did (it stops at end of
         // generation), so the decode numbers cover the same work
-        let cd = cand.greedy(&prompt, ll.tokens.len().max(1))?;
+        let cd = cand.greedy(prompt, ll.tokens.len().max(1))?;
         let agree = ll
             .tokens
             .iter()
@@ -158,7 +188,7 @@ fn compare(path: &Path, n: usize) -> Result<()> {
                 cd.tokens.get(agree)
             )
         };
-        let forced = cand.forced(&prompt, &ll.tokens)?;
+        let forced = cand.forced(prompt, &ll.tokens)?;
         let hits = forced.iter().filter(|f| f.0).count();
         let worst = forced
             .iter()
