@@ -49,23 +49,60 @@ fn cases(path: &Path) -> Vec<(String, Vec<i32>)> {
         .collect()
 }
 
-#[test]
-fn qwen2_matches_llama_cpps_expected_tokens() {
-    let Some(path) = vocab("qwen2") else { return };
+/// Every case of a test file gives llama.cpp's ids, and the pieces of those
+/// ids spell the text again. SentencePiece puts a space in front of the
+/// text (`space_prefix`), which llama.cpp's detokenizer drops again.
+fn matches_expected(name: &str, space_prefix: bool) {
+    let Some(path) = vocab(name) else { return };
     let tok = open(&path);
     let cases = cases(&path);
     assert!(cases.len() > 30, "the test file has its cases");
     for (text, want) in cases {
         let got = tok.tokenize(&text, false).unwrap();
-        assert_eq!(got, want, "tokenizing {text:?}");
-        // and back: the pieces spell the text again
+        assert_eq!(got, want, "{name}: tokenizing {text:?}");
         let bytes: Vec<u8> = got.iter().flat_map(|&t| tok.piece(t, false)).collect();
-        assert_eq!(
-            String::from_utf8_lossy(&bytes),
-            text,
-            "detokenizing {text:?}"
-        );
+        let back = String::from_utf8_lossy(&bytes);
+        let back = match back.strip_prefix(' ') {
+            Some(rest) if space_prefix => rest,
+            _ => &back,
+        };
+        assert_eq!(back, text, "{name}: detokenizing {text:?}");
     }
+}
+
+#[test]
+fn qwen2_matches_llama_cpps_expected_tokens() {
+    matches_expected("qwen2", false);
+}
+
+/// GPT-2's split, which SmolLM's pre-tokenizer runs after splitting digits.
+#[test]
+fn gpt2_matches_llama_cpps_expected_tokens() {
+    matches_expected("gpt-2", false);
+}
+
+/// Llama 2's SentencePiece vocabulary: the same tokenizer kind as Gemma's.
+#[test]
+fn llama_spm_matches_llama_cpps_expected_tokens() {
+    matches_expected("llama-spm", true);
+}
+
+#[test]
+fn spm_adds_bos_and_reads_its_specials() {
+    let Some(path) = vocab("llama-spm") else {
+        return;
+    };
+    let tok = open(&path);
+    // BOS (1) by default, and `</s>` read as EOS only when asked
+    let with = tok.tokenize("hi</s>", true).unwrap();
+    assert_eq!(with[0], 1);
+    assert_eq!(*with.last().unwrap(), 2);
+    assert!(!tok.tokenize("hi</s>", false).unwrap().contains(&2));
+    // "▁" renders as a space; a byte token as its byte
+    let hi = tok.tokenize(" hi", false).unwrap();
+    let text: Vec<u8> = hi.iter().flat_map(|&t| tok.piece(t, false)).collect();
+    assert_eq!(text, b"  hi");
+    assert_eq!(tok.piece(3 + 0x0A, false), b"\n");
 }
 
 #[test]
@@ -95,7 +132,9 @@ fn qwen2_special_tokens_are_read_only_when_asked() {
 
 #[test]
 fn other_tokenizers_are_refused_not_guessed() {
-    for name in ["llama-spm", "gpt-2", "llama-bpe"] {
+    // Llama 3's pre-tokenizer isn't in the table yet; BERT's WordPiece
+    // isn't a kind this crate has
+    for name in ["llama-bpe", "bert-bge"] {
         let Some(path) = vocab(name) else { return };
         let g = aie_gguf::Gguf::open_header(&path).unwrap();
         let e = Tokenizer::from_gguf(&g).err().expect("refused");

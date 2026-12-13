@@ -248,12 +248,17 @@ until phase 5.
   engine-specific until a second engine shows what they have in common.
 - `aie-tokenizer` rebuilds the tokenizer from the GGUF's own metadata on the
   `tokenizers` crate, following llama.cpp's rules for special tokens and
-  rendering. It supports byte-level BPE with Qwen's pre-tokenizer (Qwen 2,
-  2.5, 3) and refuses anything else with a reason. It passes all of
-  llama.cpp's own Qwen tokenizer cases, and matches llama.cpp token for token
-  on a corpus and for every token of the vocabulary (both with and without
-  special tokens). The llama.cpp backend keeps tokenizing with llama.cpp; the
-  candle backend will use `aie-tokenizer`.
+  rendering. It has two tokenizer kinds, byte-level BPE and SentencePiece,
+  and BPE pre-tokenizers for Qwen 2/2.5/3, SmolLM and GPT-2. Anything else
+  is refused with a reason. It is built against three families at once so
+  nothing in it is shaped around one model: Qwen 3 (BPE), SmolLM2 (BPE,
+  another pre-tokenizer, Llama architecture) and Gemma 3 (SentencePiece).
+  It passes all of llama.cpp's own tokenizer cases for Qwen 2, GPT-2 and
+  Llama 2, and matches llama.cpp token for token on a corpus and for every
+  token of the vocabulary (with and without special tokens) on SmolLM2-135M
+  and Gemma 3 270M, and on tiny zero-weight Qwen 3 and Llama 2 models that
+  CI builds from llama.cpp's test vocabularies. The llama.cpp backend keeps
+  tokenizing with llama.cpp; the candle backend will use `aie-tokenizer`.
 
 **Phase 1: correctness and speed spike (go/no-go).** Under `spikes/candle/`,
 run Qwen3 dense and Qwen3-30B-A3B through candle on CPU and on one V100,

@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "aie-backend"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "serde",
 ]
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "aie-tokenizer"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "aie-backend",
  "aie-gguf",
