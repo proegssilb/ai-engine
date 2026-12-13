@@ -7,11 +7,15 @@
 //! llama.cpp's rules where the two differ: which tokens are special, how
 //! special tokens are split out of the text, and what a token renders as.
 //!
-//! Only what the first model families need is supported: byte-level BPE
-//! (`tokenizer.ggml.model = "gpt2"`) with Qwen's pre-tokenizer
-//! (`tokenizer.ggml.pre = "qwen2"`), which covers Qwen 2, 2.5 and 3. Anything
-//! else is refused with a reason when the tokenizer is built, never
-//! tokenized differently.
+//! Nothing here is per model: the vocabulary, merges, token types and
+//! special tokens all come from the file. Two things limit which files it
+//! takes. The tokenizer kind: byte-level BPE (`tokenizer.ggml.model =
+//! "gpt2"`), which Qwen, Llama 3 and most recent families use; SentencePiece
+//! vocabularies (Llama 2, Gemma) would need a second kind. And the
+//! pre-tokenizer, one table entry per family ([`pre_tokenizer`]): only
+//! Qwen's (`tokenizer.ggml.pre = "qwen2"`, Qwen 2, 2.5 and 3) is in it so
+//! far. Anything else is refused with a reason when the tokenizer is built,
+//! never tokenized differently.
 //!
 //! The rules followed are those of llama.cpp's `src/llama-vocab.cpp` at the
 //! vendored revision; the tests check them against llama.cpp's own
@@ -33,8 +37,17 @@ use tokenizers::{PreTokenizerWrapper, SplitDelimiterBehavior};
 /// spelled out.
 const QWEN2_SPLIT: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
-/// The `tokenizer.ggml.pre` values llama.cpp treats as Qwen 2's pre-tokenizer.
-const QWEN2_PRE: &[&str] = &["qwen2", "deepseek-r1-qwen"];
+/// The pre-tokenizer for a `tokenizer.ggml.pre` value: the regexes llama.cpp
+/// splits text with before BPE, applied in order (llama.cpp's
+/// `regex_exprs`). One entry per family: adding a family is adding its
+/// `pre` names and regexes from llama.cpp's table here, plus a vocabulary
+/// test from `vendor/llama.cpp/models`.
+fn pre_tokenizer(pre: &str) -> Option<&'static [&'static str]> {
+    match pre {
+        "qwen2" | "deepseek-r1-qwen" => Some(&[QWEN2_SPLIT]),
+        _ => None,
+    }
+}
 
 /// Token attributes, as llama.cpp's `llama_token_attr` bits.
 #[allow(dead_code)] // UNUSED is kept to mirror llama.cpp's table
@@ -275,11 +288,11 @@ impl Tokenizer {
             )));
         }
         let pre = g.get_str("tokenizer.ggml.pre").unwrap_or("default");
-        if !QWEN2_PRE.contains(&pre) {
-            return Err(err(format!(
+        let splits = pre_tokenizer(pre).ok_or_else(|| {
+            err(format!(
                 "pre-tokenizer {pre:?} isn't supported yet (only Qwen's, \"qwen2\")"
-            )));
-        }
+            ))
+        })?;
         for key in [
             "tokenizer.ggml.normalizer.nfc",
             "tokenizer.ggml.normalizer.lowercase",
@@ -365,17 +378,23 @@ impl Tokenizer {
             .vocab_and_merges(vocab, merges)
             .build()
             .map_err(|e| err(format!("building the BPE model: {e}")))?;
-        let split = Split::new(
-            SplitPattern::Regex(QWEN2_SPLIT.into()),
-            SplitDelimiterBehavior::Isolated,
-            false,
-        )
-        .map_err(|e| err(format!("the pre-tokenizer regex: {e}")))?;
+        let mut steps = splits
+            .iter()
+            .map(|re| {
+                Split::new(
+                    SplitPattern::Regex((*re).into()),
+                    SplitDelimiterBehavior::Isolated,
+                    false,
+                )
+                .map(PreTokenizerWrapper::Split)
+                .map_err(|e| err(format!("the pre-tokenizer regex: {e}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        steps.push(PreTokenizerWrapper::ByteLevel(ByteLevel::new(
+            false, false, false,
+        )));
         let mut tok = tokenizers::Tokenizer::new(bpe);
-        tok.with_pre_tokenizer(Some(PreTokenizerWrapper::Sequence(Sequence::new(vec![
-            PreTokenizerWrapper::Split(split),
-            PreTokenizerWrapper::ByteLevel(ByteLevel::new(false, false, false)),
-        ]))));
+        tok.with_pre_tokenizer(Some(PreTokenizerWrapper::Sequence(Sequence::new(steps))));
 
         let mut specials: Vec<Token> = (0..texts.len())
             .filter(|&i| attrs[i] & (attr::CONTROL | attr::USER_DEFINED | attr::UNKNOWN) != 0)
