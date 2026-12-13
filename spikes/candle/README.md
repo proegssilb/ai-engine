@@ -5,26 +5,28 @@ is a go/no-go check before any engine code is written on candle. It asks two
 things. Does candle compute the same model as llama.cpp? And is it fast
 enough, above all on the CPU, where hybrid placement runs the MoE experts?
 
-**Answer so far (CPU only): go, with three findings to carry into phase 2.**
+**CPU gate: not passed on AVX2-only hardware.** Correctness passes. Speed
+on the user's Ryzen 7 5800X (AVX2/FMA/F16C, no AVX-512, VNNI or AMX) with the
+real Qwen3-30B-A3B Q4_K_M does not.
 
 1. **Correctness: yes, once a candle bug is fixed.** Qwen 3 and SmolLM2 differ
    from llama.cpp only at near-ties. candle's quantized Gemma 3 uses the wrong
    activation (SiLU instead of GELU). With that fixed, it matches too. The
    bug is still on candle's main branch, which makes it an easy first upstream
-   fix.
+   fix. The real 30B-A3B also agrees, on CPU and on GPU (tables below).
 2. **candle has no CPU MoE.** Its quantized Qwen 3 MoE model (`FusedMoeGGUF`,
    `moe_gemm_gguf`) runs only on CUDA. This spike adds a simple CPU version
    (route, then each expert as three quantized matmuls on its tokens). It
    matches llama.cpp token for token on a random-weight MoE.
-3. **Speed: decode is on par, prefill is behind.** At Qwen3-30B-A3B's real
-   layer shapes (Q8_0), candle decodes at 1.1 to 1.5 times llama.cpp's speed.
-   Prompt processing runs at about 0.7 times on a long prompt and about 0.13
-   to 0.25 times on short ones. That's expected from the per-expert loop and candle's
-   unfused attention, and it's fixable in our own engine (batched expert
-   matmuls, then pulp or upstream kernels; see the plan's risks).
+3. **Speed on the Ryzen CPU: decode is about 0.4 to 0.55 times llama.cpp,
+   prompt processing about 0.1 to 0.25 times,** after warm-up. On AVX-512 VNNI
+   machines (this container) candle is on par or ahead at Q8_0 and close at
+   Q4_K, so the gap is specific to the AVX2 kernels.
+4. **GPU (V100-class): correct, but behind.** Decode on the 30B is about 0.45
+   times llama.cpp, prefill about 0.2 times.
 
-The GPU half (one V100) and the real Qwen3-30B-A3B, quantized as people run
-it (Q4_K_M), still need the VM; see "Not done here".
+Options are in the plan's risks section: fix candle's CPU kernels, write our
+own pulp kernels, or keep llama.cpp for CPU-heavy placements.
 
 ## What was run
 
@@ -141,22 +143,96 @@ How to read it:
   times faster than llama.cpp.
 - With 4 shared vCPUs, the numbers vary by about ±10% between runs.
 
-## Not done here
+## VM results (AMD Ryzen 7 5800X)
 
-- **GPU (V100) and the real Qwen3-30B-A3B at Q4_K_M.** That model doesn't
-  fit this container (15 GB RAM, no GPU). The run needs the VM:
-  `cargo build --release --features cuda`, then `compare` on the model
-  (`--prompts short` skips the long prompt). The engines run one after the
-  other (llama.cpp on every prompt, dropped, then candle), so only one copy
-  of the model is resident at a time and an 18 GB model fits one 32 GB GPU. On
-  CUDA, candle's own fused MoE kernel is used instead of the CPU one. With
-  `--features cuda`, llama.cpp also offloads all layers to the GPU, so the run
-  compares GPU with GPU.
-- **Q4_K speed.** Everything here is Q8_0. Most people run Qwen3-30B-A3B as
-  Q4_K_M, and candle's Q4_K CPU dot product hasn't been timed against ggml's.
+8 cores, 1 thread per core, AVX2/FMA/F16C only, 53 GB RAM. Real
+Qwen3-30B-A3B Q4_K_M, 32 tokens, prompts fact (5 tok), code (22), list (11).
+Both engines use 8 threads. Run c (`CANDLE_NUM_THREADS=8`) matched run b
+within noise, as expected.
+
+| run | engine | pp fact / code / list (t/s) | tg fact / code / list (t/s) |
+|---|---|---|---|
+| a, no warm-up | llama.cpp | 31.0 / 53.2 / 40.6 | 13.5 / 14.0 / 14.4 |
+| a, no warm-up | candle | 1.3 / 3.1 / 3.4 | 2.8 / 5.2 / 5.7 |
+| b, `--warm long` | llama.cpp | 31.7 / 38.8 / 40.8 | 14.1 / 14.0 / 14.3 |
+| b, `--warm long` | candle | 5.4 / 5.1 / 9.9 | 5.8 / 6.6 / 7.8 |
+
+Warm-up took 27 s for candle and 4 s for llama.cpp.
+
+Agreement: fact and code 32 of 32. List: 13 free-running, then a near-tie.
+Teacher-forced 31 of 32, gap 0.046.
+
+### Why candle is slow on AVX2
+
+- **Lazy expert repacking.** candle repacks each quantized matrix into its
+  CPU kernel layout the first time it is used. That costs about 1 ms per
+  matrix, and the 30B has 128 experts times 3 matrices per layer. Run a pays
+  this inside the timed run. A long warm-up touches every expert and about
+  doubled candle's speed (run a to run b). The repack should move to load
+  time, or happen on a background thread.
+- **AVX2 kernels behind ggml's.** candle's AVX2 Q4_K and Q6_K dot products are
+  slower than ggml's. After warm-up decode is 0.4 to 0.55 times. On AVX-512
+  VNNI machines candle's repacked kernels are on par or ahead, so the AVX2
+  tier is the weak part, and AVX2 is what most consumer CPUs have.
+- **Per-expert prefill overhead.** The CPU MoE runs experts one at a time.
+  With 5 to 22 tokens spread over 128 experts, each expert sees about one
+  token, so prefill is a pile of tiny matmuls. That gives 0.1 to 0.25 times.
+  Batched expert matmuls would fix it.
+
+### Reproducing the AVX2 case on an AVX-512 machine
+
+`MISTRALRS_FORCE_AVX2=1` makes candle skip its AVX-512 paths. llama.cpp can't
+be switched down without a rebuild, so it still uses AVX-512 here. These runs
+compare candle on AVX2 with ggml on AVX-512. Container, 4 vCPUs, 4-layer
+30B-A3B shapes at Q4_K_M, random weights, `--tokens 32 --prompts short
+--warm long`:
+
+| run | prompt | llama.cpp pp | candle pp | llama.cpp tg | candle tg |
+|---|---|---|---|---|---|
+| normal (candle AVX-512 VNNI) | fact | 126.1 | 25.1 | 43.9 | 39.6 |
+| normal | code | 276.2 | 40.2 | 48.2 | 41.1 |
+| normal | list | 216.3 | 57.1 | 55.9 | 42.7 |
+| `MISTRALRS_FORCE_AVX2=1` | fact | 155.7 | 84.6 | 47.7 | 52.5 |
+| `MISTRALRS_FORCE_AVX2=1` | code | 291.6 | 59.7 | 52.0 | 46.2 |
+| `MISTRALRS_FORCE_AVX2=1` | list | 233.6 | 72.4 | 49.1 | 41.5 |
+
+Agreement was 32 of 32 free-running and teacher-forced on every prompt. Warm-up
+took 2.9 s (normal) and 3.1 s (AVX2) for candle, 0.49 s and 0.45 s for llama.cpp.
+
+Candle's AVX2 run is not slower than its VNNI run here (noise is about 10%
+or more on shared vCPUs), and the container doesn't show the VM's 0.4 to 0.55 times decode. The container has 4 shared
+vCPUs and AMX, and its llama.cpp uses AVX-512, so the numbers don't map to
+the Ryzen. The repack warm-up cost does show up: candle needs 3 s to warm up
+against 0.5 s for llama.cpp. Treat the VM runs as the reference.
+
+## GPU results (one V100-class Tesla PG500-216, sm_70, 32 GB)
+
+llama.cpp and candle both on the GPU (`--features cuda`). Without the F16
+fix, candle failed on this GPU with "unexpected dtype, expected: BF16, got:
+F32". The qwen3moe dtype F16 fix is now in this branch.
+
+| model | engine | pp fact / code / list / long (t/s) | tg (t/s) |
+|---|---|---|---|
+| Qwen3-0.6B Q8_0 | llama.cpp | 1001 / 1795 / 1289 / 10523 | about 318 to 322 |
+| Qwen3-0.6B Q8_0 | candle | 790 / 2025 / 1303 / 10449 | 185 to 227 |
+| Qwen3-30B-A3B Q4_K_M | llama.cpp | 134.7 / 484.5 / 360.1 / 2163.3 | 140.6 to 141.6 |
+| Qwen3-30B-A3B Q4_K_M | candle | 32.6 / 72.2 / 46.8 / 416.4 | 56.9 to 64.7 |
+
+Agreement: all 64 or teacher-forced 62 of 64, with gaps of 0.14 or less.
+
+On the small dense model, prefill is on par and decode is 0.6 to 0.7 times.
+On the 30B, decode is about 0.45 times and prefill 0.2 to 0.25 times. Causes:
+candle's MoE path has no batched expert prefill, and attention is unfused, so
+each op launches separately. Both
+are fixable in our own engine.
+
+## Not done
+
 - **Logit tolerance.** `aie-llama` doesn't expose logits, and adding that
   would mean new FFI, which the project avoids. Teacher-forced gaps stand
   in for it here. A direct comparison comes with our own engine.
+- **Speed after fixing the causes.** The repack at load time, batched expert
+  matmuls and our own AVX2 kernels haven't been tried.
 
 ## Upstream candidates
 

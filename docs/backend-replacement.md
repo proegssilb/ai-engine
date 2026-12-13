@@ -270,16 +270,21 @@ single sequence. Gates:
   experts run on the CPU, which is where ggml is strongest. If candle is far
   behind, stop and reassess (see risks).
 
-*Status (2026-12-13): CPU half done, go so far*
+*Status (2026-12-13): correctness passes, CPU speed gate not passed on
+AVX2-only CPUs*
 ([spikes/candle/README.md](../spikes/candle/README.md)). Qwen 3, SmolLM2 and
-Gemma 3 (all Q8_0) match llama.cpp up to near-ties, once a candle bug is
-fixed (its quantized Gemma 3 uses SiLU where Gemma uses GELU). candle has no
-CPU MoE (its fused MoE is CUDA-only), so the spike adds a simple one. It
-matches llama.cpp exactly on a random-weight MoE. At Qwen3-30B-A3B's real
-layer shapes, it decodes at 1.1 to 1.5 times llama.cpp's speed on the CPU.
-Prompt processing is behind: 0.7 times on long prompts and far less on short
-MoE prompts. Phase 2 has to close that with batched expert matmuls. Still to
-run, on the VM: one V100, and the real Qwen3-30B-A3B at Q4_K_M.
+Gemma 3 (all Q8_0) and the real Qwen3-30B-A3B (Q4_K_M) match llama.cpp up to
+near-ties, on CPU and GPU, once a candle bug is fixed (its quantized Gemma 3
+uses SiLU where Gemma uses GELU) and the qwen3moe dtype F16 fix is in. candle
+has no CPU MoE (its fused MoE is CUDA-only), so the spike adds a simple one.
+Speed: on an AVX-512 VNNI machine candle's CPU MoE decodes at about 1.1 to 1.3
+times llama.cpp. On a Ryzen 7 5800X (AVX2 only) with the real 30B at Q4_K_M it
+fails the gate: after warm-up, decode is about 0.4 to 0.55 times and prompt
+processing 0.1 to 0.25 times. The causes are lazy expert repacking, slower
+AVX2 Q4_K and Q6_K kernels, and per-expert prefill overhead. On one V100-class
+GPU the 30B decodes at about 0.45 times llama.cpp. The options are in the
+risks section: fix candle's CPU kernels, write our own pulp kernels, or keep
+llama.cpp for CPU-heavy placements.
 
 **Phase 2: `aie-candle` backend, one sequence.** Dense and MoE, per-tensor
 placement across GPUs and RAM, split GGUF through `aie-gguf`, verification by
