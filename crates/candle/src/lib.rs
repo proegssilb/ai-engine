@@ -1,4 +1,6 @@
-//! A GGUF inference engine on candle, in safe Rust, running on the CPU.
+//! A GGUF inference engine on candle, in safe Rust. It runs on the CPU today;
+//! models can be split over several GGUF files and placed per tensor on
+//! several places ([`Placement`]), with GPU creation to come (phase 2c-2).
 //!
 //! It implements [`aie_backend::Model`] and [`aie_backend::Session`] for
 //! four architectures: `qwen3`, `qwen3moe`, `llama` and `gemma3`.
@@ -15,10 +17,16 @@
 //!
 //! | architecture | default | why |
 //! |---|---|---|
+//! | any, in several files or on several devices | our own | upstream takes one file and one device |
 //! | `qwen3` | upstream (`quantized_qwen3`) | |
 //! | `llama` | upstream (`quantized_llama`) | unless the file has `rope_freqs.weight` (Llama 3.1 and later): upstream ignores it, so our own code runs |
 //! | `gemma3` | our own | upstream's `quantized_gemma3` uses SiLU in the feed-forward block where Gemma 3 uses GELU; still unfixed on candle main as of 2026-12-13 |
 //! | `qwen3moe` | our own on the CPU (one-job expert chunks, `moe.rs`), upstream (`quantized_qwen3_moe`) on CUDA | upstream's fused expert kernel exists on CUDA only; forcing upstream on the CPU is an error |
+//!
+//! Upstream models can only use **one device and one file**. A model in
+//! several GGUF files, or with its layers placed on several devices, always
+//! runs on our own code (forcing [`ModelCode::Upstream`] for one is an
+//! error).
 //!
 //! The two differ in how sessions reuse work. Our own code can cut its KV
 //! cache back to any length, so a new prompt reuses the longest start it
@@ -40,10 +48,12 @@
 
 #![forbid(unsafe_code)]
 
+mod accounting;
 mod config;
 mod kv;
 mod moe;
 mod ops;
+mod placement;
 mod sampler;
 mod upstream;
 mod weights;
@@ -55,7 +65,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+pub use accounting::{Allocated, kv_per_token, predict, scratch_bytes};
 pub use config::{Arch, Config};
+pub use placement::{Devices, Place, Placement};
 pub use sampler::Sampler;
 
 /// The longest run of prompt tokens given to our own model code in one
@@ -74,6 +86,9 @@ fn err(e: impl std::fmt::Display) -> Error {
 pub enum ModelCode {
     /// The code of `candle-transformers`.
     ///
+    /// Forcing it for a model in several files or on several devices is an
+    /// error: upstream takes one file and one device.
+    ///
     /// Forcing it for `gemma3` is allowed but gives wrong text: upstream's
     /// `quantized_gemma3` uses SiLU where Gemma 3 uses GELU. Forcing it for
     /// `qwen3moe` is an error on the CPU (upstream's kernel is CUDA only).
@@ -84,8 +99,21 @@ pub enum ModelCode {
 }
 
 /// The model code an architecture gets when the caller doesn't say.
-/// `rope_freqs` is whether the file has a `rope_freqs.weight` tensor.
-pub fn default_model_code(arch: Arch, device: &Device, rope_freqs: bool) -> ModelCode {
+/// `rope_freqs` is whether the file has a `rope_freqs.weight` tensor, and
+/// `single` whether the model is one file on one device.
+///
+/// Upstream models take one file and one device, so a model in several
+/// files, or placed on several devices, always gets our own code, whatever
+/// the architecture.
+pub fn default_model_code(
+    arch: Arch,
+    device: &Device,
+    rope_freqs: bool,
+    single: bool,
+) -> ModelCode {
+    if !single {
+        return ModelCode::Own;
+    }
     match arch {
         Arch::Qwen3 => ModelCode::Upstream,
         // upstream's quantized_llama ignores the per-frequency divisors
@@ -115,9 +143,14 @@ pub struct LoadOptions {
     /// Force one model code for the file's architecture; `None` takes the
     /// default ([`default_model_code`]).
     pub model_code: Option<ModelCode>,
-    /// Where the model runs (the CPU unless the `cuda` feature is on and a
-    /// CUDA device is given; only the CPU is tested).
+    /// Where the whole model runs: shorthand for a [`Placement::single`] on
+    /// this device, used when `placement` is `None`. Only the CPU is tested.
     pub device: Device,
+    /// Where each tensor lives and each layer runs. Overrides `device`.
+    pub placement: Option<Placement>,
+    /// How places become candle devices. The default makes real ones; tests
+    /// pass [`Devices::all_cpu`].
+    pub devices: Devices,
     /// How the experts of a Qwen 3 MoE run on the CPU (our own code only).
     pub moe: MoeMode,
 }
@@ -140,6 +173,8 @@ impl Default for LoadOptions {
             threads: None,
             model_code: None,
             device: Device::Cpu,
+            placement: None,
+            devices: Devices::new(),
             moe: MoeMode::default(),
         }
     }
@@ -165,43 +200,83 @@ enum Engine {
 pub struct Model {
     engine: Engine,
     cfg: Config,
+    /// The device of the upstream model code (which has just one).
     device: Device,
     path: PathBuf,
+    alloc: Allocated,
     tokenizer: Tokenizer,
     /// Our own thread pool when a thread count was asked for.
     pool: Option<rayon::ThreadPool>,
 }
 
 impl Model {
-    /// Load a GGUF file.
+    /// Load a GGUF file, or a split one given its first file
+    /// (`NAME-00001-of-0000N.gguf`; the others must be next to it).
     pub fn load(path: &Path, opts: &LoadOptions) -> Result<Arc<Model>> {
-        let header = aie_gguf::Gguf::open(path).map_err(err)?;
-        let cfg = Config::from_gguf(&header).map_err(Error)?;
-        let tokenizer = Tokenizer::from_gguf(&header)?;
+        let shards = aie_gguf::open_shards(path, true).map_err(err)?;
+        let header = &shards[0].gguf;
+        let cfg = Config::from_gguf(header).map_err(Error)?;
+        let tokenizer = Tokenizer::from_gguf(header)?;
+        let at = |e: &dyn std::fmt::Display| Error(format!("{}: {e}", path.display()));
+        let placement = match &opts.placement {
+            Some(p) => p.clone(),
+            None => {
+                let place = Place::of_device(&opts.device)
+                    .ok_or_else(|| at(&"this kind of device isn't supported"))?;
+                opts.devices.insert(place, opts.device.clone());
+                Placement::single(place)
+            }
+        };
+        let one_place = placement.single_place();
+        let single = shards.len() == 1 && one_place.is_some();
+        let main_device = opts.devices.get(one_place.unwrap_or(placement.home(0)));
+        let main_device = main_device.map_err(|e| at(&e))?;
         let code = opts.model_code.unwrap_or_else(|| {
             default_model_code(
                 cfg.arch,
-                &opts.device,
-                header.tensor("rope_freqs.weight").is_some(),
+                &main_device,
+                shards
+                    .iter()
+                    .any(|s| s.gguf.tensor("rope_freqs.weight").is_some()),
+                single,
             )
         });
-        let at = |e: &dyn std::fmt::Display| Error(format!("{}: {e}", path.display()));
-        let (engine, n_vocab) = match code {
+        let (engine, n_vocab, alloc) = match code {
             ModelCode::Own => {
-                let w = weights::Weights::load(path, &header, cfg.clone(), &opts.device, opts.moe)
-                    .map_err(|e| at(&e))?;
+                let w = weights::Weights::load(
+                    &shards,
+                    cfg.clone(),
+                    &placement,
+                    &opts.devices,
+                    opts.moe,
+                )
+                .map_err(|e| at(&e))?;
                 let n = w.n_vocab();
-                (Engine::Own(w), n)
+                let alloc = w.allocated().clone();
+                (Engine::Own(w), n, alloc)
             }
             ModelCode::Upstream => {
+                if !single {
+                    return Err(at(&format!(
+                        "the upstream model code runs one file on one device, but this model is \
+                         in {} file(s) and placed on {} (use ModelCode::Own)",
+                        shards.len(),
+                        if one_place.is_some() {
+                            "one device"
+                        } else {
+                            "several devices"
+                        },
+                    )));
+                }
                 let m =
-                    upstream::Upstream::load(cfg.arch, path, &opts.device).map_err(|e| at(&e))?;
+                    upstream::Upstream::load(cfg.arch, path, &main_device).map_err(|e| at(&e))?;
                 // GGUF lists a matrix's dimensions innermost first: (width, rows)
                 let n = header
                     .tensor("token_embd.weight")
                     .and_then(|t| t.dims.get(1).copied())
                     .ok_or_else(|| at(&"no token_embd.weight"))? as usize;
-                (Engine::Upstream(m), n)
+                // upstream does its own loading: this is the prediction
+                (Engine::Upstream(m), n, predict(&cfg, &shards, &placement))
             }
         };
         if tokenizer.n_vocab() > n_vocab {
@@ -223,8 +298,9 @@ impl Model {
         Ok(Arc::new(Model {
             engine,
             cfg,
-            device: opts.device.clone(),
+            device: main_device,
             path: path.to_path_buf(),
+            alloc,
             tokenizer,
             pool,
         }))
@@ -235,6 +311,24 @@ impl Model {
         match self.engine {
             Engine::Own(_) => ModelCode::Own,
             Engine::Upstream(_) => ModelCode::Upstream,
+        }
+    }
+
+    /// What the model holds in memory, per place: weights as loaded, and the
+    /// KV cache's bytes per token of context. For upstream model code this
+    /// is the prediction ([`predict`]) rather than a count: upstream does
+    /// its own loading.
+    pub fn allocated(&self) -> &Allocated {
+        &self.alloc
+    }
+
+    /// How many times a hidden state (or the logits) moved between places
+    /// since loading; 0 unless layers run on different places. Our own
+    /// model code only.
+    pub fn transfers(&self) -> usize {
+        match &self.engine {
+            Engine::Own(w) => w.transfers(),
+            Engine::Upstream(_) => 0,
         }
     }
 

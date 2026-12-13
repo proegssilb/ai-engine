@@ -1,0 +1,196 @@
+//! Memory accounting: how many bytes the model holds on each [`Place`].
+//!
+//! Two ways to get the same numbers, which must agree:
+//!
+//! - **After loading**, the loader adds up what it really allocated, from
+//!   candle's own size of each tensor ([`Weights::allocated`]).
+//! - **Before loading** (a dry run, a fit check), [`predict`] reads only the
+//!   tensor tables of the GGUF files and applies the same rules.
+//!
+//! The rules follow from what the loader does with each tensor:
+//!
+//! | tensor | bytes held | where |
+//! |---|---|---|
+//! | weight matrix, embeddings, experts | its size in the file | its place |
+//! | norm weight | `elements * 4` (it is turned into f32) | its place |
+//! | router (`ffn_gate_inp`) | `elements * 4`, twice: the tensor and a plain `Vec<f32>` copy for one-token steps | the tensor at its place, the copy on the CPU |
+//! | `rope_freqs.weight` (Llama) | `elements * 4`, as a `Vec<f32>` | the CPU |
+//! | the output head of a tied model on another place than the embeddings | the embedding matrix again | the output place |
+//!
+//! The KV cache is not a weight: it grows with the context, so it is given
+//! per token ([`Allocated::kv_per_token`]) and sized when a session is made.
+//!
+//! [`Weights::allocated`]: crate::weights::Weights::allocated
+
+use crate::config::{Arch, Config};
+use crate::placement::{Place, Placement};
+use aie_gguf::{Shard, TensorInfo};
+use std::collections::BTreeMap;
+
+/// What a model holds, per place.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Allocated {
+    /// Bytes of weights.
+    pub weights: BTreeMap<Place, u64>,
+    /// Bytes of KV cache for each token of context (keys and values of the
+    /// layers homed there).
+    pub kv_per_token: BTreeMap<Place, u64>,
+}
+
+impl Allocated {
+    /// Count `bytes` of weights on `place`.
+    pub fn add_weights(&mut self, place: Place, bytes: u64) {
+        *self.weights.entry(place).or_insert(0) += bytes;
+    }
+
+    /// Bytes of weights on every place together.
+    pub fn total_weights(&self) -> u64 {
+        self.weights.values().sum()
+    }
+
+    /// Bytes of KV cache per place for a context of `n_ctx` tokens.
+    pub fn kv_bytes(&self, n_ctx: u64) -> BTreeMap<Place, u64> {
+        self.kv_per_token
+            .iter()
+            .map(|(p, b)| (*p, b * n_ctx))
+            .collect()
+    }
+
+    /// Every place that holds anything.
+    pub fn places(&self) -> Vec<Place> {
+        let mut v: Vec<Place> = self
+            .weights
+            .keys()
+            .chain(self.kv_per_token.keys())
+            .copied()
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+}
+
+/// How the loader treats a tensor, which decides what it costs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// Kept as stored (quantized or not): embeddings, projections, experts.
+    Matrix,
+    /// Turned into f32 when loaded.
+    Norm,
+    /// The MoE router: f32, plus a host copy.
+    Router,
+    /// `rope_freqs.weight`: a host `Vec<f32>`.
+    HostTable,
+}
+
+/// What the loader does with the tensor `name`, or `None` if it does not
+/// load it (the engine ignores tensors it has no use for).
+pub(crate) fn role(cfg: &Config, name: &str) -> Option<Role> {
+    match name {
+        "token_embd.weight" | "output.weight" => return Some(Role::Matrix),
+        "output_norm.weight" => return Some(Role::Norm),
+        "rope_freqs.weight" => return (cfg.arch == Arch::Llama).then_some(Role::HostTable),
+        _ => {}
+    }
+    let rest = name.strip_prefix("blk.")?;
+    let (layer, base) = rest.split_once('.')?;
+    if layer.parse::<usize>().ok()? >= cfg.n_layer {
+        return None;
+    }
+    let qk_norms = matches!(cfg.arch, Arch::Qwen3 | Arch::Qwen3Moe | Arch::Gemma3);
+    let gemma = cfg.arch == Arch::Gemma3;
+    match base {
+        "attn_q.weight" | "attn_k.weight" | "attn_v.weight" | "attn_output.weight" => {
+            Some(Role::Matrix)
+        }
+        "attn_norm.weight" | "ffn_norm.weight" => Some(Role::Norm),
+        "attn_q_norm.weight" | "attn_k_norm.weight" => qk_norms.then_some(Role::Norm),
+        "post_attention_norm.weight" | "post_ffw_norm.weight" => gemma.then_some(Role::Norm),
+        "ffn_gate_inp.weight" => (cfg.arch == Arch::Qwen3Moe).then_some(Role::Router),
+        "ffn_gate_exps.weight" | "ffn_up_exps.weight" | "ffn_down_exps.weight" => {
+            (cfg.arch == Arch::Qwen3Moe).then_some(Role::Matrix)
+        }
+        "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight" => {
+            (cfg.arch != Arch::Qwen3Moe).then_some(Role::Matrix)
+        }
+        _ => None,
+    }
+}
+
+/// Bytes of an f32 copy of a tensor.
+pub(crate) fn f32_bytes(t: &TensorInfo) -> u64 {
+    t.elements() * 4
+}
+
+/// What the model will hold once loaded, from the tensor tables of its
+/// files. The same numbers [`Weights::allocated`] counts after loading
+/// (a test checks that they agree).
+///
+/// [`Weights::allocated`]: crate::weights::Weights::allocated
+pub fn predict(cfg: &Config, shards: &[Shard], placement: &Placement) -> Allocated {
+    let mut a = Allocated::default();
+    let mut tied = true;
+    let mut embd_bytes = 0;
+    for t in shards.iter().flat_map(|s| &s.gguf.tensors) {
+        let Some(role) = role(cfg, &t.name) else {
+            continue;
+        };
+        let place = placement.of(&t.name);
+        match role {
+            Role::Matrix => a.add_weights(place, t.size),
+            Role::Norm => a.add_weights(place, f32_bytes(t)),
+            Role::Router => {
+                a.add_weights(place, f32_bytes(t));
+                a.add_weights(Place::Cpu, f32_bytes(t));
+            }
+            Role::HostTable => a.add_weights(Place::Cpu, f32_bytes(t)),
+        }
+        match t.name.as_str() {
+            "output.weight" => tied = false,
+            "token_embd.weight" => embd_bytes = t.size,
+            _ => {}
+        }
+    }
+    // A tied model projects with the embedding matrix. Where the output
+    // head is not on the embeddings' place, the loader reads it a second time.
+    let out = placement.of("output_norm.weight");
+    if tied && out != placement.of("token_embd.weight") {
+        a.add_weights(out, embd_bytes);
+    }
+    a.kv_per_token = kv_per_token(cfg, placement);
+    a
+}
+
+/// Bytes of KV cache per token on each place: keys and values of every
+/// layer homed there, as f32 (the cache keeps the activations' type).
+pub fn kv_per_token(cfg: &Config, placement: &Placement) -> BTreeMap<Place, u64> {
+    let per_layer = 2 * cfg.n_head_kv as u64 * cfg.head_dim as u64 * 4;
+    let mut m = BTreeMap::new();
+    for il in 0..cfg.n_layer {
+        *m.entry(placement.home(il)).or_insert(0) += per_layer;
+    }
+    m
+}
+
+/// A rough estimate of the temporary memory one forward pass needs on a
+/// device that runs layers, besides weights and KV cache. **An estimate, not
+/// a promise**: candle allocates each intermediate result as it goes and
+/// frees it soon after, so the real peak depends on the allocator.
+///
+/// The biggest parts, for a run of `n = min(prefill chunk, n_ctx)` tokens
+/// over a context of `n_ctx`:
+/// - attention scores, f32 `(n_head, n, n_ctx)`, held twice (scores and the
+///   softmax of them);
+/// - the feed-forward's gate and up products and their product, three f32
+///   `(n, width)` where the width is taken as the larger of four times the
+///   embedding width and the expert width (the dense width is not in
+///   [`Config`]);
+/// - the query, key, value and attention output, four f32 `(n, q_dim)`.
+pub fn scratch_bytes(cfg: &Config, n_ctx: u64) -> u64 {
+    let n = (crate::PREFILL_CHUNK as u64).min(n_ctx.max(1));
+    let scores = 2 * cfg.n_head as u64 * n * n_ctx * 4;
+    let ff = (4 * cfg.n_embd).max(cfg.n_ff_exp) as u64;
+    let ffn = 3 * n * ff * 4;
+    let attn = 4 * n * (cfg.n_head * cfg.head_dim) as u64 * 4;
+    scores + ffn + attn
+}

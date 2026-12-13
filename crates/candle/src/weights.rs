@@ -1,60 +1,144 @@
 //! The model's weights and the forward pass.
 
 use crate::MoeMode;
+use crate::accounting::{self, Allocated};
 use crate::config::{Arch, Config};
 use crate::kv::LayerCache;
 use crate::moe::{Moe, split_experts};
 use crate::ops;
-use aie_gguf::Gguf;
+use crate::placement::{Devices, Place, Placement};
+use aie_gguf::{Shard, TensorInfo};
 use candle_core::quantized::{QMatMul, QTensor, ggml_file::qtensor_from_ggml, gguf_file};
 use candle_core::{DType, Device, Error, Result, Tensor, bail};
 use candle_nn::Module;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Reads tensors from the file, by name.
-struct Loader<'a> {
+/// One file of the model, opened for reading tensors.
+struct OpenShard {
     file: File,
     content: gguf_file::Content,
-    header: &'a Gguf,
-    device: Device,
 }
 
-impl Loader<'_> {
-    fn has(&self, name: &str) -> bool {
-        self.header.tensor(name).is_some()
-    }
+/// Reads tensors from the model's files, by name, onto the place the
+/// placement gives them, and counts what it allocates.
+///
+/// A model may be split over several files; each has its own tensor table
+/// and data offset (read by candle into a `Content`), and `index` says
+/// which file a tensor is in.
+struct Loader<'a> {
+    files: Vec<OpenShard>,
+    shards: &'a [Shard],
+    /// Tensor name -> index of the file that has it.
+    index: HashMap<&'a str, usize>,
+    placement: &'a Placement,
+    devices: &'a Devices,
+    /// What has been loaded so far, by place.
+    alloc: Allocated,
+}
 
-    /// The tensor as stored (quantized or not).
-    fn qtensor(&mut self, name: &str) -> Result<QTensor> {
-        if !self.has(name) {
-            bail!("the file has no tensor {name:?}");
+impl<'a> Loader<'a> {
+    fn open(shards: &'a [Shard], placement: &'a Placement, devices: &'a Devices) -> Result<Self> {
+        let mut index = HashMap::new();
+        let mut files = Vec::with_capacity(shards.len());
+        for (i, shard) in shards.iter().enumerate() {
+            // aie-gguf checks names within one file; the same tensor in two
+            // files would silently load from whichever came last.
+            for t in &shard.gguf.tensors {
+                if let Some(j) = index.insert(t.name.as_str(), i) {
+                    bail!(
+                        "tensor {:?} is in both {} and {}",
+                        t.name,
+                        shards[j].path.display(),
+                        shard.path.display()
+                    );
+                }
+            }
+            let mut file = File::open(&shard.path)
+                .map_err(|e| Error::msg(format!("{}: {e}", shard.path.display())))?;
+            let content = gguf_file::Content::read(&mut file)?;
+            files.push(OpenShard { file, content });
         }
-        self.content.tensor(&mut self.file, name, &self.device)
+        Ok(Loader {
+            files,
+            shards,
+            index,
+            placement,
+            devices,
+            alloc: Allocated::default(),
+        })
     }
 
-    /// A weight matrix, checked to be `(rows, cols)` = (outputs, inputs).
-    fn matmul(&mut self, name: &str, rows: usize, cols: usize) -> Result<QMatMul> {
-        QMatMul::from_arc(Arc::new(self.checked(name, &[rows, cols])?))
+    fn has(&self, name: &str) -> bool {
+        self.index.contains_key(name)
     }
 
-    /// A float tensor (norm weights, the router) as f32.
-    fn f32(&mut self, name: &str, dims: &[usize]) -> Result<Tensor> {
-        self.checked(name, dims)?
-            .dequantize(&self.device)?
-            .to_dtype(DType::F32)
+    fn info(&self, name: &str) -> Option<&'a TensorInfo> {
+        let i = *self.index.get(name)?;
+        self.shards[i].gguf.tensor(name)
     }
 
-    fn checked(&mut self, name: &str, dims: &[usize]) -> Result<QTensor> {
-        let t = self.qtensor(name)?;
+    /// The tensor as stored (quantized or not), on `place`. Counts nothing:
+    /// the caller knows what it keeps of it.
+    fn read_at(&mut self, name: &str, place: Place) -> Result<QTensor> {
+        let Some(&i) = self.index.get(name) else {
+            bail!("the file has no tensor {name:?}");
+        };
+        let device = self.devices.get(place)?;
+        let f = &mut self.files[i];
+        f.content.tensor(&mut f.file, name, &device)
+    }
+
+    /// Like [`read_at`](Self::read_at), on the tensor's own place, and
+    /// checked to have the shape `dims` (as candle lists them: rows first).
+    fn checked(&mut self, name: &str, dims: &[usize]) -> Result<(QTensor, Place)> {
+        let place = self.placement.of(name);
+        let t = self.read_at(name, place)?;
         if t.shape().dims() != dims {
             bail!(
                 "tensor {name:?} is {:?}, expected {dims:?}",
                 t.shape().dims()
             );
         }
-        Ok(t)
+        Ok((t, place))
+    }
+
+    /// A weight matrix, checked to be `(rows, cols)` = (outputs, inputs).
+    fn matmul(&mut self, name: &str, rows: usize, cols: usize) -> Result<QMatMul> {
+        let (t, place) = self.checked(name, &[rows, cols])?;
+        self.alloc
+            .add_weights(place, t.storage_size_in_bytes() as u64);
+        QMatMul::from_arc(Arc::new(t))
+    }
+
+    /// A float tensor (norm weights, the router) as f32.
+    fn f32(&mut self, name: &str, dims: &[usize]) -> Result<Tensor> {
+        let (t, place) = self.checked(name, dims)?;
+        self.f32_of(t, place)
+    }
+
+    fn f32_of(&mut self, t: QTensor, place: Place) -> Result<Tensor> {
+        let f = t
+            .dequantize(&self.devices.get(place)?)?
+            .to_dtype(DType::F32)?;
+        self.alloc.add_weights(place, 4 * f.elem_count() as u64);
+        Ok(f)
+    }
+
+    /// The `Vec<f32>` of `rope_freqs.weight`: host memory, whatever the
+    /// placement says about the tensor.
+    fn host_f32(&mut self, name: &str, dims: &[usize]) -> Result<Vec<f32>> {
+        let t = self.read_at(name, Place::Cpu)?;
+        if t.shape().dims() != dims {
+            bail!(
+                "tensor {name:?} is {:?}, expected {dims:?}",
+                t.shape().dims()
+            );
+        }
+        let v = self.f32_of(t, Place::Cpu)?.to_vec1::<f32>()?;
+        Ok(v)
     }
 }
 
@@ -90,10 +174,29 @@ struct Layer {
     ffn_post_norm: Option<Tensor>,
 }
 
+/// Rotation tables and masks for one place, built once per forward pass.
+/// They are tensors, so each device that runs layers needs its own.
+struct Tables {
+    rope_full: (Tensor, Tensor),
+    rope_swa: Option<(Tensor, Tensor)>,
+    mask_full: Option<Tensor>,
+    mask_swa: Option<Tensor>,
+}
+
 /// A loaded model: the weights, read-only and shared by every session.
+///
+/// Layers may run on different places. The hidden state travels with the
+/// computation: it starts where the embeddings are, moves to each layer's
+/// home when the next layer is somewhere else, and ends where the output
+/// head is. Logits are always handed back on the host.
 pub struct Weights {
     pub cfg: Config,
-    device: Device,
+    /// Every place the model uses, with its device.
+    devices: BTreeMap<Place, Device>,
+    /// Where each layer runs (index = layer).
+    homes: Vec<Place>,
+    embd_place: Place,
+    out_place: Place,
     tok_embd: Arc<QTensor>,
     output_norm: Tensor,
     /// The output projection; the embedding matrix again when the file has
@@ -102,18 +205,21 @@ pub struct Weights {
     /// Llama 3's per-frequency divisors, if the file has them.
     rope_freqs: Option<Vec<f32>>,
     layers: Vec<Layer>,
+    alloc: Allocated,
+    /// How many times a tensor crossed from one place to another.
+    transfers: AtomicUsize,
 }
 
 impl Weights {
     pub fn load(
-        path: &Path,
-        header: &Gguf,
+        shards: &[Shard],
         cfg: Config,
-        device: &Device,
+        placement: &Placement,
+        devices: &Devices,
         moe: MoeMode,
     ) -> Result<Weights> {
         // Things this engine would silently get wrong: refuse them.
-        for t in &header.tensors {
+        for t in shards.iter().flat_map(|s| &s.gguf.tensors) {
             if t.name.starts_with("rope_factors_") {
                 bail!("tensor {:?}: LongRoPE isn't supported", t.name);
             }
@@ -127,19 +233,46 @@ impl Weights {
                 );
             }
         }
-        let mut file = File::open(path)?;
-        let content = gguf_file::Content::read(&mut file)?;
-        let mut l = Loader {
-            file,
-            content,
-            header,
-            device: device.clone(),
-        };
         let c = &cfg;
+        placement
+            .check(
+                shards
+                    .iter()
+                    .flat_map(|s| s.gguf.tensors.iter().map(|t| t.name.as_str())),
+                c.n_layer,
+            )
+            .map_err(Error::msg)?;
+        let homes: Vec<Place> = (0..c.n_layer).map(|il| placement.home(il)).collect();
+        // The experts run as jobs on the CPU's thread pool.
+        if c.arch == Arch::Qwen3Moe
+            && let Some((il, p)) = homes.iter().enumerate().find(|(_, p)| **p != Place::Cpu)
+        {
+            bail!(
+                "layer {il} is placed on {p}: the mixture-of-experts runs on the CPU only for now"
+            );
+        }
+        let embd_place = placement.of("token_embd.weight");
+        let out_place = placement.of("output_norm.weight");
+        if let Some(p) = placement
+            .by_tensor
+            .get("output.weight")
+            .filter(|p| **p != out_place)
+        {
+            bail!("output.weight is placed on {p} but output_norm.weight on {out_place}");
+        }
+        let mut places: BTreeMap<Place, Device> = BTreeMap::new();
+        for p in homes.iter().chain([&embd_place, &out_place, &Place::Cpu]) {
+            places.insert(*p, devices.get(*p)?);
+        }
+
+        let mut l = Loader::open(shards, placement, devices)?;
         let q_dim = c.n_head * c.head_dim;
         let kv_dim = c.n_head_kv * c.head_dim;
 
-        let tok_embd = Arc::new(l.qtensor("token_embd.weight")?);
+        let tok_embd = l.read_at("token_embd.weight", embd_place)?;
+        l.alloc
+            .add_weights(embd_place, tok_embd.storage_size_in_bytes() as u64);
+        let tok_embd = Arc::new(tok_embd);
         let (n_vocab, width) = tok_embd.shape().dims2()?;
         if width != c.n_embd {
             bail!("token_embd.weight is {width} wide, the model {}", c.n_embd);
@@ -147,12 +280,18 @@ impl Weights {
         let output_norm = l.f32("output_norm.weight", &[c.n_embd])?;
         let output = if l.has("output.weight") {
             l.matmul("output.weight", n_vocab, c.n_embd)?
-        } else {
+        } else if out_place == embd_place {
             QMatMul::from_arc(tok_embd.clone())?
+        } else {
+            // tied, but the output head is on another place than the
+            // embeddings: it needs a copy of the matrix of its own
+            let copy = l.read_at("token_embd.weight", out_place)?;
+            l.alloc
+                .add_weights(out_place, copy.storage_size_in_bytes() as u64);
+            QMatMul::from_arc(Arc::new(copy))?
         };
         let rope_freqs = if c.arch == Arch::Llama && l.has("rope_freqs.weight") {
-            let t = l.f32("rope_freqs.weight", &[c.head_dim / 2])?;
-            Some(t.to_vec1::<f32>()?)
+            Some(l.host_f32("rope_freqs.weight", &[c.head_dim / 2])?)
         } else {
             None
         };
@@ -181,30 +320,27 @@ impl Weights {
             let ffn = if c.arch == Arch::Qwen3Moe {
                 let ff = c.n_ff_exp;
                 let router = l.f32(&name("ffn_gate_inp.weight"), &[c.n_expert, c.n_embd])?;
+                // the router's host copy (see `Moe`)
+                l.alloc
+                    .add_weights(Place::Cpu, 4 * router.elem_count() as u64);
                 // The chunks hold their own copy of the weights (candle builds
                 // typed blocks from raw bytes), so chunk each stacked tensor
                 // straight away and drop it before reading the next one.
                 // Holding a stack next to its chunks would double the memory
                 // of the experts.
-                let gate = split_experts(
-                    l.checked(&name("ffn_gate_exps.weight"), &[c.n_expert, ff, c.n_embd])?,
-                    moe,
-                    device,
-                )?;
-                let up = split_experts(
-                    l.checked(&name("ffn_up_exps.weight"), &[c.n_expert, ff, c.n_embd])?,
-                    moe,
-                    device,
-                )?;
-                let down = split_experts(
-                    l.checked(&name("ffn_down_exps.weight"), &[c.n_expert, c.n_embd, ff])?,
-                    moe,
-                    device,
-                )?;
+                let mut experts = |what: &str, dims: [usize; 3]| {
+                    let (stack, place) = l.checked(&name(what), &dims)?;
+                    l.alloc
+                        .add_weights(place, stack.storage_size_in_bytes() as u64);
+                    split_experts(stack, moe, &devices.get(place)?)
+                };
+                let gate = experts("ffn_gate_exps.weight", [c.n_expert, ff, c.n_embd])?;
+                let up = experts("ffn_up_exps.weight", [c.n_expert, ff, c.n_embd])?;
+                let down = experts("ffn_down_exps.weight", [c.n_expert, c.n_embd, ff])?;
                 Ffn::Moe(Moe::new(router, gate, up, down, c.n_expert_used)?)
             } else {
                 // the width is whatever the gate matrix says
-                let gate_info = header.tensor(&name("ffn_gate.weight")).ok_or_else(|| {
+                let gate_info = l.info(&name("ffn_gate.weight")).ok_or_else(|| {
                     Error::msg(format!("no tensor {:?}", name("ffn_gate.weight")))
                 })?;
                 let ff = *gate_info.dims.get(1).unwrap_or(&0) as usize;
@@ -231,15 +367,48 @@ impl Weights {
                 },
             });
         }
+        let mut alloc = l.alloc;
+        alloc.kv_per_token = accounting::kv_per_token(c, placement);
         Ok(Weights {
             cfg,
-            device: device.clone(),
+            devices: places,
+            homes,
+            embd_place,
+            out_place,
             tok_embd,
             output_norm,
             output,
             rope_freqs,
             layers,
+            alloc,
+            transfers: AtomicUsize::new(0),
         })
+    }
+
+    /// What the model holds, per place, counted while loading.
+    pub fn allocated(&self) -> &Allocated {
+        &self.alloc
+    }
+
+    /// How many times a tensor (the hidden state, or the logits) has moved
+    /// from one place to another since loading. Moves between layers on the
+    /// same place cost nothing and are not counted.
+    pub fn transfers(&self) -> usize {
+        self.transfers.load(Ordering::Relaxed)
+    }
+
+    fn device(&self, place: Place) -> &Device {
+        // every place of the model was put in the table when loading
+        &self.devices[&place]
+    }
+
+    /// `t`, which is on `from`, on `to`. A no-op when they are the same place.
+    fn move_to(&self, t: Tensor, from: Place, to: Place) -> Result<Tensor> {
+        if from == to {
+            return Ok(t);
+        }
+        self.transfers.fetch_add(1, Ordering::Relaxed);
+        t.to_device(self.device(to))
     }
 
     /// How many tokens the vocabulary of the weights has.
@@ -247,15 +416,16 @@ impl Weights {
         self.tok_embd.shape().dims()[0]
     }
 
-    /// An empty cache for each layer.
+    /// An empty cache for each layer, on the layer's device.
     pub fn new_caches(&self) -> Result<Vec<LayerCache>> {
-        (0..self.cfg.n_layer)
-            .map(|_| LayerCache::new(self.cfg.n_head_kv, self.cfg.head_dim, &self.device))
+        self.homes
+            .iter()
+            .map(|p| LayerCache::new(self.cfg.n_head_kv, self.cfg.head_dim, self.device(*p)))
             .collect()
     }
 
-    /// Embeddings of `tokens`, `(n, n_embd)` f32. Only the rows needed are
-    /// decoded from the (possibly quantized) matrix.
+    /// Embeddings of `tokens`, `(n, n_embd)` f32, on the embeddings' place.
+    /// Only the rows needed are decoded from the (possibly quantized) matrix.
     fn embed(&self, tokens: &[u32]) -> Result<Tensor> {
         let (n_vocab, n_embd) = self.tok_embd.shape().dims2()?;
         let dtype = self.tok_embd.dtype();
@@ -269,9 +439,51 @@ impl Weights {
             }
             rows.extend_from_slice(&data[t * row_bytes..(t + 1) * row_bytes]);
         }
-        qtensor_from_ggml(dtype, &rows, vec![tokens.len(), n_embd], &self.device)?
-            .dequantize(&self.device)?
+        let device = self.device(self.embd_place);
+        qtensor_from_ggml(dtype, &rows, vec![tokens.len(), n_embd], device)?
+            .dequantize(device)?
             .to_dtype(DType::F32)
+    }
+
+    /// The rotation tables and masks for `n` tokens after `start`, on the
+    /// device of `place`.
+    fn tables(&self, place: Place, start: usize, n: usize) -> Result<Tables> {
+        let c = &self.cfg;
+        let device = self.device(place);
+        let freqs = self.rope_freqs.as_deref();
+        let rope_full = ops::rope_tables(
+            start,
+            n,
+            c.head_dim,
+            c.rope_base,
+            c.rope_scale,
+            freqs,
+            device,
+        )?;
+        let swa = c.sliding_window.is_some();
+        let rope_swa = if swa {
+            Some(ops::rope_tables(
+                start,
+                n,
+                c.head_dim,
+                c.rope_base_swa,
+                c.rope_scale_swa,
+                freqs,
+                device,
+            )?)
+        } else {
+            None
+        };
+        Ok(Tables {
+            rope_full,
+            rope_swa,
+            mask_full: ops::mask(start, n, None, device)?,
+            mask_swa: if swa {
+                ops::mask(start, n, c.sliding_window, device)?
+            } else {
+                None
+            },
+        })
     }
 
     /// Run `tokens` through the model at the positions after what `caches`
@@ -294,44 +506,30 @@ impl Weights {
         if let Some(s) = c.embed_scale {
             h = (h * f64::from(s))?;
         }
+        // where `h` is now
+        let mut at = self.embd_place;
 
-        // rotation tables and masks, shared by the layers that use them
-        let freqs = self.rope_freqs.as_deref();
-        let (cos, sin) = ops::rope_tables(
-            start,
-            n,
-            c.head_dim,
-            c.rope_base,
-            c.rope_scale,
-            freqs,
-            &self.device,
-        )?;
-        let rope_full = (cos, sin);
-        let rope_swa = if c.sliding_window.is_some() {
-            Some(ops::rope_tables(
-                start,
-                n,
-                c.head_dim,
-                c.rope_base_swa,
-                c.rope_scale_swa,
-                freqs,
-                &self.device,
-            )?)
-        } else {
-            None
-        };
-        let mask_full = ops::mask(start, n, None, &self.device)?;
-        let mask_swa = if c.sliding_window.is_some() {
-            ops::mask(start, n, c.sliding_window, &self.device)?
-        } else {
-            None
-        };
+        // Rotation tables and masks, shared by the layers of one place. A
+        // tensor can only be used on its own device, so each place gets a set.
+        let mut tables: BTreeMap<Place, Tables> = BTreeMap::new();
+        for p in &self.homes {
+            if !tables.contains_key(p) {
+                tables.insert(*p, self.tables(*p, start, n)?);
+            }
+        }
 
         for (il, layer) in self.layers.iter().enumerate() {
+            let home = self.homes[il];
+            h = self.move_to(h, at, home)?;
+            at = home;
+            let t = &tables[&home];
             let (rope_tabs, mask) = if c.is_sliding(il) {
-                (rope_swa.as_ref().unwrap_or(&rope_full), mask_swa.as_ref())
+                (
+                    t.rope_swa.as_ref().unwrap_or(&t.rope_full),
+                    t.mask_swa.as_ref(),
+                )
             } else {
-                (&rope_full, mask_full.as_ref())
+                (&t.rope_full, t.mask_full.as_ref())
             };
             let x = ops::rms_norm(&h, &layer.attn_norm, c.rms_eps)?;
             let mut a = self.attention(layer, &x, &mut caches[il], rope_tabs, mask, max_len)?;
@@ -357,12 +555,14 @@ impl Weights {
         if !want_logits {
             return Ok(None);
         }
+        let h = self.move_to(h, at, self.out_place)?;
         let last = h.narrow(0, n - 1, 1)?;
         let last = ops::rms_norm(&last, &self.output_norm, c.rms_eps)?;
         let mut logits = self.output.forward(&last)?.to_dtype(DType::F32)?;
         if let Some(cap) = c.logit_softcap {
             logits = ((logits / f64::from(cap))?.tanh()? * f64::from(cap))?;
         }
+        let logits = self.move_to(logits, self.out_place, Place::Cpu)?;
         Ok(Some(logits.flatten_all()?.to_vec1::<f32>()?))
     }
 
@@ -412,5 +612,36 @@ impl Weights {
         let (k_all, v_all) = cache.append(&k, &v, max_len)?;
         let out = ops::attention(&q, &k_all, &v_all, mask, score_scale)?;
         a.wo.forward(&out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aie_gguf::{GgmlType, write::Writer};
+
+    #[test]
+    fn the_same_tensor_in_two_files_is_refused() {
+        let dir = std::env::temp_dir().join(format!("aie-dup-tensor-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = Writer::new()
+            .str("general.architecture", "qwen3")
+            .tensor("a.weight", GgmlType::F32, &[2])
+            .tensor("b.weight", GgmlType::F32, &[2]);
+        let parts = model.write_split(&dir.join("m"), 2).unwrap();
+        // a second file with `a.weight` again, in the place of the second
+        Writer::new()
+            .u32("split.no", 1)
+            .u32("split.count", 2)
+            .tensor("a.weight", GgmlType::F32, &[2])
+            .write_file(&parts[1])
+            .unwrap();
+        let shards = aie_gguf::open_shards(&parts[0], true).unwrap();
+        let placement = Placement::single(Place::Cpu);
+        let e = Loader::open(&shards, &placement, &Devices::new())
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("\"a.weight\" is in both"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,263 @@
+//! Where the model's tensors live: [`Place`], [`Placement`] and [`Devices`].
+//!
+//! Three small pieces, kept apart on purpose:
+//!
+//! - [`Place`] is a *name* for a device ("the CPU", "CUDA device 1"). It is
+//!   cheap to copy, compare and use as a map key, and it exists even in a
+//!   build without CUDA, so plans and memory accounting can talk about GPUs
+//!   without owning one.
+//! - [`Placement`] says which `Place` each tensor goes to, and which place
+//!   each layer *runs* on (its home).
+//! - [`Devices`] turns a `Place` into candle's `Device`, creating each device
+//!   once. [`Devices::all_cpu`] is a stand-in that maps every place to the
+//!   CPU, so tests can run code written for several devices (moving
+//!   activations between layers, a table of rotations per device) with no GPU.
+
+use candle_core::{Device, DeviceLocation, Result};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+/// A device a tensor can live on, by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Place {
+    Cpu,
+    /// CUDA device `n`, numbered as the daemon sees them.
+    Cuda(usize),
+}
+
+impl Place {
+    /// The place of a candle device; `None` for kinds this engine has no
+    /// place for (Metal).
+    pub fn of_device(device: &Device) -> Option<Place> {
+        match device.location() {
+            DeviceLocation::Cpu => Some(Place::Cpu),
+            DeviceLocation::Cuda { gpu_id } => Some(Place::Cuda(gpu_id)),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Place::Cpu => f.write_str("CPU"),
+            Place::Cuda(n) => write!(f, "CUDA{n}"),
+        }
+    }
+}
+
+/// A place for every tensor, and a home for every layer.
+///
+/// A layer's *home* is where its hidden state is computed and its KV cache
+/// lives. Every weight of the layer must be on its home (the engine runs a
+/// layer on one device); [`Placement::check`] says so when one is not. The
+/// tensors outside the layers (embeddings, output norm and head) may be
+/// anywhere: the hidden state is moved to them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placement {
+    /// The place of tensors by name. A name that is missing is looked up by
+    /// its layer (`blk.7.…` goes to layer 7's home), else it is on `default`.
+    pub by_tensor: BTreeMap<String, Place>,
+    /// Where anything not listed goes.
+    pub default: Place,
+    /// The home of each layer; empty means every layer is on `default`.
+    pub layer_home: Vec<Place>,
+}
+
+impl Placement {
+    /// Everything on one place.
+    pub fn single(place: Place) -> Placement {
+        Placement {
+            by_tensor: BTreeMap::new(),
+            default: place,
+            layer_home: Vec::new(),
+        }
+    }
+
+    /// The home of layer `il`.
+    pub fn home(&self, il: usize) -> Place {
+        self.layer_home.get(il).copied().unwrap_or(self.default)
+    }
+
+    /// The place of the tensor called `name`.
+    pub fn of(&self, name: &str) -> Place {
+        if let Some(p) = self.by_tensor.get(name) {
+            return *p;
+        }
+        match layer_of(name) {
+            Some(il) => self.home(il),
+            None => self.default,
+        }
+    }
+
+    /// The one place everything is on, if there is just one. Only then can
+    /// the upstream model code run, which knows a single device.
+    pub fn single_place(&self) -> Option<Place> {
+        let mut places = self
+            .by_tensor
+            .values()
+            .chain(&self.layer_home)
+            .chain(std::iter::once(&self.default));
+        places.all(|p| *p == self.default).then_some(self.default)
+    }
+
+    /// Check the placement against a model of `n_layer` layers whose tensors
+    /// are called `names`: one home per layer, and every tensor of a layer
+    /// on its home.
+    pub fn check<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+        n_layer: usize,
+    ) -> std::result::Result<(), String> {
+        if !self.layer_home.is_empty() && self.layer_home.len() != n_layer {
+            return Err(format!(
+                "the placement has homes for {} layers but the model has {n_layer}",
+                self.layer_home.len()
+            ));
+        }
+        for name in names {
+            if let Some(il) = layer_of(name).filter(|il| *il < n_layer) {
+                let (at, home) = (self.of(name), self.home(il));
+                if at != home {
+                    return Err(format!(
+                        "tensor {name:?} is placed on {at} but layer {il} runs on {home}: \
+                         a layer's tensors must all be on its home"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The layer number in `blk.<n>.…`.
+fn layer_of(name: &str) -> Option<usize> {
+    name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
+}
+
+/// Candle devices by place, each created once and shared.
+///
+/// Cloning gives another handle to the same set of devices.
+#[derive(Clone, Debug)]
+pub struct Devices(Arc<Inner>);
+
+#[derive(Debug)]
+struct Inner {
+    /// Every place is the CPU (see [`Devices::all_cpu`]).
+    stand_in: bool,
+    made: Mutex<BTreeMap<Place, Device>>,
+}
+
+impl Devices {
+    /// The real devices: the CPU, and CUDA devices created when first asked
+    /// for (which fails in a build without the `cuda` feature, or without
+    /// that GPU).
+    pub fn new() -> Devices {
+        Devices(Arc::new(Inner {
+            stand_in: false,
+            made: Mutex::new(BTreeMap::new()),
+        }))
+    }
+
+    /// A stand-in for tests: every place, `Cuda(n)` included, is the CPU
+    /// device. A model "placed on two GPUs" then runs all of its multi-device
+    /// code (a hidden state moved at layer boundaries, a rotation table per
+    /// place, a KV cache per place) on the CPU, so CI can test it.
+    pub fn all_cpu() -> Devices {
+        Devices(Arc::new(Inner {
+            stand_in: true,
+            made: Mutex::new(BTreeMap::new()),
+        }))
+    }
+
+    /// Use `device` for `place` instead of creating one (for a caller that
+    /// already holds the device).
+    pub fn insert(&self, place: Place, device: Device) {
+        self.lock().insert(place, device);
+    }
+
+    /// The device of `place`.
+    pub fn get(&self, place: Place) -> Result<Device> {
+        if self.0.stand_in {
+            return Ok(Device::Cpu);
+        }
+        let mut made = self.lock();
+        if let Some(d) = made.get(&place) {
+            return Ok(d.clone());
+        }
+        let d = match place {
+            Place::Cpu => Device::Cpu,
+            // without the `cuda` feature this is an error saying so
+            Place::Cuda(n) => Device::new_cuda(n)?,
+        };
+        made.insert(place, d.clone());
+        Ok(d)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<Place, Device>> {
+        // a panic elsewhere can't leave the map half-written
+        self.0.made.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Default for Devices {
+    fn default() -> Self {
+        Devices::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tensors_follow_their_name_then_their_layer_then_the_default() {
+        let mut p = Placement::single(Place::Cpu);
+        p.layer_home = vec![Place::Cpu, Place::Cuda(0), Place::Cuda(1)];
+        p.by_tensor
+            .insert("token_embd.weight".into(), Place::Cuda(1));
+        assert_eq!(p.of("token_embd.weight"), Place::Cuda(1));
+        assert_eq!(p.of("blk.1.attn_q.weight"), Place::Cuda(0));
+        assert_eq!(p.of("blk.2.ffn_norm.weight"), Place::Cuda(1));
+        assert_eq!(p.of("output_norm.weight"), Place::Cpu);
+        assert_eq!(p.single_place(), None);
+        assert_eq!(
+            Placement::single(Place::Cuda(3)).single_place(),
+            Some(Place::Cuda(3))
+        );
+        // a listed tensor away from the default makes it more than one place
+        let mut q = Placement::single(Place::Cpu);
+        q.by_tensor.insert("output.weight".into(), Place::Cuda(0));
+        assert_eq!(q.single_place(), None);
+    }
+
+    #[test]
+    fn a_layer_must_keep_its_tensors_together() {
+        let mut p = Placement::single(Place::Cpu);
+        p.layer_home = vec![Place::Cuda(0), Place::Cuda(1)];
+        let names = [
+            "blk.0.attn_q.weight",
+            "blk.1.attn_q.weight",
+            "output.weight",
+        ];
+        assert!(p.check(names, 2).is_ok());
+        p.by_tensor
+            .insert("blk.1.ffn_down.weight".into(), Place::Cpu);
+        let e = p.check(["blk.1.ffn_down.weight"], 2).unwrap_err();
+        assert!(e.contains("layer 1") && e.contains("CUDA1"), "{e}");
+        // homes for the wrong number of layers
+        assert!(p.check(names, 3).is_err());
+    }
+
+    #[test]
+    fn the_stand_in_maps_every_place_to_the_cpu() {
+        let d = Devices::all_cpu();
+        assert!(d.get(Place::Cuda(7)).unwrap().is_cpu());
+        // the real table makes the CPU, and says why a GPU is missing
+        let real = Devices::new();
+        assert!(real.get(Place::Cpu).unwrap().is_cpu());
+        #[cfg(not(feature = "cuda"))]
+        assert!(real.get(Place::Cuda(0)).is_err());
+    }
+}

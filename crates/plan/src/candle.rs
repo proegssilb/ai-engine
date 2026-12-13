@@ -352,7 +352,17 @@ mod tests {
         let a = anatomy(2, false, false);
         let p = planned(&a, vec![Share::all(Tier::Gpu(1))], 2);
         let e = compile(&a, &p, 1).unwrap_err();
-        assert!(matches!(e, CompileError::NoSuchGpu { index: 1, gpus: 1, .. }), "{e}");
+        assert!(
+            matches!(
+                e,
+                CompileError::NoSuchGpu {
+                    index: 1,
+                    gpus: 1,
+                    ..
+                }
+            ),
+            "{e}"
+        );
         assert!(compile(&a, &p, 2).is_ok());
     }
 
