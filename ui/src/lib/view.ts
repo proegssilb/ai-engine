@@ -186,6 +186,13 @@ export const anatomyCatalog: Catalog = (label) => {
       return { id: 'embeddings', label: 'Embeddings', desc: 'Turns tokens into vectors: a lookup, never computed.', role: 'other', edit: 'embeddings' }
     case 'output head':
       return { id: 'head', label: 'Output head', desc: 'Final norm and the projection to the vocabulary.', role: 'other', edit: 'output' }
+    case 'other':
+      return {
+        id: 'other',
+        label: 'Other',
+        desc: "Tensors that fit no other group. The ones inside a layer go wherever the core layers go (move the core layers to move them); the few outside any layer stay in the model file.",
+        role: 'other',
+      }
     default:
       return { id: label, label: label.charAt(0).toUpperCase() + label.slice(1), desc: '', role: 'other' }
   }

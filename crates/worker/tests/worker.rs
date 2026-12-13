@@ -74,6 +74,7 @@ async fn serves_a_model_over_a_unix_socket() {
     let mut pin = LoadOptions::cpu().pin;
     pin.mlock = false;
     let cfg = Config {
+        reclaim: Default::default(),
         model: path,
         placement: Placement::Planned { plan: p, settings },
         pin,
@@ -169,6 +170,7 @@ async fn auto_placement_is_llama_cpp_fit_and_checked() {
         return;
     };
     let cfg = Config {
+        reclaim: Default::default(),
         model: path,
         placement: Placement::Auto {
             n_ctx_min: 512,

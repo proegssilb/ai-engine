@@ -63,6 +63,12 @@ pub struct Config {
     /// How the RAM tier's pinned buffer behaves.
     pub pin: PinOptions,
     pub context: ContextParams,
+    /// Dry runs only: bytes per device (`CUDA0`, `RAM`) that will be free
+    /// by the time this placement loads, though they're in use now: what
+    /// the copies of this model that are loaded hold, since applying a new
+    /// placement unloads them first. A real load ignores it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub reclaim: std::collections::BTreeMap<String, u64>,
 }
 
 /// What `ai-engine probe` prints: the devices as llama.cpp sees them, host RAM
@@ -124,27 +130,52 @@ pub fn machine() -> aie_plan::fit::Machine {
     }
 }
 
-/// Resolve the placement mode into a plan and load settings.
-fn decide(cfg: &Config, anatomy: &aie_anatomy::Anatomy) -> Result<(Plan, Settings), String> {
+/// Plan an intent on `machine`, refuse it if it doesn't fit there, and
+/// compile it to load settings.
+fn plan_intent(
+    anatomy: &aie_anatomy::Anatomy,
+    intent: &aie_plan::Intent,
+    machine: &aie_plan::fit::Machine,
+) -> Result<(Plan, Settings), String> {
+    let gpus = machine.gpus.len() as u32;
+    let plan = aie_plan::plan(anatomy, intent, gpus).map_err(|e| e.to_string())?;
+    let report = aie_plan::fit::check(
+        anatomy,
+        &plan,
+        machine,
+        &aie_plan::fit::Overheads::default(),
+    );
+    if !report.fits() {
+        return Err(format!("this placement doesn't fit:\n{report}"));
+    }
+    let settings = aie_plan::llama::compile(anatomy, &plan, gpus).map_err(|e| e.to_string())?;
+    Ok((plan, settings))
+}
+
+/// The machine as it will be once `reclaim` is freed: each device's free
+/// memory plus what's reclaimed there, capped at its total.
+fn with_reclaimed(
+    mut m: aie_plan::fit::Machine,
+    reclaim: &std::collections::BTreeMap<String, u64>,
+) -> aie_plan::fit::Machine {
+    for c in m.gpus.iter_mut().chain(std::iter::once(&mut m.ram)) {
+        if let Some(b) = reclaim.get(&c.name) {
+            c.free = c.free.saturating_add(*b).min(c.total.max(c.free));
+        }
+    }
+    m
+}
+
+/// Resolve the placement mode into a plan and load settings, checking an
+/// intent against `machine`.
+fn decide(
+    cfg: &Config,
+    anatomy: &aie_anatomy::Anatomy,
+    machine: aie_plan::fit::Machine,
+) -> Result<(Plan, Settings), String> {
     match &cfg.placement {
         Placement::Planned { plan, settings } => Ok((plan.clone(), settings.clone())),
-        Placement::Intent { intent } => {
-            let machine = machine();
-            let gpus = machine.gpus.len() as u32;
-            let plan = aie_plan::plan(anatomy, intent, gpus).map_err(|e| e.to_string())?;
-            let report = aie_plan::fit::check(
-                anatomy,
-                &plan,
-                &machine,
-                &aie_plan::fit::Overheads::default(),
-            );
-            if !report.fits() {
-                return Err(format!("this placement doesn't fit:\n{report}"));
-            }
-            let settings =
-                aie_plan::llama::compile(anatomy, &plan, gpus).map_err(|e| e.to_string())?;
-            Ok((plan, settings))
-        }
+        Placement::Intent { intent } => plan_intent(anatomy, intent, &machine),
         Placement::Auto { n_ctx_min, margin } => {
             let fitted = aie_llama::fit::fit(&cfg.model, cfg.context.n_ctx, *n_ctx_min, *margin)
                 .map_err(|e| e.to_string())?;
@@ -434,7 +465,10 @@ pub fn dry_run(cfg: &Config) -> Result<DryRun, String> {
         Placement::Auto { .. } => None,
     };
     numa::choose(&topo, requested, &[], &[])?;
-    let (plan, settings) = decide(cfg, &anatomy)?;
+    // Checked against what will be free once this model's loaded copies
+    // are unloaded to apply it, not against now: they hold memory the new
+    // placement will reuse (the daemon says how much, in `reclaim`).
+    let (plan, settings) = decide(cfg, &anatomy, with_reclaimed(machine(), &cfg.reclaim))?;
     // Same buffer types as a real load, minus anything with side effects.
     let pin = aie_llama::pinned::PinOptions {
         numa_node: None,
@@ -463,7 +497,7 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
         Placement::Auto { .. } => None,
     };
     numa::choose(&topo, requested, &[], &[])?;
-    let (plan, settings) = decide(cfg, &anatomy)?;
+    let (plan, settings) = decide(cfg, &anatomy, machine())?;
 
     // Pin the host side to one socket before llama.cpp allocates or starts
     // threads: next to the GPU holding the layers, unless chosen.
@@ -983,6 +1017,50 @@ mod tests {
             ty: aie_gguf::GgmlType::F32,
             bytes,
         }
+    }
+
+    /// A model that half fills each of two 32 GiB GPUs, moved onto GPU 0
+    /// alone: 20 GiB of weights against the 16 GiB free while it's loaded.
+    #[test]
+    fn a_loaded_model_can_be_moved_into_the_memory_it_frees() {
+        const G: u64 = 1 << 30;
+        let a = Anatomy {
+            architecture: "t".into(),
+            layers: 2,
+            embedding_len: None,
+            context_train: None,
+            moe: None,
+            kv: None,
+            kv_heads_by_layer: Vec::new(),
+            recurrent: None,
+            indexer_kv_len: 0,
+            parts: vec![
+                part("blk.0.attn_q.weight", Subsystem::Attention, Some(0), 10 * G),
+                part("blk.1.attn_q.weight", Subsystem::Attention, Some(1), 10 * G),
+            ],
+        };
+        let cap = |name: &str, total: u64, free: u64| aie_plan::fit::Capacity {
+            name: name.into(),
+            total,
+            free,
+        };
+        let now = aie_plan::fit::Machine {
+            gpus: vec![cap("CUDA0", 32 * G, 16 * G), cap("CUDA1", 32 * G, 16 * G)],
+            ram: cap("RAM", 64 * G, 32 * G),
+        };
+        let intent = aie_plan::Intent::all_on(Tier::Gpu(0), 512);
+        // against what's free now, it doesn't fit
+        let err = plan_intent(&a, &intent, &now).unwrap_err();
+        assert!(err.contains("DOES NOT FIT"), "{err}");
+        // with the 15 GiB per GPU the loaded copy frees, it does
+        let reclaim = [("CUDA0".to_string(), 15 * G), ("CUDA1".to_string(), 15 * G)].into();
+        let then = with_reclaimed(now.clone(), &reclaim);
+        assert_eq!((then.gpus[0].free, then.ram.free), (31 * G, 32 * G));
+        let (plan, _) = plan_intent(&a, &intent, &then).unwrap();
+        assert_eq!(plan.layer_home, vec![Tier::Gpu(0); 2]);
+        // and never more than the device has
+        let too_much = [("CUDA0".to_string(), 64 * G)].into();
+        assert_eq!(with_reclaimed(now, &too_much).gpus[0].free, 32 * G);
     }
 
     #[test]

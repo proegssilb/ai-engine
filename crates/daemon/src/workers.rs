@@ -434,6 +434,7 @@ impl Manager {
 
     fn worker_config(&self, spec: &LoadSpec) -> aie_worker::Config {
         aie_worker::Config {
+            reclaim: Default::default(),
             model: spec.path.clone(),
             placement: spec.placement.clone(),
             pin: aie_llama_pin_defaults(),
@@ -449,7 +450,13 @@ impl Manager {
 
     /// What loading `spec` would need, from llama.cpp's dry run in a short-lived
     /// process (the daemon doesn't link a GPU backend's state). Loads nothing.
-    pub async fn dry_run(&self, spec: &LoadSpec) -> Result<aie_worker::DryRun, String> {
+    /// `reclaim`: memory per device that will be free by the time it loads
+    /// (what the model's loaded copies hold), counted as free by its check.
+    pub async fn dry_run(
+        &self,
+        spec: &LoadSpec,
+        reclaim: &std::collections::BTreeMap<String, u64>,
+    ) -> Result<aie_worker::DryRun, String> {
         let run = self.cfg.home.join("run");
         tokio::fs::create_dir_all(&run)
             .await
@@ -460,8 +467,9 @@ impl Manager {
             sanitize(&spec.name),
             std::process::id()
         ));
-        let json =
-            serde_json::to_vec_pretty(&self.worker_config(spec)).map_err(|e| e.to_string())?;
+        let mut wcfg = self.worker_config(spec);
+        wcfg.reclaim = reclaim.clone();
+        let json = serde_json::to_vec_pretty(&wcfg).map_err(|e| e.to_string())?;
         tokio::fs::write(&cfg_path, json)
             .await
             .map_err(|e| e.to_string())?;
