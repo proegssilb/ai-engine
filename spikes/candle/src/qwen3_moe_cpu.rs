@@ -3,17 +3,19 @@
 //! layer (`FusedMoeGGUF`) runs only on CUDA, so on the CPU this one runs
 //! each selected expert as its own quantized matmul ([`CpuMoe`]).
 
-use candle_core::quantized::{ggml_file::qtensor_from_ggml, gguf_file};
+use candle_core::quantized::{QuantizedType, ggml_file::qtensor_from_ggml, gguf_file};
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::Linear;
-use candle_nn::kv_cache::ConcatKvCache;
+use candle_nn::kv_cache::KvCache;
 use candle_nn::{Embedding, Module};
 use candle_transformers::fused_moe::{FusedMoeGGUF, MoeCfg};
 use candle_transformers::models::quantized_qwen3::{Gguf, RotaryEmbedding};
 use candle_transformers::models::with_tracing::QMatMul;
 use candle_transformers::quantized_nn::RmsNorm;
 use candle_transformers::utils::repeat_kv;
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 #[derive(Debug, Clone)]
 struct Mlp {
     feed_forward_w1: QMatMul,
@@ -46,13 +48,103 @@ impl MoeOrMlp {
     }
 }
 
+
+/// How the expert weights are held (`AIE_SPIKE_MOE=old` picks `Old`).
+enum Experts {
+    /// (gate, up, down) per expert as `QMatMul`s: one candle matmul dispatch
+    /// (and so one `BarrierPool` round trip) per expert per matrix.
+    Old(Vec<(QMatMul, QMatMul, QMatMul)>),
+    /// Row-chunked typed blocks, run as one pool job per layer step.
+    Chunked(Vec<(ChunkedMat, ChunkedMat, ChunkedMat)>),
+}
+
+/// One expert matrix `(rows, cols)` cut into runs of rows, each its own
+/// typed block vector (candle builds those from raw bytes, so no unsafe here).
+struct ChunkedMat {
+    chunks: Vec<Box<dyn QuantizedType>>,
+    chunk_rows: usize,
+    rows: usize,
+}
+
+impl ChunkedMat {
+    /// Work item `c` covers rows `[c * chunk_rows, min(rows, ..))`.
+    fn range(&self, c: usize) -> (usize, usize) {
+        let r0 = c * self.chunk_rows;
+        (r0, (r0 + self.chunk_rows).min(self.rows))
+    }
+}
+
+/// Expert `e` of a stacked tensor as a [`ChunkedMat`]. Chunks hold about
+/// 128K weights, so one item is a few microseconds of dot products while the
+/// per-item quantization of the activation stays a small share.
+fn expert_chunks(t: &candle_core::quantized::QTensor, e: usize) -> Result<ChunkedMat> {
+    let (n, rows, cols) = t.shape().dims3()?;
+    let dtype = t.dtype();
+    let data = t.data()?;
+    let size = data.len() / n;
+    let bytes = &data[e * size..(e + 1) * size];
+    let row_bytes = cols / dtype.block_size() * dtype.type_size();
+    let chunk_rows = ((131072 / cols) & !3).max(4);
+    let chunks = (0..rows)
+        .step_by(chunk_rows)
+        .map(|r0| {
+            let r1 = (r0 + chunk_rows).min(rows);
+            dtype.from_data(Cow::Borrowed(&bytes[r0 * row_bytes..r1 * row_bytes]))
+        })
+        .collect();
+    Ok(ChunkedMat {
+        chunks,
+        chunk_rows,
+        rows,
+    })
+}
+
+/// Run `f(0..n_items)` once each, spread over candle's `BarrierPool` workers
+/// as ONE job. The pool's calling thread sits out: it cannot call candle's
+/// matmuls from inside the job (they would take the pool's call lock again),
+/// while on a worker thread they run inline, single-threaded.
+fn run_job<F: Fn(usize) + Sync>(n_items: usize, f: F) {
+    let cursor = AtomicUsize::new(0);
+    candle_core::utils::barrier_pool().execute(|_| {
+        let worker = std::thread::current()
+            .name()
+            .is_some_and(|n| n.starts_with("candle-bp-"));
+        if !worker {
+            return;
+        }
+        loop {
+            let i = cursor.fetch_add(1, Ordering::Relaxed);
+            if i >= n_items {
+                break;
+            }
+            f(i);
+        }
+    });
+    // a pool without workers ran nothing above
+    loop {
+        let i = cursor.fetch_add(1, Ordering::Relaxed);
+        if i >= n_items {
+            break;
+        }
+        f(i);
+    }
+}
+
+/// An expert that got tokens in this layer.
+struct Active {
+    e: usize,
+    tokens: Vec<usize>,
+    weights: Vec<f32>,
+    /// The tokens' activations, row-major `(tokens, hidden)`.
+    xe: Vec<f32>,
+}
+
 /// A MoE layer for the CPU: route each token to its top experts (softmax,
 /// then the top `top_k`, renormalized when `norm`), then run every expert
 /// that got tokens on just those tokens, as three quantized matmuls.
 pub struct CpuMoe {
     gate: Linear,
-    /// (gate, up, down) per expert, cut out of the stacked GGUF tensors.
-    experts: Vec<(QMatMul, QMatMul, QMatMul)>,
+    experts: Experts,
     top_k: usize,
     norm: bool,
 }
@@ -73,14 +165,12 @@ fn expert(t: &candle_core::quantized::QTensor, e: usize, device: &Device) -> Res
 }
 
 impl CpuMoe {
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let (b, l, h) = xs.dims3()?;
-        let dtype = xs.dtype();
-        let x = xs.reshape((b * l, h))?.to_dtype(DType::F32)?;
-        let probs = candle_nn::ops::softmax_last_dim(&self.gate.forward(&x)?)?;
+    /// Route: softmax, top `top_k`, renormalized when `norm`. Returns
+    /// `(token, expert, weight)` per selection, grouped by expert.
+    fn route(&self, x: &Tensor, n_experts: usize) -> Result<Vec<(Vec<usize>, Vec<f32>)>> {
+        let probs = candle_nn::ops::softmax_last_dim(&self.gate.forward(x)?)?;
         let probs: Vec<Vec<f32>> = probs.to_vec2()?;
-        // tokens (and their weights) per expert
-        let mut routed: Vec<(Vec<u32>, Vec<f32>)> = vec![(vec![], vec![]); self.experts.len()];
+        let mut routed: Vec<(Vec<usize>, Vec<f32>)> = vec![(vec![], vec![]); n_experts];
         for (t, p) in probs.iter().enumerate() {
             let mut order: Vec<usize> = (0..p.len()).collect();
             order.sort_by(|&a, &b| p[b].total_cmp(&p[a]));
@@ -91,25 +181,145 @@ impl CpuMoe {
                 1.0
             };
             for &e in top {
-                routed[e].0.push(t as u32);
+                routed[e].0.push(t);
                 routed[e].1.push(p[e] / sum);
             }
         }
-        let mut ys = Tensor::zeros((b * l, h), DType::F32, x.device())?;
-        for (e, (tokens, weights)) in routed.into_iter().enumerate() {
-            if tokens.is_empty() {
-                continue;
+        Ok(routed)
+    }
+
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        let (b, l, h) = xs.dims3()?;
+        let dtype = xs.dtype();
+        let x = xs.reshape((b * l, h))?.to_dtype(DType::F32)?;
+        match &self.experts {
+            Experts::Old(experts) => {
+                let routed = self.route(&x, experts.len())?;
+                let mut ys = Tensor::zeros((b * l, h), DType::F32, x.device())?;
+                for (e, (tokens, weights)) in routed.into_iter().enumerate() {
+                    if tokens.is_empty() {
+                        continue;
+                    }
+                    let n = tokens.len();
+                    let tokens: Vec<u32> = tokens.into_iter().map(|t| t as u32).collect();
+                    let idx = Tensor::from_vec(tokens, n, x.device())?;
+                    let w = Tensor::from_vec(weights, (n, 1), x.device())?;
+                    let xe = x.index_select(&idx, 0)?;
+                    let (g, u, d) = &experts[e];
+                    let hidden = (candle_nn::ops::silu(&g.forward(&xe)?)? * u.forward(&xe)?)?;
+                    let out = d.forward(&hidden)?.broadcast_mul(&w)?;
+                    ys = ys.index_add(&idx, &out, 0)?;
+                }
+                ys.reshape((b, l, h))?.to_dtype(dtype)
             }
-            let n = tokens.len();
-            let idx = Tensor::from_vec(tokens, n, x.device())?;
-            let w = Tensor::from_vec(weights, (n, 1), x.device())?;
-            let xe = x.index_select(&idx, 0)?;
-            let (g, u, d) = &self.experts[e];
-            let hidden = (candle_nn::ops::silu(&g.forward(&xe)?)? * u.forward(&xe)?)?;
-            let out = d.forward(&hidden)?.broadcast_mul(&w)?;
-            ys = ys.index_add(&idx, &out, 0)?;
+            Experts::Chunked(experts) => {
+                let routed = self.route(&x, experts.len())?;
+                let xv: Vec<f32> = x.flatten_all()?.to_vec1()?;
+                let ys = Self::run_chunked(experts, routed, &xv, h);
+                Tensor::from_vec(ys?, (b, l, h), x.device())?.to_dtype(dtype)
+            }
         }
-        ys.reshape((b, l, h))?.to_dtype(dtype)
+    }
+
+    /// All selected experts of the layer as two pool jobs: (gate, up, SiLU*mul)
+    /// over (expert, row chunk) items, then (down) over the same kind of
+    /// items; the weighted sum is a plain loop in between and after.
+    fn run_chunked(
+        experts: &[(ChunkedMat, ChunkedMat, ChunkedMat)],
+        routed: Vec<(Vec<usize>, Vec<f32>)>,
+        xv: &[f32],
+        h: usize,
+    ) -> Result<Vec<f32>> {
+        let n_tokens = xv.len() / h;
+        let active: Vec<Active> = routed
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (t, _))| !t.is_empty())
+            .map(|(e, (tokens, weights))| {
+                let mut xe = Vec::with_capacity(tokens.len() * h);
+                for &t in &tokens {
+                    xe.extend_from_slice(&xv[t * h..(t + 1) * h]);
+                }
+                Active {
+                    e,
+                    tokens,
+                    weights,
+                    xe,
+                }
+            })
+            .collect();
+
+        // job 1: hidden = silu(gate x) * (up x), per (expert, row chunk)
+        let n_gate = experts[0].0.chunks.len();
+        let inter = experts[0].0.rows;
+        let hidden_chunks: Vec<OnceLock<Vec<f32>>> =
+            (0..active.len() * n_gate).map(|_| OnceLock::new()).collect();
+        run_job(hidden_chunks.len(), |i| {
+            let a = &active[i / n_gate];
+            let c = i % n_gate;
+            let (g, u, _) = &experts[a.e];
+            let (r0, r1) = g.range(c);
+            let n = a.tokens.len();
+            let mut gv = vec![0f32; n * (r1 - r0)];
+            let mut uv = vec![0f32; n * (r1 - r0)];
+            let mkn = (n, h, r1 - r0);
+            g.chunks[c].matmul_t(mkn, &a.xe, &mut gv).expect("gate matmul");
+            u.chunks[c].matmul_t(mkn, &a.xe, &mut uv).expect("up matmul");
+            for (g, u) in gv.iter_mut().zip(&uv) {
+                *g = *g / (1.0 + (-*g).exp()) * u;
+            }
+            let _ = hidden_chunks[i].set(gv);
+        });
+        let hidden: Vec<Vec<f32>> = active
+            .iter()
+            .enumerate()
+            .map(|(ai, a)| {
+                let n = a.tokens.len();
+                let mut hv = vec![0f32; n * inter];
+                for c in 0..n_gate {
+                    let (r0, r1) = experts[a.e].0.range(c);
+                    let w = r1 - r0;
+                    let src = hidden_chunks[ai * n_gate + c].get().expect("chunk");
+                    for t in 0..n {
+                        hv[t * inter + r0..t * inter + r1].copy_from_slice(&src[t * w..(t + 1) * w]);
+                    }
+                }
+                hv
+            })
+            .collect();
+
+        // job 2: down projection per (expert, row chunk)
+        let n_down = experts[0].2.chunks.len();
+        let out_chunks: Vec<OnceLock<Vec<f32>>> =
+            (0..active.len() * n_down).map(|_| OnceLock::new()).collect();
+        run_job(out_chunks.len(), |i| {
+            let ai = i / n_down;
+            let c = i % n_down;
+            let a = &active[ai];
+            let d = &experts[a.e].2;
+            let (r0, r1) = d.range(c);
+            let mut out = vec![0f32; a.tokens.len() * (r1 - r0)];
+            d.chunks[c]
+                .matmul_t((a.tokens.len(), inter, r1 - r0), &hidden[ai], &mut out)
+                .expect("down matmul");
+            let _ = out_chunks[i].set(out);
+        });
+
+        let mut ys = vec![0f32; n_tokens * h];
+        for (ai, a) in active.iter().enumerate() {
+            for c in 0..n_down {
+                let (r0, r1) = experts[a.e].2.range(c);
+                let w = r1 - r0;
+                let src = out_chunks[ai * n_down + c].get().expect("chunk");
+                for (ti, &t) in a.tokens.iter().enumerate() {
+                    let dst = &mut ys[t * h + r0..t * h + r1];
+                    for (d, s) in dst.iter_mut().zip(&src[ti * w..(ti + 1) * w]) {
+                        *d += a.weights[ti] * s;
+                    }
+                }
+            }
+        }
+        Ok(ys)
     }
 }
 
@@ -129,7 +339,7 @@ pub struct QuantizedAttention {
     num_kv_groups: usize,
     rotary_emb: Arc<RotaryEmbedding>,
     dtype: DType,
-    kv_cache: ConcatKvCache,
+    kv_cache: KvCache,
 }
 
 impl QuantizedAttention {
@@ -175,7 +385,8 @@ impl QuantizedAttention {
         let attention_wo = gg.qmatmul(&format!("{prefix}.attn_output.weight"))?;
         let q_norm = Some(gg.rms_norm(&format!("{prefix}.attn_q_norm.weight"), rms_norm_eps)?);
         let k_norm = Some(gg.rms_norm(&format!("{prefix}.attn_k_norm.weight"), rms_norm_eps)?);
-        let kv_cache = ConcatKvCache::new(2);
+        // preallocated, written in place with slice_set (grows by 512 positions)
+        let kv_cache = KvCache::new(2, 512);
         Ok(QuantizedAttention {
             attention_wq,
             attention_wk,
@@ -266,10 +477,21 @@ impl QuantizedAttention {
 
         let (k, v) = self.kv_cache.append(&k, &v)?;
 
+        let scale = 1.0 / (self.head_dim as f64).sqrt();
+        if seq_len == 1 && mask.is_none() {
+            // Decode: fold the query heads of one KV head into the matmul's rows
+            // instead of copying the whole cache `num_kv_groups` times.
+            let q = q.reshape((b, self.n_kv_head, self.num_kv_groups, self.head_dim))?;
+            let scores = (q.matmul(&k.transpose(2, 3)?)? * scale)?;
+            let probs = candle_nn::ops::softmax_last_dim(&scores)?;
+            let ctx = probs.matmul(&v)?; // (B, KV, groups, D)
+            let ctx = ctx.reshape((b, 1, self.n_head * self.head_dim))?;
+            return self.attention_wo.forward(&ctx.to_dtype(in_dtype)?);
+        }
+
         let k = repeat_kv(k, self.num_kv_groups)?.contiguous()?;
         let v = repeat_kv(v, self.num_kv_groups)?.contiguous()?;
 
-        let scale = 1.0 / (self.head_dim as f64).sqrt();
         let mut scores = (q.matmul(&k.transpose(2, 3)?)? * scale)?;
 
         if let Some(m) = mask {
@@ -407,15 +629,32 @@ impl GGUFQWenMoE {
                 let up_experts = Arc::new(gg.tensor(&format!("{prefix}.ffn_up_exps.weight"))?);
                 let down_experts = Arc::new(gg.tensor(&format!("{prefix}.ffn_down_exps.weight"))?);
                 if device.is_cpu() {
-                    let experts = (0..moe_cfg.num_experts)
-                        .map(|e| {
-                            Ok((
-                                expert(&gate_experts, e, device)?,
-                                expert(&up_experts, e, device)?,
-                                expert(&down_experts, e, device)?,
-                            ))
-                        })
-                        .collect::<Result<Vec<_>>>()?;
+                    let old = std::env::var("AIE_SPIKE_MOE").is_ok_and(|v| v == "old");
+                    let experts = if old {
+                        Experts::Old(
+                            (0..moe_cfg.num_experts)
+                                .map(|e| {
+                                    Ok((
+                                        expert(&gate_experts, e, device)?,
+                                        expert(&up_experts, e, device)?,
+                                        expert(&down_experts, e, device)?,
+                                    ))
+                                })
+                                .collect::<Result<Vec<_>>>()?,
+                        )
+                    } else {
+                        Experts::Chunked(
+                            (0..moe_cfg.num_experts)
+                                .map(|e| {
+                                    Ok((
+                                        expert_chunks(&gate_experts, e)?,
+                                        expert_chunks(&up_experts, e)?,
+                                        expert_chunks(&down_experts, e)?,
+                                    ))
+                                })
+                                .collect::<Result<Vec<_>>>()?,
+                        )
+                    };
                     MoeOrMlp::CpuMoe(CpuMoe {
                         gate,
                         experts,

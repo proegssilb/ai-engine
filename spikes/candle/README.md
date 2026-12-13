@@ -184,6 +184,38 @@ Teacher-forced 31 of 32, gap 0.046.
   token, so prefill is a pile of tiny matmuls. That gives 0.1 to 0.25 times.
   Batched expert matmuls would fix it.
 
+### Profile on the Ryzen and the one-job MoE path
+
+Profiling the real Qwen3-30B-A3B Q4_K_M on the 8-core AVX2 Ryzen (`--profile`)
+showed candle's CPU decode spending about 45-49% of samples spinning in
+`candle_core::utils::BarrierPool` (`_mm_pause`), about 25% in
+`core::ptr::copy_nonoverlapping::<u8>`, 7-10% in `repack_x86::pack_q4k`/`pack`
+(even after warm-up), and only 15-25% in the quantized kernels
+(`matmul_unit_256`, `vec_dot_q6k_q8k`). llama.cpp spends about 80% in `vec_dot`
+and about 15% in its barrier.
+
+The hypothesis is that `CpuMoe` called `QMatMul::forward` per selected expert
+(3 matmuls x 8 experts x 48 layers per token) and each call woke the 8-thread
+pool for tiny work. `CpuMoe` now (default) holds each expert matrix as row
+chunks of typed block vectors (built with `GgmlDType::from_data`, no unsafe)
+and runs all selected experts of a layer as two `BarrierPool` jobs: gate+up
+with SiLU*mul over (expert, row chunk) items, then down. The weighted sum is a
+plain `Vec<f32>` loop (no `index_add` per expert). Experts no longer use
+`QMatMul`, so lazy repacking does not apply to them (prefill uses candle's
+unrepacked matmul on the chunks). `AIE_SPIKE_MOE=old` selects the previous
+per-expert `QMatMul` path (chosen at load; only one set of weights is kept).
+Limitation: the pool's calling thread cannot run matmuls from inside a job
+(nested use would deadlock on the pool's lock), so it sits out and a job uses
+N-1 of N threads; on the 4-vCPU container that cost more than the barrier
+saved on a 4-layer model.
+
+Copies: attention now uses a preallocated `KvCache` (`slice_set` in place)
+instead of `ConcatKvCache`, and decode folds the query heads of each KV head
+into the matmul rows instead of `repeat_kv(...).contiguous()` (which copied the
+whole cache 8x per layer per token for Qwen3-30B-A3B, 32 heads over 4 KV heads).
+
+New VM numbers (real model, old vs new): pending.
+
 ### Reproducing the AVX2 case on an AVX-512 machine
 
 `MISTRALRS_FORCE_AVX2=1` makes candle skip its AVX-512 paths. llama.cpp can't
