@@ -1,0 +1,86 @@
+# Changelog
+
+All notable changes to ai-engine. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/). Until 1.0, a minor version may
+break the API or the config file. 1.0 is reserved for ollama parity (the v1
+stage of [docs/vision.md](docs/vision.md)).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-13
+
+The first release: the MVP of
+[the roadmap](https://github.com/proegssilb/ai-engine/blob/main/docs/vision.md). It runs as a
+home lab's inference engine on two 32 GB GPUs, serving Qwen 4 35B-A3B on
+the llama.cpp backend.
+
+### Install
+
+- Release builds for each x86-64 level (v2, v3 = AVX2, v4 = AVX-512), plain
+  and CUDA 12.4 (sm 70 to 89), with `SHA256SUMS`. The CUDA builds need an
+  NVIDIA driver plus the CUDA 12 runtime and cuBLAS libraries on the machine.
+- `install.sh` picks the build for the CPU and GPU, checks the checksum,
+  upgrades in place, and with `--service` installs the systemd unit.
+- One binary: daemon, worker and CLI, with the web UI built in.
+
+### Models
+
+- Pull from Hugging Face (`hf.co/org/repo:quant`) and from OCI registries:
+  verified, resumable, split GGUFs included, one store per disk (`--store`).
+- `ai-engine add` adds a GGUF already on disk (#5).
+- Each model's own sampling defaults apply when a request leaves them out (#15).
+- `show` reports the file's quant label and the template's capabilities (#16).
+
+### Serving
+
+- ollama-compatible API under `/api` and OpenAI-compatible API under `/v1`,
+  with streaming; several models at once; keep-alive.
+- Chat through the model's own Jinja template, rendered in Rust: tool calls,
+  reasoning and `think`, effort levels including `xhigh` (#11).
+- Several copies of a model, optionally one per GPU (#17), with requests
+  queued in arrival order and the queue shown in `ps` (refs #19).
+- Sticky sessions: a session id routes to the same copy and reuses its prompt
+  cache, which is shared only within one session (#18). `anonymous_cache`
+  controls the cache for requests without one.
+- Context overflow answers 400 `context_length_exceeded`.
+- Optional API keys: once one is set, the endpoints that change what the
+  server holds, and `keep_alive` load or unload, require it.
+- Optional separate management address for the web UI and model management
+  (`management_listen`).
+
+### Placement
+
+- Model anatomy, automatic placement, and placement intents per tier
+  (GPU, RAM, SSD), checked by our estimate and then llama.cpp's dry run before
+  loading; every load verified weight by weight.
+- Check or apply placement for several models at once
+  (`/api/aie/placement/check`, `/apply`). The dry run counts the memory a
+  model's loaded copies would free.
+- Automatic placement records what it measured, not the predicted plan (#14).
+- Memory estimates count KV cache only in layers with attention, leave out
+  multi-token-prediction layers, and include Qwen 4's indexer key cache.
+- Qwen 4's tensors are named: recurrent and indexer tensors count as attention,
+  and the new "layer wiring" group covers hyper-connection, per-layer embedding
+  and MTP tensors.
+
+### Monitoring and UI
+
+- Web UI at `/ui/`: machine view (per-device memory, host RAM over the last
+  minute, per NUMA node) and a placement editor with per-device weights, KV,
+  scratch and disk-tier residency.
+- Per-model request, token and speed stats (`/api/aie/stats`) and per-device
+  memory (`/api/aie/machine`).
+
+### Known limitations
+
+- Inference runs on llama.cpp (vendored, through FFI). It will be replaced by
+  a pure-Rust backend in a later release.
+- No request batching yet (#19): each model copy serves one request at a time.
+- Not yet supported: embeddings, `/api/create`, image input, structured output,
+  the Anthropic Messages API, KV cache placement, Prometheus metrics.
+- GPUs newer than sm 89 (Blackwell) aren't covered by the CUDA 12.4 builds;
+  build from source with a newer toolkit.
+
+[Unreleased]: https://github.com/proegssilb/ai-engine/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/proegssilb/ai-engine/releases/tag/v0.1.0

@@ -1,31 +1,88 @@
-# Publish release builds when a v* tag is pushed. One binary per x86-64 CPU
-# level (see tools/release.sh and install.sh for how they are named and picked).
+# Publish release builds when a v* tag is pushed: one binary per x86-64 CPU
+# level, plain and CUDA (see tools/release.sh and install.sh for how they are
+# named and picked), plus SHA256SUMS and the CHANGELOG.md section as notes.
 #
-# TODO: CUDA variants (tools/release.sh --cuda "v2 v3 v4"). Installing the 12.4
-# toolkit on a runner without a GPU works, but build.rs links against
-# /usr/local/cuda/lib64 and the driver stub (-lcuda), a layout that still has
-# to be confirmed on a runner; until then CUDA builds are made by hand.
+# A pull request that touches the release tooling runs the same builds as a
+# dry run (nothing is published), and so can a manual run from the Actions tab.
+#
+# Builds run on Ubuntu 22.04 so the binaries need only glibc 2.35, which keeps
+# them running on older distributions than the newest runner image.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - tools/release.sh
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
+  version:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        name: Version from the tag, which must match Cargo.toml
+        run: |
+          crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          [ -n "$crate" ] || { echo "no workspace version in Cargo.toml" >&2; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version=${GITHUB_REF_NAME#v}
+            if [ "$version" != "$crate" ]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $crate"
+              exit 1
+            fi
+            grep -q "^## \[$version\]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no section for $version"; exit 1; }
+          else
+            version="$crate-dev.$(git rev-parse --short HEAD)"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Version: $version"
+
+  build:
+    needs: version
+    runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
         level: [v2, v3, v4]
+        cuda: [false, true]
+    name: build (${{ matrix.level }}${{ matrix.cuda && ', cuda' || '' }})
     steps:
+      - name: Free disk space for the CUDA toolkit and build
+        if: matrix.cuda
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
       - uses: actions/checkout@v4
         with:
           submodules: recursive
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libclang-dev protobuf-compiler
+      - name: CUDA 12.4 toolkit (compiler, runtime, cuBLAS and the driver stub; no driver)
+        if: matrix.cuda
+        run: |
+          curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          rm cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-12-4 cuda-cccl-12-4 cuda-cudart-dev-12-4 libcublas-dev-12-4 cuda-driver-dev-12-4
+          # build.rs looks in /usr/local/cuda/lib64.
+          [ -e /usr/local/cuda ] || sudo ln -s /usr/local/cuda-12.4 /usr/local/cuda
+          echo /usr/local/cuda/bin >> "$GITHUB_PATH"
+          echo CUDACXX=/usr/local/cuda/bin/nvcc >> "$GITHUB_ENV"
+          # No driver on the runner: link libcuda against the toolkit's stub.
+          # The binary still loads the real libcuda.so.1 at run time.
+          echo "RUSTFLAGS=-L native=/usr/local/cuda/lib64/stubs" >> "$GITHUB_ENV"
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: actions/setup-node@v4
         with:
@@ -34,17 +91,45 @@ jobs:
           cache-dependency-path: ui/package-lock.json
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.level }}
-      - run: tools/release.sh --levels ${{ matrix.level }} --version "${GITHUB_REF_NAME#v}" --out dist
+          key: release-${{ matrix.level }}-${{ matrix.cuda }}
+          workspaces: ". -> target-release"
+      - name: Build
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          if [ "${{ matrix.cuda }}" = true ]; then
+            tools/release.sh --levels "" --cuda ${{ matrix.level }} --version "$VERSION" --out dist
+          else
+            tools/release.sh --levels ${{ matrix.level }} --version "$VERSION" --out dist
+          fi
+      - name: Smoke test the binary
+        run: |
+          set -x
+          tar -C "$RUNNER_TEMP" -xzf dist/*.tar.gz
+          bin=$(echo "$RUNNER_TEMP"/ai-engine-*/ai-engine)
+          ldd "$bin"
+          # A CUDA build needs the NVIDIA driver to run; there is none here.
+          if [ "${{ matrix.cuda }}" = false ]; then
+            # v4 needs AVX-512, which the runner may lack.
+            if [ "${{ matrix.level }}" != v4 ] || grep -qw avx512f /proc/cpuinfo; then "$bin" --version; fi
+          fi
       - uses: actions/upload-artifact@v4
         with:
-          name: ai-engine-${{ matrix.level }}
+          name: ai-engine-${{ matrix.level }}${{ matrix.cuda && '-cuda' || '' }}
           path: dist/*.tar.gz
+          if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [version, build]
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -52,8 +137,15 @@ jobs:
       - name: Checksums for every asset, then the release
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
+          # This version's CHANGELOG.md section, without its heading.
+          awk -v h="## [$VERSION]" 'index($0, h) == 1 { on = 1; next } on && /^## \[/ { exit } on' CHANGELOG.md > notes.md
           cd dist
           sha256sum ./*.tar.gz | sed 's| \./| |' > SHA256SUMS
           cat SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes ./*.tar.gz SHA256SUMS
+          # Not a prerelease, even for 0.x: install.sh fetches releases/latest,
+          # which skips prereleases.
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "ai-engine $VERSION" --notes-file ../notes.md \
+            ./*.tar.gz SHA256SUMS
