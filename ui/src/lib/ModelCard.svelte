@@ -157,6 +157,16 @@
         <span class="amt mono">{#if sel && s.split}{size(s.bytes) + " · split in " + s.dests.length}{:else}{short(s.bytes)}{#if where(s)}{" → " + where(s)}{/if}{/if}</span>
       </button>
       {#if isSel && s.desc}<p class="desc">{s.desc}</p>{/if}
+      {#if isSel && s.contents?.length}
+        <details class="contents">
+          <summary>What's in it ({s.contents.length})</summary>
+          <ul>
+            {#each s.contents as c (c.name)}
+              <li><code>{c.name}</code> <span class="mono">{size(c.bytes)}</span>{#if c.tensors > 1}<span class="muted"> · {c.tensors} tensors</span>{/if}{#if !c.in_layers}<span class="muted"> · stays in the model file</span>{/if}</li>
+            {/each}
+          </ul>
+        </details>
+      {/if}
       {#if isSel && (s.edit === 'embeddings' || s.edit === 'output') && s.dests.length}
         {@const role = s.edit}
         <label class="where">Goes to
@@ -274,6 +284,19 @@
     text-align: right;
     white-space: nowrap;
     flex: none;
+  }
+  .contents {
+    font-size: 12.5px;
+    color: var(--muted);
+    margin: 2px 0 0;
+  }
+  .contents ul {
+    margin: 2px 0 0;
+    padding-left: 16px;
+  }
+  .contents code {
+    font-family: var(--mono, ui-monospace, monospace);
+    overflow-wrap: anywhere;
   }
   .desc {
     margin: 4px 0 0;
