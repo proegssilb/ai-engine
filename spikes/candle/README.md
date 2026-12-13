@@ -245,3 +245,23 @@ are fixable in our own engine.
   with a clear test (the table above).
 - `candle-nn/src/moe.rs`: no CPU path for `moe_gemm_gguf`. The CPU version
   here is a starting point for one.
+
+## Profiling
+
+On a machine without `perf`, `compare` can sample itself with pprof (optional
+cargo feature `profile`; default builds are unchanged):
+
+```sh
+cargo build --release --features profile
+target/release/candle-spike compare model.gguf --tokens 32 --prompts short --warm long --profile /tmp/prof
+```
+
+Only the timed runs are sampled (not warm-up, loading, or the teacher-forced
+pass), at about 999 Hz. It writes `<prefix>-candle.svg` and
+`<prefix>-llama.svg` (flamegraphs) and `<prefix>-candle-top.txt` and
+`<prefix>-llama-top.txt` (top 30 leaf functions by sample count). `--profile`
+without the feature exits with an error.
+
+With perf available, `perf record -g target/release/candle-spike compare ...`
+followed by `perf script | inferno-collapse-perf | inferno-flamegraph > out.svg`
+gives the same view with kernel frames too.

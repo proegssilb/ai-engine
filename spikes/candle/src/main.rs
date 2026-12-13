@@ -27,6 +27,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Prompts: short ones for agreement, one long one for prompt speed.
+mod profile;
+
 fn prompts() -> Vec<(&'static str, String)> {
     let para = "The history of computing is a story of layers. Each generation of \
                 engineers built on the abstractions of the last, hiding detail \
@@ -54,6 +56,7 @@ fn main() -> Result<()> {
             let mut models = Vec::new();
             let mut short_only = false;
             let mut warm_long = false;
+            let mut profile: Option<String> = None;
             let mut it = args[1..].iter();
             while let Some(a) = it.next() {
                 if a == "--tokens" {
@@ -70,12 +73,19 @@ fn main() -> Result<()> {
                         Some("short") => warm_long = false,
                         _ => bail!("--warm short|long"),
                     }
+                } else if a == "--profile" {
+                    if !cfg!(feature = "profile") {
+                        bail!(
+                            "--profile needs the cargo feature: cargo build --release --features profile"
+                        );
+                    }
+                    profile = Some(it.next().context("--profile <out-prefix>")?.clone());
                 } else {
                     models.push(PathBuf::from(a));
                 }
             }
             if models.is_empty() {
-                bail!("compare <model.gguf>... [--tokens N] [--prompts short] [--warm long]");
+                bail!("compare <model.gguf>... [--tokens N] [--prompts short] [--warm long] [--profile PREFIX]");
             }
             aie_llama::init();
             let candle_threads = ["CANDLE_NUM_THREADS", "RAYON_NUM_THREADS"]
@@ -91,7 +101,7 @@ fn main() -> Result<()> {
             );
             println!("|---|---|---|---|---|---|---|---|---|");
             for m in &models {
-                compare(m, tokens, short_only, warm_long)?;
+                compare(m, tokens, short_only, warm_long, profile.as_deref())?;
             }
             Ok(())
         }
@@ -120,7 +130,7 @@ fn main() -> Result<()> {
         ),
         _ => {
             bail!(
-                "usage: candle-spike compare <model.gguf>... [--tokens N] [--prompts short] [--warm long] | tiny-moe <out.gguf> [a3b LAYERS [f32|q8_0|q4_k|q4_k_m]] | bench-matvec [ROWS] | bench-moe [Q8_0|Q4_K|Q6_K] [TOKENS]"
+                "usage: candle-spike compare <model.gguf>... [--tokens N] [--prompts short] [--warm long] [--profile PREFIX] | tiny-moe <out.gguf> [a3b LAYERS [f32|q8_0|q4_k|q4_k_m]] | bench-matvec [ROWS] | bench-moe [Q8_0|Q4_K|Q6_K] [TOKENS]"
             )
         }
     }
@@ -133,7 +143,14 @@ struct Run {
     decode: Duration,
 }
 
-fn compare(path: &Path, n: usize, short_only: bool, warm_long: bool) -> Result<()> {
+fn compare(
+    path: &Path,
+    n: usize,
+    short_only: bool,
+    warm_long: bool,
+    profile: Option<&str>,
+) -> Result<()> {
+    let (mut prof_llama, mut prof_candle) = (profile::Prof::new(), profile::Prof::new());
     let g = aie_gguf::Gguf::open_header(path)?;
     let tok = aie_tokenizer::Tokenizer::from_gguf(&g).map_err(|e| anyhow::anyhow!("{e}"))?;
     let arch = g
@@ -200,7 +217,8 @@ fn compare(path: &Path, n: usize, short_only: bool, warm_long: bool) -> Result<(
                     ..ContextParams::default()
                 },
             )?;
-            let out = ctx.generate(prompt, n, &Sampling::greedy(), |_| true)?;
+            let out = prof_llama
+                .time(|| Ok(ctx.generate(prompt, n, &Sampling::greedy(), |_| true)?))?;
             // llama.cpp's forward passes after the prompt: one per token but
             // the last, plus one more when it went on to sample an end token
             let ll_passes = out.tokens.len().saturating_sub(1)
@@ -225,7 +243,7 @@ fn compare(path: &Path, n: usize, short_only: bool, warm_long: bool) -> Result<(
         let (label, prompt, ll_passes) = (*label, prompt.as_slice(), ll_passes);
         // candle generates as many as llama.cpp did (it stops at end of
         // generation), so the decode numbers cover the same work
-        let cd = cand.greedy(prompt, ll.tokens.len().max(1))?;
+        let cd = prof_candle.time(|| cand.greedy(prompt, ll.tokens.len().max(1)))?;
         let agree = ll
             .tokens
             .iter()
@@ -275,6 +293,10 @@ fn compare(path: &Path, n: usize, short_only: bool, warm_long: bool) -> Result<(
             eprintln!("  llama.cpp: {:?}", text(&ll.tokens));
             eprintln!("  candle:    {:?}", text(&cd.tokens));
         }
+    }
+    if let Some(prefix) = profile {
+        prof_llama.write(prefix, "llama")?;
+        prof_candle.write(prefix, "candle")?;
     }
     Ok(())
 }
