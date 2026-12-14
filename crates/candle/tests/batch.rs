@@ -173,7 +173,11 @@ fn together(model: &Arc<Model>, prompts: &[Vec<Token>], delay: &[usize]) -> Vec<
 const LENGTHS: [usize; 3] = [5, 17, 40];
 
 fn check(model: &Arc<Model>, what: &str, delay: &[usize]) {
-    let prompts: Vec<Vec<Token>> = LENGTHS
+    check_lengths(model, what, &LENGTHS, delay);
+}
+
+fn check_lengths(model: &Arc<Model>, what: &str, lengths: &[usize], delay: &[usize]) {
+    let prompts: Vec<Vec<Token>> = lengths
         .iter()
         .enumerate()
         .map(|(i, &n)| prompt(model, n, i))
@@ -201,6 +205,24 @@ fn a_sequence_can_prefill_while_the_others_decode() {
         let Some(file) = make(kind, None) else { return };
         let model = load(&file.0, None);
         check(&model, &format!("{kind:?}"), &[0, 3, 7]);
+    }
+}
+
+/// Many decoding rows of different lengths are attended in one operation:
+/// the lengths sit just before, on and after the border of a 16-position
+/// block (15 and 16 cross it on the first generated tokens), and the late
+/// ones prefill (a chunk beside several decoding rows) while the others decode.
+#[test]
+fn decoding_rows_of_different_lengths_are_attended_together() {
+    let _serial = serial();
+    for kind in [Kind::Qwen3, Kind::Gemma3, Kind::Qwen3Moe] {
+        let Some(file) = make(kind, None) else { return };
+        let model = load(&file.0, None);
+        let what = format!("{kind:?}");
+        let lengths = [1, 5, 15, 16, 17, 31, 33, 40];
+        check_lengths(&model, &what, &lengths, &[0; 8]);
+        // 3 and 5 prefill while the rest decode
+        check_lengths(&model, &what, &lengths, &[0, 0, 0, 0, 4, 0, 6, 0]);
     }
 }
 

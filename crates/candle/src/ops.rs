@@ -105,9 +105,12 @@ pub fn mask(
 
 /// Scaled dot-product attention with grouped key/value heads.
 ///
-/// `q` is `(1, n_head, n, head_dim)`; `k` and `v` are `(1, n_kv_head, total,
-/// head_dim)`. `scale` multiplies the scores (pass 1.0 when the queries were
-/// scaled already). The result is `(n, n_head * head_dim)`.
+/// `q` is `(b, n_head, n, head_dim)`; `k` and `v` are `(b, n_kv_head, total,
+/// head_dim)` (`b` is 1 for one sequence, or the number of sequences of a
+/// batch of decoding rows, all padded to `total`). `mask` is added to the
+/// scores: `(n, total)`, or `(b, 1, 1, 1, total)` for a batch. `scale`
+/// multiplies the scores (pass 1.0 when the queries were scaled already).
+/// The result is `(b * n, n_head * head_dim)`.
 ///
 /// The `n_head / n_kv_head` query heads that share a key/value head are
 /// stacked into the rows of one matrix product, so the keys and values are
@@ -119,25 +122,59 @@ pub fn attention(
     mask: Option<&Tensor>,
     scale: f64,
 ) -> Result<Tensor> {
-    let (_, n_head, n, head_dim) = q.dims4()?;
+    let (b, n_head, n, head_dim) = q.dims4()?;
     let (_, n_kv_head, total, _) = k.dims4()?;
     let group = n_head / n_kv_head;
     // (1, n_head, n, d) -> (1, n_kv_head, group * n, d): the heads of a group
     // are neighbours, so this is a plain reshape
-    let q = q.reshape((1, n_kv_head, group * n, head_dim))?;
-    let mut scores = q.matmul(&k.transpose(2, 3)?)?; // (1, n_kv_head, group * n, total)
+    let q = q.reshape((b, n_kv_head, group * n, head_dim))?;
+    let mut scores = q.matmul(&k.transpose(2, 3)?)?; // (b, n_kv_head, group * n, total)
     if scale != 1.0 {
         scores = (scores * scale)?;
     }
     if let Some(m) = mask {
         scores = scores
-            .reshape((1, n_kv_head, group, n, total))?
+            .reshape((b, n_kv_head, group, n, total))?
             .broadcast_add(m)?
-            .reshape((1, n_kv_head, group * n, total))?;
+            .reshape((b, n_kv_head, group * n, total))?;
     }
     let probs = candle_nn::ops::softmax_last_dim(&scores)?;
     let out = probs.matmul(v)?; // (1, n_kv_head, group * n, d)
-    out.reshape((1, n_head, n, head_dim))?
+    out.reshape((b, n_head, n, head_dim))?
         .transpose(1, 2)?
-        .reshape((n, n_head * head_dim))
+        .reshape((b * n, n_head * head_dim))
+}
+
+/// The additive masks for a batch of single decoding rows, `(seqs, 1, 1, 1,
+/// max_len)` each, for [`attention`]: row `i` is at position `lens[i] - 1`
+/// and sees the keys before it and itself, and with a sliding `window` only
+/// the last `window` of them. Padding (keys at or past `lens[i]`) is masked.
+///
+/// `None` when nothing would be masked.
+pub fn decode_mask(
+    lens: &[usize],
+    max_len: usize,
+    window: Option<usize>,
+    device: &Device,
+) -> Result<Option<Tensor>> {
+    let clipped = |len: usize| window.is_some_and(|w| len > w);
+    if lens.iter().all(|&l| l == max_len && !clipped(l)) {
+        return Ok(None);
+    }
+    let mut data = Vec::with_capacity(lens.len() * max_len);
+    for &len in lens {
+        let first = window.map_or(0, |w| len.saturating_sub(w));
+        data.extend((0..max_len).map(|k| {
+            if k < first || k >= len {
+                f32::NEG_INFINITY
+            } else {
+                0.0
+            }
+        }));
+    }
+    Ok(Some(Tensor::from_vec(
+        data,
+        (lens.len(), 1, 1, 1, max_len),
+        device,
+    )?))
 }
