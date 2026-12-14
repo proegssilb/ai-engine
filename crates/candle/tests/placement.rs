@@ -158,23 +158,21 @@ fn a_layer_cannot_be_split_across_places() {
 }
 
 #[test]
-fn experts_run_on_the_cpu_only_for_now() {
+fn experts_on_cpu_layers_are_the_same_whatever_the_place_of_other_layers() {
     let _serial = serial();
     let file = make(Kind::Qwen3Moe, None);
-    let cfg = load(&file.0, None, None).config().clone();
-    let e = Model::load(&file.0, &options(Some(mixed(&cfg, None)), None))
-        .err()
-        .unwrap();
-    assert!(
-        e.0.contains("mixture-of-experts runs on the CPU only"),
-        "{e}"
-    );
-    // split on the CPU is fine, and the same as whole
+    let one = load(&file.0, None, Some(ModelCode::Own));
+    let want = logits(&one);
+    let cfg = one.config().clone();
+    // With the stand-in devices a "GPU" layer is a CPU device, so its experts
+    // run the CPU way: the layer split itself must not change a logit. (The
+    // fused CUDA kernel is checked on a machine with a GPU; see
+    // scripts/vm-candle-cuda.sh.)
+    let model = load(&file.0, Some(mixed(&cfg, None)), None);
+    assert_eq!(logits(&model), want);
+    // split files on the CPU are the same as whole
     let split = make(Kind::Qwen3Moe, Some(4));
-    assert_eq!(
-        logits(&load(&file.0, None, None)),
-        logits(&load(&split.0, None, None))
-    );
+    assert_eq!(logits(&load(&split.0, None, None)), want);
 }
 
 #[test]

@@ -10,7 +10,8 @@ use crate::placement::{Devices, Place, Placement};
 use aie_gguf::{Shard, TensorInfo};
 use candle_core::quantized::{QMatMul, QTensor, ggml_file::qtensor_from_ggml, gguf_file};
 use candle_core::{DType, Device, Error, Result, Tensor, bail};
-use candle_nn::Module;
+use candle_nn::{Linear, Module};
+use candle_transformers::fused_moe::FusedMoeGGUF;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::sync::Arc;
@@ -113,6 +114,15 @@ impl<'a> Loader<'a> {
         QMatMul::from_arc(Arc::new(t))
     }
 
+    /// One stacked experts tensor `(experts, rows, cols)` as stored, on its
+    /// own place and counted there.
+    fn experts(&mut self, name: &str, dims: [usize; 3]) -> Result<(QTensor, Place)> {
+        let (t, place) = self.checked(name, &dims)?;
+        self.alloc
+            .add_weights(place, t.storage_size_in_bytes() as u64);
+        Ok((t, place))
+    }
+
     /// A float tensor (norm weights, the router) as f32.
     fn f32(&mut self, name: &str, dims: &[usize]) -> Result<Tensor> {
         let (t, place) = self.checked(name, dims)?;
@@ -160,7 +170,11 @@ enum Ffn {
         up: QMatMul,
         down: QMatMul,
     },
+    /// Experts run as jobs on the CPU's thread pool.
     Moe(Moe),
+    /// Experts on a CUDA device, run by candle's fused kernel. It takes the
+    /// stacked expert tensors as they are, so nothing is cut or copied.
+    FusedMoe(FusedMoeGGUF),
 }
 
 struct Layer {
@@ -243,15 +257,15 @@ impl Weights {
             )
             .map_err(Error::msg)?;
         let homes: Vec<Place> = (0..c.n_layer).map(|il| placement.home(il)).collect();
-        // The experts run as jobs on the CPU's thread pool.
-        if c.arch == Arch::Qwen3Moe
-            && let Some((il, p)) = homes.iter().enumerate().find(|(_, p)| **p != Place::Cpu)
-        {
+        let embd_place = placement.of("token_embd.weight");
+        // `embed` reads rows of the matrix on the host (a GPU copy would be
+        // fetched whole, every token), so the embeddings stay in RAM.
+        if devices.get(embd_place)?.is_cuda() {
             bail!(
-                "layer {il} is placed on {p}: the mixture-of-experts runs on the CPU only for now"
+                "token_embd.weight is placed on {embd_place}: the embeddings must be in RAM \
+                 (a few rows are read per token)"
             );
         }
-        let embd_place = placement.of("token_embd.weight");
         let out_place = placement.of("output_norm.weight");
         // `of`, not the map: an output head the placement does not list is on
         // the default place, which may not be where the norm is
@@ -325,24 +339,47 @@ impl Weights {
             let ffn = if c.arch == Arch::Qwen3Moe {
                 let ff = c.n_ff_exp;
                 let router = l.f32(&name("ffn_gate_inp.weight"), &[c.n_expert, c.n_embd])?;
-                // the router's host copy (see `Moe`)
-                l.alloc
-                    .add_weights(Place::Cpu, 4 * router.elem_count() as u64);
-                // The chunks hold their own copy of the weights (candle builds
-                // typed blocks from raw bytes), so chunk each stacked tensor
-                // straight away and drop it before reading the next one.
-                // Holding a stack next to its chunks would double the memory
-                // of the experts.
-                let mut experts = |what: &str, dims: [usize; 3]| {
-                    let (stack, place) = l.checked(&name(what), &dims)?;
+                let (gate_dims, down_dims) =
+                    ([c.n_expert, ff, c.n_embd], [c.n_expert, c.n_embd, ff]);
+                if devices.get(placement.home(il))?.is_cuda() {
+                    // The fused kernel reads the stacks as they are. All of
+                    // them stay in memory, so loading counted them once.
+                    let (gate_experts, _) = l.experts(&name("ffn_gate_exps.weight"), gate_dims)?;
+                    let (up_experts, _) = l.experts(&name("ffn_up_exps.weight"), gate_dims)?;
+                    let (down_experts, _) = l.experts(&name("ffn_down_exps.weight"), down_dims)?;
+                    Ffn::FusedMoe(FusedMoeGGUF {
+                        gate: Linear::new(router, None),
+                        gate_experts: Arc::new(gate_experts),
+                        up_experts: Arc::new(up_experts),
+                        down_experts: Arc::new(down_experts),
+                        // Qwen 3 MoE: SiLU, and the chosen experts' weights
+                        // are divided by their sum (llama.cpp's
+                        // `expert_weights_norm`)
+                        act: candle_nn::Activation::Silu,
+                        norm_topk_prob: true,
+                        num_experts_per_tok: c.n_expert_used,
+                        // the kernel's prefill path takes F16 (a V100 has no
+                        // BF16); it rounds its input to this itself
+                        dtype: DType::F16,
+                    })
+                } else {
+                    // the router's host copy (see `Moe`)
                     l.alloc
-                        .add_weights(place, stack.storage_size_in_bytes() as u64);
-                    split_experts(stack, moe, &devices.get(place)?)
-                };
-                let gate = experts("ffn_gate_exps.weight", [c.n_expert, ff, c.n_embd])?;
-                let up = experts("ffn_up_exps.weight", [c.n_expert, ff, c.n_embd])?;
-                let down = experts("ffn_down_exps.weight", [c.n_expert, c.n_embd, ff])?;
-                Ffn::Moe(Moe::new(router, gate, up, down, c.n_expert_used)?)
+                        .add_weights(Place::Cpu, 4 * router.elem_count() as u64);
+                    // The chunks hold their own copy of the weights (candle
+                    // builds typed blocks from raw bytes), so chunk each
+                    // stacked tensor straight away and drop it before reading
+                    // the next one. Holding a stack next to its chunks would
+                    // double the memory of the experts.
+                    let mut experts = |what: &str, dims: [usize; 3]| {
+                        let (stack, place) = l.experts(&name(what), dims)?;
+                        split_experts(stack, moe, &devices.get(place)?)
+                    };
+                    let gate = experts("ffn_gate_exps.weight", gate_dims)?;
+                    let up = experts("ffn_up_exps.weight", gate_dims)?;
+                    let down = experts("ffn_down_exps.weight", down_dims)?;
+                    Ffn::Moe(Moe::new(router, gate, up, down, c.n_expert_used)?)
+                }
             } else {
                 // the width is whatever the gate matrix says
                 let gate_info = l.info(&name("ffn_gate.weight")).ok_or_else(|| {
@@ -550,6 +587,9 @@ impl Weights {
                     down.forward(&hidden)?
                 }
                 Ffn::Moe(m) => m.forward(&x, c.act)?,
+                // candle's kernel takes (batch, tokens, width); a run of
+                // several tokens is its "prefill" path
+                Ffn::FusedMoe(m) => m.forward(&x.unsqueeze(0)?, x.dim(0)? > 1)?.squeeze(0)?,
             };
             if let Some(w) = &layer.ffn_post_norm {
                 f = ops::rms_norm(&f, w, c.rms_eps)?;

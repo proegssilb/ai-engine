@@ -1,6 +1,7 @@
-//! A GGUF inference engine on candle, in safe Rust. It runs on the CPU today;
-//! models can be split over several GGUF files and placed per tensor on
-//! several places ([`Placement`]), with GPU creation to come (phase 2c-2).
+//! A GGUF inference engine on candle, in safe Rust. It runs on the CPU, and
+//! with the `cuda` feature on NVIDIA GPUs; models can be split over several
+//! GGUF files and placed per tensor on several places ([`Placement`]): a
+//! whole model on one GPU, or layers split across several.
 //!
 //! It implements [`aie_backend::Model`] and [`aie_backend::Session`] for
 //! four architectures: `qwen3`, `qwen3moe`, `llama` and `gemma3`.
@@ -21,7 +22,7 @@
 //! | `qwen3` | upstream (`quantized_qwen3`) | |
 //! | `llama` | upstream (`quantized_llama`) | unless the file has `rope_freqs.weight` (Llama 3.1 and later): upstream ignores it, so our own code runs |
 //! | `gemma3` | our own | upstream's `quantized_gemma3` uses SiLU in the feed-forward block where Gemma 3 uses GELU; still unfixed on candle main as of 2026-12-13 |
-//! | `qwen3moe` | our own on the CPU (one-job expert chunks, `moe.rs`), upstream (`quantized_qwen3_moe`) on CUDA | upstream's fused expert kernel exists on CUDA only; forcing upstream on the CPU is an error |
+//! | `qwen3moe` | our own on the CPU (one-job expert chunks, `moe.rs`), upstream (`quantized_qwen3_moe`) on one CUDA device | upstream's fused expert kernel exists on CUDA only; forcing upstream on the CPU is an error. Our own code on a CUDA layer runs the same fused kernel (`FusedMoeGGUF`) |
 //!
 //! Upstream models can only use **one device and one file**. A model in
 //! several GGUF files, or with its layers placed on several devices, always
@@ -50,6 +51,7 @@
 
 mod accounting;
 mod config;
+pub mod gpu;
 mod kv;
 mod moe;
 mod ops;
@@ -105,12 +107,7 @@ pub enum ModelCode {
 /// Upstream models take one file and one device, so a model in several
 /// files, or placed on several devices, always gets our own code, whatever
 /// the architecture.
-pub fn default_model_code(
-    arch: Arch,
-    device: &Device,
-    rope_freqs: bool,
-    single: bool,
-) -> ModelCode {
+pub fn default_model_code(arch: Arch, rope_freqs: bool, single: bool) -> ModelCode {
     if !single {
         return ModelCode::Own;
     }
@@ -122,9 +119,13 @@ pub fn default_model_code(
         // upstream's quantized_gemma3 has SiLU in its MLP, Gemma 3 has GELU
         // (still so on candle main, 2026-12-13)
         Arch::Gemma3 => ModelCode::Own,
-        // upstream's FusedMoeGGUF / moe_gemm_gguf is CUDA only
-        Arch::Qwen3Moe if device.is_cpu() => ModelCode::Own,
-        Arch::Qwen3Moe => ModelCode::Upstream,
+        // Our own code on every device. On the CPU, upstream's FusedMoeGGUF /
+        // moe_gemm_gguf doesn't run at all (CUDA only). On a V100 with
+        // Qwen3-30B-A3B Q4_K_M (2026-12-14), upstream's model prefilled at
+        // 9.5 tokens/s against 174 for ours (same fused expert kernel, ours
+        // feeds it the whole prompt at once), and decoded at 64 against 72.
+        // That is the "upstream lacks what we need to compete" exception.
+        Arch::Qwen3Moe => ModelCode::Own,
     }
 }
 
@@ -144,7 +145,9 @@ pub struct LoadOptions {
     /// default ([`default_model_code`]).
     pub model_code: Option<ModelCode>,
     /// Where the whole model runs: shorthand for a [`Placement::single`] on
-    /// this device, used when `placement` is `None`. Only the CPU is tested.
+    /// this device, used when `placement` is `None`. On a CUDA device (build
+    /// with the `cuda` feature) our own model code keeps the embeddings in
+    /// RAM, where their rows are read.
     pub device: Device,
     /// Where each tensor lives and each layer runs. Overrides `device`.
     pub placement: Option<Placement>,
@@ -218,13 +221,14 @@ impl Model {
         let cfg = Config::from_gguf(header).map_err(Error)?;
         let tokenizer = Tokenizer::from_gguf(header)?;
         let at = |e: &dyn std::fmt::Display| Error(format!("{}: {e}", path.display()));
-        let placement = match &opts.placement {
-            Some(p) => p.clone(),
+        // `from_device`: the placement is just "all on `opts.device`"
+        let (placement, from_device) = match &opts.placement {
+            Some(p) => (p.clone(), false),
             None => {
                 let place = Place::of_device(&opts.device)
                     .ok_or_else(|| at(&"this kind of device isn't supported"))?;
                 opts.devices.insert(place, opts.device.clone());
-                Placement::single(place)
+                (Placement::single(place), true)
             }
         };
         let one_place = placement.single_place();
@@ -234,13 +238,20 @@ impl Model {
         let code = opts.model_code.unwrap_or_else(|| {
             default_model_code(
                 cfg.arch,
-                &main_device,
                 shards
                     .iter()
                     .any(|s| s.gguf.tensor("rope_freqs.weight").is_some()),
                 single,
             )
         });
+        // Our own code reads embedding rows on the host: when the whole model
+        // is "on a GPU", the embeddings are the one thing that stays in RAM.
+        let mut placement = placement;
+        if from_device && code == ModelCode::Own && matches!(placement.default, Place::Cuda(_)) {
+            placement
+                .by_tensor
+                .insert("token_embd.weight".into(), Place::Cpu);
+        }
         let (engine, n_vocab, alloc) = match code {
             ModelCode::Own => {
                 let w = weights::Weights::load(
