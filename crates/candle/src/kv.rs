@@ -90,8 +90,8 @@ impl SeqKv {
 
 /// The keys and values of one layer: `(n_blocks * block_size, n_kv_head,
 /// head_dim)`, on the layer's own device. Position `p` of block `b` is row
-/// `b * block_size + p`, so any set of positions of any sequences can be
-/// read with one `index_select` and written with one `scatter_set`.
+/// `b * block_size + p`, so the positions of a block are consecutive rows (read as a
+/// view), and a position of any sequence can be written with one `scatter_set`.
 struct LayerPool {
     k: Tensor,
     v: Tensor,
@@ -231,28 +231,49 @@ impl BlockPool {
         seq.blocks[pos / self.block_size] * self.block_size as u32 + (pos % self.block_size) as u32
     }
 
-    /// The pool rows of the first `len` positions of `seq`, as a tensor on
-    /// `device`, to give to [`gather`](Self::gather). Layers on one device
-    /// can share it.
-    pub fn block_index(&self, seq: &SeqKv, len: usize, device: &Device) -> Result<Tensor> {
-        let slots: Vec<u32> = (0..len).map(|p| self.slot(seq, p)).collect();
-        Tensor::from_vec(slots, len, device)
+    /// The pool rows of the first `len` positions of `seq`, as runs
+    /// `(first row, rows)` of consecutive rows, for [`gather`](Self::gather).
+    /// Blocks that follow each other in the pool make one run, so a sequence
+    /// that took its blocks from a fresh pool is a single run. Host-side
+    /// only: nothing is uploaded, and every layer can use the same runs.
+    pub fn runs(&self, seq: &SeqKv, len: usize) -> Vec<(usize, usize)> {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut left = len;
+        for &b in &seq.blocks {
+            if left == 0 {
+                break;
+            }
+            let n = left.min(self.block_size);
+            let first = b as usize * self.block_size;
+            match runs.last_mut() {
+                Some((f, m)) if *f + *m == first => *m += n,
+                _ => runs.push((first, n)),
+            }
+            left -= n;
+        }
+        runs
     }
 
-    /// All positions of `seq` that `index` ([`block_index`](Self::block_index),
-    /// on the layer's device) names, in `layer`, as `(keys, values)`, each
-    /// `(1, n_kv_head, len, head_dim)` and contiguous.
+    /// The positions that `runs` ([`runs`](Self::runs)) name, in `layer`, as
+    /// `(keys, values)`, each `(1, n_kv_head, len, head_dim)` and contiguous.
     ///
-    /// This copies the sequence's positions into one tensor, for every layer
-    /// at every step. That is the cheap way to feed the ordinary attention
-    /// code; a kernel that reads blocks in place would avoid the copy.
-    pub fn gather(&self, layer: usize, index: &Tensor) -> Result<(Tensor, Tensor)> {
+    /// The rows of a run are read in place (a view of the pool, no index
+    /// tensor, no gather kernel), and the one copy that is made puts the
+    /// heads first. This copies the sequence's positions for every layer at
+    /// every step; a kernel that reads blocks in place would avoid that.
+    pub fn gather(&self, layer: usize, runs: &[(usize, usize)]) -> Result<(Tensor, Tensor)> {
         let pool = &self.layers[layer];
         let one = |t: &Tensor| -> Result<Tensor> {
-            t.index_select(index, 0)?
-                .transpose(0, 1)?
-                .contiguous()?
-                .unsqueeze(0)
+            // (rows, heads, d) -> (heads, rows, d)
+            let views = runs
+                .iter()
+                .map(|&(first, n)| t.narrow(0, first, n)?.transpose(0, 1))
+                .collect::<Result<Vec<_>>>()?;
+            let all = match views.as_slice() {
+                [one] => one.contiguous()?,
+                _ => Tensor::cat(&views, 1)?,
+            };
+            all.unsqueeze(0)
         };
         Ok((one(&pool.k)?, one(&pool.v)?))
     }
@@ -426,9 +447,9 @@ mod tests {
             }
             at += n;
         }
-        let index = p.block_index(&s, at, &Device::Cpu).unwrap();
+        let runs = p.runs(&s, at);
         for layer in 0..2 {
-            let (k, v) = p.gather(layer, &index).unwrap();
+            let (k, v) = p.gather(layer, &runs).unwrap();
             let want = values(0, at);
             assert_eq!(k.dims(), [1, HEADS, at, DIM]);
             assert_eq!(
@@ -448,6 +469,32 @@ mod tests {
     }
 
     #[test]
+    fn gather_reads_blocks_that_are_not_next_to_each_other() {
+        let mut p = pool(6);
+        let (mut a, mut b) = (SeqKv::new(), SeqKv::new());
+        // a and b take blocks alternately, so neither has adjacent blocks
+        let mut at = 0;
+        for _ in 0..3 {
+            for s in [&mut a, &mut b] {
+                p.reserve(s, at + B).unwrap();
+            }
+            let (k, w) = (values(at, B), values(at + 100, B));
+            p.write(0, &mut a, at, &k, &k).unwrap();
+            p.write(0, &mut b, at, &w, &w).unwrap();
+            at += B;
+        }
+        for (s, first) in [(&a, 0), (&b, 100)] {
+            let runs = p.runs(s, at - 1); // ends inside the last block
+            assert_eq!(runs.len(), 3);
+            let (k, _) = p.gather(0, &runs).unwrap();
+            assert_eq!(k.dims(), [1, HEADS, at - 1, DIM]);
+            let got = k.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let full = values(first, at).narrow(2, 0, at - 1).unwrap();
+            assert_eq!(got, full.flatten_all().unwrap().to_vec1::<f32>().unwrap());
+        }
+    }
+
+    #[test]
     fn rewriting_after_a_rollback_replaces_the_stale_positions() {
         let mut p = pool(4);
         let mut s = SeqKv::new();
@@ -458,8 +505,8 @@ mod tests {
         p.reserve(&mut s, 7).unwrap();
         let new = values(50, 2);
         p.write(0, &mut s, 5, &new, &new).unwrap();
-        let index = p.block_index(&s, 7, &Device::Cpu).unwrap();
-        let (k, _) = p.gather(0, &index).unwrap();
+        let runs = p.runs(&s, 7);
+        let (k, _) = p.gather(0, &runs).unwrap();
         let tail = k.narrow(2, 5, 2).unwrap();
         assert_eq!(
             tail.flatten_all().unwrap().to_vec1::<f32>().unwrap(),

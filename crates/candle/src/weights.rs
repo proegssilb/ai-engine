@@ -193,12 +193,12 @@ struct Layer {
 }
 
 /// What one sequence of a batch needs on one place: its mask, and its
-/// positions in the pool as a tensor on the place's device. A sequence that
+/// positions in the pool as runs of rows. A sequence that
 /// is in the batch's [`DecodeTables`] has none of it.
 struct SeqTables {
     mask_full: Option<Tensor>,
     mask_swa: Option<Tensor>,
-    blocks: Option<Tensor>,
+    blocks: Option<Vec<(usize, usize)>>,
 }
 
 /// What a group of decoding sequences of similar length needs on one place,
@@ -692,7 +692,7 @@ impl Weights {
                 } else {
                     None
                 },
-                blocks: Some(pool.block_index(w.kv, span.start + span.n, device)?),
+                blocks: Some(pool.runs(w.kv, span.start + span.n)),
             });
         }
         Ok(Tables {
