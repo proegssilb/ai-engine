@@ -402,6 +402,128 @@ impl ChatStream {
     }
 }
 
+/// What one request's token stream needs, whichever way it is served
+/// (the queue's `Session::generate` or the batcher's callbacks): tokens
+/// become text without splitting a UTF-8 character, stop strings are cut
+/// out, a chat's text goes through its parser, and the events go to the
+/// client.
+struct RequestStream {
+    loaded: Arc<Loaded>,
+    utf8: Utf8Stream,
+    scan: stop::StopScanner,
+    /// `Some` for a chat, whose text says what is answer and what reasoning.
+    chat: Option<ChatStream>,
+    /// Sends one event to the client; false when the client has gone.
+    send: Box<dyn FnMut(Event) -> bool + Send>,
+    hit_stop: bool,
+    cancelled: bool,
+}
+
+impl RequestStream {
+    fn new(
+        loaded: Arc<Loaded>,
+        stops: Vec<String>,
+        chat: Option<ChatStream>,
+        send: impl FnMut(Event) -> bool + Send + 'static,
+    ) -> RequestStream {
+        RequestStream {
+            loaded,
+            utf8: Utf8Stream::default(),
+            scan: stop::StopScanner::new(stops),
+            chat,
+            send: Box::new(send),
+            hit_stop: false,
+            cancelled: false,
+        }
+    }
+
+    /// Plain text streams as it comes; a chat's text goes through its
+    /// parser. False when the client has gone.
+    fn emit(&mut self, out: String) -> bool {
+        if out.is_empty() {
+            return true;
+        }
+        match &mut self.chat {
+            None => (self.send)(Event::Text(out)),
+            Some(c) => ChatStream::events(c.parser.feed(&out)).all(&mut self.send),
+        }
+    }
+
+    /// Show one new token. False to stop generating: a stop string was
+    /// reached, or the client has gone.
+    fn on_token(&mut self, t: aie_backend::Token) -> bool {
+        // a chat's tags (<think>, <tool_call>) can be special
+        // tokens: show those, and no other special token
+        let model = &self.loaded.model;
+        let mut piece = model.piece(t, false);
+        if self.chat.is_some() && piece.is_empty() {
+            let special = model.piece(t, true);
+            if chat::TAGS
+                .iter()
+                .any(|tag| tag.as_bytes() == special.as_slice())
+            {
+                piece = special;
+            }
+        }
+        let (out, hit) = self.scan.push(&self.utf8.push(&piece));
+        if !self.emit(out) {
+            self.cancelled = true;
+            return false;
+        }
+        self.hit_stop = hit;
+        !hit
+    }
+
+    /// The request is over: flush what is held back, send a chat's tool
+    /// calls, count the request in the worker's totals, and say how it went.
+    fn finish(mut self, g: &aie_backend::Generation) -> pb::Done {
+        if !self.hit_stop && !self.cancelled {
+            let (rest, _) = self.scan.push(&self.utf8.finish());
+            let rest = rest + &self.scan.finish();
+            self.emit(rest);
+        }
+        if let Some(c) = self.chat.as_mut()
+            && !self.cancelled
+        {
+            let (outs, calls) = c.parser.finish();
+            for e in ChatStream::events(outs) {
+                (self.send)(e);
+            }
+            if !calls.is_empty() {
+                let calls = serde_json::to_string(&calls).expect("tool calls serialize");
+                (self.send)(Event::ToolCallsJson(calls));
+            }
+        }
+        let reason = match (g.stop, self.hit_stop, self.cancelled) {
+            (_, _, true) => Reason::Cancelled,
+            (_, true, _) => Reason::StopString,
+            (Stop::EndOfText, ..) => Reason::EndOfText,
+            (Stop::Length, ..) => Reason::Length,
+            (Stop::ContextFull, ..) => Reason::ContextFull,
+            (Stop::Caller, ..) => Reason::Cancelled,
+        };
+        {
+            let mut s = self.loaded.stats.lock().unwrap();
+            s.requests += 1;
+            s.prompt_tokens += g.prompt_tokens as u64;
+            s.cached_tokens += g.reused_tokens as u64;
+            s.completion_tokens += g.tokens.len() as u64;
+            s.prefill_ns += g.prefill.as_nanos() as u64;
+            s.decode_ns += g.decode.as_nanos() as u64;
+            s.last_prefill_tps = g.prefill_tps() as f32;
+            s.last_decode_tps = g.decode_tps() as f32;
+        }
+        pb::Done {
+            reason: reason as i32,
+            prompt_tokens: g.prompt_tokens as u32,
+            cached_tokens: g.reused_tokens as u32,
+            completion_tokens: g.tokens.len() as u32,
+            prefill_ns: g.prefill.as_nanos() as u64,
+            decode_ns: g.decode.as_nanos() as u64,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Stats {
     requests: u64,
@@ -874,10 +996,6 @@ impl Worker for Service {
             let tx2 = tx.clone();
             let loaded2 = loaded.clone();
             let result = tokio::task::spawn_blocking(move || {
-                let mut utf8 = Utf8Stream::default();
-                let mut scan = stop::StopScanner::new(stops);
-                let mut hit_stop = false;
-                let mut cancelled = false;
                 // Reuse the cache only within one client session: another
                 // client's could tell from cached_tokens how much of its
                 // prompt matched the last one.
@@ -895,86 +1013,13 @@ impl Worker for Service {
                     ctx.clear();
                 }
                 *lock() = cache_key;
-                let send = |e: Event| {
+                let send = move |e: Event| {
                     tx2.blocking_send(Ok(pb::GenerateEvent { event: Some(e) }))
                         .is_ok()
                 };
-                // Plain text streams as it comes; a chat's text goes through
-                // its parser, which says what is answer and what reasoning.
-                let emit = |chat: &mut Option<ChatStream>, out: String| -> bool {
-                    if out.is_empty() {
-                        return true;
-                    }
-                    match chat {
-                        None => send(Event::Text(out)),
-                        Some(c) => ChatStream::events(c.parser.feed(&out)).all(&send),
-                    }
-                };
-                let g = ctx.generate(&prompt, max, &sampling, &mut |t| {
-                    // a chat's tags (<think>, <tool_call>) can be special
-                    // tokens: show those, and no other special token
-                    let mut piece = model.piece(t, false);
-                    if chat.is_some() && piece.is_empty() {
-                        let special = model.piece(t, true);
-                        if chat::TAGS
-                            .iter()
-                            .any(|tag| tag.as_bytes() == special.as_slice())
-                        {
-                            piece = special;
-                        }
-                    }
-                    let (out, hit) = scan.push(&utf8.push(&piece));
-                    if !emit(&mut chat, out) {
-                        cancelled = true;
-                        return false;
-                    }
-                    hit_stop = hit;
-                    !hit
-                })?;
-                if !hit_stop && !cancelled {
-                    let (rest, _) = scan.push(&utf8.finish());
-                    let rest = rest + &scan.finish();
-                    emit(&mut chat, rest);
-                }
-                if let Some(c) = chat.as_mut()
-                    && !cancelled
-                {
-                    let (outs, calls) = c.parser.finish();
-                    for e in ChatStream::events(outs) {
-                        send(e);
-                    }
-                    if !calls.is_empty() {
-                        let calls = serde_json::to_string(&calls).expect("tool calls serialize");
-                        send(Event::ToolCallsJson(calls));
-                    }
-                }
-                let reason = match (g.stop, hit_stop, cancelled) {
-                    (_, _, true) => Reason::Cancelled,
-                    (_, true, _) => Reason::StopString,
-                    (Stop::EndOfText, ..) => Reason::EndOfText,
-                    (Stop::Length, ..) => Reason::Length,
-                    (Stop::ContextFull, ..) => Reason::ContextFull,
-                    (Stop::Caller, ..) => Reason::Cancelled,
-                };
-                {
-                    let mut s = loaded2.stats.lock().unwrap();
-                    s.requests += 1;
-                    s.prompt_tokens += g.prompt_tokens as u64;
-                    s.cached_tokens += g.reused_tokens as u64;
-                    s.completion_tokens += g.tokens.len() as u64;
-                    s.prefill_ns += g.prefill.as_nanos() as u64;
-                    s.decode_ns += g.decode.as_nanos() as u64;
-                    s.last_prefill_tps = g.prefill_tps() as f32;
-                    s.last_decode_tps = g.decode_tps() as f32;
-                }
-                Ok::<_, aie_backend::Error>(pb::Done {
-                    reason: reason as i32,
-                    prompt_tokens: g.prompt_tokens as u32,
-                    cached_tokens: g.reused_tokens as u32,
-                    completion_tokens: g.tokens.len() as u32,
-                    prefill_ns: g.prefill.as_nanos() as u64,
-                    decode_ns: g.decode.as_nanos() as u64,
-                })
+                let mut stream = RequestStream::new(loaded2, stops, chat, send);
+                let g = ctx.generate(&prompt, max, &sampling, &mut |t| stream.on_token(t))?;
+                Ok::<_, aie_backend::Error>(stream.finish(&g))
             })
             .await;
             let last = match result {
