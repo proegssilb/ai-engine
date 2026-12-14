@@ -16,8 +16,10 @@
 //! - every GPU named exists;
 //! - every tensor of a layer is on the layer's home. The engine runs a layer
 //!   on one device, so attention, norms and the dense feed-forward cannot be
-//!   elsewhere. The router and the experts will be allowed to differ (hybrid
-//!   CPU/GPU MoE, phase 2c-3), but are refused until then.
+//!   elsewhere. The one exception is *hybrid* MoE (phase 2c-3): a layer homed
+//!   on a GPU may keep its router and its three expert stacks in RAM (like
+//!   llama.cpp's `-ot exps=CPU`). They must all be on the same tier, and
+//!   that tier must be RAM; experts on another GPU are refused.
 
 use crate::{Plan, Tier};
 use aie_anatomy::{Anatomy, Subsystem};
@@ -65,6 +67,14 @@ pub enum CompileError {
     Disk(String),
     /// A tier names a GPU the machine does not have.
     NoSuchGpu { what: String, index: u32, gpus: u32 },
+    /// A layer's router and expert stacks are not all on one tier (hybrid
+    /// placement moves them together).
+    SplitExperts {
+        tensor: String,
+        layer: u32,
+        tier: Tier,
+        others: Tier,
+    },
     /// The plan has no tier for a tensor, or no home for a layer.
     Missing(String),
     /// A tensor is not where its layer runs.
@@ -73,8 +83,8 @@ pub enum CompileError {
         layer: u32,
         tier: Tier,
         home: Tier,
-        /// The tensor is a router or an expert matrix, which will be
-        /// allowed away from the layer's home in a later phase.
+        /// The tensor is a router or an expert matrix, whose placement has
+        /// its own rules (see the module docs).
         hybrid: bool,
     },
 }
@@ -90,6 +100,16 @@ impl fmt::Display for CompileError {
                 write!(f, "{what} is on GPU {index}, but this machine has {gpus}")
             }
             CompileError::Missing(what) => write!(f, "the plan has no placement for {what}"),
+            CompileError::SplitExperts {
+                tensor,
+                layer,
+                tier,
+                others,
+            } => write!(
+                f,
+                "{tensor} is on {tier} but the rest of layer {layer}'s router and experts are on \
+                 {others}: they must all share one tier"
+            ),
             CompileError::SplitLayer {
                 tensor,
                 layer,
@@ -98,8 +118,9 @@ impl fmt::Display for CompileError {
                 hybrid: true,
             } => write!(
                 f,
-                "{tensor} is on {tier} but layer {layer} runs on {home}: experts and routers \
-                 away from their layer are not supported yet (hybrid placement, phase 2c-3)"
+                "{tensor} is on {tier} but layer {layer} runs on {home}: a router and experts \
+                 can only be away from their layer in RAM, with the layer on a GPU \
+                 (hybrid placement)"
             ),
             CompileError::SplitLayer {
                 tensor,
@@ -156,13 +177,17 @@ pub fn compile(a: &Anatomy, plan: &Plan, gpus: u32) -> Result<Map, CompileError>
             (Some(l), s) => {
                 let tier = usable(planned, &|| format!("tensor {}", p.name))?;
                 let home = layer_home[l as usize];
-                if tier != home {
+                let moe = matches!(s, Subsystem::Router | Subsystem::RoutedExperts);
+                // Hybrid MoE: a router or experts in RAM under a GPU home is
+                // fine, once the whole group is seen to be in RAM together.
+                let hybrid_ok = moe && tier == Tier::Ram && matches!(home, Tier::Gpu(_));
+                if tier != home && !hybrid_ok {
                     return Err(CompileError::SplitLayer {
                         tensor: p.name.clone(),
                         layer: l,
                         tier,
                         home,
-                        hybrid: matches!(s, Subsystem::Router | Subsystem::RoutedExperts),
+                        hybrid: moe,
                     });
                 }
                 tier
@@ -183,6 +208,24 @@ pub fn compile(a: &Anatomy, plan: &Plan, gpus: u32) -> Result<Map, CompileError>
             (None, _) => Tier::Ram,
         };
         tensors.insert(p.name.clone(), tier);
+    }
+    // A layer's router and experts move together: all on the home, or all in
+    // RAM. (Shared-expert tensors are not part of the engine's models; if an
+    // architecture gets them, they are a `SplitLayer` until supported.)
+    let mut group: BTreeMap<u32, (&str, Tier)> = BTreeMap::new();
+    for p in &a.parts {
+        if let (Some(l), Subsystem::Router | Subsystem::RoutedExperts) = (p.layer, p.subsystem) {
+            let tier = tensors[&p.name];
+            let (_, first) = *group.entry(l).or_insert((p.name.as_str(), tier));
+            if tier != first {
+                return Err(CompileError::SplitExperts {
+                    tensor: p.name.clone(),
+                    layer: l,
+                    tier,
+                    others: first,
+                });
+            }
+        }
     }
     // The output head's parts share one place; a plan that splits them
     // would need the final norm and the projection on different devices.
@@ -378,17 +421,64 @@ mod tests {
         );
     }
 
+    const MOE_NAMES: [&str; 4] = [
+        "ffn_gate_inp.weight",
+        "ffn_gate_exps.weight",
+        "ffn_up_exps.weight",
+        "ffn_down_exps.weight",
+    ];
+
     #[test]
-    fn experts_and_routers_away_from_their_layer_are_not_yet() {
+    fn experts_and_router_in_ram_under_a_gpu_home_compile() {
         let a = anatomy(2, true, false);
         let mut p = planned(&a, vec![Share::all(Tier::Gpu(0))], 1);
         assert!(compile(&a, &p, 1).is_ok());
-        for name in ["blk.0.ffn_gate_exps.weight", "blk.1.ffn_gate_inp.weight"] {
-            let mut q = p.clone();
-            q.tensors.insert(name.into(), Tier::Ram);
-            let e = compile(&a, &q, 1).unwrap_err().to_string();
-            assert!(e.contains(name) && e.contains("not supported yet"), "{e}");
+        for n in MOE_NAMES {
+            p.tensors.insert(format!("blk.1.{n}"), Tier::Ram);
         }
+        let m = compile(&a, &p, 1).unwrap();
+        // layer 1 is hybrid, layer 0 is not; attention stays on the GPU
+        assert_eq!(m.layer_home, [Tier::Gpu(0), Tier::Gpu(0)]);
+        assert_eq!(m.tensors["blk.1.ffn_up_exps.weight"], Tier::Ram);
+        assert_eq!(m.tensors["blk.1.attn_q.weight"], Tier::Gpu(0));
+        assert_eq!(m.tensors["blk.0.ffn_up_exps.weight"], Tier::Gpu(0));
+    }
+
+    #[test]
+    fn a_router_or_expert_stack_alone_in_ram_is_refused() {
+        let a = anatomy(2, true, false);
+        let p = planned(&a, vec![Share::all(Tier::Gpu(0))], 1);
+        for name in MOE_NAMES {
+            let mut q = p.clone();
+            q.tensors.insert(format!("blk.0.{name}"), Tier::Ram);
+            let e = compile(&a, &q, 1).unwrap_err().to_string();
+            // the error names whichever of the group the check reached second
+            assert!(
+                e.contains("blk.0.ffn_") && e.contains("must all share one tier"),
+                "{name}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn experts_on_another_gpu_or_under_a_ram_home_are_refused() {
+        let a = anatomy(2, true, false);
+        let p = planned(&a, vec![Share::all(Tier::Gpu(0))], 2);
+        let mut q = p.clone();
+        for n in MOE_NAMES {
+            q.tensors.insert(format!("blk.0.{n}"), Tier::Gpu(1));
+        }
+        let e = compile(&a, &q, 2).unwrap_err().to_string();
+        assert!(e.contains("only be away from their layer in RAM"), "{e}");
+        // a RAM layer with its experts on a GPU
+        let mut p = planned(&a, vec![Share::all(Tier::Ram)], 1);
+        for n in MOE_NAMES {
+            p.tensors.insert(format!("blk.0.{n}"), Tier::Gpu(0));
+        }
+        let e = compile(&a, &p, 1).unwrap_err().to_string();
+        assert!(e.contains("only be away from their layer in RAM"), "{e}");
+        // missing placements are still errors
+        let mut p = planned(&a, vec![Share::all(Tier::Gpu(0))], 1);
         p.tensors.remove("blk.0.ffn_up_exps.weight");
         assert!(matches!(compile(&a, &p, 1), Err(CompileError::Missing(_))));
     }

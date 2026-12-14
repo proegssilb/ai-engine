@@ -175,6 +175,92 @@ fn experts_on_cpu_layers_are_the_same_whatever_the_place_of_other_layers() {
     assert_eq!(logits(&load(&split.0, None, None)), want);
 }
 
+/// Every layer homed on a "GPU", the attention there, and the routers and
+/// experts of the layers in `hybrid` in RAM. Embeddings and output as in
+/// `mixed`, on the CPU.
+fn hybrid(cfg: &Config, hybrid: impl Fn(usize) -> bool) -> Placement {
+    let mut p = Placement::single(Place::Cpu);
+    p.layer_home = vec![Place::Cuda(0); cfg.n_layer];
+    for il in (0..cfg.n_layer).filter(|il| hybrid(*il)) {
+        for n in [
+            "ffn_gate_inp",
+            "ffn_gate_exps",
+            "ffn_up_exps",
+            "ffn_down_exps",
+        ] {
+            p.by_tensor
+                .insert(format!("blk.{il}.{n}.weight"), Place::Cpu);
+        }
+    }
+    p
+}
+
+#[test]
+fn experts_in_ram_under_gpu_attention_give_the_same_logits_and_two_moves_per_layer() {
+    let _serial = serial();
+    let file = make(Kind::Qwen3Moe, None);
+    let one = load(&file.0, None, Some(ModelCode::Own));
+    let want = logits(&one);
+    let cfg = one.config().clone();
+    // every layer, then only the odd ones
+    for (name, on) in [("all", true), ("odd", false)] {
+        let p = hybrid(&cfg, |il| on || il % 2 == 1);
+        let model = load(&file.0, Some(p.clone()), None);
+        assert_eq!(logits(&model), want, "{name}");
+        let n_hybrid = (0..cfg.n_layer).filter(|il| on || il % 2 == 1).count();
+        // embeddings on the CPU -> first layer, last layer's output on the
+        // GPU -> logits on the CPU (the output head is on the CPU here, so
+        // the hidden state moves back to it once): three boundary moves, and
+        // two per hybrid layer (input out, result back)
+        let boundary = 1 + 1;
+        assert_eq!(
+            model.transfers(),
+            4 * (boundary + 2 * n_hybrid),
+            "{name}: {} layers",
+            cfg.n_layer
+        );
+        // the experts and routers are counted in RAM, attention on the GPU
+        let w = &model.allocated().weights;
+        assert!(w[&Place::Cuda(0)] > 0 && w[&Place::Cpu] > 0, "{w:?}");
+        assert_eq!(
+            *w,
+            expected_weights(&file.0, &p),
+            "{name}: loaded vs summed"
+        );
+        // The dry run agrees when every router is in RAM. With a router on
+        // a "GPU" the stand-in still builds the CPU experts, which keep a host
+        // copy that a real fused kernel would not, so only `all` can compare.
+        if on {
+            let shards = aie_gguf::open_shards(&file.0, true).unwrap();
+            assert_eq!(*w, aie_candle::predict(&cfg, &shards, &p).weights);
+        }
+    }
+}
+
+#[test]
+fn experts_may_not_leave_a_gpu_for_another_gpu_or_part_of_them_stay() {
+    let _serial = serial();
+    let file = make(Kind::Qwen3Moe, None);
+    let cfg = load(&file.0, None, None).config().clone();
+    let mut p = hybrid(&cfg, |il| il == 0);
+    p.by_tensor
+        .insert("blk.0.ffn_up_exps.weight".into(), Place::Cuda(0));
+    let e = Model::load(&file.0, &options(Some(p), None)).err().unwrap();
+    assert!(e.0.contains("must share a place"), "{e}");
+    let mut p = hybrid(&cfg, |_| false);
+    for n in [
+        "ffn_gate_inp",
+        "ffn_gate_exps",
+        "ffn_up_exps",
+        "ffn_down_exps",
+    ] {
+        p.by_tensor
+            .insert(format!("blk.0.{n}.weight"), Place::Cuda(1));
+    }
+    let e = Model::load(&file.0, &options(Some(p), None)).err().unwrap();
+    assert!(e.0.contains("only be away from their layer in RAM"), "{e}");
+}
+
 #[test]
 fn a_cuda_place_without_a_gpu_is_an_error_not_a_crash() {
     let _serial = serial();

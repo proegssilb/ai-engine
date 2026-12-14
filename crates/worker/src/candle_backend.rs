@@ -18,6 +18,7 @@
 //! shared with llama.cpp: it only sees the [`aie_backend`] traits.
 
 use crate::{ChatMeta, Config, DryRun, Loaded, Placement, numa};
+use aie_anatomy::Subsystem;
 use aie_candle::Place;
 use aie_plan::Tier;
 use aie_plan::candle::Map;
@@ -71,6 +72,11 @@ fn plan_for_candle(
 ) -> Result<aie_plan::Plan, String> {
     let mut intent = intent.clone();
     intent.embeddings.get_or_insert(Tier::Ram);
+    // Hybrid MoE: the router goes where the experts go (the engine runs them
+    // together), so an intent that only places `routed_experts` is enough.
+    if let Some(shares) = intent.subsystems.get(&Subsystem::RoutedExperts).cloned() {
+        intent.subsystems.entry(Subsystem::Router).or_insert(shares);
+    }
     if intent.output.is_none() {
         // plan once to learn where the last layer lives, then again with the
         // head put there
@@ -332,6 +338,66 @@ fn tier_of(p: &Prepared, name: &str) -> Tier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tiny MoE model's anatomy, header only.
+    fn moe_anatomy() -> aie_anatomy::Anatomy {
+        use aie_gguf::{GgmlType, write::Writer};
+        let f = GgmlType::F32;
+        let mut w = Writer::new()
+            .str("general.architecture", "qwen3moe")
+            .u32("qwen3moe.block_count", 2)
+            .u32("qwen3moe.embedding_length", 64)
+            .u32("qwen3moe.attention.head_count", 4)
+            .u32("qwen3moe.attention.head_count_kv", 2)
+            .u32("qwen3moe.attention.key_length", 16)
+            .u32("qwen3moe.context_length", 512)
+            .u32("qwen3moe.expert_count", 4)
+            .u32("qwen3moe.expert_used_count", 2)
+            .tensor("token_embd.weight", f, &[64, 100])
+            .tensor("output_norm.weight", f, &[64])
+            .tensor("output.weight", f, &[64, 100]);
+        for l in 0..2 {
+            let p = |s: &str| format!("blk.{l}.{s}");
+            for n in ["attn_q", "attn_k", "attn_v", "attn_output"] {
+                w = w.tensor(p(&format!("{n}.weight")), f, &[64, 64]);
+            }
+            for n in ["attn_norm", "ffn_norm", "attn_q_norm", "attn_k_norm"] {
+                w = w.tensor(p(&format!("{n}.weight")), f, &[64]);
+            }
+            w = w.tensor(p("ffn_gate_inp.weight"), f, &[64, 4]);
+            for n in ["gate", "up", "down"] {
+                w = w.tensor(p(&format!("ffn_{n}_exps.weight")), f, &[64, 32, 4]);
+            }
+        }
+        let path =
+            std::env::temp_dir().join(format!("aie-worker-hybrid-{}.gguf", std::process::id()));
+        w.write_header_file(&path).unwrap();
+        let g = aie_gguf::Gguf::open_header(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        aie_anatomy::Anatomy::from_gguf(&g).unwrap()
+    }
+
+    /// An intent with every layer on GPU 0 and only the experts in RAM
+    /// becomes a hybrid placement: the router follows the experts, attention
+    /// stays on the GPU, and the memory accounting puts the experts in RAM.
+    #[test]
+    fn an_experts_in_ram_intent_makes_a_hybrid_placement() {
+        let a = moe_anatomy();
+        let mut intent = aie_plan::Intent::all_on(Tier::Gpu(0), 128);
+        intent.subsystems.insert(
+            Subsystem::RoutedExperts,
+            vec![aie_plan::Share::all(Tier::Ram)],
+        );
+        let plan = plan_for_candle(&a, &intent, 1).unwrap();
+        let map = aie_plan::candle::compile(&a, &plan, 1).unwrap();
+        let p = to_placement(&map);
+        assert_eq!(p.home(1), Place::Cuda(0));
+        assert_eq!(p.experts_place(1), Place::Cpu);
+        assert_eq!(p.of("blk.1.ffn_gate_inp.weight"), Place::Cpu);
+        assert_eq!(p.of("blk.1.attn_q.weight"), Place::Cuda(0));
+        // the output head follows the (GPU) layers
+        assert_eq!(p.of("output.weight"), Place::Cuda(0));
+    }
 
     #[test]
     fn tiers_and_places_convert_both_ways() {

@@ -8,8 +8,8 @@
 # Usage:
 #   DENSE_MODEL=/models/Qwen3-0.6B-Q8_0.gguf \
 #   MOE_MODEL=/models/Qwen3-30B-A3B-Q4_K_M.gguf \
-#   scripts/vm-candle-cuda.sh [build] [dense] [moe] [split]
-# With no step named, all four run (a step whose model variable is not set
+#   scripts/vm-candle-cuda.sh [build] [dense] [moe] [split] [hybrid]
+# With no step named, all five run (a step whose model variable is not set
 # is skipped, and says so).
 #
 # Steps:
@@ -20,6 +20,10 @@
 #          expert kernel); each with parity vs our own code on the CPU
 #   split  MOE_MODEL (or DENSE_MODEL if no MOE_MODEL) with its layers split
 #          over both GPUs, our own code. Needs ALLOW_GPU0=1.
+#   hybrid MOE_MODEL with attention, dense parts and KV on GPU 1 and the
+#          routers and experts in RAM (llama.cpp's -ot exps=CPU), our own
+#          code; parity vs the CPU. The comparison to make is against
+#          llama.cpp with the same placement.
 #
 # Env knobs:
 #   CARGO_TARGET_DIR   where cargo builds (default: ./target)
@@ -41,7 +45,7 @@ PARITY=${PARITY:-16}
 THREADS=${THREADS:-8}
 TARGET=${CARGO_TARGET_DIR:-target}
 BENCH="$TARGET/release/examples/bench"
-STEPS=${*:-build dense moe split}
+STEPS=${*:-build dense moe split hybrid}
 
 smi() { # memory used per GPU, before and after a run
   nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader || true
@@ -111,5 +115,15 @@ if has split; then
     echo "split: uses GPU 0 (production's GPU): set ALLOW_GPU0=1 to run it"
   else
     run "layers split over GPU 0 and GPU 1, own code" "0,1" "$model" --split-gpus
+  fi
+fi
+
+if has hybrid; then
+  if [[ -z ${MOE_MODEL:-} ]]; then
+    echo "hybrid: MOE_MODEL not set, skipped"
+  else
+    # one GPU visible (GPU 1), so it is cuda:0 for the process; 3 rounds
+    ROUNDS=3 PARITY=16 run "qwen3moe, attention on GPU 1, experts in RAM, own code" 1 "$MOE_MODEL" \
+      --device cuda:0 --experts cpu --model-code own
   fi
 fi

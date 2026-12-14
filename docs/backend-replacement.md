@@ -329,8 +329,20 @@ change.
   GPU places and report CUDA's free memory, and check every op in
   `ops.rs` (RoPE tables and masks are built on the host and uploaded, so
   they are fine; the rest are candle ops with CUDA kernels).
-- **2c-3: hybrid MoE.** Experts and router away from their layer's home
-  (experts on the CPU, attention on the GPU); `compile` refuses it until then.
+- **2c-3 (code done, GPU run unverified): hybrid MoE.** A layer homed on a
+  GPU may keep its router and its three expert stacks in RAM (llama.cpp's
+  `-ot exps=CPU`): attention, norms, dense parts and KV stay on the GPU, the
+  experts run on the CPU through the one-job MoE. Per layer the normalized
+  hidden state is copied to the CPU and the result copied back (2 transfers
+  per hybrid layer per forward pass, counted by `Weights::transfers`).
+  `compile` requires a layer's router and experts on one tier, and that tier
+  to be RAM when it differs from the home (experts on another GPU are
+  refused); an intent that only places `routed_experts` in RAM is enough, the
+  worker moves the router along. Memory rows count experts in Host, the rest
+  on the GPU. CI covers it with the `Devices::all_cpu` stand-in (bit-identical
+  logits); `scripts/vm-candle-cuda.sh hybrid` and `bench --device cuda:N
+  --experts cpu` are the real-GPU check and the speed comparison with
+  llama.cpp.
 
 **Phase 2b-2: faster CPU MoE (done in `aie-candle`).** The expert weights are
 cut into row chunks, and a layer step runs as two thread-pool jobs (gate/up,
