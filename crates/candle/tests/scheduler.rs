@@ -92,6 +92,7 @@ fn try_submit(engine: &Batcher, s: Spec) -> aie_backend::Result<Handle> {
         max_tokens: s.max_tokens,
         sampling: Sampling::greedy(),
         cache_key: s.key,
+        retain: true,
         cancel: cancel.clone(),
         on_token: Box::new(move |t| {
             let mut v = seen2.lock().unwrap();
@@ -574,6 +575,7 @@ fn raw(
         max_tokens,
         sampling: Sampling::greedy(),
         cache_key: Some(salt as u64),
+        retain: true,
         cancel,
         on_token,
         done,

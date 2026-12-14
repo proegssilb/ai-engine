@@ -249,6 +249,10 @@ impl Engine for Batcher {
         Ok(())
     }
 
+    fn failed(&self) -> Option<String> {
+        self.shared.inbox().dead.clone()
+    }
+
     fn stats(&self) -> EngineStats {
         let sh = &self.shared;
         let in_inbox = sh.inbox().queue.len();
@@ -294,6 +298,7 @@ struct Active {
     prompt: Vec<Token>,
     max_tokens: usize,
     key: Option<u64>,
+    retain: bool,
     sampler: Sampler,
     cancel: Arc<std::sync::atomic::AtomicBool>,
     on_token: Box<dyn FnMut(Token) -> bool + Send>,
@@ -479,6 +484,7 @@ impl Scheduler {
                 sampler: Sampler::new(&r.sampling),
                 max_tokens: r.max_tokens,
                 key: r.cache_key,
+                retain: r.retain,
                 cancel: r.cancel,
                 on_token: r.on_token,
                 done: r.done,
@@ -571,6 +577,7 @@ impl Scheduler {
         let Active {
             prompt,
             key,
+            retain,
             mut seq,
             out,
             reused,
@@ -583,7 +590,7 @@ impl Scheduler {
         // written are of no use to anyone: keep what the cache really holds.
         let held = seq.len();
         self.pool.truncate(&mut seq, held);
-        if held == 0 {
+        if held == 0 || !retain {
             self.pool.release(&mut seq);
         } else {
             let tokens: Vec<Token> = prompt.iter().chain(&out).copied().take(held).collect();

@@ -30,6 +30,7 @@ use aie_proto::worker::{self as pb, done::Reason};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokio::sync::{Mutex, mpsc};
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
@@ -289,13 +290,37 @@ fn host_buffer(name: &str) -> bool {
     name.starts_with("CPU") || name.ends_with("_Host")
 }
 
+/// How a loaded model runs its requests, through the engine-neutral seam
+/// (`aie-backend`): the serving path never names llama.cpp or candle.
+enum Serving {
+    /// One request at a time on one context; the others wait their turn
+    /// (#19). llama.cpp's way, and candle's with `max_batch` 0.
+    Queue {
+        ctx: Arc<Mutex<Box<dyn aie_backend::Session>>>,
+        /// Whose request left the context's cache
+        /// (`GenerateRequest.cache_key`); changed only while `ctx` is locked.
+        cache_owner: Arc<std::sync::Mutex<Option<u64>>>,
+    },
+    /// Up to `max_batch` requests at once in one engine (continuous
+    /// batching, candle).
+    Batch(Arc<dyn aie_backend::Engine>),
+}
+
+impl Serving {
+    fn queue(session: impl aie_backend::Session + 'static) -> Serving {
+        Serving::Queue {
+            ctx: Arc::new(Mutex::new(Box::new(session))),
+            cache_owner: Default::default(),
+        }
+    }
+}
+
 struct Loaded {
-    /// The running context, through the engine-neutral seam
-    /// (`aie-backend`): the serving path below never names llama.cpp.
-    ctx: Arc<Mutex<Box<dyn aie_backend::Session>>>,
-    /// Whose request left the context's cache (`GenerateRequest.cache_key`);
-    /// changed only while `ctx` is locked.
-    cache_owner: std::sync::Mutex<Option<u64>>,
+    /// How requests are run: one at a time or batched.
+    serving: Serving,
+    /// Requests in the queue path, waiting or running (the batcher counts
+    /// its own).
+    in_flight: std::sync::atomic::AtomicUsize,
     model: Arc<dyn aie_backend::Model>,
     status: pb::StatusReply,
     /// File ranges (offset, length) of weights on the disk tier, per file
@@ -830,8 +855,8 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
         ..Default::default()
     };
     Ok(Loaded {
-        ctx: Arc::new(Mutex::new(Box::new(ctx))),
-        cache_owner: Default::default(),
+        serving: Serving::queue(ctx),
+        in_flight: Default::default(),
         model,
         status,
         disk_ranges,
@@ -878,6 +903,23 @@ impl Worker for Service {
             st.decode_ns = s.decode_ns;
             st.last_prefill_tps = s.last_prefill_tps;
             st.last_decode_tps = s.last_decode_tps;
+        }
+        match &self.0.serving {
+            Serving::Queue { .. } => {
+                // one at a time: the first in flight runs, the rest wait
+                let n = self.0.in_flight.load(Ordering::SeqCst) as u32;
+                st.max_batch = 1;
+                st.active_requests = n.min(1);
+                st.queued_requests = n.saturating_sub(1);
+            }
+            Serving::Batch(e) => {
+                let s = e.stats();
+                st.max_batch = e.max_batch() as u32;
+                st.active_requests = s.active as u32;
+                st.queued_requests = s.queued as u32;
+                st.kv_blocks_total = s.kv_blocks_total as u64;
+                st.kv_blocks_free = s.kv_blocks_free as u64;
+            }
         }
         st.ram_tier_json = serde_json::to_string(&ram_tier::status()).unwrap_or_default();
         st.host_json = numa::report_json(
@@ -983,18 +1025,80 @@ impl Worker for Service {
         let stops = req.stop;
         let cache_key = req.cache_key;
 
+        let job = Job {
+            prompt,
+            max,
+            sampling,
+            stops,
+            cache_key,
+            retain: !req.no_retain,
+            chat,
+        };
+        match &self.0.serving {
+            Serving::Queue { ctx, cache_owner } => {
+                Ok(Response::new(self.serve_queued(ctx, cache_owner, job)))
+            }
+            Serving::Batch(engine) => self.serve_batched(engine, job).map(Response::new),
+        }
+    }
+}
+
+/// A request ready to run: the prompt is tokenized and the options read.
+struct Job {
+    prompt: Vec<aie_backend::Token>,
+    /// `max_tokens`, with 0 (no limit) already turned into a big number.
+    max: usize,
+    sampling: Sampling,
+    stops: Vec<String>,
+    cache_key: Option<u64>,
+    /// Keep the cache for a later request with the same key (batch path).
+    retain: bool,
+    chat: Option<ChatStream>,
+}
+
+/// Counts a request in `Loaded::in_flight` while it lives.
+struct InFlight(Arc<Loaded>);
+
+impl InFlight {
+    fn new(loaded: &Arc<Loaded>) -> InFlight {
+        loaded.in_flight.fetch_add(1, Ordering::SeqCst);
+        InFlight(loaded.clone())
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+type Events = ReceiverStream<Result<pb::GenerateEvent, Status>>;
+
+fn event(e: Event) -> Result<pb::GenerateEvent, Status> {
+    Ok(pb::GenerateEvent { event: Some(e) })
+}
+
+impl Service {
+    /// Run a request on the single context, after the ones before it.
+    fn serve_queued(
+        &self,
+        ctx: &Arc<Mutex<Box<dyn aie_backend::Session>>>,
+        cache_owner: &Arc<std::sync::Mutex<Option<u64>>>,
+        job: Job,
+    ) -> Events {
         let (tx, rx) = mpsc::channel(64);
         let loaded = self.0.clone();
+        let (ctx, owner) = (ctx.clone(), cache_owner.clone());
         tokio::spawn(async move {
+            let _counted = InFlight::new(&loaded);
             // One request at a time: wait for the context. tokio's mutex is
             // fair, so waiting requests run in the order they arrived (#19).
             // One whose client hangs up while waiting leaves the queue.
             let mut ctx = tokio::select! {
-                ctx = loaded.ctx.clone().lock_owned() => ctx,
+                ctx = ctx.lock_owned() => ctx,
                 _ = tx.closed() => return,
             };
             let tx2 = tx.clone();
-            let loaded2 = loaded.clone();
             let result = tokio::task::spawn_blocking(move || {
                 // Reuse the cache only within one client session: another
                 // client's could tell from cached_tokens how much of its
@@ -1003,36 +1107,134 @@ impl Worker for Service {
                 // cache cleared and the owner set in separate steps: the lock
                 // isn't held while clearing, and the new owner is recorded
                 // only once the old content is gone.
-                let owner = &loaded2.cache_owner;
                 let lock = || {
                     owner
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                 };
-                if !reuses_cache(*lock(), cache_key) {
+                if !reuses_cache(*lock(), job.cache_key) {
                     ctx.clear();
                 }
-                *lock() = cache_key;
-                let send = move |e: Event| {
-                    tx2.blocking_send(Ok(pb::GenerateEvent { event: Some(e) }))
-                        .is_ok()
-                };
-                let mut stream = RequestStream::new(loaded2, stops, chat, send);
-                let g = ctx.generate(&prompt, max, &sampling, &mut |t| stream.on_token(t))?;
+                *lock() = job.cache_key;
+                let send = move |e: Event| tx2.blocking_send(event(e)).is_ok();
+                let mut stream = RequestStream::new(loaded, job.stops, job.chat, send);
+                let g = ctx.generate(&job.prompt, job.max, &job.sampling, &mut |t| {
+                    stream.on_token(t)
+                })?;
                 Ok::<_, aie_backend::Error>(stream.finish(&g))
             })
             .await;
             let last = match result {
-                Ok(Ok(done)) => Ok(pb::GenerateEvent {
-                    event: Some(Event::Done(done)),
-                }),
+                Ok(Ok(done)) => event(Event::Done(done)),
                 Ok(Err(e)) => Err(Status::internal(e.to_string())),
                 Err(e) => Err(Status::internal(format!("generation panicked: {e}"))),
             };
             let _ = tx.send(last).await;
         });
-        Ok(Response::new(ReceiverStream::new(rx)))
+        ReceiverStream::new(rx)
     }
+
+    /// Hand a request to the batching engine, which runs it together with
+    /// the others. The engine calls back on its own thread, which must never
+    /// wait for a slow client: events go into an unbounded channel, and a
+    /// task forwards them to the client's stream, setting `cancel` when the
+    /// client hangs up.
+    fn serve_batched(
+        &self,
+        engine: &Arc<dyn aie_backend::Engine>,
+        job: Job,
+    ) -> Result<Events, Status> {
+        let (utx, mut urx) = mpsc::unbounded_channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        // `on_token` and `done` run one after the other on the engine's
+        // thread, and both need the stream: `done` takes it out to finish it.
+        let send = {
+            let utx = utx.clone();
+            move |e: Event| utx.send(event(e)).is_ok()
+        };
+        let stream = Arc::new(std::sync::Mutex::new(Some(RequestStream::new(
+            self.0.clone(),
+            job.stops,
+            job.chat,
+            send,
+        ))));
+        let on_token = {
+            let stream = stream.clone();
+            Box::new(move |t| {
+                let mut s = stream
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                s.as_mut().is_some_and(|s| s.on_token(t))
+            })
+        };
+        let eng = engine.clone();
+        let done = Box::new(
+            move |result: aie_backend::Result<aie_backend::Generation>| {
+                let taken = stream
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                let last = match (result, taken) {
+                    (Ok(g), Some(s)) => event(Event::Done(s.finish(&g))),
+                    (Ok(_), None) => Err(Status::internal("request finished twice")),
+                    (Err(e), _) => {
+                        if eng.failed().is_some() {
+                            exit_soon("the batching engine failed");
+                        }
+                        Err(Status::internal(e.to_string()))
+                    }
+                };
+                let _ = utx.send(last);
+            },
+        );
+        let request = aie_backend::Request {
+            prompt: job.prompt,
+            max_tokens: job.max,
+            sampling: job.sampling,
+            cache_key: job.cache_key,
+            retain: job.retain,
+            cancel: cancel.clone(),
+            on_token,
+            done,
+        };
+        if let Err(e) = engine.submit(request) {
+            if let Some(why) = engine.failed() {
+                exit_soon(&format!("the batching engine has stopped: {why}"));
+                return Err(Status::internal(format!("{e}; the worker restarts")));
+            }
+            return Err(Status::invalid_argument(e.to_string()));
+        }
+        let (tx, rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    ev = urx.recv() => match ev {
+                        Some(ev) => if tx.send(ev).await.is_err() { break },
+                        // the engine is done with the request
+                        None => return,
+                    },
+                    _ = tx.closed() => break,
+                }
+            }
+            // the client hung up: stop the request, free its place
+            cancel.store(true, Ordering::SeqCst);
+        });
+        Ok(ReceiverStream::new(rx))
+    }
+}
+
+/// The engine behind the batcher is dead. Candle's kernel thread pool is a
+/// process-wide static that a panic inside a kernel poisons for good, so a
+/// new engine would die at its first step: only a new process recovers. Exit
+/// shortly (so the reply to the request that found out can go out); the
+/// daemon forgets a worker whose process has exited and starts a new one
+/// with the next request.
+fn exit_soon(why: &str) {
+    eprintln!("fatal: {why}; exiting so the daemon starts a fresh worker");
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::process::exit(1);
+    });
 }
 
 /// `OutOfRange` when a prompt of `prompt_len` tokens leaves no room to

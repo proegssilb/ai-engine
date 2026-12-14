@@ -42,6 +42,13 @@ pub struct Config {
     /// gateway require a session id, so clients can't learn from
     /// `cached_tokens` how much of their prompt matched another's.
     pub anonymous_cache: bool,
+    /// Requests a candle worker runs at once (continuous batching); the
+    /// rest queue. 1 serves one at a time, as llama.cpp always does (it
+    /// ignores this). `AIE_MAX_BATCH` overrides the file.
+    pub max_batch: usize,
+    /// Token positions of KV cache a candle worker shares between its
+    /// requests; 0 = `n_ctx * max_batch`. `AIE_KV_TOKENS` overrides the file.
+    pub kv_tokens: u64,
     /// API keys for the endpoints that change models or placements (see
     /// `api::auth`). Empty: they are open. From `api_keys` in config.toml
     /// plus `AIE_API_KEY`.
@@ -65,6 +72,8 @@ struct File {
     load_timeout: Option<String>,
     forbid_worker_swap: Option<bool>,
     anonymous_cache: Option<bool>,
+    max_batch: Option<usize>,
+    kv_tokens: Option<u64>,
     api_keys: Option<Vec<String>>,
 }
 
@@ -85,6 +94,8 @@ impl Config {
             load_timeout: Duration::from_secs(1800),
             forbid_worker_swap: true,
             anonymous_cache: true,
+            max_batch: 1,
+            kv_tokens: 0,
             api_keys: Vec::new(),
             worker_exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ai-engine")),
         }
@@ -137,6 +148,12 @@ impl Config {
             if let Some(v) = f.anonymous_cache {
                 c.anonymous_cache = v;
             }
+            if let Some(v) = f.max_batch {
+                c.max_batch = v;
+            }
+            if let Some(v) = f.kv_tokens {
+                c.kv_tokens = v;
+            }
             if let Some(v) = f.api_keys {
                 // a blank key would be one anybody could send
                 if v.iter().any(|k| k.trim().is_empty()) {
@@ -148,6 +165,18 @@ impl Config {
                 c.load_timeout =
                     parse_duration(&v).ok_or(format!("load_timeout: bad duration {v:?}"))?;
             }
+        }
+        if let Ok(v) = std::env::var("AIE_MAX_BATCH") {
+            c.max_batch = v
+                .trim()
+                .parse()
+                .map_err(|_| format!("AIE_MAX_BATCH: not a number: {v:?}"))?;
+        }
+        if let Ok(v) = std::env::var("AIE_KV_TOKENS") {
+            c.kv_tokens = v
+                .trim()
+                .parse()
+                .map_err(|_| format!("AIE_KV_TOKENS: not a number: {v:?}"))?;
         }
         if let Ok(k) = std::env::var("AIE_API_KEY")
             && !k.trim().is_empty()

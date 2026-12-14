@@ -86,8 +86,14 @@ target/release/ai-engine place hf.co/Qwen/Qwen3-8B-GGUF --set intent.json
 ```
 
 Settings go in `~/.ai-engine/config.toml` (`listen`, `management_listen`, `stores` (one per disk),
-`keep_alive`, `n_ctx`, `n_batch`, `threads`, `load_timeout`, `anonymous_cache`, `api_keys`) or
-`AIE_HOME` / `AIE_HOST` / `AIE_MANAGEMENT_HOST` / `AIE_API_KEY`.
+`keep_alive`, `n_ctx`, `n_batch`, `threads`, `load_timeout`, `anonymous_cache`, `max_batch`,
+`kv_tokens`, `api_keys`) or `AIE_HOME` / `AIE_HOST` / `AIE_MANAGEMENT_HOST` / `AIE_API_KEY` /
+`AIE_MAX_BATCH` / `AIE_KV_TOKENS`.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `max_batch` | `1` | Requests a model on the candle backend runs at once (continuous batching); more wait their turn. `1` is one at a time. llama.cpp always runs one at a time and ignores it. |
+| `kv_tokens` | `0` | Token positions of KV cache the candle backend shares between those requests; `0` means `n_ctx * max_batch`. Memory for all of them is allocated when the model loads, and the placement check counts it. |
 
 ### A separate management address
 

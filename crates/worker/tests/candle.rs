@@ -46,6 +46,14 @@ fn config(model: std::path::PathBuf, intent: Intent) -> Config {
     }
 }
 
+/// The config of a worker that batches `max_batch` requests (0 = one at a
+/// time, queued).
+fn batched(model: std::path::PathBuf, n_ctx: u64, max_batch: usize) -> Config {
+    let mut c = config(model, candle_intent(n_ctx));
+    c.context.max_batch = max_batch;
+    c
+}
+
 /// A tiny model file that is deleted when the test ends.
 fn model_file(kind: Kind) -> Option<Remove> {
     split_model_file(kind, None)
@@ -96,7 +104,14 @@ fn request(input: Input, max: u32, stop: Vec<String>, key: Option<u64>) -> Gener
         max_tokens: max,
         stop,
         cache_key: key,
+        no_retain: false,
     }
+}
+
+/// The same request, but its cache is not kept for a later one.
+fn no_retain(mut r: GenerateRequest) -> GenerateRequest {
+    r.no_retain = true;
+    r
 }
 
 fn prompt(text: &str, max: u32) -> GenerateRequest {
@@ -312,4 +327,93 @@ async fn serves_a_split_model_like_a_whole_one() {
     // the dry run's prediction is what the load counted
     let memory: Vec<aie_worker::Measured> = serde_json::from_str(&st.memory_json).unwrap();
     assert_eq!(memory, dry.measured);
+}
+
+/// With `max_batch` 2, two requests at once get their own, correct text:
+/// the same as when each runs alone. The status says what is running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_requests_at_once_get_their_own_streams() {
+    let _serial = serial();
+    let Some(model) = model_file(Kind::Qwen3Moe) else {
+        return;
+    };
+    let (mut client, _socket) = start(batched(model.0.clone(), 256, 2), "batch2").await;
+    let st = client.status(StatusRequest {}).await.unwrap().into_inner();
+    // a pool of n_ctx * max_batch tokens, in blocks of 16
+    assert_eq!((st.max_batch, st.kv_blocks_total), (2, 32));
+    assert_eq!((st.active_requests, st.queued_requests), (0, 0));
+
+    let other = "Rust is a systems language that people like to learn";
+    let (alone_a, _) = collect(&mut client, prompt(TEXT, 10)).await;
+    let (alone_b, _) = collect(&mut client, prompt(other, 10)).await;
+    assert_ne!(alone_a, alone_b, "the prompts should give different text");
+
+    let (mut c1, mut c2) = (client.clone(), client.clone());
+    let ((a, da), (b, db)) = tokio::join!(
+        collect(&mut c1, prompt(TEXT, 10)),
+        collect(&mut c2, prompt(other, 10)),
+    );
+    assert_eq!((&a, &b), (&alone_a, &alone_b));
+    assert_eq!((da.completion_tokens, db.completion_tokens), (10, 10));
+
+    let st = client.status(StatusRequest {}).await.unwrap().into_inner();
+    assert_eq!(st.requests, 4);
+    assert_eq!(st.active_requests, 0);
+}
+
+/// `max_batch` 1 (the daemon's default) serves like the queue (0): the same
+/// text, and the status says one at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn max_batch_1_behaves_like_the_queue() {
+    let _serial = serial();
+    let Some(model) = model_file(Kind::Qwen3Moe) else {
+        return;
+    };
+    let (mut queue, _s1) = start(batched(model.0.clone(), 256, 0), "queue0").await;
+    let (mut one, _s2) = start(batched(model.0.clone(), 256, 1), "batch1").await;
+    let (a, _) = collect(&mut queue, prompt(TEXT, 8)).await;
+    let (b, _) = collect(&mut one, prompt(TEXT, 8)).await;
+    assert_eq!(a, b);
+    let q = queue.status(StatusRequest {}).await.unwrap().into_inner();
+    let o = one.status(StatusRequest {}).await.unwrap().into_inner();
+    assert_eq!((q.max_batch, q.kv_blocks_total), (1, 0));
+    assert_eq!((o.max_batch, o.kv_blocks_total), (1, 16));
+}
+
+/// A client that hangs up frees its place: with one place, the next request
+/// still runs. A request with a key reuses the cache of the last one with
+/// that key, unless that one asked not to keep it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batching_cancels_on_hang_up_and_reuses_the_cache_by_key() {
+    let _serial = serial();
+    let Some(model) = model_file(Kind::Qwen3Moe) else {
+        return;
+    };
+    let (mut client, _socket) = start(batched(model.0.clone(), 256, 1), "batchcancel").await;
+    let mut s = client
+        .generate(prompt(TEXT, 200))
+        .await
+        .unwrap()
+        .into_inner();
+    let _ = s.message().await.unwrap();
+    drop(s);
+    let (_, done) = tokio::time::timeout(
+        Duration::from_secs(60),
+        collect(&mut client, prompt("Hi", 3)),
+    )
+    .await
+    .expect("worker stuck");
+    assert_eq!(done.completion_tokens, 3);
+
+    let with_key = |k| request(Input::Prompt(TEXT.into()), 3, vec![], Some(k));
+    let (_, first) = collect(&mut client, with_key(7)).await;
+    assert_eq!(first.cached_tokens, 0);
+    let (_, same) = collect(&mut client, with_key(7)).await;
+    assert!(same.cached_tokens > 0, "{same:?}");
+    let (_, other) = collect(&mut client, with_key(8)).await;
+    assert_eq!(other.cached_tokens, 0);
+
+    let (_, _) = collect(&mut client, no_retain(with_key(9))).await;
+    let (_, again) = collect(&mut client, with_key(9)).await;
+    assert_eq!(again.cached_tokens, 0, "{again:?}");
 }

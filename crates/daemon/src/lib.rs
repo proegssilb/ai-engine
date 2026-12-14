@@ -311,6 +311,9 @@ impl Daemon {
                     (),
                 )),
             },
+            // with the prompt cache off, nobody could continue this
+            // request's cache: the engine need not keep it
+            no_retain: o.session.is_none() && !self.cfg.anonymous_cache,
         };
         let unload_after = o.keep_alive == Some(Duration::ZERO);
         let stream = match client.generate(req).await {

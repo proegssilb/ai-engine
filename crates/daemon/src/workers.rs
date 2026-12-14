@@ -92,13 +92,35 @@ impl Worker {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.active.load(Ordering::SeqCst) > 0
+        self.running() > 0
     }
 
-    /// Requests waiting their turn: a copy serves one at a time, in the
-    /// order they arrive (#19), so every active request but one waits.
+    /// Requests running at once: what the worker said it can batch (llama.cpp
+    /// and a candle worker with `max_batch` 1 or 0 say 1; one that never
+    /// answered Status says nothing, which counts as 1).
+    pub fn capacity(&self) -> usize {
+        (self.status.max_batch as usize).max(1)
+    }
+
+    /// Requests claimed for this copy, running or waiting.
+    pub fn running(&self) -> usize {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    /// Requests running now: claimed ones, up to what the copy runs at once.
+    pub fn active(&self) -> usize {
+        self.running().min(self.capacity())
+    }
+
+    /// Whether every place is taken: another request would have to wait.
+    pub fn is_full(&self) -> bool {
+        self.running() >= self.capacity()
+    }
+
+    /// Requests waiting their turn: those past what the copy runs at once.
+    /// They go in the order they arrive (#19).
     pub fn queued(&self) -> usize {
-        self.active.load(Ordering::SeqCst).saturating_sub(1)
+        self.running().saturating_sub(self.capacity())
     }
 }
 
@@ -354,8 +376,10 @@ impl Manager {
         }
     }
 
-    /// Claim the copy a request should use: an idle one if any, else the
-    /// least busy; `None` when another copy may be started instead. Choosing
+    /// Claim the copy a request should use: the first copy with a free place
+    /// (so one copy's places fill up, and the batch shares its steps, before
+    /// another copy is started), else the least busy; `None` when another
+    /// copy may be started instead. Choosing
     /// and claiming are one step, so two requests arriving together can't
     /// both take the same idle copy.
     fn claim(&self, live: &[Arc<Worker>], copies: u32) -> Option<Arc<Worker>> {
@@ -364,15 +388,18 @@ impl Manager {
             .iter()
             .filter(|w| !w.retired.load(Ordering::SeqCst))
             .collect();
-        let least = open
-            .iter()
-            .min_by_key(|w| (w.active.load(Ordering::SeqCst), w.copy))?;
-        if !least.is_busy() || open.len() >= copies as usize {
-            least.active.fetch_add(1, Ordering::SeqCst);
-            Some((*least).clone())
-        } else {
-            None
-        }
+        let free = open.iter().filter(|w| !w.is_full()).min_by_key(|w| w.copy);
+        let pick = match free {
+            Some(w) => w,
+            // every copy is full: queue on the least loaded, unless another
+            // copy may be started
+            None if open.len() >= copies as usize => {
+                open.iter().min_by_key(|w| (w.running(), w.copy))?
+            }
+            None => return None,
+        };
+        pick.active.fetch_add(1, Ordering::SeqCst);
+        Some((*pick).clone())
     }
 
     /// Claim copy `copy` of the model, busy or not, if it runs, can take the
@@ -485,6 +512,9 @@ impl Manager {
                 n_batch: self.cfg.n_batch,
                 // 0 = the worker uses one thread per CPU of its socket.
                 threads,
+                // llama.cpp ignores both: it runs one request at a time
+                max_batch: self.cfg.max_batch,
+                kv_tokens: self.cfg.kv_tokens,
                 ..Default::default()
             },
         }
@@ -890,5 +920,120 @@ mod tests {
             super::error_reason("error: GPU 3 doesn't exist (this machine has 0)\n"),
             "GPU 3 doesn't exist (this machine has 0)"
         );
+    }
+
+    /// A worker that is not running anything real: a child process that
+    /// only sleeps (so it counts as alive), a client that never connects, and a status saying how many
+    /// requests it runs at once (0 = a worker that never said, like an old
+    /// one).
+    async fn fake(name: &str, copy: u32, max_batch: u32, active: usize) -> Arc<Worker> {
+        let child = Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        Arc::new(Worker {
+            name: name.into(),
+            copy,
+            gpus: None,
+            placement: String::new(),
+            model_path: PathBuf::new(),
+            status: StatusReply {
+                max_batch,
+                ..Default::default()
+            },
+            loaded_at: SystemTime::now(),
+            n_ctx: 0,
+            socket: PathBuf::new(),
+            child: Mutex::new(child),
+            client: WorkerClient::new(channel),
+            last_used: StdMutex::new(Instant::now()),
+            keep_alive: StdMutex::new(None),
+            active: AtomicUsize::new(active),
+            retired: AtomicBool::new(false),
+        })
+    }
+
+    fn manager() -> Arc<Manager> {
+        Manager::new(Config::new(std::env::temp_dir().join("aie-workers-test")))
+    }
+
+    #[tokio::test]
+    async fn a_copy_runs_as_many_requests_as_its_batch_and_queues_the_rest() {
+        // llama.cpp says 1; an old or silent worker counts as 1 too
+        for max_batch in [0, 1] {
+            let w = fake("m", 0, max_batch, 0).await;
+            assert_eq!((w.capacity(), w.is_full(), w.queued()), (1, false, 0));
+            w.active.store(1, Ordering::SeqCst);
+            assert_eq!((w.is_full(), w.queued(), w.active()), (true, 0, 1));
+            w.active.store(3, Ordering::SeqCst);
+            assert_eq!((w.queued(), w.active(), w.running()), (2, 1, 3));
+        }
+        let w = fake("m", 0, 4, 3).await;
+        assert_eq!((w.capacity(), w.is_full(), w.queued()), (4, false, 0));
+        w.active.store(4, Ordering::SeqCst);
+        assert!(w.is_full() && w.is_busy());
+        w.active.store(6, Ordering::SeqCst);
+        assert_eq!((w.queued(), w.active()), (2, 4));
+    }
+
+    #[tokio::test]
+    async fn a_copys_places_fill_before_another_copy_is_started() {
+        let m = manager();
+        let first = fake("m", 0, 2, 0).await;
+        let mut live = vec![first.clone()];
+        // two places on the one copy, though two copies are allowed
+        assert_eq!(m.claim(&live, 2).unwrap().copy, 0);
+        assert_eq!(m.claim(&live, 2).unwrap().copy, 0);
+        // full: start the second copy
+        assert!(m.claim(&live, 2).is_none());
+        live.push(fake("m", 1, 2, 0).await);
+        assert_eq!(m.claim(&live, 2).unwrap().copy, 1);
+        // the first copy has room again once a request ends
+        first.active.fetch_sub(1, Ordering::SeqCst);
+        assert_eq!(m.claim(&live, 2).unwrap().copy, 0);
+        // all full and no more copies allowed: queue on the least loaded
+        let _ = m.claim(&live, 2);
+        let w = m.claim(&live, 2).unwrap();
+        assert_eq!((w.copy, w.queued()), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn llama_copies_are_claimed_one_request_each_as_before() {
+        let m = manager();
+        let live = vec![fake("m", 0, 1, 0).await, fake("m", 1, 1, 0).await];
+        assert_eq!(m.claim(&live, 2).unwrap().copy, 0);
+        assert_eq!(m.claim(&live, 2).unwrap().copy, 1);
+        // both busy: the one with fewer, lowest copy first
+        assert_eq!(m.claim(&live, 2).unwrap().copy, 0);
+        assert_eq!(live[0].queued(), 1);
+        // one copy allowed and it is busy: the request queues behind it
+        let one = vec![fake("n", 0, 1, 1).await];
+        assert_eq!(m.claim(&one, 1).unwrap().queued(), 1);
+        // more copies allowed: start one instead
+        assert!(m.claim(&one, 2).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_session_stays_on_its_copy_even_when_it_is_full() {
+        let m = manager();
+        let full = fake("m", 1, 2, 2).await;
+        m.workers
+            .lock()
+            .await
+            .insert("m".into(), vec![fake("m", 0, 2, 0).await, full.clone()]);
+        let spec = LoadSpec {
+            name: "m".into(),
+            path: PathBuf::new(),
+            placement: Placement::Auto {
+                n_ctx_min: 0,
+                margin: 0,
+            },
+            n_ctx: 0,
+        };
+        let got = m.claim_copy(&spec, 1).await.unwrap();
+        assert_eq!((got.copy, got.queued()), (1, 1));
+        assert!(m.claim_copy(&spec, 5).await.is_none());
     }
 }

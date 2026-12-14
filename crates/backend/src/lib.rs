@@ -97,6 +97,9 @@ pub struct Request {
     /// reuses the longest start it shares with it. `None` is one shared
     /// key for everyone who has no conversation of their own.
     pub cache_key: Option<u64>,
+    /// Keep the cache when the request ends, for a later one with the same
+    /// key. False frees it at once.
+    pub retain: bool,
     /// Set it to true to cancel: the engine stops the request as soon as it
     /// notices (between steps) and calls `done` with [`Stop::Caller`].
     pub cancel: Arc<AtomicBool>,
@@ -120,6 +123,12 @@ pub trait Engine: Send + Sync {
     /// an engine that has stopped) means the request was not queued, and
     /// none of its callbacks will be called.
     fn submit(&self, request: Request) -> Result<()>;
+
+    /// Why the engine has stopped for good, if it has: it refuses every
+    /// request and a new one must be made. `None` while it works.
+    fn failed(&self) -> Option<String> {
+        None
+    }
 
     /// A snapshot of the load, for status pages.
     fn stats(&self) -> EngineStats;

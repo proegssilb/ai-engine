@@ -68,6 +68,15 @@ message StatusReply {
   // device buffer outside the planner's tiers, or saw them only through
   // run-time copies (host memory, but not which).
   uint32 unmeasured = 24;
+  // How many requests run at the same time (1 for llama.cpp, whose
+  // requests queue), and how many are running and waiting right now.
+  uint32 max_batch = 25;
+  uint32 active_requests = 26;
+  uint32 queued_requests = 27;
+  // The batcher's KV cache blocks (candle only; 0 otherwise): all of them,
+  // and those free right now.
+  uint64 kv_blocks_total = 28;
+  uint64 kv_blocks_free = 29;
 }
 
 message ChatMessage {
@@ -110,6 +119,10 @@ message GenerateRequest {
   // reuses, so one client can't learn from cached_tokens how much of its
   // prompt matches another's.
   optional uint64 cache_key = 7;
+  // Don't keep this request's cache for a later one (the candle batcher
+  // would otherwise keep it under cache_key): for requests that nobody can
+  // continue, e.g. when the prompt cache is switched off.
+  bool no_retain = 8;
 }
 
 message Done {
