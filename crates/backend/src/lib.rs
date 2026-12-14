@@ -32,6 +32,23 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Error {
+    const KV_EXHAUSTED: &'static str = "the request needs ";
+
+    /// A request that needs more KV cache blocks than the whole pool has.
+    pub fn kv_exhausted(needed: usize, total: usize) -> Error {
+        Error(format!(
+            "{}{needed} KV blocks but the pool has {total}",
+            Self::KV_EXHAUSTED
+        ))
+    }
+
+    /// Whether this is the error of [`Error::kv_exhausted`].
+    pub fn is_kv_exhausted(&self) -> bool {
+        self.0.starts_with(Self::KV_EXHAUSTED) && self.0.contains(" KV blocks ")
+    }
+}
+
 impl From<String> for Error {
     fn from(s: String) -> Self {
         Error(s)
@@ -272,5 +289,16 @@ mod tests {
         assert_eq!(u.push(&[0xff, b'b']), "\u{fffd}b");
         assert_eq!(u.push(&euro[..1]), "");
         assert_eq!(u.finish(), "\u{fffd}");
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::Error;
+
+    #[test]
+    fn kv_exhausted_is_recognised() {
+        assert!(Error::kv_exhausted(9, 4).is_kv_exhausted());
+        assert!(!Error("empty prompt".into()).is_kv_exhausted());
     }
 }

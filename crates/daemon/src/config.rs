@@ -149,7 +149,7 @@ impl Config {
                 c.anonymous_cache = v;
             }
             if let Some(v) = f.max_batch {
-                c.max_batch = v;
+                c.max_batch = check_max_batch(v).map_err(|e| format!("{}: {e}", path.display()))?;
             }
             if let Some(v) = f.kv_tokens {
                 c.kv_tokens = v;
@@ -170,7 +170,8 @@ impl Config {
             c.max_batch = v
                 .trim()
                 .parse()
-                .map_err(|_| format!("AIE_MAX_BATCH: not a number: {v:?}"))?;
+                .map_err(|_| format!("AIE_MAX_BATCH: not a number: {v:?}"))
+                .and_then(|n| check_max_batch(n).map_err(|e| format!("AIE_MAX_BATCH: {e}")))?;
         }
         if let Ok(v) = std::env::var("AIE_KV_TOKENS") {
             c.kv_tokens = v
@@ -252,9 +253,28 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
     (any && num.is_empty()).then(|| Duration::from_secs_f64(total))
 }
 
+/// The most requests one batching engine may run together.
+pub const MAX_BATCH_LIMIT: usize = 256;
+
+fn check_max_batch(n: usize) -> Result<usize, String> {
+    if n > MAX_BATCH_LIMIT {
+        return Err(format!(
+            "max_batch {n} is over the limit of {MAX_BATCH_LIMIT}"
+        ));
+    }
+    Ok(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_batch_is_capped() {
+        assert_eq!(check_max_batch(0), Ok(0));
+        assert_eq!(check_max_batch(256), Ok(256));
+        assert!(check_max_batch(257).unwrap_err().contains("256"));
+    }
 
     #[test]
     fn durations() {

@@ -234,10 +234,7 @@ impl Engine for Batcher {
         // a request that could not run even in an empty pool would wait forever
         let worst = blocks_for(worst_len(&r, n_ctx));
         if worst > sh.total_blocks {
-            return Err(Error(format!(
-                "the request needs {worst} KV blocks but the pool has {}",
-                sh.total_blocks
-            )));
+            return Err(Error::kv_exhausted(worst, sh.total_blocks));
         }
         let mut inbox = sh.inbox();
         if let Some(why) = &inbox.dead {

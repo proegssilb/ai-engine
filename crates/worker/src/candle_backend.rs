@@ -176,9 +176,12 @@ fn kv_and_scratch(
     let tokens = if ctx.kv_tokens > 0 {
         ctx.kv_tokens
     } else {
-        n_ctx * slots
+        n_ctx.saturating_mul(slots)
     };
-    (tokens, scratch + slots * vocab * 4)
+    (
+        tokens,
+        scratch.saturating_add(slots.saturating_mul(vocab).saturating_mul(4)),
+    )
 }
 
 /// The vocabulary size, from the shape of the embedding matrix (0 if the
@@ -259,9 +262,14 @@ pub(crate) fn threads_for(cfg: &Config) -> usize {
 pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
     let p = prepare(cfg)?;
     let predicted = aie_candle::predict(&p.model_cfg, &p.shards, &p.placement);
+    // the same choice as `load_candle` makes, from the model code the load
+    // would pick (no options force one)
+    let single = p.shards.len() == 1 && p.placement.single_place().is_some();
+    let own =
+        aie_candle::default_model_code(p.model_cfg.arch, single) == aie_candle::ModelCode::Own;
     let (kv, scratch) = kv_and_scratch(
         &cfg.context,
-        cfg.context.max_batch >= 1,
+        cfg.context.max_batch >= 1 && own,
         &p.model_cfg,
         vocab_size(&p.shards),
     );

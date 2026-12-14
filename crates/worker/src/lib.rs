@@ -1089,8 +1089,10 @@ impl Service {
         let (tx, rx) = mpsc::channel(64);
         let loaded = self.0.clone();
         let (ctx, owner) = (ctx.clone(), cache_owner.clone());
+        // counted from now, not from when the task first runs
+        let counted = InFlight::new(&loaded);
         tokio::spawn(async move {
-            let _counted = InFlight::new(&loaded);
+            let _counted = counted;
             // One request at a time: wait for the context. tokio's mutex is
             // fair, so waiting requests run in the order they arrived (#19).
             // One whose client hangs up while waiting leaves the queue.
@@ -1168,8 +1170,12 @@ impl Service {
             })
         };
         let eng = engine.clone();
+        let loaded = self.0.clone();
+        // counted until the engine is done with the request
+        let counted = InFlight::new(&self.0);
         let done = Box::new(
             move |result: aie_backend::Result<aie_backend::Generation>| {
+                let _counted = counted;
                 let taken = stream
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1179,7 +1185,7 @@ impl Service {
                     (Ok(_), None) => Err(Status::internal("request finished twice")),
                     (Err(e), _) => {
                         if eng.failed().is_some() {
-                            exit_soon("the batching engine failed");
+                            exit_soon(&loaded, "the batching engine failed");
                         }
                         Err(Status::internal(e.to_string()))
                     }
@@ -1199,19 +1205,41 @@ impl Service {
         };
         if let Err(e) = engine.submit(request) {
             if let Some(why) = engine.failed() {
-                exit_soon(&format!("the batching engine has stopped: {why}"));
+                exit_soon(&self.0, &format!("the batching engine has stopped: {why}"));
                 return Err(Status::internal(format!("{e}; the worker restarts")));
             }
-            return Err(Status::invalid_argument(e.to_string()));
+            // a request the pool is too small for is a limit of this
+            // server, not a mistake of the client's
+            return Err(if e.is_kv_exhausted() {
+                Status::resource_exhausted(e.to_string())
+            } else {
+                Status::invalid_argument(e.to_string())
+            });
         }
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
+            // whether the client has had its last event (`Done` or an error)
+            let mut terminal = false;
             loop {
                 tokio::select! {
                     ev = urx.recv() => match ev {
-                        Some(ev) => if tx.send(ev).await.is_err() { break },
+                        Some(ev) => {
+                            terminal |= !matches!(
+                                &ev,
+                                Ok(pb::GenerateEvent { event: Some(e) })
+                                    if !matches!(e, Event::Done(_))
+                            );
+                            if tx.send(ev).await.is_err() { break }
+                        }
                         // the engine is done with the request
-                        None => return,
+                        None => {
+                            if !terminal {
+                                let _ = tx
+                                    .send(Err(Status::internal("engine dropped the request")))
+                                    .await;
+                            }
+                            return;
+                        }
                     },
                     _ = tx.closed() => break,
                 }
@@ -1229,10 +1257,18 @@ impl Service {
 /// shortly (so the reply to the request that found out can go out); the
 /// daemon forgets a worker whose process has exited and starts a new one
 /// with the next request.
-fn exit_soon(why: &str) {
+fn exit_soon(loaded: &Arc<Loaded>, why: &str) {
+    use std::time::{Duration, Instant};
     eprintln!("fatal: {why}; exiting so the daemon starts a fresh worker");
-    std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(500));
+    let loaded = loaded.clone();
+    std::thread::spawn(move || {
+        // wait for the requests in flight to get their error, at most 5 s
+        let limit = Instant::now() + Duration::from_secs(5);
+        while loaded.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // and a moment for the last replies to leave
+        std::thread::sleep(Duration::from_millis(100));
         std::process::exit(1);
     });
 }
