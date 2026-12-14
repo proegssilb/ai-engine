@@ -35,7 +35,7 @@
 #   N_CTX (2048), THREADS (0 = all cores), GEN (64 tokens per request),
 #   PROMPT (a short sentence; each request gets a different suffix so the
 #   prompts differ), INTENT_JSON (path of an intent file, see the README;
-#   its backend is set by the script), KEEP=1 (keep the temp dir),
+#   its backend is set by the script), KEEP=1 (keep the temp dir; candle worker logs are in candle-logs/),
 #   CANDLE_NS, LLAMA_NS.
 # Needs python3 (standard library only).
 set -euo pipefail
@@ -167,6 +167,9 @@ PY
 set_backend candle || echo "(placing the candle intent failed; continuing)"
 # shellcheck disable=SC2086
 bench "candle, max_batch=$MAX_BATCH (CUDA_VISIBLE_DEVICES='${CUDA_VISIBLE_DEVICES}')" $CANDLE_NS
+# The reload below rewrites the model's worker log, so keep the candle half first.
+mkdir -p "$WORK/candle-logs"
+cp "$AIE_HOME"/logs/*.log "$WORK/candle-logs/" 2>/dev/null || true
 set_backend ""
 # shellcheck disable=SC2086
 bench "llama.cpp (one request at a time, the rest queue)" $LLAMA_NS
