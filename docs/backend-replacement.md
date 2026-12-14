@@ -374,8 +374,17 @@ one-request-per-worker limit; this is what closes #19.
   contiguous tensor per layer and step (a copy; a block-aware kernel would
   avoid it).
 - **3b: batched forward** (several sequences in one forward pass, per-row
-  positions: `rope_tables_at` is in place for it).
-- **3c: the scheduler** (continuous batching over one shared pool).
+  positions: `rope_tables_at` is in place for it). *Done.*
+- **3c: the scheduler** (continuous batching over one shared pool). *Done.*
+  `aie_backend::Engine` / `Request` (submit with callbacks; `Session` stays for
+  llama.cpp) and `aie_candle::Model::batcher` (`crates/candle/src/batch.rs`,
+  module docs describe the loop). One thread: FIFO queue, admission only when
+  the request's worst-case blocks are free (or in evictable retained caches),
+  no preemption; each step has one token per decoding request plus a prompt
+  chunk of the oldest prefilling one. One retained cache per `cache_key`
+  (prefix reuse, oldest evicted first). A failing or panicking step fails every
+  request and kills the engine. Per-request prefill/decode times are the wall
+  time of the shared steps. Own model code only.
 - **3d: worker and daemon** (one worker serving several requests).
 
 **Phase 4: the disk tier and expert placement.** Hot-expert cache, streamed

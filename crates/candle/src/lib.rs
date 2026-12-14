@@ -54,6 +54,7 @@
 #![forbid(unsafe_code)]
 
 mod accounting;
+mod batch;
 mod config;
 pub mod gpu;
 mod kv;
@@ -72,6 +73,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub use accounting::{Allocated, kv_per_token, predict, scratch_bytes};
+pub use batch::{BatchOptions, Batcher};
 pub use config::{Arch, Config};
 pub use placement::{Devices, Place, Placement};
 pub use sampler::Sampler;
@@ -606,6 +608,16 @@ impl BatchPool {
         self.pool.release(&mut seq.0);
     }
 
+    /// How many blocks are free.
+    pub(crate) fn free_blocks(&self) -> usize {
+        self.pool.n_free()
+    }
+
+    /// Make sure `seq` has blocks for `n` positions.
+    pub(crate) fn reserve(&mut self, seq: &mut BatchSeq, n: usize) -> Result<()> {
+        self.pool.reserve(&mut seq.0, n).map_err(err)
+    }
+
     /// Roll `seq` back to its first `n` positions.
     pub fn truncate(&mut self, seq: &mut BatchSeq, n: usize) {
         self.pool.truncate(&mut seq.0, n);
@@ -625,6 +637,11 @@ impl BatchSeq {
     /// How many positions it holds.
     pub fn len(&self) -> usize {
         self.0.len()
+    }
+
+    /// How many blocks it holds, reserved ones included.
+    pub(crate) fn n_blocks(&self) -> usize {
+        self.0.n_blocks()
     }
 
     /// Whether it holds nothing.

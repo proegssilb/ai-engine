@@ -81,6 +81,11 @@ impl SeqKv {
     pub fn len(&self) -> usize {
         self.len
     }
+
+    /// How many blocks it holds (reserved ones included).
+    pub fn n_blocks(&self) -> usize {
+        self.blocks.len()
+    }
 }
 
 /// The keys and values of one layer: `(n_blocks, n_kv_head, block_size,
@@ -134,7 +139,6 @@ impl BlockPool {
     }
 
     /// How many blocks are free.
-    #[cfg(test)]
     pub fn n_free(&self) -> usize {
         self.free.len()
     }
