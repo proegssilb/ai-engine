@@ -559,3 +559,182 @@ fn dropping_the_engine_lets_running_requests_finish() {
         alone(&model, &prompt(&model, 10, 0), 6, 256).tokens
     );
 }
+
+/// A request whose `done` panics (a broken caller), and one that reports.
+fn raw(
+    model: &Model,
+    salt: usize,
+    max_tokens: usize,
+    cancel: Arc<AtomicBool>,
+    on_token: Box<dyn FnMut(Token) -> bool + Send>,
+    done: Box<dyn FnOnce(Result<Generation>) + Send>,
+) -> Request {
+    Request {
+        prompt: prompt(model, 10, salt),
+        max_tokens,
+        sampling: Sampling::greedy(),
+        cache_key: Some(salt as u64),
+        cancel,
+        on_token,
+        done,
+    }
+}
+
+fn reporting(tx: mpsc::Sender<Result<Generation>>) -> Box<dyn FnOnce(Result<Generation>) + Send> {
+    Box::new(move |r| {
+        let _ = tx.send(r);
+    })
+}
+
+/// Which stage the panicking `done` is called in.
+#[derive(Clone, Copy, Debug)]
+enum Stage {
+    CancelRunning,
+    CancelWaiting,
+    Die,
+}
+
+/// A `done` that panics must not cost the others theirs: every accepted
+/// request gets exactly one `done`.
+fn panicking_done(stage: Stage) {
+    let _serial = serial();
+    let model = load(Kind::Qwen3);
+    let engine = model.batcher(options(2, 16)).unwrap();
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let (seen_tx, seen_rx) = mpsc::channel::<()>();
+    let gate_rx = Mutex::new(gate_rx);
+    let cancels: Vec<Arc<AtomicBool>> = (0..4).map(|_| Arc::default()).collect();
+    let (tx, rx) = mpsc::channel();
+    // `gate` runs first and holds the thread in its callback
+    let gate = raw(
+        &model,
+        0,
+        50,
+        cancels[0].clone(),
+        Box::new(move |_| {
+            if let Ok(g) = gate_rx.lock()
+                && seen_tx.send(()).is_ok()
+            {
+                let _ = g.recv_timeout(WAIT);
+            }
+            true
+        }),
+        reporting(tx.clone()),
+    );
+    engine.submit(gate).unwrap();
+    seen_rx.recv_timeout(WAIT).expect("gate running");
+    let boom = |_| panic!("done panics");
+    let mut expect = 1; // the gate
+    match stage {
+        Stage::CancelRunning | Stage::Die => {
+            // second slot: panics in done; behind it nothing runs, so queue
+            // another one after it for the others to be lost
+            engine
+                .submit(raw(
+                    &model,
+                    1,
+                    50,
+                    cancels[1].clone(),
+                    Box::new(|_| true),
+                    Box::new(boom),
+                ))
+                .unwrap();
+        }
+        Stage::CancelWaiting => {
+            engine
+                .submit(raw(
+                    &model,
+                    1,
+                    50,
+                    cancels[1].clone(),
+                    Box::new(|_| true),
+                    reporting(tx.clone()),
+                ))
+                .unwrap();
+            expect += 1;
+            for (i, c) in cancels.iter().enumerate().skip(2) {
+                engine
+                    .submit(raw(
+                        &model,
+                        i,
+                        5,
+                        c.clone(),
+                        Box::new(|_| true),
+                        if i == 2 {
+                            Box::new(boom)
+                        } else {
+                            reporting(tx.clone())
+                        },
+                    ))
+                    .unwrap();
+            }
+            expect += 1;
+        }
+    }
+    // let the second request be admitted before the gate opens
+    std::thread::sleep(Duration::from_millis(200));
+    match stage {
+        Stage::CancelRunning => {
+            for c in &cancels[..2] {
+                c.store(true, Ordering::SeqCst);
+            }
+            // a third, behind: reports
+            engine
+                .submit(raw(
+                    &model,
+                    5,
+                    3,
+                    Arc::default(),
+                    Box::new(|_| true),
+                    reporting(tx.clone()),
+                ))
+                .unwrap();
+            expect += 1;
+        }
+        Stage::CancelWaiting => {
+            for c in &cancels[2..] {
+                c.store(true, Ordering::SeqCst);
+            }
+        }
+        Stage::Die => {
+            engine
+                .submit(raw(
+                    &model,
+                    5,
+                    3,
+                    Arc::default(),
+                    Box::new(|_| true),
+                    reporting(tx.clone()),
+                ))
+                .unwrap();
+            expect += 1;
+            engine.inject_fault(false);
+        }
+    }
+    gate_tx.send(()).unwrap();
+    for n in 0..expect {
+        let _ = rx
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap_or_else(|e| panic!("{stage:?}: done {n} of {expect} never came: {e}"));
+    }
+    // a callback that panics kills the engine, like any panic in the loop
+    let e = try_submit(&engine, spec(prompt(&model, 5, 3), 2)).err();
+    assert!(e.expect("dead engine refuses").0.contains("stopped"));
+    let s = engine.stats();
+    assert_eq!((s.active, s.queued, s.kv_blocks_free), (0, 0, 16));
+}
+
+#[test]
+fn a_panicking_done_while_cancelling_running_requests_loses_no_other_done() {
+    panicking_done(Stage::CancelRunning);
+}
+
+#[test]
+fn a_panicking_done_while_cancelling_queued_requests_loses_no_other_done() {
+    panicking_done(Stage::CancelWaiting);
+}
+
+#[test]
+fn a_panicking_done_while_failing_requests_loses_no_other_done() {
+    panicking_done(Stage::Die);
+}

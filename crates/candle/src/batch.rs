@@ -56,6 +56,18 @@
 //! the state of the KV pool unknown. The engine then fails *every* request,
 //! running and queued, with an error, drops all retained caches and refuses
 //! further submissions: it is dead and a new one must be made.
+//!
+//! Every accepted request gets exactly one `done`, also when a `done` itself
+//! panics: the requests still waiting for theirs are failed one by one, each
+//! call guarded.
+//!
+//! A panic in a callback (`on_token`, `done`) kills the engine but leaves
+//! candle intact, so a new engine works. A panic inside a candle kernel job
+//! does not: candle's barrier thread pool is a process-wide static, and it
+//! re-raises the job's panic while holding its call lock, which poisons the
+//! lock for good. Every later kernel call in the process then panics, so a
+//! new engine (or session) dies at its first step, with "the scheduler
+//! panicked"; only restarting the process helps.
 
 use crate::kv::BLOCK_SIZE;
 use crate::{BatchPool, BatchSeq, Model, Sampler};
@@ -163,6 +175,7 @@ impl Model {
             waiting: VecDeque::new(),
             running: Vec::new(),
             retained: HashMap::new(),
+            ending: Vec::new(),
             tick: 0,
         };
         std::thread::Builder::new()
@@ -309,6 +322,10 @@ struct Scheduler {
     /// In the order of admission, so the first prefilling one is the oldest.
     running: Vec<Active>,
     retained: HashMap<Option<u64>, Retained>,
+    /// Requests taken out of `running` that wait for their `done`; kept in
+    /// the struct, so that if a `done` panics, [`die`](Self::die) still finds
+    /// the others and every request gets its one call.
+    ending: Vec<(Active, Stop)>,
     tick: u64,
 }
 
@@ -374,22 +391,23 @@ impl Scheduler {
 
     /// End the queued requests that were cancelled; they never ran.
     fn cancel_waiting(&mut self) {
-        let mut keep = VecDeque::with_capacity(self.waiting.len());
-        for r in std::mem::take(&mut self.waiting) {
-            if r.cancel.load(Ordering::SeqCst) {
-                (r.done)(Ok(Generation {
-                    prompt_tokens: r.prompt.len(),
-                    reused_tokens: 0,
-                    tokens: Vec::new(),
-                    stop: Stop::Caller,
-                    prefill: Duration::ZERO,
-                    decode: Duration::ZERO,
-                }));
-            } else {
-                keep.push_back(r);
-            }
+        // one at a time, each taken out of `waiting` just before its `done`:
+        // if that panics, the others are still in `waiting` for `die`
+        while let Some(i) = self
+            .waiting
+            .iter()
+            .position(|r| r.cancel.load(Ordering::SeqCst))
+        {
+            let r = self.waiting.remove(i).expect("just found");
+            (r.done)(Ok(Generation {
+                prompt_tokens: r.prompt.len(),
+                reused_tokens: 0,
+                tokens: Vec::new(),
+                stop: Stop::Caller,
+                prefill: Duration::ZERO,
+                decode: Duration::ZERO,
+            }));
         }
-        self.waiting = keep;
     }
 
     /// End the running requests that were cancelled.
@@ -400,16 +418,16 @@ impl Scheduler {
     /// Take the running requests for which `decide` gives a reason to stop
     /// (given the request and its index) out of the batch and finish them.
     fn end_where(&mut self, mut decide: impl FnMut(&Active, usize) -> Option<Stop>) {
-        let mut ended = Vec::new();
         let mut keep = Vec::with_capacity(self.running.len());
         for (i, a) in std::mem::take(&mut self.running).into_iter().enumerate() {
             match decide(&a, i) {
-                Some(stop) => ended.push((a, stop)),
+                Some(stop) => self.ending.push((a, stop)),
                 None => keep.push(a),
             }
         }
         self.running = keep;
-        for (a, stop) in ended {
+        while !self.ending.is_empty() {
+            let (a, stop) = self.ending.remove(0);
             self.finish(a, stop);
         }
     }
@@ -601,7 +619,8 @@ impl Scheduler {
             done(Err(Error(format!("the engine failed: {why}"))))
         };
         let mut callbacks = Vec::new();
-        for mut a in self.running.drain(..) {
+        let ending = self.ending.drain(..).map(|(a, _)| a);
+        for mut a in ending.chain(self.running.drain(..)) {
             self.pool.release(&mut a.seq);
             callbacks.push(a.done);
         }
@@ -611,8 +630,9 @@ impl Scheduler {
         callbacks.extend(self.waiting.drain(..).map(|r| r.done));
         callbacks.extend(queued.drain(..).map(|r| r.done));
         self.publish();
+        // a callback that panics must not cost the others their call
         for done in callbacks {
-            fail(done);
+            let _ = catch_unwind(AssertUnwindSafe(|| fail(done)));
         }
     }
 }
