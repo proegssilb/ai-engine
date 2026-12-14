@@ -303,3 +303,50 @@ fn a_batch_that_does_not_fit_changes_nothing() {
     let out = step(&model, &mut pool, &mut seqs[1..], &feed[1..]);
     assert!(out[0].is_some());
 }
+
+#[test]
+fn only_the_sequences_that_ask_get_logits_and_empty_ones_are_refused() {
+    let _serial = serial();
+    let Some(file) = make(Kind::Qwen3, None) else {
+        return;
+    };
+    let model = load(&file.0, None);
+    let (p0, p1, p2) = (
+        prompt(&model, 6, 0),
+        prompt(&model, 1, 1),
+        prompt(&model, 9, 2),
+    );
+    let mut pool = model.new_batch_pool(256).unwrap();
+    let mut seqs = [BatchSeq::new(), BatchSeq::new(), BatchSeq::new()];
+    let mut work: Vec<_> = seqs
+        .iter_mut()
+        .zip([&p0, &p1, &p2])
+        .zip([false, true, true])
+        .map(|((s, p), w)| (s, p.as_slice(), w))
+        .collect();
+    let out = model.forward_batch_logits(&mut pool, &mut work).unwrap();
+    drop(work);
+    assert!(out[0].is_none() && out[1].is_some() && out[2].is_some());
+    for (i, p) in [(1, &p1), (2, &p2)] {
+        let mut s = model.new_session(64);
+        let want = model.forward_logits(&mut s, p).unwrap();
+        let worst = out[i]
+            .as_ref()
+            .unwrap()
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(worst <= TOLERANCE, "sequence {i}: {worst}");
+    }
+    assert_eq!((seqs[0].len(), seqs[1].len(), seqs[2].len()), (6, 1, 9));
+    // an empty list of tokens is refused, and nothing changes
+    let mut work: Vec<_> = seqs
+        .iter_mut()
+        .zip([&p0[..1], &[][..], &p2[..1]])
+        .map(|(s, t)| (s, t, true))
+        .collect();
+    assert!(model.forward_batch_logits(&mut pool, &mut work).is_err());
+    drop(work);
+    assert_eq!((seqs[0].len(), seqs[1].len(), seqs[2].len()), (6, 1, 9));
+}
