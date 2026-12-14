@@ -21,8 +21,13 @@
 #   4. the same intent without "backend" (llama.cpp, which queues: one request
 #      at a time) for N in $LLAMA_NS (default "1 4")
 #
+# The candle backend needs the token embeddings in RAM: with your own
+# INTENT_JSON, set "embeddings": "Ram" (next to your GPU layer placement)
+# or every candle request fails.
+#
 # Env knobs:
-#   PORT             daemon port (default 11436; never 11435)
+#   PORT             daemon port (default 11446; 11435 and 11436, the production
+#                    service's listeners, are refused)
 #   CUDA_VISIBLE_DEVICES  default empty = CPU only. Set it for a GPU run, with
 #                    INTENT_JSON placing layers on the GPU.
 #   MAX_BATCH        requests the candle worker runs at once (default 8)
@@ -37,8 +42,10 @@ set -euo pipefail
 
 BIN=${1:?usage: $0 /path/to/ai-engine /path/to/model.gguf}
 MODEL=${2:?usage: $0 /path/to/ai-engine /path/to/model.gguf}
-PORT=${PORT:-11436}
-[ "$PORT" != 11435 ] || { echo "port 11435 is the production service's" >&2; exit 1; }
+PORT=${PORT:-11446}
+case "$PORT" in
+  11435 | 11436) echo "port $PORT is the production service's" >&2; exit 1 ;;
+esac
 MAX_BATCH=${MAX_BATCH:-8}
 KV_TOKENS=${KV_TOKENS:-0}
 N_CTX=${N_CTX:-2048}
@@ -103,7 +110,7 @@ bench() {
   shift
   echo
   echo "=== $label ==="
-  python3 -I - "http://$AIE_HOST" "$NAME" "$GEN" "$PROMPT" "$@" <<'PY'
+  python3 -I - "http://$AIE_HOST" "$NAME" "$GEN" "$PROMPT" "$@" <<'PY' || echo "(the $label half failed; continuing)"
 import json, sys, threading, time, urllib.request
 
 base, model, gen, prompt = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
@@ -124,25 +131,40 @@ def one(i, out):
                 tokens += 1  # a fallback: one chunk is about one token
     out[i] = (tokens, time.time() - t0)
 
+def guarded(i, out, errs):
+    try:
+        one(i, out)
+    except Exception as e:  # keep going: report below
+        errs.append(f"request {i}: {e!r}")
+
 def run(n):
     out = {}
-    ts = [threading.Thread(target=one, args=(i, out)) for i in range(n)]
+    ts = [threading.Thread(target=guarded, args=(i, out, errs)) for i in range(n)]
     t0 = time.time()
     [t.start() for t in ts]
     [t.join() for t in ts]
     return out, time.time() - t0
 
+errs = []
 run(1)  # load the model, warm up
+if errs:
+    print("warm-up failed:", *errs, sep="\n  ")
+    errs.clear()
 print(f"{'N':>3} {'wall s':>8} {'total tok':>9} {'aggregate tok/s':>16} {'per-request tok/s (min..max)':>30}")
 for n in ns:
     out, wall = run(n)
+    if errs:
+        print(f"{n:>3} {len(errs)} of {n} requests failed:", *errs[:3], sep="\n  ")
+        errs.clear()
+    if not out:
+        continue
     total = sum(t for t, _ in out.values())
     rates = [t / s for t, s in out.values() if s > 0]
     print(f"{n:>3} {wall:>8.2f} {total:>9} {total / wall:>16.1f} {min(rates):>14.1f} ..{max(rates):>7.1f}")
 PY
 }
 
-set_backend candle
+set_backend candle || echo "(placing the candle intent failed; continuing)"
 # shellcheck disable=SC2086
 bench "candle, max_batch=$MAX_BATCH (CUDA_VISIBLE_DEVICES='${CUDA_VISIBLE_DEVICES}')" $CANDLE_NS
 set_backend ""

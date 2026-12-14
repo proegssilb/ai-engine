@@ -210,6 +210,68 @@ struct Tables {
     seqs: Vec<SeqTables>,
 }
 
+/// From this many rows on, a fused-MoE layer uses the kernel made for
+/// prefill; below it, the per-row kernel (see `forward_batch`).
+const FUSED_MOE_PREFILL_ROWS: usize = 32;
+
+/// What a step spends its time on, for the `AIE_CANDLE_STEP_TIMING` log.
+#[derive(Clone, Copy)]
+enum Phase {
+    Attention,
+    Ffn,
+    Logits,
+    Other,
+}
+
+/// Per-step timing, printed to stderr when `AIE_CANDLE_STEP_TIMING` is set.
+/// The device is synchronized at every lap, so the times are the work's own
+/// and not the queueing of asynchronous GPU calls; leave it off for speed.
+struct StepTiming {
+    on: bool,
+    t0: std::time::Instant,
+    last: std::time::Instant,
+    spent: [std::time::Duration; 4],
+}
+
+impl StepTiming {
+    fn new() -> Self {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var_os("AIE_CANDLE_STEP_TIMING").is_some());
+        let now = std::time::Instant::now();
+        StepTiming {
+            on,
+            t0: now,
+            last: now,
+            spent: Default::default(),
+        }
+    }
+
+    /// Charge the time since the last lap to `phase`.
+    fn lap(&mut self, phase: Phase, device: &Device) {
+        if !self.on {
+            return;
+        }
+        let _ = device.synchronize();
+        let now = std::time::Instant::now();
+        self.spent[phase as usize] += now - self.last;
+        self.last = now;
+    }
+
+    fn report(&self, seqs: usize, rows: usize) {
+        if self.on {
+            let ms = |p: Phase| self.spent[p as usize].as_secs_f64() * 1e3;
+            eprintln!(
+                "candle step: {seqs} seqs {rows} rows, total {:.1} ms: attention (kv write+gather) {:.1}, ffn/moe {:.1}, logits+host copy {:.1}, other {:.1}",
+                self.t0.elapsed().as_secs_f64() * 1e3,
+                ms(Phase::Attention),
+                ms(Phase::Ffn),
+                ms(Phase::Logits),
+                ms(Phase::Other),
+            );
+        }
+    }
+}
+
 /// One sequence's share of a batch: where it starts in the sequence, and
 /// which rows of the batch's matrices are its tokens.
 struct Span {
@@ -660,6 +722,7 @@ impl Weights {
                 return Err(e.into());
             }
         }
+        let mut timing = StepTiming::new();
         let tokens: Vec<u32> = work.iter().flat_map(|w| w.tokens.iter().copied()).collect();
         let mut h = self.embed(&tokens)?;
         if let Some(s) = c.embed_scale {
@@ -682,7 +745,9 @@ impl Weights {
             h = self.move_to(h, at, home)?;
             at = home;
             let x = ops::rms_norm(&h, &layer.attn_norm, c.rms_eps)?;
+            timing.lap(Phase::Other, self.device(home));
             let mut a = self.attention(layer, il, &x, pool, work, &spans, &tables[&home])?;
+            timing.lap(Phase::Attention, self.device(home));
             if let Some(w) = &layer.attn_post_norm {
                 a = ops::rms_norm(&a, w, c.rms_eps)?;
             }
@@ -699,8 +764,15 @@ impl Weights {
                 Ffn::Moe(m) => m.forward(&x, c.act)?,
                 // candle's kernel takes (batch, tokens, width); a run of
                 // several rows is its "prefill" path
-                Ffn::FusedMoe(m) => m.forward(&x.unsqueeze(0)?, x.dim(0)? > 1)?.squeeze(0)?,
+                // Only a long run of rows is a prefill: that kernel
+                // dequantizes whole experts and tiles by experts, which
+                // costs far more than the per-row kernel for a handful of
+                // rows (a batch of decoding sequences).
+                Ffn::FusedMoe(m) => m
+                    .forward(&x.unsqueeze(0)?, x.dim(0)? > FUSED_MOE_PREFILL_ROWS)?
+                    .squeeze(0)?,
             };
+            timing.lap(Phase::Ffn, self.device(layer.ffn_place));
             // ... and bring the result back to the layer's home
             f = self.move_to(f, layer.ffn_place, home)?;
             if let Some(w) = &layer.ffn_post_norm {
@@ -718,6 +790,7 @@ impl Weights {
             .collect();
         let mut out: Vec<Option<Vec<f32>>> = vec![None; work.len()];
         if last_rows.is_empty() {
+            timing.report(spans.len(), row);
             return Ok(out);
         }
         let h = self.move_to(h, at, self.out_place)?;
@@ -736,6 +809,8 @@ impl Weights {
         for ((slot, _), row) in wanting.zip(rows) {
             *slot = Some(row);
         }
+        timing.lap(Phase::Logits, self.device(Place::Cpu));
+        timing.report(spans.len(), row);
         Ok(out)
     }
 
