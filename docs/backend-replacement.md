@@ -311,8 +311,26 @@ change.
   daemon sets `RAYON_NUM_THREADS` and `CANDLE_NUM_THREADS` when it starts a
   candle worker, because candle reads them once per process.
 - **2b-2 (in review): MoE speed**, see below.
-- **2c: GPU and per-tensor placement**, split GGUF files, memory accounting
-  from our own allocations, and the planner's candle placement map.
+- **2c-1 (done): placement plumbing and split files, CPU only.** The engine
+  reads split GGUF files (`NAME-00001-of-0000N.gguf`, through
+  `aie_gguf::open_shards`) and takes a per-tensor `Placement` (`Place` =
+  CPU or CUDA device n; a home place per layer). `aie_plan::candle::compile`
+  turns a plan into that map and refuses disk ("can't serve from disk until
+  phase 4") and layers split across devices. Our own model code moves the
+  hidden state between layers on different places, with rotation tables,
+  masks and KV caches per place; a test stand-in (`Devices::all_cpu`) runs
+  all of it on the CPU in CI. Memory accounting counts what the loader
+  allocates per place, and a dry run predicts the same numbers. The worker
+  still refuses GPU places ("no GPU support yet (phase 2c-2)"). Upstream
+  `candle-transformers` models take one file and one device, so split files
+  or mixed placement always use our own code.
+- **2c-2: CUDA.** Create CUDA devices (`Devices::get` already calls
+  `Device::new_cuda`), build with the `cuda` feature, let the worker accept
+  GPU places and report CUDA's free memory, and check every op in
+  `ops.rs` (RoPE tables and masks are built on the host and uploaded, so
+  they are fine; the rest are candle ops with CUDA kernels).
+- **2c-3: hybrid MoE.** Experts and router away from their layer's home
+  (experts on the CPU, attention on the GPU); `compile` refuses it until then.
 
 **Phase 2b-2: faster CPU MoE (done in `aie-candle`).** The expert weights are
 cut into row chunks, and a layer step runs as two thread-pool jobs (gate/up,

@@ -57,6 +57,12 @@ pub struct Remove(pub PathBuf);
 impl Drop for Remove {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        // the first file of a split model takes the other parts with it
+        for count in 2..=16 {
+            for part in aie_gguf::split::part_paths(&self.0, count).unwrap_or_default() {
+                let _ = std::fs::remove_file(part);
+            }
+        }
     }
 }
 
@@ -103,6 +109,9 @@ pub struct Tweak {
     pub extra_kv: Option<(&'static str, Value)>,
     /// A chat template (`tokenizer.chat_template`), for the worker's chat input.
     pub chat_template: Option<&'static str>,
+    /// Write the model as this many files (`...-00001-of-0000N.gguf`) and
+    /// return the first.
+    pub split: Option<u32>,
 }
 
 /// [`tiny`] with `tweak` applied.
@@ -267,8 +276,18 @@ pub fn tiny_with(kind: Kind, vocab: &str, tweak: &Tweak) -> Option<PathBuf> {
             + tweak.extra_tensor.is_some() as u64
             + tweak.extra_kv.is_some() as u64 * 2
     ));
-    w.write_file(&out).expect("tiny model writes");
-    Some(out)
+    match tweak.split {
+        Some(count) => {
+            // the parts are named `{prefix}-0000k-of-0000N.gguf`
+            let prefix = out.with_extension("");
+            let parts = w.write_split(&prefix, count).expect("tiny model writes");
+            Some(parts[0].clone())
+        }
+        None => {
+            w.write_file(&out).expect("tiny model writes");
+            Some(out)
+        }
+    }
 }
 
 /// What one engine produced.

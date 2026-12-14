@@ -1,0 +1,280 @@
+//! Split GGUF files, per-tensor placement and memory accounting, on tiny
+//! models. No llama.cpp is run (only its test vocabularies are read).
+//!
+//! There is no GPU in CI. [`Devices::all_cpu`] maps every place, `Cuda(n)`
+//! included, to the CPU device, so a model "placed on two GPUs" still runs
+//! all the code that moves a hidden state between devices and keeps a table
+//! of rotations per device, and its logits must equal the single-device
+//! ones bit for bit.
+
+mod common;
+
+use aie_backend::{Model as _, Token};
+use aie_candle::{Allocated, Config, Devices, LoadOptions, Model, ModelCode, Place, Placement};
+use common::{Kind, Remove, Tweak, serial, tiny_with};
+use std::path::Path;
+use std::sync::Arc;
+
+const PROMPT: &str = "The capital of France is a city that many people visit";
+
+fn make(kind: Kind, split: Option<u32>) -> Remove {
+    let tweak = Tweak {
+        split,
+        ..Default::default()
+    };
+    Remove(tiny_with(kind, kind.default_vocab(), &tweak).expect("vocabulary file"))
+}
+
+fn options(placement: Option<Placement>, code: Option<ModelCode>) -> LoadOptions {
+    LoadOptions {
+        model_code: code,
+        placement,
+        devices: Devices::all_cpu(),
+        ..LoadOptions::with_threads(2)
+    }
+}
+
+fn load(path: &Path, placement: Option<Placement>, code: Option<ModelCode>) -> Arc<Model> {
+    Model::load(path, &options(placement, code)).expect("tiny model loads")
+}
+
+/// The logits after the prompt and after three more tokens, one by one:
+/// the first run fills the cache, the others read it back.
+fn logits(model: &Arc<Model>) -> Vec<Vec<f32>> {
+    let prompt = model.tokenize(PROMPT, true).unwrap();
+    let mut session = model.new_session(256);
+    let mut out = vec![model.forward_logits(&mut session, &prompt).unwrap()];
+    for t in [3, 5, 7] {
+        out.push(model.forward_logits(&mut session, &[t as Token]).unwrap());
+    }
+    out
+}
+
+/// Layers alternate between two "GPUs"; the embeddings stay on the CPU; the
+/// output head goes where `out` says (the last layer's home by default).
+fn mixed(cfg: &Config, out: Option<Place>) -> Placement {
+    let homes: Vec<Place> = (0..cfg.n_layer).map(|i| Place::Cuda(i % 2)).collect();
+    let out = out.unwrap_or(homes[cfg.n_layer - 1]);
+    let mut p = Placement::single(Place::Cpu);
+    p.by_tensor.insert("output_norm.weight".into(), out);
+    p.by_tensor.insert("output.weight".into(), out);
+    p.layer_home = homes;
+    p
+}
+
+/// What `mixed` should cost in moves of the hidden state, per forward pass:
+/// one for every change of place from the embeddings to the output head,
+/// and one more to bring the logits to the CPU unless they are there.
+fn expected_moves(p: &Placement) -> usize {
+    let mut at = Place::Cpu;
+    let mut moves = 0;
+    for h in &p.layer_home {
+        moves += usize::from(*h != at);
+        at = *h;
+    }
+    let out = p.of("output_norm.weight");
+    moves += usize::from(out != at);
+    moves + usize::from(out != Place::Cpu)
+}
+
+#[test]
+fn a_split_model_gives_the_same_logits_as_the_whole_one() {
+    let _serial = serial();
+    for kind in Kind::ALL {
+        let whole = make(kind, None);
+        let split = make(kind, Some(3));
+        assert!(split.0.to_str().unwrap().ends_with("-00001-of-00003.gguf"));
+        let a = load(&whole.0, None, Some(ModelCode::Own));
+        let b = load(&split.0, None, Some(ModelCode::Own));
+        assert_eq!(logits(&a), logits(&b), "{kind:?}");
+        assert_eq!(a.allocated(), b.allocated(), "{kind:?}");
+    }
+}
+
+#[test]
+fn split_files_take_our_own_model_code_and_upstream_cannot_have_them() {
+    let _serial = serial();
+    let whole = make(Kind::Qwen3, None);
+    let split = make(Kind::Qwen3, Some(2));
+    assert_eq!(load(&whole.0, None, None).model_code(), ModelCode::Upstream);
+    assert_eq!(load(&split.0, None, None).model_code(), ModelCode::Own);
+    let e = Model::load(&split.0, &options(None, Some(ModelCode::Upstream)))
+        .err()
+        .expect("upstream can't read a split model");
+    assert!(e.0.contains("one file on one device"), "{e}");
+
+    // the same goes for a model on several devices
+    let cfg = load(&whole.0, None, None).config().clone();
+    let e = Model::load(
+        &whole.0,
+        &options(Some(mixed(&cfg, None)), Some(ModelCode::Upstream)),
+    )
+    .err()
+    .expect("upstream can't use two devices");
+    assert!(e.0.contains("several devices"), "{e}");
+    let on_two = load(&whole.0, Some(mixed(&cfg, None)), None);
+    assert_eq!(on_two.model_code(), ModelCode::Own);
+}
+
+#[test]
+fn layers_on_different_places_give_the_same_logits_as_one_place() {
+    let _serial = serial();
+    for kind in [Kind::Qwen3, Kind::Llama, Kind::Gemma3, Kind::Gemma3Scaled] {
+        let file = make(kind, None);
+        let one = load(&file.0, None, Some(ModelCode::Own));
+        let want = logits(&one);
+        assert_eq!(one.transfers(), 0);
+        let cfg = one.config().clone();
+
+        // the output head on the last layer's place, on the first one's,
+        // and on the CPU (where the logits need no move)
+        for out in [None, Some(Place::Cuda(0)), Some(Place::Cpu)] {
+            let placement = mixed(&cfg, out);
+            let model = load(&file.0, Some(placement.clone()), None);
+            assert_eq!(logits(&model), want, "{kind:?} output on {out:?}");
+            // four forward passes ran
+            assert_eq!(
+                model.transfers(),
+                4 * expected_moves(&placement),
+                "{kind:?} output on {out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_layer_cannot_be_split_across_places() {
+    let _serial = serial();
+    let file = make(Kind::Qwen3, None);
+    let cfg = load(&file.0, None, None).config().clone();
+    let mut p = mixed(&cfg, None);
+    p.by_tensor
+        .insert("blk.1.ffn_down.weight".into(), Place::Cpu);
+    let e = Model::load(&file.0, &options(Some(p), None)).err().unwrap();
+    assert!(
+        e.0.contains("layer 1") && e.0.contains("must all be on its home"),
+        "{e}"
+    );
+}
+
+#[test]
+fn experts_run_on_the_cpu_only_for_now() {
+    let _serial = serial();
+    let file = make(Kind::Qwen3Moe, None);
+    let cfg = load(&file.0, None, None).config().clone();
+    let e = Model::load(&file.0, &options(Some(mixed(&cfg, None)), None))
+        .err()
+        .unwrap();
+    assert!(
+        e.0.contains("mixture-of-experts runs on the CPU only"),
+        "{e}"
+    );
+    // split on the CPU is fine, and the same as whole
+    let split = make(Kind::Qwen3Moe, Some(4));
+    assert_eq!(
+        logits(&load(&file.0, None, None)),
+        logits(&load(&split.0, None, None))
+    );
+}
+
+#[test]
+fn a_cuda_place_without_a_gpu_is_an_error_not_a_crash() {
+    let _serial = serial();
+    let file = make(Kind::Qwen3, None);
+    let cfg = load(&file.0, None, None).config().clone();
+    let opts = LoadOptions {
+        devices: Devices::new(),
+        placement: Some(mixed(&cfg, None)),
+        ..LoadOptions::with_threads(2)
+    };
+    #[cfg(not(feature = "cuda"))]
+    assert!(Model::load(&file.0, &opts).is_err());
+    #[cfg(feature = "cuda")]
+    let _ = opts;
+}
+
+/// What the tensors of a tiny model add up to on each place: every tensor
+/// costs its size in the file (the tiny models are f32, so norms cost the
+/// same), plus the router's host copy and the embeddings again for a tied
+/// head on another place.
+fn expected_weights(path: &Path, p: &Placement) -> std::collections::BTreeMap<Place, u64> {
+    let shards = aie_gguf::open_shards(path, true).unwrap();
+    let mut m = std::collections::BTreeMap::new();
+    let mut add = |place, bytes| *m.entry(place).or_insert(0u64) += bytes;
+    let (mut tied, mut embd) = (true, 0);
+    for t in shards.iter().flat_map(|s| &s.gguf.tensors) {
+        add(p.of(&t.name), t.size);
+        if t.name.ends_with("ffn_gate_inp.weight") {
+            add(Place::Cpu, t.size);
+        }
+        tied &= t.name != "output.weight";
+        if t.name == "token_embd.weight" {
+            embd = t.size;
+        }
+    }
+    if tied && p.of("output_norm.weight") != p.of("token_embd.weight") {
+        add(p.of("output_norm.weight"), embd);
+    }
+    m
+}
+
+#[test]
+fn accounting_is_the_sum_of_the_tensors_and_the_dry_run_agrees() {
+    let _serial = serial();
+    for kind in Kind::ALL {
+        let file = make(kind, Some(2));
+        let one = load(&file.0, None, None);
+        let cfg = one.config().clone();
+        let mut placements = vec![Placement::single(Place::Cpu)];
+        // (the experts' layers run on the CPU only)
+        if !matches!(kind, Kind::Qwen3Moe) {
+            placements.push(mixed(&cfg, None));
+            placements.push(mixed(&cfg, Some(Place::Cuda(0))));
+        }
+        for p in placements {
+            let model = load(&file.0, Some(p.clone()), None);
+            let a: &Allocated = model.allocated();
+            assert_eq!(a.weights, expected_weights(&file.0, &p), "{kind:?}");
+
+            // the dry run: header tables only, no weights read
+            let shards = aie_gguf::open_shards(&file.0, true).unwrap();
+            assert_eq!(&aie_candle::predict(&cfg, &shards, &p), a, "{kind:?}");
+
+            // KV: keys and values of every layer, f32, on the layer's place
+            let per_layer = (2 * cfg.n_head_kv * cfg.head_dim * 4) as u64;
+            assert_eq!(
+                a.kv_per_token.values().sum::<u64>(),
+                per_layer * cfg.n_layer as u64
+            );
+            for il in 0..cfg.n_layer {
+                assert!(a.kv_per_token.contains_key(&p.home(il)));
+            }
+            assert_eq!(
+                a.kv_bytes(10).values().sum::<u64>(),
+                10 * per_layer * cfg.n_layer as u64
+            );
+        }
+    }
+}
+
+#[test]
+fn scratch_estimate_grows_with_the_context() {
+    let _serial = serial();
+    let file = make(Kind::Qwen3, None);
+    let cfg = load(&file.0, None, None).config().clone();
+    let small = aie_candle::scratch_bytes(&cfg, 128);
+    let big = aie_candle::scratch_bytes(&cfg, 4096);
+    assert!(small > 0 && big > small);
+}
+
+#[test]
+fn an_output_head_left_off_the_map_must_still_be_with_the_output_norm() {
+    let _serial = serial();
+    let file = make(Kind::Qwen3, None);
+    let cfg = load(&file.0, None, None).config().clone();
+    let mut p = mixed(&cfg, Some(Place::Cuda(1)));
+    // the head falls back to the default place (the CPU), the norm is on CUDA1
+    p.by_tensor.remove("output.weight");
+    let e = Model::load(&file.0, &options(Some(p), None)).err().unwrap();
+    assert!(e.0.contains("output.weight is placed on CPU"), "{e}");
+}
