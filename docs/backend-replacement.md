@@ -394,15 +394,16 @@ one-request-per-worker limit; this is what closes #19.
   `active_requests`, `queued_requests` and the KV block counts; the daemon
   treats a copy as having `max_batch` places (`Worker::capacity`), fills one
   copy's places before starting another, and `ps` shows `active`, `max_batch`
-  and `queued`. Config: `max_batch` (default 1: behaviour as before, now
-  through the batcher) and `kv_tokens` (default `n_ctx * max_batch`). The
+  and `queued`. Config: `max_batch` (default 4 since the VM benchmark; 1
+  serves one request at a time) and `kv_tokens` (default `n_ctx * max_batch`). The
   memory accounting counts the pool, not `n_ctx`. `anonymous_cache = false`
   sends `no_retain`, so such requests leave nothing in the batcher's cache.
   If the batcher dies (a failing step, or a panic in a kernel that poisons
   candle's global thread pool) the worker answers with an error and exits;
-  the daemon starts a new one with the next request. Still to do: the VM
-  throughput benchmark (`scripts/vm-candle-batch.sh`), after which the
-  default `max_batch` goes to 4.
+  the daemon starts a new one with the next request. VM benchmark
+  (`scripts/vm-candle-batch.sh`, Qwen3-30B-A3B Q4_K_M, total tok/s at
+  1/2/4/8 requests): GPU 69.5/76.6/90.1/93.9, CPU 10.0/12.1/14.5/16.6, so
+  the default `max_batch` is 4.
 
 **Phase 4: the disk tier and expert placement.** Hot-expert cache, streamed
 cold experts, per-expert placement in the planner and the UI, NUMA binding.

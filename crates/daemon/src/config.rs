@@ -43,8 +43,8 @@ pub struct Config {
     /// `cached_tokens` how much of their prompt matched another's.
     pub anonymous_cache: bool,
     /// Requests a candle worker runs at once (continuous batching); the
-    /// rest queue. 1 serves one at a time, as llama.cpp always does (it
-    /// ignores this). `AIE_MAX_BATCH` overrides the file.
+    /// rest queue. Default 4; 1 serves one at a time, as llama.cpp always
+    /// does (it ignores this). `AIE_MAX_BATCH` overrides the file.
     pub max_batch: usize,
     /// Token positions of KV cache a candle worker shares between its
     /// requests; 0 = `n_ctx * max_batch`. `AIE_KV_TOKENS` overrides the file.
@@ -94,7 +94,7 @@ impl Config {
             load_timeout: Duration::from_secs(1800),
             forbid_worker_swap: true,
             anonymous_cache: true,
-            max_batch: 1,
+            max_batch: 4,
             kv_tokens: 0,
             api_keys: Vec::new(),
             worker_exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ai-engine")),
