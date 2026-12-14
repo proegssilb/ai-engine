@@ -107,12 +107,7 @@ pub enum ModelCode {
 /// Upstream models take one file and one device, so a model in several
 /// files, or placed on several devices, always gets our own code, whatever
 /// the architecture.
-pub fn default_model_code(
-    arch: Arch,
-    device: &Device,
-    rope_freqs: bool,
-    single: bool,
-) -> ModelCode {
+pub fn default_model_code(arch: Arch, rope_freqs: bool, single: bool) -> ModelCode {
     if !single {
         return ModelCode::Own;
     }
@@ -124,9 +119,13 @@ pub fn default_model_code(
         // upstream's quantized_gemma3 has SiLU in its MLP, Gemma 3 has GELU
         // (still so on candle main, 2026-12-13)
         Arch::Gemma3 => ModelCode::Own,
-        // upstream's FusedMoeGGUF / moe_gemm_gguf is CUDA only
-        Arch::Qwen3Moe if device.is_cpu() => ModelCode::Own,
-        Arch::Qwen3Moe => ModelCode::Upstream,
+        // Our own code on every device. On the CPU, upstream's FusedMoeGGUF /
+        // moe_gemm_gguf doesn't run at all (CUDA only). On a V100 with
+        // Qwen3-30B-A3B Q4_K_M (2026-12-14), upstream's model prefilled at
+        // 9.5 tokens/s against 174 for ours (same fused expert kernel, ours
+        // feeds it the whole prompt at once), and decoded at 64 against 72.
+        // That is the "upstream lacks what we need to compete" exception.
+        Arch::Qwen3Moe => ModelCode::Own,
     }
 }
 
@@ -239,7 +238,6 @@ impl Model {
         let code = opts.model_code.unwrap_or_else(|| {
             default_model_code(
                 cfg.arch,
-                &main_device,
                 shards
                     .iter()
                     .any(|s| s.gguf.tensor("rope_freqs.weight").is_some()),
