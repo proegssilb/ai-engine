@@ -178,14 +178,19 @@ fn upstream_prefix_extension_reuses_and_divergence_falls_back() {
 fn model_code_defaults_and_overrides() {
     let _serial = serial();
     for (kind, want) in [
-        (Kind::Qwen3, ModelCode::Upstream),
-        (Kind::Llama, ModelCode::Upstream),
+        (Kind::Qwen3, ModelCode::Own),
+        (Kind::Llama, ModelCode::Own),
         (Kind::Gemma3, ModelCode::Own),
         (Kind::Gemma3Scaled, ModelCode::Own),
         (Kind::Qwen3Moe, ModelCode::Own),
     ] {
         assert_eq!(load(kind).model_code(), want, "{kind:?}");
     }
+    // the escape hatch: upstream code where it works
+    assert_eq!(
+        load_code(Kind::Qwen3, Some(ModelCode::Upstream)).model_code(),
+        ModelCode::Upstream
+    );
     // upstream's Qwen 3 MoE has no CPU kernel: a clear error
     let path = tiny(Kind::Qwen3Moe, Kind::Qwen3Moe.default_vocab()).unwrap();
     let _remove = Remove(path.clone());
@@ -402,4 +407,41 @@ fn sliding_window_pattern_array() {
     };
     let e = load_tweaked(Kind::Gemma3, &tweak).err().expect("refused");
     assert!(e.0.contains("sliding_window_pattern"), "{e}");
+}
+
+/// Rolling back works for every architecture: after prompt A, prompt B
+/// (which shares a start with A) reuses exactly the shared start, capped so
+/// that the last prompt token is still run, and gives what a fresh session
+/// gives. Prompts of several lengths put the cut inside a block, on a block
+/// border (blocks are 16 positions), and right after it.
+#[test]
+fn rollback_to_the_shared_start_works_for_every_architecture() {
+    let _serial = serial();
+    for kind in Kind::ALL {
+        let model = load(kind);
+        assert_eq!(model.model_code(), ModelCode::Own, "{kind:?}");
+        let text = "The capital of France is a city that many people visit every year to see";
+        let a = model.tokenize(text, true).unwrap();
+        // make sure the prompts are long enough for the cuts below
+        let a: Vec<Token> = a.iter().cycle().take(40).copied().collect();
+        for shared in [5, 15, 16, 17, 32, 39] {
+            let mut b = a[..shared].to_vec();
+            // a token that differs from the one A has at that place
+            let other = (a[shared] + 1) % model.tokenizer().n_vocab() as Token;
+            b.push(other);
+            b.extend(a[shared + 1..].iter().take(3));
+            let lcp = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+
+            let mut s = model.new_session(128);
+            greedy(&mut s, &a, 6);
+            let second = greedy(&mut s, &b, 8);
+            assert_eq!(
+                second.reused_tokens,
+                lcp.min(b.len() - 1),
+                "{kind:?}, shared {shared}"
+            );
+            let fresh = greedy(&mut model.new_session(128), &b, 8);
+            assert_eq!(second.tokens, fresh.tokens, "{kind:?}, shared {shared}");
+        }
+    }
 }

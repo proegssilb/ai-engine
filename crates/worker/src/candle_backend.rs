@@ -156,8 +156,8 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
     })
 }
 
-/// One memory row per place the model uses: the weights and the KV cache
-/// for `n_ctx` tokens that the engine's accounting gives for it.
+/// One memory row per place the model uses: the weights and the KV pool
+/// for `n_ctx` tokens (rounded up to whole blocks) that the engine's accounting gives for it.
 ///
 /// A GPU row also carries the GPU's `(free, total)` memory from `gpu_mem`
 /// (the daemon ignores a device row whose total is 0) and the engine's
@@ -170,7 +170,7 @@ fn memory_rows(
     scratch: u64,
     gpu_mem: impl Fn(usize) -> Option<(u64, u64)>,
 ) -> Vec<aie_llama::fit::Measured> {
-    let kv = a.kv_bytes(n_ctx);
+    let kv = a.kv_pool_bytes(n_ctx);
     a.places()
         .into_iter()
         .map(|place| {
@@ -435,7 +435,8 @@ mod tests {
             (rows[1].name.as_str(), rows[1].kind.as_str()),
             ("CUDA1", "device")
         );
-        assert_eq!((rows[1].model, rows[1].context), (40, 80));
+        // 10 tokens of context are one block of 16
+        assert_eq!((rows[1].model, rows[1].context), (40, 128));
         // the GPU row has its memory and the scratch, the host row neither
         assert_eq!(
             (rows[1].free, rows[1].total, rows[1].compute),

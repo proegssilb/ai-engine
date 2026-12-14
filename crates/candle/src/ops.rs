@@ -21,13 +21,7 @@ pub fn activate(x: &Tensor, act: Activation) -> Result<Tensor> {
 }
 
 /// Cosines and sines for rotating positions `start..start + n`, each of shape
-/// `(n, head_dim / 2)`.
-///
-/// This follows ggml's RoPE (`ggml_rope_cache_init`) step for step: the
-/// angle of pair `i` at position `p` is `p * scale * base^(-2i/head_dim)`,
-/// found by multiplying a running value by `base^(-2/head_dim)` in f32, and
-/// divided by the model's per-pair frequency factor when it has one
-/// (Llama 3's `rope_freqs.weight`).
+/// `(n, head_dim / 2)`. See [`rope_tables_at`].
 pub fn rope_tables(
     start: usize,
     n: usize,
@@ -37,11 +31,33 @@ pub fn rope_tables(
     freq_factors: Option<&[f32]>,
     device: &Device,
 ) -> Result<(Tensor, Tensor)> {
+    let positions: Vec<usize> = (start..start + n).collect();
+    rope_tables_at(&positions, head_dim, base, scale, freq_factors, device)
+}
+
+/// Cosines and sines for rotating the given `positions`, each of shape
+/// `(positions.len(), head_dim / 2)`. The positions need not follow each
+/// other: a batch of several sequences has a different position per row.
+///
+/// This follows ggml's RoPE (`ggml_rope_cache_init`) step for step: the
+/// angle of pair `i` at position `p` is `p * scale * base^(-2i/head_dim)`,
+/// found by multiplying a running value by `base^(-2/head_dim)` in f32, and
+/// divided by the model's per-pair frequency factor when it has one
+/// (Llama 3's `rope_freqs.weight`).
+pub fn rope_tables_at(
+    positions: &[usize],
+    head_dim: usize,
+    base: f32,
+    scale: f32,
+    freq_factors: Option<&[f32]>,
+    device: &Device,
+) -> Result<(Tensor, Tensor)> {
+    let n = positions.len();
     let half = head_dim / 2;
     let step = base.powf(-2.0 / head_dim as f32);
     let mut cos = Vec::with_capacity(n * half);
     let mut sin = Vec::with_capacity(n * half);
-    for p in start..start + n {
+    for &p in positions {
         let mut theta = p as f32;
         for i in 0..half {
             let factor = freq_factors.map_or(1.0, |f| f[i]);

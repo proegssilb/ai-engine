@@ -3,7 +3,7 @@
 use crate::MoeMode;
 use crate::accounting::{self, Allocated};
 use crate::config::{Arch, Config};
-use crate::kv::LayerCache;
+use crate::kv::{BLOCK_SIZE, BlockPool, SeqKv};
 use crate::moe::{Moe, split_experts};
 use crate::ops;
 use crate::placement::{Devices, Place, Placement};
@@ -199,6 +199,21 @@ struct Tables {
     rope_swa: Option<(Tensor, Tensor)>,
     mask_full: Option<Tensor>,
     mask_swa: Option<Tensor>,
+    /// The block ids of the sequence on this device, for gathering its keys
+    /// and values.
+    blocks: Tensor,
+}
+
+/// Where one layer's keys and values go and come from, during one forward
+/// pass: the pool, the sequence, and which layer and positions.
+struct Kv<'a> {
+    pool: &'a mut BlockPool,
+    seq: &'a mut SeqKv,
+    layer: usize,
+    /// The first position of the new tokens.
+    start: usize,
+    /// The sequence's block ids on the layer's device.
+    blocks: &'a Tensor,
 }
 
 /// A loaded model: the weights, read-only and shared by every session.
@@ -476,12 +491,17 @@ impl Weights {
         self.tok_embd.shape().dims()[0]
     }
 
-    /// An empty cache for each layer, on the layer's device.
-    pub fn new_caches(&self) -> Result<Vec<LayerCache>> {
-        self.homes
-            .iter()
-            .map(|p| LayerCache::new(self.cfg.n_head_kv, self.cfg.head_dim, self.device(*p)))
-            .collect()
+    /// A pool of `n_blocks` blocks of KV cache, with each layer's part on
+    /// the layer's own device. All of it is allocated now.
+    pub fn new_pool(&self, n_blocks: usize) -> Result<BlockPool> {
+        let devices: Vec<&Device> = self.homes.iter().map(|p| self.device(*p)).collect();
+        BlockPool::new(
+            n_blocks,
+            BLOCK_SIZE,
+            self.cfg.n_head_kv,
+            self.cfg.head_dim,
+            &devices,
+        )
     }
 
     /// Embeddings of `tokens`, `(n, n_embd)` f32, on the embeddings' place.
@@ -507,7 +527,14 @@ impl Weights {
 
     /// The rotation tables and masks for `n` tokens after `start`, on the
     /// device of `place`.
-    fn tables(&self, place: Place, start: usize, n: usize) -> Result<Tables> {
+    fn tables(
+        &self,
+        place: Place,
+        start: usize,
+        n: usize,
+        seq: &SeqKv,
+        pool: &BlockPool,
+    ) -> Result<Tables> {
         let c = &self.cfg;
         let device = self.device(place);
         let freqs = self.rope_freqs.as_deref();
@@ -543,25 +570,28 @@ impl Weights {
             } else {
                 None
             },
+            blocks: pool.block_index(seq, device)?,
         })
     }
 
-    /// Run `tokens` through the model at the positions after what `caches`
-    /// already holds, adding their keys and values to the caches. Returns the
+    /// Run `tokens` through the model at the positions after what `seq`
+    /// already holds, adding their keys and values to its blocks in `pool`
+    /// (which must come from [`new_pool`](Self::new_pool)). Returns the
     /// logits after the last token when `want_logits`.
+    ///
+    /// Fails, with `seq` unchanged in length, if the pool has no room.
     pub fn forward(
         &self,
-        caches: &mut Vec<LayerCache>,
+        pool: &mut BlockPool,
+        seq: &mut SeqKv,
         tokens: &[u32],
-        max_len: usize,
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>> {
         let c = &self.cfg;
         let n = tokens.len();
-        if caches.is_empty() {
-            *caches = self.new_caches()?;
-        }
-        let start = caches[0].len();
+        let start = seq.len();
+        // all the room is taken before any work is done
+        pool.reserve(seq, start + n)?;
         let mut h = self.embed(tokens)?;
         if let Some(s) = c.embed_scale {
             h = (h * f64::from(s))?;
@@ -574,7 +604,7 @@ impl Weights {
         let mut tables: BTreeMap<Place, Tables> = BTreeMap::new();
         for p in &self.homes {
             if !tables.contains_key(p) {
-                tables.insert(*p, self.tables(*p, start, n)?);
+                tables.insert(*p, self.tables(*p, start, n, seq, pool)?);
             }
         }
 
@@ -592,7 +622,14 @@ impl Weights {
                 (&t.rope_full, t.mask_full.as_ref())
             };
             let x = ops::rms_norm(&h, &layer.attn_norm, c.rms_eps)?;
-            let mut a = self.attention(layer, &x, &mut caches[il], rope_tabs, mask, max_len)?;
+            let kv = Kv {
+                pool: &mut *pool,
+                seq: &mut *seq,
+                layer: il,
+                start,
+                blocks: &t.blocks,
+            };
+            let mut a = self.attention(layer, &x, kv, rope_tabs, mask)?;
             if let Some(w) = &layer.attn_post_norm {
                 a = ops::rms_norm(&a, w, c.rms_eps)?;
             }
@@ -638,10 +675,9 @@ impl Weights {
         &self,
         layer: &Layer,
         x: &Tensor,
-        cache: &mut LayerCache,
+        kv: Kv,
         (cos, sin): &(Tensor, Tensor),
         mask: Option<&Tensor>,
-        max_len: usize,
     ) -> Result<Tensor> {
         let c = &self.cfg;
         let a = &layer.attn;
@@ -676,7 +712,8 @@ impl Weights {
         // and pick the same token when two are nearly tied.
         let round = |t: &Tensor| t.to_dtype(DType::F16)?.to_dtype(DType::F32);
         let (q, k, v) = (round(&q)?, round(&k)?, round(&v)?);
-        let (k_all, v_all) = cache.append(&k, &v, max_len)?;
+        kv.pool.write(kv.layer, kv.seq, kv.start, &k, &v)?;
+        let (k_all, v_all) = kv.pool.gather(kv.layer, kv.blocks, kv.start + n)?;
         let out = ops::attention(&q, &k_all, &v_all, mask, score_scale)?;
         a.wo.forward(&out)
     }

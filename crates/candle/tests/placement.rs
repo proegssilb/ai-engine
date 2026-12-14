@@ -96,7 +96,7 @@ fn split_files_take_our_own_model_code_and_upstream_cannot_have_them() {
     let _serial = serial();
     let whole = make(Kind::Qwen3, None);
     let split = make(Kind::Qwen3, Some(2));
-    assert_eq!(load(&whole.0, None, None).model_code(), ModelCode::Upstream);
+    assert_eq!(load(&whole.0, None, None).model_code(), ModelCode::Own);
     assert_eq!(load(&split.0, None, None).model_code(), ModelCode::Own);
     let e = Model::load(&split.0, &options(None, Some(ModelCode::Upstream)))
         .err()
@@ -334,8 +334,9 @@ fn accounting_is_the_sum_of_the_tensors_and_the_dry_run_agrees() {
                 assert!(a.kv_per_token.contains_key(&p.home(il)));
             }
             assert_eq!(
-                a.kv_bytes(10).values().sum::<u64>(),
-                10 * per_layer * cfg.n_layer as u64
+                // the pool is whole blocks of 16 tokens
+                a.kv_pool_bytes(10).values().sum::<u64>(),
+                16 * per_layer * cfg.n_layer as u64
             );
         }
     }

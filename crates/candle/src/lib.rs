@@ -8,19 +8,22 @@
 //!
 //! # Whose model code runs
 //!
-//! There are two sets of model code. **By default the upstream code of
-//! `candle-transformers` runs** ([`ModelCode::Upstream`]), because it is
-//! maintained by others and used by many. **Our own code** ([`ModelCode::Own`],
-//! the modules here; every choice of math follows llama.cpp's graph, so the
-//! same file gives the same text in both engines) is kept as a backup door:
-//! it is used by default only where upstream is wrong or missing, and a caller
-//! can pick either one with [`LoadOptions::model_code`].
+//! There are two sets of model code. **By default our own code runs**
+//! ([`ModelCode::Own`], the modules here; every choice of math follows
+//! llama.cpp's graph, so the same file gives the same text in both engines).
+//! It keeps the KV cache in blocks of a pool, so it can roll a conversation
+//! back to any length for every architecture, and it is the code that will
+//! serve several conversations at once. The upstream code of
+//! `candle-transformers` ([`ModelCode::Upstream`]) is the escape hatch: a
+//! caller can pick it with [`LoadOptions::model_code`] where it works (one
+//! file, one device). The speed of our own code against upstream is to be
+//! measured on the target machine (the aim is to be within about 10%).
 //!
 //! | architecture | default | why |
 //! |---|---|---|
 //! | any, in several files or on several devices | our own | upstream takes one file and one device |
-//! | `qwen3` | upstream (`quantized_qwen3`) | |
-//! | `llama` | upstream (`quantized_llama`) | unless the file has `rope_freqs.weight` (Llama 3.1 and later): upstream ignores it, so our own code runs |
+//! | `qwen3` | our own | block KV cache with rollback; `quantized_qwen3` stays selectable |
+//! | `llama` | our own | block KV cache with rollback; `quantized_llama` stays selectable, but it ignores `rope_freqs.weight` (Llama 3.1 and later) |
 //! | `gemma3` | our own | upstream's `quantized_gemma3` uses SiLU in the feed-forward block where Gemma 3 uses GELU; still unfixed on candle main as of 2026-12-13 |
 //! | `qwen3moe` | our own on the CPU (one-job expert chunks, `moe.rs`), upstream (`quantized_qwen3_moe`) on one CUDA device | upstream's fused expert kernel exists on CUDA only; forcing upstream on the CPU is an error. Our own code on a CUDA layer runs the same fused kernel (`FusedMoeGGUF`) |
 //!
@@ -29,8 +32,9 @@
 //! runs on our own code (forcing [`ModelCode::Upstream`] for one is an
 //! error).
 //!
-//! The two differ in how sessions reuse work. Our own code can cut its KV
-//! cache back to any length, so a new prompt reuses the longest start it
+//! The two differ in how sessions reuse work. Our own code can roll its KV
+//! cache back to any length (whole blocks past the kept start go back to the
+//! pool), so a new prompt reuses the longest start it
 //! shares with the old one. Upstream models can only drop the whole cache, so
 //! a prompt reuses the cache only when it starts with *all* the cached tokens
 //! (a conversation going on); any other prompt is run from scratch.
@@ -101,21 +105,23 @@ pub enum ModelCode {
 }
 
 /// The model code an architecture gets when the caller doesn't say.
-/// `rope_freqs` is whether the file has a `rope_freqs.weight` tensor, and
-/// `single` whether the model is one file on one device.
+/// `single` is whether the model is one file on one device.
 ///
 /// Upstream models take one file and one device, so a model in several
 /// files, or placed on several devices, always gets our own code, whatever
 /// the architecture.
-pub fn default_model_code(arch: Arch, rope_freqs: bool, single: bool) -> ModelCode {
+pub fn default_model_code(arch: Arch, single: bool) -> ModelCode {
     if !single {
         return ModelCode::Own;
     }
     match arch {
-        Arch::Qwen3 => ModelCode::Upstream,
-        // upstream's quantized_llama ignores the per-frequency divisors
-        Arch::Llama if rope_freqs => ModelCode::Own,
-        Arch::Llama => ModelCode::Upstream,
+        // Our own code can roll the KV cache back to any length and (next)
+        // serve several sequences from one pool; upstream can do neither.
+        // `ModelCode::Upstream` stays selectable as an escape hatch.
+        Arch::Qwen3 => ModelCode::Own,
+        // (upstream's quantized_llama also ignores the per-frequency
+        // divisors of `rope_freqs.weight`, so `rope_freqs` doesn't matter)
+        Arch::Llama => ModelCode::Own,
         // upstream's quantized_gemma3 has SiLU in its MLP, Gemma 3 has GELU
         // (still so on candle main, 2026-12-13)
         Arch::Gemma3 => ModelCode::Own,
@@ -235,15 +241,9 @@ impl Model {
         let single = shards.len() == 1 && one_place.is_some();
         let main_device = opts.devices.get(one_place.unwrap_or(placement.home(0)));
         let main_device = main_device.map_err(|e| at(&e))?;
-        let code = opts.model_code.unwrap_or_else(|| {
-            default_model_code(
-                cfg.arch,
-                shards
-                    .iter()
-                    .any(|s| s.gguf.tensor("rope_freqs.weight").is_some()),
-                single,
-            )
-        });
+        let code = opts
+            .model_code
+            .unwrap_or_else(|| default_model_code(cfg.arch, single));
         // Our own code reads embedding rows on the host: when the whole model
         // is "on a GPU", the embeddings are the one thing that stays in RAM.
         let mut placement = placement;
@@ -348,7 +348,8 @@ impl Model {
         Session {
             model: self.clone(),
             n_ctx,
-            caches: Vec::new(),
+            pool: None,
+            seq: kv::SeqKv::new(),
             up: None,
             single_steps: false,
             cached: Vec::new(),
@@ -442,8 +443,18 @@ impl Model {
         let max_len = session.n_ctx as usize;
         for (i, chunk) in ids.chunks(PREFILL_CHUNK).enumerate() {
             let last = (i + 1) * PREFILL_CHUNK >= ids.len();
-            let caches = &mut session.caches;
-            let r = self.run(|| w.forward(caches, chunk, max_len, last));
+            if session.pool.is_none() {
+                // the whole pool at once: a session that was given its
+                // memory can't run out of it halfway through a conversation
+                let n_blocks = max_len.div_ceil(kv::BLOCK_SIZE);
+                match w.new_pool(n_blocks) {
+                    Ok(p) => session.pool = Some(p),
+                    Err(e) => return Err(err(e)),
+                }
+            }
+            let pool = session.pool.as_mut().expect("just made");
+            let seq = &mut session.seq;
+            let r = self.run(|| w.forward(pool, seq, chunk, last));
             match r {
                 Ok(l) => logits = l.or(logits),
                 Err(e) => {
@@ -522,8 +533,11 @@ impl aie_backend::Model for Model {
 pub struct Session {
     model: Arc<Model>,
     n_ctx: u32,
-    /// Our own code: one cache per layer; empty until the first forward pass.
-    caches: Vec<kv::LayerCache>,
+    /// Our own code: the blocks of KV cache, for `n_ctx` tokens. Made by the
+    /// first forward pass, so that a session that never runs costs nothing.
+    pool: Option<kv::BlockPool>,
+    /// Our own code: this session's claim on `pool`.
+    seq: kv::SeqKv,
     /// Upstream code: this session's copy of the model, which holds the cache.
     up: Option<upstream::Upstream>,
     /// Whether a single-token step has run since the cache was last cleared.
@@ -547,8 +561,12 @@ impl Session {
         }
         debug_assert!(n == 0 || !self.is_upstream());
         self.cached.truncate(n);
-        for c in &mut self.caches {
-            c.truncate(n);
+        if let Some(pool) = &mut self.pool {
+            if n == 0 {
+                pool.release(&mut self.seq);
+            } else {
+                pool.truncate(&mut self.seq, n);
+            }
         }
         if n == 0 {
             self.single_steps = false;
