@@ -17,6 +17,9 @@
 //!   experts, which stay in RAM and run on the CPU. Our own code only.
 //! - `--split-gpus` splits the layers into two halves, the first on `cuda:0`
 //!   and the second on `cuda:1` (our own code; embeddings stay in RAM).
+//! - `--batch N` decodes `N` sequences (the same prompt length, different
+//!   first tokens) together in one forward pass per step and reports the
+//!   aggregate decode tokens/s (our own code only).
 //! - `--parity N` also generates `N` tokens greedily, then loads the same
 //!   file on the CPU with our own code and reports how many of the `N`
 //!   tokens are the same.
@@ -29,7 +32,7 @@
 //! The count in effect is printed.
 
 use aie_backend::{Model as _, Token};
-use aie_candle::{Config, LoadOptions, Model, ModelCode, MoeMode, Place, Placement};
+use aie_candle::{BatchSeq, Config, LoadOptions, Model, ModelCode, MoeMode, Place, Placement};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -47,6 +50,8 @@ struct Args {
     experts_cpu: bool,
     code: Option<ModelCode>,
     parity: usize,
+    /// `--batch N`: how many sequences to decode together (0: the normal rounds).
+    batch: usize,
 }
 
 fn parse_moe(s: &str) -> Result<MoeMode, String> {
@@ -57,7 +62,7 @@ fn parse_moe(s: &str) -> Result<MoeMode, String> {
     }
 }
 
-const USAGE: &str = "usage: bench <gguf> [--prompt-tokens N] [--gen N] [--threads N] [--moe one-job|per-expert] [--rounds N] [--device cpu|cuda:N] [--experts cpu] [--split-gpus] [--model-code own|upstream] [--parity N]";
+const USAGE: &str = "usage: bench <gguf> [--prompt-tokens N] [--gen N] [--threads N] [--moe one-job|per-expert] [--rounds N] [--device cpu|cuda:N] [--experts cpu] [--split-gpus] [--model-code own|upstream] [--parity N] [--batch N]";
 
 fn parse_args() -> Result<Args, String> {
     let mut path = None;
@@ -73,6 +78,7 @@ fn parse_args() -> Result<Args, String> {
         experts_cpu: false,
         code: None,
         parity: 0,
+        batch: 0,
     };
     if let Ok(v) = std::env::var("AIE_CANDLE_MOE") {
         a.moe = parse_moe(&v)?;
@@ -91,6 +97,7 @@ fn parse_args() -> Result<Args, String> {
                 println!("{USAGE}");
                 std::process::exit(0);
             }
+            "--batch" => a.batch = num(value(&arg)?)?,
             "--parity" => a.parity = num(value(&arg)?)?,
             "--split-gpus" => a.split_gpus = true,
             "--experts" => match value(&arg)?.as_str() {
@@ -129,6 +136,49 @@ fn parse_args() -> Result<Args, String> {
     }
     a.path = path.ok_or(USAGE)?;
     Ok(a)
+}
+
+/// Aggregate decode tokens/s of `n` sequences stepped together, each with
+/// its own prompt of the same length (the first token differs, so that the
+/// sequences do not all do the same work).
+fn batch_round(model: &std::sync::Arc<Model>, prompt: &[Token], n: usize, gen_n: usize) -> f64 {
+    // room for the sequence, and for the unused rest of its last block
+    let per_seq = prompt.len() + gen_n + 8 + 16;
+    let mut pool = model.new_batch_pool(n * per_seq).expect("pool");
+    let mut seqs: Vec<BatchSeq> = (0..n).map(|_| BatchSeq::new()).collect();
+    let prompts: Vec<Vec<Token>> = (0..n)
+        .map(|i| {
+            let mut p = prompt.to_vec();
+            p[0] = (p[0] + i as Token) % model.tokenizer().n_vocab() as Token;
+            p
+        })
+        .collect();
+    // prefill, all together
+    let mut work: Vec<_> = seqs
+        .iter_mut()
+        .zip(&prompts)
+        .map(|(s, p)| (s, p.as_slice(), true))
+        .collect();
+    let mut next: Vec<Token> = model
+        .forward_batch_logits(&mut pool, &mut work)
+        .expect("prefill")
+        .iter()
+        .map(|l| argmax(l.as_ref().expect("logits")))
+        .collect();
+    let t = Instant::now();
+    for _ in 0..gen_n {
+        let toks: Vec<[Token; 1]> = next.iter().map(|&t| [t]).collect();
+        let mut work: Vec<_> = seqs
+            .iter_mut()
+            .zip(&toks)
+            .map(|(s, t)| (s, t.as_slice(), true))
+            .collect();
+        let out = model
+            .forward_batch_logits(&mut pool, &mut work)
+            .expect("decode");
+        next = out.iter().map(|l| argmax(l.as_ref().unwrap())).collect();
+    }
+    (n * gen_n) as f64 / t.elapsed().as_secs_f64()
 }
 
 fn argmax(logits: &[f32]) -> Token {
@@ -267,6 +317,15 @@ fn main() {
         );
     }
     let p = prompt(&model, a.prompt_tokens);
+    if a.batch > 0 {
+        batch_round(&model, &p, a.batch, a.gen_tokens.min(4)); // warm-up
+        println!("round  sequences  aggregate decode tok/s");
+        for r in 1..=a.rounds {
+            let d = batch_round(&model, &p, a.batch, a.gen_tokens);
+            println!("{r:>5}  {:>9}  {d:>22.2}", a.batch);
+        }
+        return;
+    }
     round(&model, &p, a.gen_tokens.min(4)); // warm-up
     println!("round  prefill tok/s  decode tok/s");
     let (mut sp, mut sd) = (0.0, 0.0);

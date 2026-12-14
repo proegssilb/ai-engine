@@ -192,28 +192,41 @@ struct Layer {
     ffn_post_norm: Option<Tensor>,
 }
 
-/// Rotation tables and masks for one place, built once per forward pass.
-/// They are tensors, so each device that runs layers needs its own.
-struct Tables {
-    rope_full: (Tensor, Tensor),
-    rope_swa: Option<(Tensor, Tensor)>,
+/// What one sequence of a batch needs on one place: its mask, and its block
+/// ids as a tensor on the place's device.
+struct SeqTables {
     mask_full: Option<Tensor>,
     mask_swa: Option<Tensor>,
-    /// The block ids of the sequence on this device, for gathering its keys
-    /// and values.
     blocks: Tensor,
 }
 
-/// Where one layer's keys and values go and come from, during one forward
-/// pass: the pool, the sequence, and which layer and positions.
-struct Kv<'a> {
-    pool: &'a mut BlockPool,
-    seq: &'a mut SeqKv,
-    layer: usize,
-    /// The first position of the new tokens.
+/// Rotation tables and masks for one place, built once per forward pass.
+/// They are tensors, so each device that runs layers needs its own.
+struct Tables {
+    /// One row per token of the whole batch, each at its own position.
+    rope_full: (Tensor, Tensor),
+    rope_swa: Option<(Tensor, Tensor)>,
+    /// One entry per sequence of the batch, in order.
+    seqs: Vec<SeqTables>,
+}
+
+/// One sequence's share of a batch: where it starts in the sequence, and
+/// which rows of the batch's matrices are its tokens.
+struct Span {
+    /// The first position of the new tokens in the sequence.
     start: usize,
-    /// The sequence's block ids on the layer's device.
-    blocks: &'a Tensor,
+    /// The first row of the sequence in the batch.
+    row: usize,
+    /// How many new tokens.
+    n: usize,
+}
+
+/// One sequence's part of a batch step: its cache, the tokens to add to it,
+/// and whether the caller wants the logits after the last of them.
+pub struct SeqWork<'a> {
+    pub kv: &'a mut SeqKv,
+    pub tokens: &'a [u32],
+    pub want_logits: bool,
 }
 
 /// A loaded model: the weights, read-only and shared by every session.
@@ -525,22 +538,22 @@ impl Weights {
             .to_dtype(DType::F32)
     }
 
-    /// The rotation tables and masks for `n` tokens after `start`, on the
-    /// device of `place`.
+    /// The rotation tables and masks for the batch described by `spans`, on
+    /// the device of `place`.
     fn tables(
         &self,
         place: Place,
-        start: usize,
-        n: usize,
-        seq: &SeqKv,
+        spans: &[Span],
+        work: &[SeqWork],
         pool: &BlockPool,
     ) -> Result<Tables> {
         let c = &self.cfg;
         let device = self.device(place);
         let freqs = self.rope_freqs.as_deref();
-        let rope_full = ops::rope_tables(
-            start,
-            n,
+        // one position per row of the batch
+        let positions: Vec<usize> = spans.iter().flat_map(|s| s.start..s.start + s.n).collect();
+        let rope_full = ops::rope_tables_at(
+            &positions,
             c.head_dim,
             c.rope_base,
             c.rope_scale,
@@ -549,9 +562,8 @@ impl Weights {
         )?;
         let swa = c.sliding_window.is_some();
         let rope_swa = if swa {
-            Some(ops::rope_tables(
-                start,
-                n,
+            Some(ops::rope_tables_at(
+                &positions,
                 c.head_dim,
                 c.rope_base_swa,
                 c.rope_scale_swa,
@@ -561,16 +573,22 @@ impl Weights {
         } else {
             None
         };
+        let mut seqs = Vec::with_capacity(spans.len());
+        for (span, w) in spans.iter().zip(work) {
+            seqs.push(SeqTables {
+                mask_full: ops::mask(span.start, span.n, None, device)?,
+                mask_swa: if swa {
+                    ops::mask(span.start, span.n, c.sliding_window, device)?
+                } else {
+                    None
+                },
+                blocks: pool.block_index(w.kv, device)?,
+            });
+        }
         Ok(Tables {
             rope_full,
             rope_swa,
-            mask_full: ops::mask(start, n, None, device)?,
-            mask_swa: if swa {
-                ops::mask(start, n, c.sliding_window, device)?
-            } else {
-                None
-            },
-            blocks: pool.block_index(seq, device)?,
+            seqs,
         })
     }
 
@@ -587,12 +605,63 @@ impl Weights {
         tokens: &[u32],
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>> {
+        let mut work = [SeqWork {
+            kv: seq,
+            tokens,
+            want_logits,
+        }];
+        let mut out = self.forward_batch(pool, &mut work, usize::MAX)?;
+        Ok(out.pop().flatten())
+    }
+
+    /// One step for several sequences at once. Each entry of `work` adds its
+    /// `tokens` to its own sequence (a prompt chunk, or one new token, in any
+    /// mix). The tokens of all of them travel through the model as the rows
+    /// of one matrix, so each weight matrix is read once for the whole batch;
+    /// only attention, which depends on the sequence's own cache, runs per
+    /// sequence.
+    ///
+    /// The result has one entry per sequence: the logits after its last
+    /// token if it asked for them. No sequence may end up longer than
+    /// `max_len`, and every one needs at least one token. If anything
+    /// fails before the work starts (an empty list of tokens, too long, no
+    /// room in the pool) no sequence has changed in length.
+    pub fn forward_batch(
+        &self,
+        pool: &mut BlockPool,
+        work: &mut [SeqWork],
+        max_len: usize,
+    ) -> Result<Vec<Option<Vec<f32>>>> {
         let c = &self.cfg;
-        let n = tokens.len();
-        let start = seq.len();
-        // all the room is taken before any work is done
-        pool.reserve(seq, start + n)?;
-        let mut h = self.embed(tokens)?;
+        let mut spans = Vec::with_capacity(work.len());
+        let mut row = 0;
+        for w in work.iter() {
+            let (start, n) = (w.kv.len(), w.tokens.len());
+            if n == 0 {
+                bail!("a sequence of the batch has no tokens");
+            }
+            if start + n > max_len {
+                bail!("the context is full ({} of {max_len})", start + n);
+            }
+            spans.push(Span { start, row, n });
+            row += n;
+        }
+        if spans.is_empty() {
+            return Ok(Vec::new());
+        }
+        // all the room is taken before any work is done; if one sequence
+        // does not fit, the others give back what they took
+        for (i, span) in spans.iter().enumerate() {
+            if let Err(e) = pool.reserve(work[i].kv, span.start + span.n) {
+                for w in &mut work[..i] {
+                    let len = w.kv.len();
+                    pool.truncate(w.kv, len);
+                }
+                return Err(e.into());
+            }
+        }
+        let tokens: Vec<u32> = work.iter().flat_map(|w| w.tokens.iter().copied()).collect();
+        let mut h = self.embed(&tokens)?;
         if let Some(s) = c.embed_scale {
             h = (h * f64::from(s))?;
         }
@@ -604,7 +673,7 @@ impl Weights {
         let mut tables: BTreeMap<Place, Tables> = BTreeMap::new();
         for p in &self.homes {
             if !tables.contains_key(p) {
-                tables.insert(*p, self.tables(*p, start, n, seq, pool)?);
+                tables.insert(*p, self.tables(*p, &spans, work, pool)?);
             }
         }
 
@@ -612,24 +681,8 @@ impl Weights {
             let home = self.homes[il];
             h = self.move_to(h, at, home)?;
             at = home;
-            let t = &tables[&home];
-            let (rope_tabs, mask) = if c.is_sliding(il) {
-                (
-                    t.rope_swa.as_ref().unwrap_or(&t.rope_full),
-                    t.mask_swa.as_ref(),
-                )
-            } else {
-                (&t.rope_full, t.mask_full.as_ref())
-            };
             let x = ops::rms_norm(&h, &layer.attn_norm, c.rms_eps)?;
-            let kv = Kv {
-                pool: &mut *pool,
-                seq: &mut *seq,
-                layer: il,
-                start,
-                blocks: &t.blocks,
-            };
-            let mut a = self.attention(layer, &x, kv, rope_tabs, mask)?;
+            let mut a = self.attention(layer, il, &x, pool, work, &spans, &tables[&home])?;
             if let Some(w) = &layer.attn_post_norm {
                 a = ops::rms_norm(&a, w, c.rms_eps)?;
             }
@@ -645,7 +698,7 @@ impl Weights {
                 }
                 Ffn::Moe(m) => m.forward(&x, c.act)?,
                 // candle's kernel takes (batch, tokens, width); a run of
-                // several tokens is its "prefill" path
+                // several rows is its "prefill" path
                 Ffn::FusedMoe(m) => m.forward(&x.unsqueeze(0)?, x.dim(0)? > 1)?.squeeze(0)?,
             };
             // ... and bring the result back to the layer's home
@@ -656,35 +709,61 @@ impl Weights {
             h = (h + f)?;
         }
 
-        if !want_logits {
-            return Ok(None);
+        // the last row of every sequence that wants logits
+        let last_rows: Vec<u32> = spans
+            .iter()
+            .zip(work.iter())
+            .filter(|(_, w)| w.want_logits)
+            .map(|(s, _)| (s.row + s.n - 1) as u32)
+            .collect();
+        let mut out: Vec<Option<Vec<f32>>> = vec![None; work.len()];
+        if last_rows.is_empty() {
+            return Ok(out);
         }
         let h = self.move_to(h, at, self.out_place)?;
-        let last = h.narrow(0, n - 1, 1)?;
-        let last = ops::rms_norm(&last, &self.output_norm, c.rms_eps)?;
+        let index = Tensor::from_slice(&last_rows, last_rows.len(), self.device(self.out_place))?;
+        let last = ops::rms_norm(&h.index_select(&index, 0)?, &self.output_norm, c.rms_eps)?;
         let mut logits = self.output.forward(&last)?.to_dtype(DType::F32)?;
         if let Some(cap) = c.logit_softcap {
             logits = ((logits / f64::from(cap))?.tanh()? * f64::from(cap))?;
         }
         let logits = self.move_to(logits, self.out_place, Place::Cpu)?;
-        Ok(Some(logits.flatten_all()?.to_vec1::<f32>()?))
+        let rows = logits.to_vec2::<f32>()?;
+        let wanting = out
+            .iter_mut()
+            .zip(work.iter())
+            .filter(|(_, w)| w.want_logits);
+        for ((slot, _), row) in wanting.zip(rows) {
+            *slot = Some(row);
+        }
+        Ok(out)
     }
 
-    /// Self-attention of one layer for the `n` new tokens in `x`, `(n, n_embd)`.
+    /// Self-attention of one layer for the batch's rows `x`, `(rows, n_embd)`.
+    /// Everything but the attention itself works on all rows at once; each
+    /// sequence then stores its rows' keys and values in the pool and
+    /// attends over its own cache.
+    #[allow(clippy::too_many_arguments)]
     fn attention(
         &self,
         layer: &Layer,
+        il: usize,
         x: &Tensor,
-        kv: Kv,
-        (cos, sin): &(Tensor, Tensor),
-        mask: Option<&Tensor>,
+        pool: &mut BlockPool,
+        work: &mut [SeqWork],
+        spans: &[Span],
+        tables: &Tables,
     ) -> Result<Tensor> {
         let c = &self.cfg;
         let a = &layer.attn;
-        let n = x.dim(0)?;
-        let q = a.wq.forward(x)?.reshape((1, n, c.n_head, c.head_dim))?;
-        let k = a.wk.forward(x)?.reshape((1, n, c.n_head_kv, c.head_dim))?;
-        let v = a.wv.forward(x)?.reshape((1, n, c.n_head_kv, c.head_dim))?;
+        let rows = x.dim(0)?;
+        let q = a.wq.forward(x)?.reshape((1, rows, c.n_head, c.head_dim))?;
+        let k =
+            a.wk.forward(x)?
+                .reshape((1, rows, c.n_head_kv, c.head_dim))?;
+        let v =
+            a.wv.forward(x)?
+                .reshape((1, rows, c.n_head_kv, c.head_dim))?;
         // per-head norms act on the last axis, before the rotation
         let q = match &a.q_norm {
             Some(w) => ops::rms_norm(&q, w, c.rms_eps)?,
@@ -694,10 +773,16 @@ impl Weights {
             Some(w) => ops::rms_norm(&k, w, c.rms_eps)?,
             None => k,
         };
-        // (1, n, heads, d) -> (1, heads, n, d)
+        // (1, rows, heads, d) -> (1, heads, rows, d)
         let q = q.transpose(1, 2)?.contiguous()?;
         let k = k.transpose(1, 2)?.contiguous()?;
         let v = v.transpose(1, 2)?.contiguous()?;
+        let sliding = c.is_sliding(il);
+        let (cos, sin) = if sliding {
+            tables.rope_swa.as_ref().unwrap_or(&tables.rope_full)
+        } else {
+            &tables.rope_full
+        };
         let q = ops::rope(&q, cos, sin, c.rope_interleaved)?;
         let k = ops::rope(&k, cos, sin, c.rope_interleaved)?;
         // Gemma 3 scales the queries; the others scale the scores
@@ -712,9 +797,28 @@ impl Weights {
         // and pick the same token when two are nearly tied.
         let round = |t: &Tensor| t.to_dtype(DType::F16)?.to_dtype(DType::F32);
         let (q, k, v) = (round(&q)?, round(&k)?, round(&v)?);
-        kv.pool.write(kv.layer, kv.seq, kv.start, &k, &v)?;
-        let (k_all, v_all) = kv.pool.gather(kv.layer, kv.blocks, kv.start + n)?;
-        let out = ops::attention(&q, &k_all, &v_all, mask, score_scale)?;
+
+        let mut outs = Vec::with_capacity(spans.len());
+        for ((span, w), st) in spans.iter().zip(work.iter_mut()).zip(&tables.seqs) {
+            // this sequence's rows, as (1, heads, n, d)
+            let part = |t: &Tensor| t.narrow(2, span.row, span.n);
+            let (qs, ks, vs) = (part(&q)?, part(&k)?, part(&v)?);
+            pool.write(il, w.kv, span.start, &ks, &vs)?;
+            let (k_all, v_all) = pool.gather(il, &st.blocks, span.start + span.n)?;
+            let mask = if sliding { &st.mask_swa } else { &st.mask_full };
+            outs.push(ops::attention(
+                &qs,
+                &k_all,
+                &v_all,
+                mask.as_ref(),
+                score_scale,
+            )?);
+        }
+        let out = if outs.len() == 1 {
+            outs.remove(0)
+        } else {
+            Tensor::cat(&outs, 0)?
+        };
         a.wo.forward(&out)
     }
 }
