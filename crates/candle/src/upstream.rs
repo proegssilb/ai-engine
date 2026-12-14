@@ -21,9 +21,12 @@ pub enum Upstream {
     Gemma3(quantized_gemma3::ModelWeights),
     /// CUDA only. Not `Clone`, and a second copy would be the model's whole
     /// weights again on the GPU, so the copy is handed over: the model's
-    /// template gives it to the first session (leaving the slot empty), and
-    /// a session that needs a fresh one loads from the file once the old
-    /// copy is dropped. There is never more than one copy on the GPU.
+    /// template gives it to the first session (leaving the slot empty). Any
+    /// later request for a fresh copy loads the file again, so a second
+    /// session alive at the same time holds a second copy on the GPU, and a
+    /// session that must drop its cache (upstream has no way to clear this
+    /// model's) reloads from disk. This code is only used when asked for
+    /// (`ModelCode::Upstream`); the worker runs one session.
     Qwen3Moe(Mutex<Option<Box<quantized_qwen3_moe::GGUFQWenMoE>>>),
 }
 

@@ -5,8 +5,11 @@
 //! `cudarc` (the CUDA driver wrapper candle is built on). In a build without
 //! the `cuda` feature there is no driver to ask, so there are no GPUs.
 //!
-//! Note that asking about a GPU makes candle open a CUDA context on it (a few
-//! hundred MiB of GPU memory, which the process would need anyway to use it).
+//! [`device_count`] only asks the driver. [`mem_info`] makes candle open a CUDA
+//! device on that GPU (a context of a few hundred MiB, a stream and the
+//! cuBLAS/cuRAND handles), dropped again when it returns; so call it once per
+//! GPU a model uses (the worker does, at a dry run and at a load), not in a
+//! loop over every visible GPU or per status request.
 
 /// Whether this build can run on a GPU (the `cuda` feature).
 pub const BUILT_WITH_CUDA: bool = cfg!(feature = "cuda");

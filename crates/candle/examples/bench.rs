@@ -51,6 +51,8 @@ fn parse_moe(s: &str) -> Result<MoeMode, String> {
     }
 }
 
+const USAGE: &str = "usage: bench <gguf> [--prompt-tokens N] [--gen N] [--threads N] [--moe one-job|per-expert] [--rounds N] [--device cpu|cuda:N] [--split-gpus] [--model-code own|upstream] [--parity N]";
+
 fn parse_args() -> Result<Args, String> {
     let mut path = None;
     let mut a = Args {
@@ -78,6 +80,10 @@ fn parse_args() -> Result<Args, String> {
             "--threads" => a.threads = Some(num(value(&arg)?)?),
             "--rounds" => a.rounds = num(value(&arg)?)?,
             "--moe" => a.moe = parse_moe(&value(&arg)?)?,
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                std::process::exit(0);
+            }
             "--parity" => a.parity = num(value(&arg)?)?,
             "--split-gpus" => a.split_gpus = true,
             "--device" => {
@@ -101,7 +107,10 @@ fn parse_args() -> Result<Args, String> {
             _ => path = Some(PathBuf::from(arg)),
         }
     }
-    a.path = path.ok_or("usage: bench <gguf> [--prompt-tokens N] [--gen N] [--threads N] [--moe one-job|per-expert] [--rounds N] [--device cpu|cuda:N] [--split-gpus] [--model-code own|upstream] [--parity N]")?;
+    if a.split_gpus && a.cuda.is_some() {
+        return Err("--split-gpus and --device are exclusive".into());
+    }
+    a.path = path.ok_or(USAGE)?;
     Ok(a)
 }
 
