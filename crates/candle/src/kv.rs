@@ -1,72 +1,397 @@
-//! The key/value cache of one layer.
+//! The key/value cache, kept in fixed-size blocks.
+//!
+//! # Why blocks
+//!
+//! The first version of this cache gave each conversation one growing buffer
+//! per layer. That is simple, but it cannot serve several conversations from
+//! one chunk of memory: every buffer has to be big enough for its owner's
+//! longest context. Here the memory is cut into **blocks** of
+//! [`BLOCK_SIZE`] token positions, and a conversation owns a list of blocks
+//! ([`SeqKv`], a "sequence") that it takes from a shared [`BlockPool`] when it
+//! needs room and gives back when it is rolled back or done. The scheduler
+//! of a later phase will hand blocks to many sequences; today each session
+//! has a pool of its own.
+//!
+//! One block id stands for the same positions in **every layer**: layer `l`
+//! keeps its keys and values of block `b` in row `b` of its own tensors. So a
+//! sequence needs only one list of block ids, not one per layer.
+//!
+//! # Rolling back
+//!
+//! [`BlockPool::truncate`] keeps the first `n` positions of a sequence. It
+//! lowers the length and returns the blocks that no longer hold a kept
+//! position; it never touches the data (stale values in the last kept block
+//! are overwritten by later writes, and reads stop at the length). This works
+//! for every architecture, because the cache holds only keys and values, and
+//! keys and values of a position don't depend on what comes after it.
+//!
+//! Layers with a sliding window never give back their old blocks: all layers
+//! share the block list, and the attention mask is what hides positions that
+//! have slid out of the window.
 
-use candle_core::{DType, Device, Result, Tensor};
+use candle_core::{DType, Device, Error, Result, Tensor};
+use std::fmt;
 
-/// Room is added in steps of this many tokens, so a long conversation grows
-/// the buffers a few times instead of copying them on every token.
-const GROW_STEP: usize = 256;
+/// Token positions per block. A bigger block wastes more of the last, partly
+/// filled one; a smaller one makes longer block lists and more, smaller copies.
+pub const BLOCK_SIZE: usize = 16;
 
-/// One layer's keys and values for the tokens seen so far.
-///
-/// The buffers have shape `(1, n_kv_head, capacity, head_dim)`; the first
-/// `len` positions along the third axis are filled. Dropping the tail
-/// ([`truncate`](LayerCache::truncate)) just lowers `len`: the stale values
-/// stay in the buffer and are overwritten by later appends.
-pub struct LayerCache {
-    k: Tensor,
-    v: Tensor,
+/// The number of a block, the same in every layer.
+pub type BlockId = u32;
+
+/// The pool has no free block left for what was asked.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PoolFull {
+    /// How many more blocks were needed.
+    pub needed: usize,
+    /// How many were free.
+    pub free: usize,
+}
+
+impl fmt::Display for PoolFull {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the KV cache is full: {} more blocks needed, {} free",
+            self.needed, self.free
+        )
+    }
+}
+
+impl From<PoolFull> for Error {
+    fn from(e: PoolFull) -> Error {
+        Error::msg(e.to_string())
+    }
+}
+
+/// One conversation's claim on the pool: which blocks hold its positions, in
+/// order, and how many positions are filled.
+#[derive(Debug, Default)]
+pub struct SeqKv {
+    blocks: Vec<BlockId>,
     len: usize,
 }
 
-impl LayerCache {
-    pub fn new(n_kv_head: usize, head_dim: usize, device: &Device) -> Result<LayerCache> {
-        let empty = || Tensor::zeros((1, n_kv_head, 0, head_dim), DType::F32, device);
-        Ok(LayerCache {
-            k: empty()?,
-            v: empty()?,
-            len: 0,
-        })
+impl SeqKv {
+    pub fn new() -> SeqKv {
+        SeqKv::default()
     }
 
     /// How many positions are filled.
     pub fn len(&self) -> usize {
         self.len
     }
+}
 
-    /// Keep the first `n` positions.
-    pub fn truncate(&mut self, n: usize) {
-        self.len = self.len.min(n);
+/// The keys and values of one layer: `(n_blocks, n_kv_head, block_size,
+/// head_dim)`, on the layer's own device.
+struct LayerPool {
+    k: Tensor,
+    v: Tensor,
+}
+
+/// The blocks of every layer, and which of them are free.
+pub struct BlockPool {
+    block_size: usize,
+    /// Free block ids. The last one is handed out first, so a block that was
+    /// just given back (and is likely still in a cache) is reused first.
+    free: Vec<BlockId>,
+    layers: Vec<LayerPool>,
+}
+
+impl BlockPool {
+    /// A pool of `n_blocks` blocks, with one layer on each of `devices`.
+    /// Storage is f32 (the activations' type). Memory is allocated here, all
+    /// of it, so a pool that was made is a pool that fits.
+    pub fn new(
+        n_blocks: usize,
+        block_size: usize,
+        n_kv_head: usize,
+        head_dim: usize,
+        devices: &[&Device],
+    ) -> Result<BlockPool> {
+        let shape = (n_blocks, n_kv_head, block_size, head_dim);
+        let layers = devices
+            .iter()
+            .map(|d| {
+                Ok(LayerPool {
+                    k: Tensor::zeros(shape, DType::F32, d)?,
+                    v: Tensor::zeros(shape, DType::F32, d)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(BlockPool {
+            block_size,
+            // reversed, so that block 0 is handed out first
+            free: (0..n_blocks as BlockId).rev().collect(),
+            layers,
+        })
     }
 
-    /// Add `k` and `v`, both `(1, n_kv_head, n_new, head_dim)`, after the
-    /// filled positions; `max_len` is the most the context can ever hold.
-    /// Returns views of all filled positions, new ones included.
-    pub fn append(&mut self, k: &Tensor, v: &Tensor, max_len: usize) -> Result<(Tensor, Tensor)> {
-        let n_new = k.dim(2)?;
-        let need = self.len + n_new;
-        if need > self.k.dim(2)? {
-            self.grow(need.div_ceil(GROW_STEP) * GROW_STEP, max_len.max(need))?;
-        }
-        self.k.slice_set(k, 2, self.len)?;
-        self.v.slice_set(v, 2, self.len)?;
-        self.len = need;
-        Ok((self.k.narrow(2, 0, need)?, self.v.narrow(2, 0, need)?))
+    /// How many blocks hold `n` positions.
+    pub fn blocks_for(&self, n: usize) -> usize {
+        n.div_ceil(self.block_size)
     }
 
-    /// Reallocate with room for `want` positions (at most `max_len`, but not
-    /// less than the filled ones), keeping what is filled.
-    fn grow(&mut self, want: usize, max_len: usize) -> Result<()> {
-        let cap = want.min(max_len);
-        let (_, n_kv_head, _, head_dim) = self.k.dims4()?;
-        let device = self.k.device().clone();
-        let new_k = Tensor::zeros((1, n_kv_head, cap, head_dim), DType::F32, &device)?;
-        let new_v = Tensor::zeros((1, n_kv_head, cap, head_dim), DType::F32, &device)?;
-        if self.len > 0 {
-            new_k.slice_set(&self.k.narrow(2, 0, self.len)?, 2, 0)?;
-            new_v.slice_set(&self.v.narrow(2, 0, self.len)?, 2, 0)?;
+    /// How many blocks are free.
+    #[cfg(test)]
+    pub fn n_free(&self) -> usize {
+        self.free.len()
+    }
+
+    /// Make sure `seq` has blocks for `new_len` positions, taking free ones
+    /// as needed. All or nothing: if there are not enough, nothing is taken.
+    /// Does not change the length; [`write`](Self::write) does that.
+    pub fn reserve(
+        &mut self,
+        seq: &mut SeqKv,
+        new_len: usize,
+    ) -> std::result::Result<(), PoolFull> {
+        let want = self.blocks_for(new_len);
+        let needed = want.saturating_sub(seq.blocks.len());
+        if needed > self.free.len() {
+            return Err(PoolFull {
+                needed,
+                free: self.free.len(),
+            });
         }
-        self.k = new_k;
-        self.v = new_v;
+        for _ in 0..needed {
+            let b = self.free.pop().expect("checked above");
+            seq.blocks.push(b);
+        }
         Ok(())
+    }
+
+    /// Keep the first `n` positions of `seq` (rolling it back), and give
+    /// back the blocks past them (also blocks that were reserved but not
+    /// written). Does nothing if `seq` has no more than `n` positions and blocks.
+    pub fn truncate(&mut self, seq: &mut SeqKv, n: usize) {
+        seq.len = seq.len.min(n);
+        let keep = self.blocks_for(n).min(seq.blocks.len());
+        // pushed in reverse, so the lowest of them comes out first again
+        self.free.extend(seq.blocks.drain(keep..).rev());
+    }
+
+    /// Give back all of `seq`'s blocks.
+    pub fn release(&mut self, seq: &mut SeqKv) {
+        self.truncate(seq, 0);
+    }
+
+    /// Store `k` and `v`, both `(1, n_kv_head, n, head_dim)`, as the
+    /// positions `start..start + n` of `seq` in `layer`. The blocks must be
+    /// reserved already. The length of `seq` grows to cover the new
+    /// positions, so it is set by the first layer written; the others write
+    /// the same positions again and find it already there.
+    ///
+    /// The run is cut at block borders: each piece is copied into the rows of
+    /// the block it belongs to.
+    pub fn write(
+        &mut self,
+        layer: usize,
+        seq: &mut SeqKv,
+        start: usize,
+        k: &Tensor,
+        v: &Tensor,
+    ) -> Result<()> {
+        let n = k.dim(2)?;
+        if seq.blocks.len() * self.block_size < start + n {
+            return Err(Error::msg("write past the reserved blocks"));
+        }
+        let pool = &self.layers[layer];
+        let mut done = 0;
+        while done < n {
+            let pos = start + done;
+            let block = seq.blocks[pos / self.block_size] as usize;
+            let offset = pos % self.block_size;
+            let piece = (self.block_size - offset).min(n - done);
+            for (dst, src) in [(&pool.k, k), (&pool.v, v)] {
+                // `slice_set` wants contiguous tensors; a piece of `src`
+                // taken along the position axis is not, when there are
+                // several heads
+                let src = src.narrow(2, done, piece)?.contiguous()?;
+                dst.narrow(0, block, 1)?.slice_set(&src, 2, offset)?;
+            }
+            done += piece;
+        }
+        seq.len = seq.len.max(start + n);
+        Ok(())
+    }
+
+    /// The block ids of `seq` as a tensor on `device`, to give to
+    /// [`gather`](Self::gather). Layers on one device can share it.
+    pub fn block_index(&self, seq: &SeqKv, device: &Device) -> Result<Tensor> {
+        Tensor::from_slice(&seq.blocks, seq.blocks.len(), device)
+    }
+
+    /// All `len` positions of `seq` in `layer` as `(keys, values)`, each
+    /// `(1, n_kv_head, len, head_dim)` and contiguous. `index` is
+    /// [`block_index`](Self::block_index) of the sequence, on the layer's device.
+    ///
+    /// This copies the sequence's blocks into one tensor, for every layer at
+    /// every step. That is the cheap way to feed the ordinary attention
+    /// code; a kernel that reads blocks in place would avoid the copy.
+    pub fn gather(&self, layer: usize, index: &Tensor, len: usize) -> Result<(Tensor, Tensor)> {
+        let pool = &self.layers[layer];
+        let one = |t: &Tensor| -> Result<Tensor> {
+            let (_, n_kv_head, block_size, head_dim) = t.dims4()?;
+            let n_blocks = index.dim(0)?;
+            // (blocks, heads, block_size, d) -> (heads, blocks, block_size, d),
+            // so that the blocks of one head follow each other
+            t.index_select(index, 0)?
+                .transpose(0, 1)?
+                .contiguous()?
+                .reshape((1, n_kv_head, n_blocks * block_size, head_dim))?
+                .narrow(2, 0, len)?
+                .contiguous()
+        };
+        Ok((one(&pool.k)?, one(&pool.v)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEADS: usize = 2;
+    const DIM: usize = 3;
+    /// A small block, so that tests cross block borders with few values.
+    const B: usize = 4;
+
+    fn pool(n_blocks: usize) -> BlockPool {
+        BlockPool::new(n_blocks, B, HEADS, DIM, &[&Device::Cpu, &Device::Cpu]).unwrap()
+    }
+
+    /// `(1, HEADS, n, DIM)` whose value at position `p` (counted from
+    /// `first`) of head `h`, dim `d` is easy to tell from any other.
+    fn values(first: usize, n: usize) -> Tensor {
+        let mut data = Vec::new();
+        for h in 0..HEADS {
+            for p in first..first + n {
+                for d in 0..DIM {
+                    data.push((1000 * h + 10 * p + d) as f32);
+                }
+            }
+        }
+        Tensor::from_vec(data, (1, HEADS, n, DIM), &Device::Cpu).unwrap()
+    }
+
+    #[test]
+    fn blocks_are_taken_and_given_back() {
+        let mut p = pool(4);
+        let mut s = SeqKv::new();
+        p.reserve(&mut s, 5).unwrap(); // two blocks
+        assert_eq!((s.blocks.len(), p.n_free()), (2, 2));
+        p.reserve(&mut s, 8).unwrap(); // still two
+        assert_eq!(p.n_free(), 2);
+        let mut t = SeqKv::new();
+        p.reserve(&mut t, 1).unwrap();
+        assert_eq!(p.n_free(), 1);
+        p.release(&mut s);
+        p.release(&mut t);
+        assert_eq!(p.n_free(), 4);
+        assert!(s.blocks.is_empty() && t.blocks.is_empty());
+    }
+
+    #[test]
+    fn a_full_pool_refuses_and_takes_nothing() {
+        let mut p = pool(3);
+        let mut s = SeqKv::new();
+        p.reserve(&mut s, 2 * B).unwrap();
+        let mut t = SeqKv::new();
+        let e = p.reserve(&mut t, 3 * B).unwrap_err();
+        assert_eq!(e, PoolFull { needed: 3, free: 1 });
+        assert_eq!(p.n_free(), 1);
+        assert!(t.blocks.is_empty());
+        // what is free can still be had
+        p.reserve(&mut t, B).unwrap();
+        assert_eq!(p.n_free(), 0);
+    }
+
+    #[test]
+    fn truncate_keeps_the_blocks_that_hold_kept_positions() {
+        for (n, kept_blocks) in [(0, 0), (1, 1), (B - 1, 1), (B, 1), (B + 1, 2), (3 * B, 3)] {
+            let mut p = pool(3);
+            let mut s = SeqKv::new();
+            p.reserve(&mut s, 3 * B).unwrap();
+            let k = values(0, 3 * B);
+            p.write(0, &mut s, 0, &k, &k).unwrap();
+            assert_eq!(s.len(), 3 * B);
+            p.truncate(&mut s, n);
+            assert_eq!(s.len(), n, "n = {n}");
+            assert_eq!(s.blocks.len(), kept_blocks, "n = {n}");
+            assert_eq!(p.n_free(), 3 - kept_blocks, "n = {n}");
+        }
+        // longer than the sequence: nothing happens
+        let mut p = pool(2);
+        let mut s = SeqKv::new();
+        p.reserve(&mut s, B).unwrap();
+        p.truncate(&mut s, 10 * B);
+        assert_eq!(s.blocks.len(), 1);
+    }
+
+    #[test]
+    fn gather_equals_a_contiguous_reference_across_block_borders() {
+        let mut p = pool(8);
+        let mut s = SeqKv::new();
+        // runs of 3, 6 and 1 positions: they start and end inside blocks
+        let mut at = 0;
+        for n in [3, 6, 1] {
+            p.reserve(&mut s, at + n).unwrap();
+            let (k, v) = (values(at, n), values(at, n).affine(1.0, 0.5).unwrap());
+            for layer in 0..2 {
+                p.write(layer, &mut s, at, &k, &v).unwrap();
+            }
+            at += n;
+        }
+        let index = p.block_index(&s, &Device::Cpu).unwrap();
+        for layer in 0..2 {
+            let (k, v) = p.gather(layer, &index, at).unwrap();
+            let want = values(0, at);
+            assert_eq!(k.dims(), [1, HEADS, at, DIM]);
+            assert_eq!(
+                k.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                want.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+            );
+            assert_eq!(
+                v.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                want.affine(1.0, 0.5)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn rewriting_after_a_rollback_replaces_the_stale_positions() {
+        let mut p = pool(4);
+        let mut s = SeqKv::new();
+        p.reserve(&mut s, 7).unwrap();
+        p.write(0, &mut s, 0, &values(0, 7), &values(0, 7)).unwrap();
+        p.truncate(&mut s, 5);
+        // new tokens at positions 5 and 6, with other values
+        p.reserve(&mut s, 7).unwrap();
+        let new = values(50, 2);
+        p.write(0, &mut s, 5, &new, &new).unwrap();
+        let index = p.block_index(&s, &Device::Cpu).unwrap();
+        let (k, _) = p.gather(0, &index, 7).unwrap();
+        let tail = k.narrow(2, 5, 2).unwrap();
+        assert_eq!(
+            tail.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            new.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+        );
+    }
+
+    #[test]
+    fn writing_past_the_reserved_blocks_is_an_error() {
+        let mut p = pool(2);
+        let mut s = SeqKv::new();
+        p.reserve(&mut s, B).unwrap();
+        assert!(
+            p.write(0, &mut s, 0, &values(0, B + 1), &values(0, B + 1))
+                .is_err()
+        );
     }
 }

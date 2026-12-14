@@ -17,12 +17,15 @@
 //! | `rope_freqs.weight` (Llama) | `elements * 4`, as a `Vec<f32>` | the CPU |
 //! | the output head of a tied model on another place than the embeddings | the embedding matrix again | the output place |
 //!
-//! The KV cache is not a weight: it grows with the context, so it is given
+//! The KV cache is not a weight: it depends on the context, so it is given
 //! per token ([`Allocated::kv_per_token`]) and sized when a session is made.
+//! It lives in blocks of [`BLOCK_SIZE`] tokens, and the pool is allocated
+//! whole, so [`Allocated::kv_pool_bytes`] rounds the context up to blocks.
 //!
 //! [`Weights::allocated`]: crate::weights::Weights::allocated
 
 use crate::config::{Arch, Config};
+use crate::kv::BLOCK_SIZE;
 use crate::placement::{Place, Placement};
 use aie_gguf::{Shard, TensorInfo};
 use std::collections::BTreeMap;
@@ -48,11 +51,13 @@ impl Allocated {
         self.weights.values().sum()
     }
 
-    /// Bytes of KV cache per place for a context of `n_ctx` tokens.
-    pub fn kv_bytes(&self, n_ctx: u64) -> BTreeMap<Place, u64> {
+    /// Bytes of KV cache per place for a context of `n_ctx` tokens: what a
+    /// session's pool allocates, which is `n_ctx` rounded up to whole blocks.
+    pub fn kv_pool_bytes(&self, n_ctx: u64) -> BTreeMap<Place, u64> {
+        let tokens = n_ctx.div_ceil(BLOCK_SIZE as u64) * BLOCK_SIZE as u64;
         self.kv_per_token
             .iter()
-            .map(|(p, b)| (*p, b * n_ctx))
+            .map(|(p, b)| (*p, b * tokens))
             .collect()
     }
 

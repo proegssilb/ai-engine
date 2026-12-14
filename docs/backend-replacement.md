@@ -359,6 +359,25 @@ kernels are slower than ggml's. Fused QKV is deferred.
 batching in the worker, the prefix cache under sticky sessions. Lifts the
 one-request-per-worker limit; this is what closes #19.
 
+*Status.* Phase 3 is split into steps:
+
+- **3a: block KV cache, rollback for every architecture, own model code as
+  the default.** *Done.* The KV cache is a pool of 16-token blocks
+  (`crates/candle/src/kv.rs`); a sequence owns a list of block ids, the same
+  in every layer. A session has a pool of its own, sized for its context.
+  Rolling back to any length works for every architecture (whole blocks past
+  the kept start go back to the pool). `qwen3` and `llama` now default to
+  our own model code; upstream stays selectable with
+  `LoadOptions::model_code` as an escape hatch. The gate for keeping this
+  default: speed on the VM within about 10% of upstream, still to be measured.
+  The cache is still f32, and attention gathers a sequence's blocks into one
+  contiguous tensor per layer and step (a copy; a block-aware kernel would
+  avoid it).
+- **3b: batched forward** (several sequences in one forward pass, per-row
+  positions: `rope_tables_at` is in place for it).
+- **3c: the scheduler** (continuous batching over one shared pool).
+- **3d: worker and daemon** (one worker serving several requests).
+
 **Phase 4: the disk tier and expert placement.** Hot-expert cache, streamed
 cold experts, per-expert placement in the planner and the UI, NUMA binding.
 
