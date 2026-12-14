@@ -81,6 +81,12 @@ fn gpt2_matches_llama_cpps_expected_tokens() {
     matches_expected("gpt-2", false);
 }
 
+/// Llama 3's split and `ignore_merges`.
+#[test]
+fn llama_bpe_matches_llama_cpps_expected_tokens() {
+    matches_expected("llama-bpe", false);
+}
+
 /// Llama 2's SentencePiece vocabulary: the same tokenizer kind as Gemma's.
 #[test]
 fn llama_spm_matches_llama_cpps_expected_tokens() {
@@ -132,14 +138,13 @@ fn qwen2_special_tokens_are_read_only_when_asked() {
 
 #[test]
 fn other_tokenizers_are_refused_not_guessed() {
-    // Llama 3's pre-tokenizer isn't in the table yet; BERT's WordPiece
-    // isn't a kind this crate has
-    for name in ["llama-bpe", "bert-bge"] {
-        let Some(path) = vocab(name) else { return };
-        let g = aie_gguf::Gguf::open_header(&path).unwrap();
-        let e = Tokenizer::from_gguf(&g).err().expect("refused");
-        assert!(e.0.contains("isn't supported yet"), "{name}: {e}");
-    }
+    // BERT's WordPiece isn't a kind this crate has
+    let Some(path) = vocab("bert-bge") else {
+        return;
+    };
+    let g = aie_gguf::Gguf::open_header(&path).unwrap();
+    let e = Tokenizer::from_gguf(&g).err().expect("refused");
+    assert!(e.0.contains("isn't supported yet"), "{e}");
 }
 
 #[test]

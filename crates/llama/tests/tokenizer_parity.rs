@@ -7,10 +7,11 @@
 //! between them), to check several families at once, for example Qwen 3,
 //! SmolLM2 and Gemma 3. Without it, `AIE_TEST_MODEL` like `real_model.rs`
 //! (default: Qwen3-0.6B Q8_0 in ~/aie-store) if that file exists. And
-//! always two tiny models built around the vocabularies in llama.cpp's own
+//! always three tiny models built around the vocabularies in llama.cpp's own
 //! test files (`vendor/llama.cpp/models/ggml-vocab-*.gguf`) with zero
 //! weights, enough for llama.cpp to load them and tokenize: a Qwen 3
-//! (byte-level BPE) and a Llama 2 (SentencePiece).
+//! (byte-level BPE), a Llama 3 (BPE with `ignore_merges`) and a Llama 2
+//! (SentencePiece).
 
 use aie_llama::{LoadOptions, Model};
 use aie_tokenizer::Tokenizer;
@@ -184,7 +185,11 @@ fn rust_tokenizer_matches_llama_cpp_on_real_models() {
 
 #[test]
 fn rust_tokenizer_matches_llama_cpp_on_tiny_models() {
-    for (arch, vocab) in [("qwen3", "qwen2"), ("llama", "llama-spm")] {
+    for (arch, vocab) in [
+        ("qwen3", "qwen2"),
+        ("llama", "llama-spm"),
+        ("llama", "llama-bpe"),
+    ] {
         let Some(path) = tiny(arch, vocab) else {
             continue;
         };
