@@ -1,0 +1,668 @@
+//! A continuous-batching scheduler: many requests, one model, one thread.
+//!
+//! [`Model::batcher`] starts a [`Batcher`], an [`aie_backend::Engine`]. Callers
+//! [`submit`](aie_backend::Engine::submit) requests from any thread; one OS
+//! thread of our own runs them all through [`Model::forward_batch_logits`], so
+//! each weight matrix is read from memory once per step for every sequence
+//! that takes part, instead of once per sequence.
+//!
+//! # The loop
+//!
+//! The thread sleeps while there is nothing to do. Each turn of its loop:
+//!
+//! 1. **Take submissions** into `waiting`, a FIFO queue.
+//! 2. **Cancel**: a request whose `cancel` flag is set ends with
+//!    [`Stop::Caller`], whether it waits, prefills or decodes.
+//! 3. **Admit** requests from the front of `waiting` while fewer than
+//!    `max_batch` run *and* the pool has room for the request's worst case.
+//!    The room is taken up front ("reserved"), so a running request can never
+//!    run out of blocks halfway: there is no preemption in this version. The
+//!    queue is strictly first come first served: a big request at the front
+//!    holds back the small ones behind it.
+//! 4. **Step**: one call of the model for all running requests. Every
+//!    request that is decoding adds its one new token; the oldest request
+//!    that is still prefilling adds a chunk of its prompt, as many tokens as
+//!    fit in `step_tokens` after the decoding ones. So a long prompt is
+//!    taken in pieces, between the decode steps of the others, and does not
+//!    stall them.
+//! 5. **Sample** for each request that got logits, with its own
+//!    [`Sampler`], and apply the same rules as `Session::generate`: an
+//!    end-of-generation token ends the request and is not passed to
+//!    `on_token`; `on_token` returning false ends it ([`Stop::Caller`]);
+//!    `max_tokens` ([`Stop::Length`]); a full context
+//!    ([`Stop::ContextFull`]).
+//!
+//! # The prefix cache
+//!
+//! When a request ends, its blocks are not freed: they are *retained* under
+//! its `cache_key`, with the tokens they hold. There is one retained
+//! sequence per key (`None`, for requests without a conversation, is a key
+//! like any other). A new request with that key takes the sequence over, keeps
+//! the longest start its prompt shares with it (never the last prompt token,
+//! which is run again for its logits) and prefills the rest. When a request
+//! needs blocks, the retained sequences are given up oldest first.
+//!
+//! # Timing
+//!
+//! Requests share steps, so what one request cost cannot be told apart. A
+//! request's `prefill` and `decode` times are the wall time of the steps it
+//! took part in (a step shared with ten others counts in full for each).
+//! A request waiting in the queue, or waiting for its turn to prefill, is not
+//! counted.
+//!
+//! # When something goes wrong
+//!
+//! A failing step (or a panic anywhere in the loop, callbacks included) leaves
+//! the state of the KV pool unknown. The engine then fails *every* request,
+//! running and queued, with an error, drops all retained caches and refuses
+//! further submissions: it is dead and a new one must be made.
+
+use crate::kv::BLOCK_SIZE;
+use crate::{BatchPool, BatchSeq, Model, Sampler};
+use aie_backend::{Engine, EngineStats, Error, Generation, Request, Result, Stop, Token};
+use std::collections::{HashMap, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// How to run a [`Batcher`].
+#[derive(Clone, Debug)]
+pub struct BatchOptions {
+    /// Requests that run at the same time (at least 1).
+    pub max_batch: usize,
+    /// Token positions of KV cache for all requests together; rounded up to
+    /// whole blocks. Memory for all of them is allocated at once.
+    pub kv_tokens: usize,
+    /// Tokens (rows) in one step: the decoding requests' one each, and the
+    /// prompt chunk fills up what is left (at least one token).
+    pub step_tokens: usize,
+    /// The context size: prompt plus generated text of one request.
+    pub n_ctx: u32,
+}
+
+impl Default for BatchOptions {
+    fn default() -> Self {
+        BatchOptions {
+            max_batch: 8,
+            kv_tokens: 8192,
+            step_tokens: 512,
+            n_ctx: 4096,
+        }
+    }
+}
+
+/// What the callers and the thread share.
+struct Shared {
+    inbox: Mutex<Inbox>,
+    /// Wakes the thread: a submission came, or the batcher was dropped.
+    wake: Condvar,
+    // Numbers for `stats`, written by the thread.
+    active: AtomicUsize,
+    waiting: AtomicUsize,
+    free_blocks: AtomicUsize,
+    total_blocks: usize,
+    /// Test hook, see [`Batcher::inject_fault`]: 0 none, 1 error, 2 panic.
+    fault: AtomicU8,
+    opts: BatchOptions,
+    n_vocab: usize,
+}
+
+#[derive(Default)]
+struct Inbox {
+    queue: VecDeque<Request>,
+    /// The batcher was dropped: finish what is there, then exit.
+    closed: bool,
+    /// Why the engine died, once it has. Kept under the same lock as the
+    /// queue, so that no submission can slip in after the thread's last look.
+    dead: Option<String>,
+}
+
+impl Shared {
+    fn inbox(&self) -> MutexGuard<'_, Inbox> {
+        self.inbox.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn blocks_for(tokens: usize) -> usize {
+    tokens.div_ceil(BLOCK_SIZE)
+}
+
+/// The engine: a handle to the scheduler thread. Dropping it lets the thread
+/// finish the requests it has and exit.
+pub struct Batcher {
+    shared: Arc<Shared>,
+}
+
+impl Model {
+    /// Start a continuous-batching engine on this model. Only our own model
+    /// code can batch; upstream models give an error.
+    pub fn batcher(self: &Arc<Self>, opts: BatchOptions) -> Result<Arc<Batcher>> {
+        if opts.max_batch == 0 || opts.step_tokens == 0 || opts.kv_tokens == 0 || opts.n_ctx < 2 {
+            return Err(Error(
+                "max_batch, kv_tokens, step_tokens must be above 0 and n_ctx above 1".into(),
+            ));
+        }
+        let pool = self.new_batch_pool(opts.kv_tokens)?;
+        let total_blocks = blocks_for(opts.kv_tokens);
+        let shared = Arc::new(Shared {
+            inbox: Mutex::new(Inbox::default()),
+            wake: Condvar::new(),
+            active: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(0),
+            free_blocks: AtomicUsize::new(total_blocks),
+            total_blocks,
+            fault: AtomicU8::new(0),
+            n_vocab: self.tokenizer().n_vocab(),
+            opts,
+        });
+        let mut sched = Scheduler {
+            model: self.clone(),
+            shared: shared.clone(),
+            pool,
+            waiting: VecDeque::new(),
+            running: Vec::new(),
+            retained: HashMap::new(),
+            tick: 0,
+        };
+        std::thread::Builder::new()
+            .name("aie-candle-batcher".into())
+            .spawn(move || sched.main())
+            .map_err(|e| Error(format!("cannot start the scheduler thread: {e}")))?;
+        Ok(Arc::new(Batcher { shared }))
+    }
+}
+
+impl Batcher {
+    /// For tests: make the next step fail, with an error (`panic` false) or a
+    /// panic, as a real failure would.
+    #[doc(hidden)]
+    pub fn inject_fault(&self, panic: bool) {
+        let v = if panic { 2 } else { 1 };
+        self.shared.fault.store(v, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Batcher {
+    fn drop(&mut self) {
+        self.shared.inbox().closed = true;
+        self.shared.wake.notify_all();
+    }
+}
+
+impl Engine for Batcher {
+    fn max_batch(&self) -> usize {
+        self.shared.opts.max_batch
+    }
+
+    fn n_ctx(&self) -> u32 {
+        self.shared.opts.n_ctx
+    }
+
+    fn submit(&self, r: Request) -> Result<()> {
+        let sh = &self.shared;
+        let n_ctx = sh.opts.n_ctx as usize;
+        if r.prompt.is_empty() {
+            return Err(Error("empty prompt".into()));
+        }
+        if r.prompt.len() >= n_ctx {
+            return Err(Error(format!(
+                "prompt is {} tokens, context is {n_ctx}",
+                r.prompt.len()
+            )));
+        }
+        if let Some(t) = r
+            .prompt
+            .iter()
+            .find(|&&t| usize::try_from(t).map_or(true, |t| t >= sh.n_vocab))
+        {
+            return Err(Error(format!("token {t} is outside the vocabulary")));
+        }
+        // a request that could not run even in an empty pool would wait forever
+        let worst = blocks_for(worst_len(&r, n_ctx));
+        if worst > sh.total_blocks {
+            return Err(Error(format!(
+                "the request needs {worst} KV blocks but the pool has {}",
+                sh.total_blocks
+            )));
+        }
+        let mut inbox = sh.inbox();
+        if let Some(why) = &inbox.dead {
+            return Err(Error(format!("the engine has stopped: {why}")));
+        }
+        inbox.queue.push_back(r);
+        drop(inbox);
+        sh.wake.notify_one();
+        Ok(())
+    }
+
+    fn stats(&self) -> EngineStats {
+        let sh = &self.shared;
+        let in_inbox = sh.inbox().queue.len();
+        EngineStats {
+            active: sh.active.load(Ordering::SeqCst),
+            queued: in_inbox + sh.waiting.load(Ordering::SeqCst),
+            kv_blocks_total: sh.total_blocks,
+            kv_blocks_free: sh.free_blocks.load(Ordering::SeqCst),
+        }
+    }
+}
+
+/// The most positions a request can fill: its prompt and every token it may
+/// generate, but no more than the context.
+fn worst_len(r: &Request, n_ctx: usize) -> usize {
+    r.prompt.len().saturating_add(r.max_tokens).min(n_ctx)
+}
+
+/// How many leading tokens `a` and `b` have in common.
+fn common_prefix(a: &[Token], b: &[Token]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// A finished request's cache, kept for the next one with the same key.
+struct Retained {
+    /// The tokens whose keys and values `seq` holds, from position 0.
+    tokens: Vec<Token>,
+    seq: BatchSeq,
+    /// When it was retained (a counter): the smallest is evicted first.
+    last_used: u64,
+}
+
+/// Where a running request is.
+enum Phase {
+    /// Prompt tokens before `next` are in the cache.
+    Prefill { next: usize },
+    /// The next step feeds `input`, the token just chosen.
+    Decode { input: Token },
+}
+
+/// A request that has a place in the batch.
+struct Active {
+    prompt: Vec<Token>,
+    max_tokens: usize,
+    key: Option<u64>,
+    sampler: Sampler,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    on_token: Box<dyn FnMut(Token) -> bool + Send>,
+    done: Box<dyn FnOnce(Result<Generation>) + Send>,
+    seq: BatchSeq,
+    phase: Phase,
+    /// Tokens generated so far.
+    out: Vec<Token>,
+    reused: usize,
+    prefill: Duration,
+    decode: Duration,
+}
+
+/// The tokens one running request adds to a step.
+struct Feed {
+    tokens: Vec<Token>,
+    want_logits: bool,
+}
+
+/// The state of the scheduler thread.
+struct Scheduler {
+    model: Arc<Model>,
+    shared: Arc<Shared>,
+    pool: BatchPool,
+    waiting: VecDeque<Request>,
+    /// In the order of admission, so the first prefilling one is the oldest.
+    running: Vec<Active>,
+    retained: HashMap<Option<u64>, Retained>,
+    tick: u64,
+}
+
+impl Scheduler {
+    /// The thread: run the loop; if it fails or panics, fail everything.
+    fn main(&mut self) {
+        match catch_unwind(AssertUnwindSafe(|| self.run())) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => self.die(&e.0),
+            Err(p) => {
+                let what = p
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| p.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown".into());
+                self.die(&format!("the scheduler panicked: {what}"));
+            }
+        }
+    }
+
+    /// The loop; returns when the batcher is dropped and the work is done.
+    fn run(&mut self) -> Result<()> {
+        while self.take_submissions() {
+            self.cancel_waiting();
+            self.cancel_running();
+            self.admit()?;
+            self.publish();
+            if self.running.is_empty() {
+                if !self.waiting.is_empty() {
+                    // cannot happen: with nothing running, everything is free
+                    return Err(Error("a request fits no pool but was accepted".into()));
+                }
+                continue;
+            }
+            self.step()?;
+            self.publish();
+        }
+        Ok(())
+    }
+
+    /// Move the inbox into `waiting`, sleeping first if there is nothing to
+    /// do at all. False when it is time to exit.
+    fn take_submissions(&mut self) -> bool {
+        let sh = self.shared.clone();
+        let mut inbox = sh.inbox();
+        if self.running.is_empty() && self.waiting.is_empty() {
+            while inbox.queue.is_empty() && !inbox.closed {
+                inbox = sh.wake.wait(inbox).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        self.waiting.extend(inbox.queue.drain(..));
+        !(inbox.closed && self.running.is_empty() && self.waiting.is_empty())
+    }
+
+    /// Publish the numbers for `stats`.
+    fn publish(&self) {
+        let sh = &self.shared;
+        sh.active.store(self.running.len(), Ordering::SeqCst);
+        sh.waiting.store(self.waiting.len(), Ordering::SeqCst);
+        sh.free_blocks
+            .store(self.pool.free_blocks(), Ordering::SeqCst);
+    }
+
+    /// End the queued requests that were cancelled; they never ran.
+    fn cancel_waiting(&mut self) {
+        let mut keep = VecDeque::with_capacity(self.waiting.len());
+        for r in std::mem::take(&mut self.waiting) {
+            if r.cancel.load(Ordering::SeqCst) {
+                (r.done)(Ok(Generation {
+                    prompt_tokens: r.prompt.len(),
+                    reused_tokens: 0,
+                    tokens: Vec::new(),
+                    stop: Stop::Caller,
+                    prefill: Duration::ZERO,
+                    decode: Duration::ZERO,
+                }));
+            } else {
+                keep.push_back(r);
+            }
+        }
+        self.waiting = keep;
+    }
+
+    /// End the running requests that were cancelled.
+    fn cancel_running(&mut self) {
+        self.end_where(|a, _| a.cancel.load(Ordering::SeqCst).then_some(Stop::Caller));
+    }
+
+    /// Take the running requests for which `decide` gives a reason to stop
+    /// (given the request and its index) out of the batch and finish them.
+    fn end_where(&mut self, mut decide: impl FnMut(&Active, usize) -> Option<Stop>) {
+        let mut ended = Vec::new();
+        let mut keep = Vec::with_capacity(self.running.len());
+        for (i, a) in std::mem::take(&mut self.running).into_iter().enumerate() {
+            match decide(&a, i) {
+                Some(stop) => ended.push((a, stop)),
+                None => keep.push(a),
+            }
+        }
+        self.running = keep;
+        for (a, stop) in ended {
+            self.finish(a, stop);
+        }
+    }
+
+    /// Admit requests from the front of the queue, in order, while there is
+    /// a place and room in the pool.
+    fn admit(&mut self) -> Result<()> {
+        let n_ctx = self.shared.opts.n_ctx as usize;
+        while self.running.len() < self.shared.opts.max_batch {
+            let Some(r) = self.waiting.front() else { break };
+            let need_total = blocks_for(worst_len(r, n_ctx));
+            // What the request's own key would give it: the shared start is
+            // kept, the retained blocks past it are freed.
+            let (lcp, own_tail) = match self.retained.get(&r.cache_key) {
+                Some(e) => {
+                    let lcp = common_prefix(&e.tokens, &r.prompt).min(r.prompt.len() - 1);
+                    (lcp, e.seq.n_blocks().saturating_sub(blocks_for(lcp)))
+                }
+                None => (0, 0),
+            };
+            let need = need_total.saturating_sub(blocks_for(lcp));
+            let others: usize = self
+                .retained
+                .iter()
+                .filter(|(k, _)| **k != r.cache_key)
+                .map(|(_, e)| e.seq.n_blocks())
+                .sum();
+            if need > self.pool.free_blocks() + own_tail + others {
+                break; // first come, first served: the rest waits too
+            }
+            let r = self.waiting.pop_front().expect("peeked above");
+            let mut seq = BatchSeq::new();
+            if let Some(e) = self.retained.remove(&r.cache_key) {
+                seq = e.seq;
+                self.pool.truncate(&mut seq, lcp);
+            }
+            while self.pool.free_blocks() < need {
+                let oldest = self
+                    .retained
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_used)
+                    .map(|(k, _)| *k)
+                    .ok_or_else(|| Error("no block left to evict".into()))?;
+                let mut e = self.retained.remove(&oldest).expect("just found");
+                self.pool.release(&mut e.seq);
+            }
+            self.pool.reserve(&mut seq, worst_len(&r, n_ctx))?;
+            self.running.push(Active {
+                sampler: Sampler::new(&r.sampling),
+                max_tokens: r.max_tokens,
+                key: r.cache_key,
+                cancel: r.cancel,
+                on_token: r.on_token,
+                done: r.done,
+                phase: Phase::Prefill { next: lcp },
+                prompt: r.prompt,
+                seq,
+                out: Vec::new(),
+                reused: lcp,
+                prefill: Duration::ZERO,
+                decode: Duration::ZERO,
+            });
+        }
+        Ok(())
+    }
+
+    /// What each running request adds to this step (`None`: it sits it out).
+    fn plan(&self) -> Vec<Option<Feed>> {
+        let n_decoding = self
+            .running
+            .iter()
+            .filter(|a| matches!(a.phase, Phase::Decode { .. }))
+            .count();
+        let room = self
+            .shared
+            .opts
+            .step_tokens
+            .saturating_sub(n_decoding)
+            .max(1);
+        let mut prefill_taken = false;
+        self.running
+            .iter()
+            .map(|a| match a.phase {
+                Phase::Decode { input } => Some(Feed {
+                    tokens: vec![input],
+                    want_logits: true,
+                }),
+                // only the oldest prefilling request gets a chunk
+                Phase::Prefill { next } if !prefill_taken => {
+                    prefill_taken = true;
+                    let end = (next + room).min(a.prompt.len());
+                    Some(Feed {
+                        tokens: a.prompt[next..end].to_vec(),
+                        want_logits: end == a.prompt.len(),
+                    })
+                }
+                Phase::Prefill { .. } => None,
+            })
+            .collect()
+    }
+
+    /// One model step for the running requests, and what follows from it.
+    fn step(&mut self) -> Result<()> {
+        let feeds = self.plan();
+        match self.shared.fault.swap(0, Ordering::SeqCst) {
+            1 => return Err(Error("injected fault".into())),
+            2 => panic!("injected fault"),
+            _ => {}
+        }
+        let t0 = Instant::now();
+        let mut work: Vec<_> = self
+            .running
+            .iter_mut()
+            .zip(&feeds)
+            .filter_map(|(a, f)| {
+                f.as_ref()
+                    .map(|f| (&mut a.seq, f.tokens.as_slice(), f.want_logits))
+            })
+            .collect();
+        let mut logits = self
+            .model
+            .forward_batch_logits(&mut self.pool, &mut work)?
+            .into_iter();
+        drop(work);
+        let took = t0.elapsed();
+
+        // Sample for each request that took part; collect the ones that end.
+        let n_ctx = self.shared.opts.n_ctx as usize;
+        let mut stops: Vec<Option<Stop>> = vec![None; self.running.len()];
+        for ((a, f), stop) in self.running.iter_mut().zip(&feeds).zip(&mut stops) {
+            let Some(f) = f else { continue };
+            let l = logits.next().expect("one result per sequence");
+            *stop = a.advance(&self.model, f.tokens.len(), l, took, n_ctx)?;
+        }
+        self.end_where(|_, i| stops[i]);
+        Ok(())
+    }
+
+    /// End a request: hand its cache to the retained ones and tell the caller.
+    fn finish(&mut self, a: Active, stop: Stop) {
+        let Active {
+            prompt,
+            key,
+            mut seq,
+            out,
+            reused,
+            prefill,
+            decode,
+            done,
+            ..
+        } = a;
+        // The last token chosen was never fed, and blocks reserved but not
+        // written are of no use to anyone: keep what the cache really holds.
+        let held = seq.len();
+        self.pool.truncate(&mut seq, held);
+        if held == 0 {
+            self.pool.release(&mut seq);
+        } else {
+            let tokens: Vec<Token> = prompt.iter().chain(&out).copied().take(held).collect();
+            self.tick += 1;
+            let entry = Retained {
+                tokens,
+                seq,
+                last_used: self.tick,
+            };
+            if let Some(mut old) = self.retained.insert(key, entry) {
+                self.pool.release(&mut old.seq);
+            }
+        }
+        done(Ok(Generation {
+            prompt_tokens: prompt.len(),
+            reused_tokens: reused,
+            tokens: out,
+            stop,
+            prefill,
+            decode,
+        }));
+    }
+
+    /// The engine is dead: refuse new requests, fail all the ones it has,
+    /// and give every block back.
+    fn die(&mut self, why: &str) {
+        let mut queued = {
+            let mut inbox = self.shared.inbox();
+            inbox.dead = Some(why.to_string());
+            std::mem::take(&mut inbox.queue)
+        };
+        let fail = |done: Box<dyn FnOnce(Result<Generation>) + Send>| {
+            done(Err(Error(format!("the engine failed: {why}"))))
+        };
+        let mut callbacks = Vec::new();
+        for mut a in self.running.drain(..) {
+            self.pool.release(&mut a.seq);
+            callbacks.push(a.done);
+        }
+        for (_, mut e) in self.retained.drain() {
+            self.pool.release(&mut e.seq);
+        }
+        callbacks.extend(self.waiting.drain(..).map(|r| r.done));
+        callbacks.extend(queued.drain(..).map(|r| r.done));
+        self.publish();
+        for done in callbacks {
+            fail(done);
+        }
+    }
+}
+
+impl Active {
+    /// Account for a step this request took part in, which fed `fed` tokens
+    /// and gave `logits` if it asked. Returns why the request ends, if it does.
+    fn advance(
+        &mut self,
+        model: &Model,
+        fed: usize,
+        logits: Option<Vec<f32>>,
+        took: Duration,
+        n_ctx: usize,
+    ) -> Result<Option<Stop>> {
+        match self.phase {
+            Phase::Prefill { next } => {
+                self.prefill += took;
+                self.phase = Phase::Prefill { next: next + fed };
+                if next + fed < self.prompt.len() {
+                    return Ok(None); // more chunks to come
+                }
+            }
+            Phase::Decode { .. } => self.decode += took,
+        }
+        let logits = logits.ok_or_else(|| Error("the model gave no logits".into()))?;
+        Ok(self.choose(model, &logits, n_ctx))
+    }
+
+    /// Choose the next token from `logits`, with the same rules as
+    /// `Session::generate`.
+    fn choose(&mut self, model: &Model, logits: &[f32], n_ctx: usize) -> Option<Stop> {
+        if self.out.len() >= self.max_tokens {
+            return Some(Stop::Length); // max_tokens was 0
+        }
+        let t = self.sampler.sample(logits);
+        if model.is_eog(t) {
+            return Some(Stop::EndOfText);
+        }
+        self.out.push(t);
+        if !(self.on_token)(t) {
+            return Some(Stop::Caller);
+        }
+        if self.out.len() == self.max_tokens {
+            return Some(Stop::Length);
+        }
+        if self.seq.len() + 1 >= n_ctx {
+            return Some(Stop::ContextFull);
+        }
+        self.phase = Phase::Decode { input: t };
+        None
+    }
+}

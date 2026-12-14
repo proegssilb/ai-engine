@@ -12,6 +12,8 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 /// A token id in the model's vocabulary.
@@ -74,6 +76,67 @@ pub trait Session: Send {
         sampling: &Sampling,
         on_token: &mut dyn FnMut(Token) -> bool,
     ) -> Result<Generation>;
+}
+
+/// One generation, handed to an [`Engine`] that serves many at once.
+///
+/// Unlike [`Session::generate`], which blocks the caller until the text is
+/// done, a request is *submitted* and the engine calls back: `on_token` for
+/// each new token, and `done` once, at the end.
+///
+/// The callbacks run on the engine's own thread, so they must be quick (hand
+/// the token to a channel, don't wait for a client) and must not panic.
+pub struct Request {
+    /// The prompt, in tokens. Must not be empty, and must be shorter than
+    /// [`Engine::n_ctx`].
+    pub prompt: Vec<Token>,
+    pub max_tokens: usize,
+    pub sampling: Sampling,
+    /// Which conversation this is. The engine keeps the cache of the last
+    /// request that finished under a key, and a new request with the same key
+    /// reuses the longest start it shares with it. `None` is one shared
+    /// key for everyone who has no conversation of their own.
+    pub cache_key: Option<u64>,
+    /// Set it to true to cancel: the engine stops the request as soon as it
+    /// notices (between steps) and calls `done` with [`Stop::Caller`].
+    pub cancel: Arc<AtomicBool>,
+    /// Called with each new token; returns false to stop (like the callback
+    /// of [`Session::generate`]).
+    pub on_token: Box<dyn FnMut(Token) -> bool + Send>,
+    /// Called exactly once when the request is over: its result, or why it
+    /// failed. Not called if [`Engine::submit`] itself returned an error.
+    pub done: Box<dyn FnOnce(Result<Generation>) + Send>,
+}
+
+/// An engine that runs many requests at once (continuous batching).
+pub trait Engine: Send + Sync {
+    /// How many requests run at the same time; more wait in a queue.
+    fn max_batch(&self) -> usize;
+
+    /// The context size in tokens: prompt plus generated text must fit.
+    fn n_ctx(&self) -> u32;
+
+    /// Queue `request`. Never blocks. An error (a prompt that can never fit,
+    /// an engine that has stopped) means the request was not queued, and
+    /// none of its callbacks will be called.
+    fn submit(&self, request: Request) -> Result<()>;
+
+    /// A snapshot of the load, for status pages.
+    fn stats(&self) -> EngineStats;
+}
+
+/// How busy an [`Engine`] is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EngineStats {
+    /// Requests being worked on.
+    pub active: usize,
+    /// Requests waiting for a place.
+    pub queued: usize,
+    /// KV cache blocks in all, and how many of them are free right now
+    /// (blocks that keep a finished conversation's cache are not free, but
+    /// the engine hands them out when it needs them).
+    pub kv_blocks_total: usize,
+    pub kv_blocks_free: usize,
 }
 
 /// How to pick the next token.

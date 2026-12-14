@@ -1,0 +1,561 @@
+//! The continuous-batching scheduler on tiny random models (CPU, no
+//! llama.cpp). Every wait has a timeout, so a scheduler that hangs fails a
+//! test instead of blocking CI.
+
+mod common;
+
+use aie_backend::{Engine, Generation, Request, Result, Sampling, Session as _, Stop, Token};
+use aie_candle::{BatchOptions, Batcher, LoadOptions, Model, ModelCode};
+use common::{Kind, Remove, serial, tiny};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const WAIT: Duration = Duration::from_secs(60);
+/// Positions in one KV block.
+const B: usize = 16;
+
+fn load(kind: Kind) -> Arc<Model> {
+    let path = tiny(kind, kind.default_vocab()).expect("vocabulary file");
+    let _remove = Remove(path.clone());
+    let opts = LoadOptions {
+        model_code: Some(ModelCode::Own),
+        ..LoadOptions::with_threads(2)
+    };
+    Model::load(&path, &opts).expect("tiny model loads")
+}
+
+fn options(max_batch: usize, kv_blocks: usize) -> BatchOptions {
+    BatchOptions {
+        max_batch,
+        kv_tokens: kv_blocks * B,
+        step_tokens: 512,
+        n_ctx: 256,
+    }
+}
+
+/// A prompt of `n` tokens, different for each `salt`.
+fn prompt(model: &Model, n: usize, salt: usize) -> Vec<Token> {
+    let v = model.tokenizer().n_vocab();
+    (0..n)
+        .map(|i| ((i * 7 + salt * 13 + 3) % v) as Token)
+        .collect()
+}
+
+/// A submitted request: what its callbacks saw, and how to wait for it.
+struct Handle {
+    cancel: Arc<AtomicBool>,
+    seen: Arc<Mutex<Vec<Token>>>,
+    result: mpsc::Receiver<Result<Generation>>,
+}
+
+impl Handle {
+    fn wait(&self) -> Result<Generation> {
+        self.result
+            .recv_timeout(WAIT)
+            .expect("the request was not finished in time")
+    }
+}
+
+/// A request for `prompt` with greedy sampling. `stop_after`: `on_token`
+/// returns false from that many tokens on. `hook` runs in `on_token`, with
+/// the number of tokens so far.
+struct Spec {
+    prompt: Vec<Token>,
+    max_tokens: usize,
+    key: Option<u64>,
+    stop_after: Option<usize>,
+    hook: Option<Box<dyn FnMut(usize) + Send>>,
+    /// The cancel flag to use, if the test made one (to flip it from a hook).
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+fn spec(prompt: Vec<Token>, max_tokens: usize) -> Spec {
+    Spec {
+        prompt,
+        max_tokens,
+        key: None,
+        stop_after: None,
+        hook: None,
+        cancel: None,
+    }
+}
+
+fn try_submit(engine: &Batcher, s: Spec) -> aie_backend::Result<Handle> {
+    let cancel = s.cancel.unwrap_or_default();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = mpsc::channel();
+    let (seen2, mut hook, stop_after) = (seen.clone(), s.hook, s.stop_after);
+    engine.submit(Request {
+        prompt: s.prompt,
+        max_tokens: s.max_tokens,
+        sampling: Sampling::greedy(),
+        cache_key: s.key,
+        cancel: cancel.clone(),
+        on_token: Box::new(move |t| {
+            let mut v = seen2.lock().unwrap();
+            v.push(t);
+            let n = v.len();
+            drop(v);
+            if let Some(h) = &mut hook {
+                h(n);
+            }
+            stop_after.is_none_or(|k| n < k)
+        }),
+        done: Box::new(move |r| {
+            let _ = tx.send(r);
+        }),
+    })?;
+    Ok(Handle {
+        cancel,
+        seen,
+        result: rx,
+    })
+}
+
+fn submit(engine: &Batcher, s: Spec) -> Handle {
+    try_submit(engine, s).expect("accepted")
+}
+
+/// What `Session::generate` gives for the same request.
+fn alone(model: &Arc<Model>, prompt: &[Token], max_tokens: usize, n_ctx: u32) -> Generation {
+    model
+        .new_session(n_ctx)
+        .generate(prompt, max_tokens, &Sampling::greedy(), &mut |_| true)
+        .unwrap()
+}
+
+/// Wait until `cond` holds (polling), or fail.
+fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !cond() {
+        assert!(start.elapsed() < WAIT, "timed out waiting for: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn concurrent_requests_give_what_sessions_give() {
+    let _serial = serial();
+    for kind in Kind::ALL {
+        let model = load(kind);
+        // max_batch 3 for 5 requests: two of them queue first
+        let engine = model.batcher(options(3, 64)).unwrap();
+        let cases = [(3, 4), (17, 12), (40, 20), (9, 1), (33, 8)];
+        let handles: Vec<_> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, &(n, max))| submit(&engine, spec(prompt(&model, n, i), max)))
+            .collect();
+        for (i, (h, &(n, max))) in handles.iter().zip(&cases).enumerate() {
+            let got = h.wait().unwrap();
+            let want = alone(&model, &prompt(&model, n, i), max, 256);
+            assert_eq!(got.tokens, want.tokens, "{kind:?} request {i}");
+            assert_eq!(got.stop, want.stop, "{kind:?} request {i}");
+            assert_eq!(got.prompt_tokens, n);
+            assert_eq!(got.reused_tokens, 0);
+            // what on_token saw is what the result says
+            assert_eq!(*h.seen.lock().unwrap(), got.tokens);
+        }
+    }
+}
+
+#[test]
+fn chunked_prefill_gives_the_same_tokens() {
+    let _serial = serial();
+    let model = load(Kind::Qwen3);
+    let mut o = options(4, 64);
+    o.step_tokens = 7; // a 40-token prompt takes six steps
+    let engine = model.batcher(o).unwrap();
+    let hs: Vec<_> = [(40, 6), (25, 10), (5, 12)]
+        .iter()
+        .enumerate()
+        .map(|(i, &(n, max))| submit(&engine, spec(prompt(&model, n, i), max)))
+        .collect();
+    for (i, (h, n)) in hs.iter().zip([40, 25, 5]).enumerate() {
+        let want = alone(&model, &prompt(&model, n, i), [6, 10, 12][i], 256);
+        assert_eq!(h.wait().unwrap().tokens, want.tokens, "request {i}");
+    }
+}
+
+#[test]
+fn each_request_stops_for_its_own_reason() {
+    let _serial = serial();
+    let model = load(Kind::Llama);
+    let engine = model.batcher(options(4, 64)).unwrap();
+    let p = |salt| prompt(&model, 10 + salt, salt);
+
+    let mut by_caller = spec(p(0), 30);
+    by_caller.stop_after = Some(3);
+    let a = submit(&engine, by_caller);
+    let b = submit(&engine, spec(p(1), 5));
+    let zero = submit(&engine, spec(p(2), 0));
+    // prompt 20 in a context of 256: fill it
+    let c = submit(&engine, spec(p(3), 1000));
+
+    let a = a.wait().unwrap();
+    assert_eq!((a.stop, a.tokens.len()), (Stop::Caller, 3));
+    let want = alone(&model, &p(0), 3, 256);
+    assert_eq!(a.tokens, want.tokens);
+
+    let b = b.wait().unwrap();
+    let want_b = alone(&model, &p(1), 5, 256);
+    assert_eq!((b.stop, b.tokens), (want_b.stop, want_b.tokens));
+
+    let zero = zero.wait().unwrap();
+    assert_eq!((zero.stop, zero.tokens.len()), (Stop::Length, 0));
+
+    let c = c.wait().unwrap();
+    let want_c = alone(&model, &p(3), 1000, 256);
+    assert_eq!(c.stop, want_c.stop);
+    assert_eq!(c.tokens, want_c.tokens);
+}
+
+#[test]
+fn a_full_context_stops_with_context_full() {
+    let _serial = serial();
+    let model = load(Kind::Qwen3);
+    let mut o = options(2, 8);
+    o.n_ctx = 24;
+    let engine = model.batcher(o).unwrap();
+    let p = prompt(&model, 20, 0);
+    let got = submit(&engine, spec(p.clone(), 100)).wait().unwrap();
+    let want = alone(&model, &p, 100, 24);
+    assert_eq!(got.tokens, want.tokens);
+    assert_eq!(got.stop, want.stop);
+    if want.stop == Stop::ContextFull {
+        assert_eq!(got.tokens.len(), 4);
+    }
+}
+
+#[test]
+fn bad_requests_are_refused_at_submit() {
+    let _serial = serial();
+    let model = load(Kind::Qwen3);
+    let mut o = options(2, 4);
+    o.n_ctx = 128;
+    let engine = model.batcher(o).unwrap();
+    assert!(try_submit(&engine, spec(vec![], 4)).is_err());
+    assert!(try_submit(&engine, spec(prompt(&model, 128, 0), 4)).is_err());
+    let big = model.tokenizer().n_vocab() as Token;
+    assert!(try_submit(&engine, spec(vec![1, big], 4)).is_err());
+    assert!(try_submit(&engine, spec(vec![1, -1], 4)).is_err());
+    // 100 + 100 positions are more than the 4 blocks of the pool (and
+    // the context cuts it to 128 = 8 blocks)
+    assert!(try_submit(&engine, spec(prompt(&model, 100, 0), 100)).is_err());
+    // none of that was queued
+    assert_eq!(engine.stats().queued, 0);
+    // and a fitting one still works
+    submit(&engine, spec(prompt(&model, 10, 0), 3))
+        .wait()
+        .unwrap();
+}
+
+#[test]
+fn upstream_models_cannot_batch() {
+    let _serial = serial();
+    let path = tiny(Kind::Qwen3, "qwen2").expect("vocabulary file");
+    let _remove = Remove(path.clone());
+    let opts = LoadOptions {
+        model_code: Some(ModelCode::Upstream),
+        ..LoadOptions::with_threads(2)
+    };
+    let model = Model::load(&path, &opts).unwrap();
+    assert!(model.batcher(BatchOptions::default()).is_err());
+}
+
+#[test]
+fn cancelling_a_queued_request_ends_it_and_the_others_go_on() {
+    let _serial = serial();
+    let model = load(Kind::Qwen3);
+    let engine = model.batcher(options(1, 64)).unwrap();
+    // the first request holds the only place until its first token has been
+    // seen by the test and released
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let (seen_tx, seen_rx) = mpsc::channel::<()>();
+    let gate_rx = Mutex::new(gate_rx);
+    let mut first = spec(prompt(&model, 12, 0), 8);
+    first.hook = Some(Box::new(move |n| {
+        if n == 1 {
+            seen_tx.send(()).unwrap();
+            let _ = gate_rx.lock().unwrap().recv_timeout(WAIT);
+        }
+    }));
+    let first = submit(&engine, first);
+    seen_rx.recv_timeout(WAIT).expect("first token");
+    let second = submit(&engine, spec(prompt(&model, 12, 1), 8));
+    let third = submit(&engine, spec(prompt(&model, 12, 2), 8));
+    assert_eq!(engine.stats().queued, 2);
+    second.cancel.store(true, Ordering::SeqCst);
+    gate_tx.send(()).unwrap();
+
+    let second = second.wait().unwrap();
+    assert_eq!((second.stop, second.tokens.len()), (Stop::Caller, 0));
+    let first = first.wait().unwrap();
+    assert_eq!(
+        first.tokens,
+        alone(&model, &prompt(&model, 12, 0), 8, 256).tokens
+    );
+    let third = third.wait().unwrap();
+    assert_eq!(
+        third.tokens,
+        alone(&model, &prompt(&model, 12, 2), 8, 256).tokens
+    );
+}
+
+#[test]
+fn cancelling_while_prefilling_or_decoding_frees_the_blocks() {
+    let _serial = serial();
+    let model = load(Kind::Llama);
+    // a pool of 12 blocks; max_batch 2; prompts are fed 8 tokens a step
+    let mut o = options(2, 12);
+    o.step_tokens = 8;
+    let engine = model.batcher(o).unwrap();
+
+    // `victim` has a long prompt and is cancelled by the talker's second
+    // token, while it is still being prefilled. The talker is submitted
+    // first: only the oldest prefilling request gets a chunk, so it is
+    // through its prompt and decoding while the victim's prompt goes in.
+    let victim_flag = Arc::new(AtomicBool::new(false));
+    let flag = victim_flag.clone();
+    let mut talker = spec(prompt(&model, 4, 0), 40);
+    talker.hook = Some(Box::new(move |n| {
+        if n == 2 {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }));
+    let talker_h = submit(&engine, talker);
+    let mut victim = spec(prompt(&model, 150, 1), 5);
+    victim.cancel = Some(victim_flag);
+    let victim = submit(&engine, victim);
+
+    let v = victim.wait().unwrap();
+    assert_eq!(v.stop, Stop::Caller);
+    assert!(v.tokens.is_empty(), "cancelled before its prompt was done");
+    let t = talker_h.wait().unwrap();
+    assert_eq!(
+        t.tokens,
+        alone(&model, &prompt(&model, 4, 0), 40, 256).tokens
+    );
+
+    // a decoding request cancelled by its own on_token (after 2 tokens)
+    let my_flag = Arc::new(AtomicBool::new(false));
+    let f2 = my_flag.clone();
+    let mut me = spec(prompt(&model, 6, 2), 40);
+    me.cancel = Some(my_flag);
+    me.hook = Some(Box::new(move |n| {
+        if n == 2 {
+            f2.store(true, Ordering::SeqCst);
+        }
+    }));
+    let me = submit(&engine, me);
+    let me = me.wait().unwrap();
+    assert_eq!(me.stop, Stop::Caller);
+    assert_eq!(me.tokens.len(), 2);
+
+    // nothing is running, and a request for the whole pool still fits: what
+    // the cancelled ones held was given back (as retained, evictable caches)
+    eventually("idle", || engine.stats().active == 0);
+    let big = submit(&engine, spec(prompt(&model, 100, 3), 92)); // 192 = 12 blocks
+    let big = big.wait().unwrap();
+    assert_eq!(
+        big.tokens,
+        alone(&model, &prompt(&model, 100, 3), 92, 256).tokens
+    );
+}
+
+#[test]
+fn an_exhausted_pool_queues_requests_until_blocks_are_free() {
+    let _serial = serial();
+    let model = load(Kind::Qwen3);
+    // 8 blocks; each request needs 20 + 20 = 40 positions = 3 blocks: two fit
+    let engine = model.batcher(options(5, 8)).unwrap();
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let (seen_tx, seen_rx) = mpsc::channel::<()>();
+    let gate_rx = Mutex::new(gate_rx);
+    let mut first = spec(prompt(&model, 20, 0), 20);
+    first.hook = Some(Box::new(move |n| {
+        if n == 1 {
+            seen_tx.send(()).unwrap();
+            let _ = gate_rx.lock().unwrap().recv_timeout(WAIT);
+        }
+    }));
+    let mut hs = vec![submit(&engine, first)];
+    seen_rx.recv_timeout(WAIT).expect("first token");
+    // the scheduler thread is held in the callback: the rest wait in the inbox
+    for i in 1..5 {
+        hs.push(submit(&engine, spec(prompt(&model, 20, i), 20)));
+    }
+    let s = engine.stats();
+    assert_eq!((s.active, s.queued), (1, 4));
+    assert_eq!(s.kv_blocks_total, 8);
+    gate_tx.send(()).unwrap();
+
+    // while they run, never more than two at once
+    let mut most = 0;
+    let mut pending: Vec<usize> = (0..5).collect();
+    let mut results: Vec<Option<Generation>> = vec![None; 5];
+    let start = std::time::Instant::now();
+    while !pending.is_empty() {
+        assert!(start.elapsed() < WAIT, "timed out");
+        most = most.max(engine.stats().active);
+        pending.retain(|&i| match hs[i].result.try_recv() {
+            Ok(r) => {
+                results[i] = Some(r.expect("served, not failed"));
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => true,
+            Err(e) => panic!("{e}"),
+        });
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(most <= 2, "{most} requests ran at once in a pool for two");
+    for (i, r) in results.into_iter().enumerate() {
+        let want = alone(&model, &prompt(&model, 20, i), 20, 256);
+        assert_eq!(r.unwrap().tokens, want.tokens, "request {i}");
+    }
+}
+
+#[test]
+fn retained_caches_are_evicted_oldest_first_when_blocks_are_needed() {
+    let _serial = serial();
+    let model = load(Kind::Qwen3);
+    // 4 blocks. Each request holds 2 blocks (a prompt of 20 and 4 tokens: 24
+    // positions) and keeps them under its key when it ends.
+    let engine = model.batcher(options(2, 4)).unwrap();
+    let run = |key: u64, salt: usize| {
+        let mut s = spec(prompt(&model, 20, salt), 4);
+        s.key = Some(key);
+        submit(&engine, s).wait().unwrap()
+    };
+    run(1, 1);
+    run(2, 2);
+    assert_eq!(engine.stats().kv_blocks_free, 0, "both caches are retained");
+    // key 3 needs 2 blocks: key 1's cache, the oldest, goes
+    run(3, 3);
+    // key 2 still has its cache
+    let again = run(2, 2);
+    assert_eq!(again.reused_tokens, 19, "all but the last prompt token");
+    assert_eq!(
+        again.tokens,
+        alone(&model, &prompt(&model, 20, 2), 4, 256).tokens
+    );
+    // key 1's was evicted (key 3's was the oldest left to take)
+    let again = run(1, 1);
+    assert_eq!(again.reused_tokens, 0);
+    assert_eq!(
+        again.tokens,
+        alone(&model, &prompt(&model, 20, 1), 4, 256).tokens
+    );
+}
+
+#[test]
+fn a_key_reuses_its_own_cache_and_no_one_else_s() {
+    let _serial = serial();
+    let model = load(Kind::Gemma3);
+    let engine = model.batcher(options(2, 32)).unwrap();
+    let run = |key: Option<u64>, p: &[Token], max: usize| {
+        let mut s = spec(p.to_vec(), max);
+        s.key = key;
+        submit(&engine, s).wait().unwrap()
+    };
+    let p = prompt(&model, 20, 0);
+    let first = run(Some(7), &p, 5);
+    assert_eq!(first.reused_tokens, 0);
+
+    // The cache holds the prompt and the first 4 tokens (the 5th was never
+    // fed). A prompt that goes on from there reuses all 24 positions.
+    let mut longer = p.clone();
+    longer.extend(&first.tokens[..4]);
+    longer.extend(prompt(&model, 6, 9));
+    let second = run(Some(7), &longer, 5);
+    assert_eq!(second.reused_tokens, 24);
+    assert_eq!(second.tokens, alone(&model, &longer, 5, 256).tokens);
+
+    // another key shares nothing, whatever the prompt
+    let other = run(Some(8), &longer, 5);
+    assert_eq!(other.reused_tokens, 0);
+    assert_eq!(other.tokens, second.tokens);
+
+    // a prompt that forks: the shared start is kept, no more
+    let mut fork = longer[..10].to_vec();
+    fork.extend(prompt(&model, 8, 5));
+    let third = run(Some(7), &fork, 5);
+    assert_eq!(third.reused_tokens, common_len(&longer, &fork));
+    assert_eq!(third.tokens, alone(&model, &fork, 5, 256).tokens);
+
+    // the same prompt again reuses all but its last token
+    let again = run(Some(7), &fork, 5);
+    assert_eq!(again.reused_tokens, fork.len() - 1);
+
+    // None is a key of its own, shared by whoever sends it
+    assert_eq!(run(None, &p, 3).reused_tokens, 0);
+    assert_eq!(run(None, &p, 3).reused_tokens, p.len() - 1);
+}
+
+fn common_len(a: &[Token], b: &[Token]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// A failing step fails everything, frees the pool and stops the engine.
+fn fault_test(panic: bool) {
+    let _serial = serial();
+    let model = load(Kind::Qwen3);
+    let engine = model.batcher(options(1, 16)).unwrap();
+    // a healthy request first, so that a cache is retained
+    submit(&engine, spec(prompt(&model, 20, 0), 3))
+        .wait()
+        .unwrap();
+    assert!(engine.stats().kv_blocks_free < 16);
+
+    // Hold the thread in the first request's callback; queue two more; fail
+    // the step after the callback returns.
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let (seen_tx, seen_rx) = mpsc::channel::<()>();
+    let gate_rx = Mutex::new(gate_rx);
+    let mut first = spec(prompt(&model, 10, 1), 10);
+    first.hook = Some(Box::new(move |n| {
+        if n == 1 {
+            seen_tx.send(()).unwrap();
+            let _ = gate_rx.lock().unwrap().recv_timeout(WAIT);
+        }
+    }));
+    let first = submit(&engine, first);
+    seen_rx.recv_timeout(WAIT).expect("first token");
+    let queued = submit(&engine, spec(prompt(&model, 10, 2), 10));
+    engine.inject_fault(panic);
+    gate_tx.send(()).unwrap();
+
+    for h in [&first, &queued] {
+        let e = h.wait().expect_err("failed with the engine");
+        assert!(e.0.contains("engine failed"), "{e}");
+    }
+    let s = engine.stats();
+    assert_eq!((s.active, s.queued, s.kv_blocks_free), (0, 0, 16));
+    let e = try_submit(&engine, spec(prompt(&model, 5, 3), 2)).err();
+    assert!(e.expect("dead engine refuses").0.contains("stopped"));
+}
+
+#[test]
+fn a_failing_step_fails_every_request_and_kills_the_engine() {
+    fault_test(false);
+}
+
+#[test]
+fn a_panicking_step_is_the_same_as_a_failing_one() {
+    fault_test(true);
+}
+
+#[test]
+fn dropping_the_engine_lets_running_requests_finish() {
+    let _serial = serial();
+    let model = load(Kind::Qwen3);
+    let engine = model.batcher(options(2, 16)).unwrap();
+    let h = submit(&engine, spec(prompt(&model, 10, 0), 6));
+    drop(engine);
+    assert_eq!(
+        h.wait().unwrap().tokens,
+        alone(&model, &prompt(&model, 10, 0), 6, 256).tokens
+    );
+}
