@@ -124,6 +124,9 @@ fn parse_args() -> Result<Args, String> {
     if a.experts_cpu && a.cuda.is_none() {
         return Err("--experts cpu needs --device cuda:N".into());
     }
+    if a.experts_cpu && a.code == Some(ModelCode::Upstream) {
+        return Err("--experts cpu runs on our own code: drop --model-code upstream".into());
+    }
     a.path = path.ok_or(USAGE)?;
     Ok(a)
 }
