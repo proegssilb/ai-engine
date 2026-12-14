@@ -395,6 +395,70 @@ impl Model {
         self.forward_chunks(session, tokens)
     }
 
+    /// A pool of KV blocks for up to `n_tokens` positions in total, to be
+    /// shared by the sequences of [`forward_batch_logits`](Self::forward_batch_logits).
+    /// Only our own model code can batch.
+    #[doc(hidden)]
+    pub fn new_batch_pool(&self, n_tokens: usize) -> Result<BatchPool> {
+        match &self.engine {
+            Engine::Own(w) => Ok(BatchPool {
+                pool: w.new_pool(n_tokens.div_ceil(kv::BLOCK_SIZE)).map_err(err)?,
+            }),
+            Engine::Upstream(_) => Err(Error("batching needs the engine's own model code".into())),
+        }
+    }
+
+    /// One step for several sequences at once: each entry of `work` is a
+    /// sequence, the tokens to add to it, and whether to return the logits
+    /// after the last of them. See `Weights::forward_batch`. A failing step
+    /// may leave the sequences in an unknown state: drop them.
+    ///
+    /// Not a session API yet: a scheduler will own the pool and sequences.
+    #[doc(hidden)]
+    pub fn forward_batch_logits(
+        &self,
+        pool: &mut BatchPool,
+        work: &mut [(&mut BatchSeq, &[Token], bool)],
+    ) -> Result<Vec<Option<Vec<f32>>>> {
+        let Engine::Own(w) = &self.engine else {
+            return Err(Error("batching needs the engine's own model code".into()));
+        };
+        let n_vocab = self.tokenizer.n_vocab();
+        let mut ids: Vec<Vec<u32>> = Vec::with_capacity(work.len());
+        for (_, tokens, _) in work.iter() {
+            let mut v = Vec::with_capacity(tokens.len());
+            for &t in *tokens {
+                match u32::try_from(t) {
+                    Ok(id) if (id as usize) < n_vocab => v.push(id),
+                    _ => return Err(Error(format!("token {t} is outside the vocabulary"))),
+                }
+            }
+            ids.push(v);
+        }
+        let mut seq_work: Vec<weights::SeqWork> = work
+            .iter_mut()
+            .zip(&ids)
+            .map(|((seq, _, want), ids)| weights::SeqWork {
+                kv: &mut seq.0,
+                tokens: ids,
+                want_logits: *want,
+            })
+            .collect();
+        let mut out = self
+            .run(|| w.forward_batch(&mut pool.pool, &mut seq_work, usize::MAX))
+            .map_err(err)?;
+        // as in `forward_chunks`: logits of padding rows are dropped
+        for l in out.iter_mut().flatten() {
+            if l.len() < n_vocab {
+                return Err(Error(
+                    "the model gave fewer logits than the vocabulary".into(),
+                ));
+            }
+            l.truncate(n_vocab);
+        }
+        Ok(out)
+    }
+
     /// Run `f` on our thread pool, if we have one.
     fn run<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
         match &self.pool {
@@ -526,6 +590,46 @@ impl aie_backend::Model for Model {
 
     fn piece(&self, token: Token, special: bool) -> Vec<u8> {
         self.tokenizer.piece(token, special)
+    }
+}
+
+/// KV blocks shared by the sequences of a batch (see
+/// [`Model::forward_batch_logits`]).
+#[doc(hidden)]
+pub struct BatchPool {
+    pool: kv::BlockPool,
+}
+
+impl BatchPool {
+    /// Give back the blocks of `seq`; it can start over.
+    pub fn release(&mut self, seq: &mut BatchSeq) {
+        self.pool.release(&mut seq.0);
+    }
+
+    /// Roll `seq` back to its first `n` positions.
+    pub fn truncate(&mut self, seq: &mut BatchSeq, n: usize) {
+        self.pool.truncate(&mut seq.0, n);
+    }
+}
+
+/// One sequence of a batch: its claim on a [`BatchPool`].
+#[doc(hidden)]
+#[derive(Default)]
+pub struct BatchSeq(kv::SeqKv);
+
+impl BatchSeq {
+    pub fn new() -> BatchSeq {
+        BatchSeq::default()
+    }
+
+    /// How many positions it holds.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether it holds nothing.
+    pub fn is_empty(&self) -> bool {
+        self.0.len() == 0
     }
 }
 

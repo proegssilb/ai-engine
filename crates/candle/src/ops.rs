@@ -20,21 +20,6 @@ pub fn activate(x: &Tensor, act: Activation) -> Result<Tensor> {
     }
 }
 
-/// Cosines and sines for rotating positions `start..start + n`, each of shape
-/// `(n, head_dim / 2)`. See [`rope_tables_at`].
-pub fn rope_tables(
-    start: usize,
-    n: usize,
-    head_dim: usize,
-    base: f32,
-    scale: f32,
-    freq_factors: Option<&[f32]>,
-    device: &Device,
-) -> Result<(Tensor, Tensor)> {
-    let positions: Vec<usize> = (start..start + n).collect();
-    rope_tables_at(&positions, head_dim, base, scale, freq_factors, device)
-}
-
 /// Cosines and sines for rotating the given `positions`, each of shape
 /// `(positions.len(), head_dim / 2)`. The positions need not follow each
 /// other: a batch of several sequences has a different position per row.
@@ -74,7 +59,7 @@ pub fn rope_tables_at(
 }
 
 /// Rotate `x`, shaped `(1, heads, n, head_dim)` and contiguous, by the
-/// tables of [`rope_tables`]. `interleaved` pairs neighbouring values
+/// tables of [`rope_tables_at`]. `interleaved` pairs neighbouring values
 /// (`x[2i]`, `x[2i+1]`: Llama); otherwise the two halves of the head
 /// (`x[i]`, `x[i + head_dim/2]`: Qwen, Gemma).
 pub fn rope(x: &Tensor, cos: &Tensor, sin: &Tensor, interleaved: bool) -> Result<Tensor> {
