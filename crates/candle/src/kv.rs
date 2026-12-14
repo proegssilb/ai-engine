@@ -267,6 +267,7 @@ impl BlockPool {
         head_dim: usize,
         device: &Device,
     ) -> Result<Tensor> {
+        // candle's `scatter_set` wants the index in the shape of its source
         let mut data = Vec::with_capacity(seqs.len() * n_kv_head * head_dim);
         for s in seqs {
             let slot = self.slot(s, s.len);

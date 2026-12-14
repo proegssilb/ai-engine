@@ -201,14 +201,15 @@ struct SeqTables {
     blocks: Option<Tensor>,
 }
 
-/// What the sequences that add one token each (decoding) need on one place,
+/// What a group of decoding sequences of similar length needs on one place,
 /// so that their attention runs as one batched operation per layer: one write
 /// of all their new keys and values, one gather of all their caches (padded
-/// to the longest), one matrix product. Built once per step.
-struct DecodeTables {
+/// to the longest of the group), one matrix product.
+struct DecodeGroup {
     /// Which spans these are, in order.
     spans: Vec<usize>,
-    /// The batch rows of these spans; `None` when they are all the rows.
+    /// The batch rows of these spans; `None` when they are all the rows, in
+    /// order.
     rows: Option<Tensor>,
     /// Pool rows to write (see `BlockPool::row_index`).
     write: Tensor,
@@ -216,6 +217,15 @@ struct DecodeTables {
     gather: Tensor,
     mask_full: Option<Tensor>,
     mask_swa: Option<Tensor>,
+}
+
+/// The sequences that add one token each (decoding), in groups whose longest
+/// cache is at most twice the shortest, so that padding to the longest costs
+/// less than twice the real work. Built once per step.
+struct DecodeTables {
+    groups: Vec<DecodeGroup>,
+    /// The spans of all groups, in the order of the outputs.
+    spans: Vec<usize>,
     /// Puts the outputs, decode ones last, back in row order; `None` when
     /// they already are.
     unpermute: Option<Tensor>,
@@ -703,58 +713,73 @@ impl Weights {
         which: &[usize],
     ) -> Result<DecodeTables> {
         let c = &self.cfg;
-        let kvs: Vec<&SeqKv> = which.iter().map(|&i| &*work[i].kv).collect();
-        let lens: Vec<usize> = which.iter().map(|&i| spans[i].start + 1).collect();
-        let max_len = lens.iter().copied().max().unwrap_or(0);
-        let write = pool.row_index(&kvs, c.n_head_kv, c.head_dim, device)?;
-        let with_len: Vec<(&SeqKv, usize)> =
-            kvs.iter().copied().zip(lens.iter().copied()).collect();
-        let gather = pool.gather_index(&with_len, max_len, device)?;
-        let mask_full = ops::decode_mask(&lens, max_len, None, device)?;
-        let mask_swa = if c.sliding_window.is_some() {
-            ops::decode_mask(&lens, max_len, c.sliding_window, device)?
-        } else {
-            None
-        };
-        let all = which.len() == spans.len();
-        let rows = if all {
-            None
-        } else {
-            let r: Vec<u32> = which.iter().map(|&i| spans[i].row as u32).collect();
-            Some(Tensor::from_slice(&r, r.len(), device)?)
-        };
-        // the outputs come as: the other spans' rows, then the decoding ones
-        let unpermute = if all {
-            None
-        } else {
-            let total: usize = spans.iter().map(|s| s.n).sum();
-            let mut at = vec![0u32; total];
-            let mut next = 0u32;
-            for (i, s) in spans.iter().enumerate() {
-                if !which.contains(&i) {
-                    for slot in &mut at[s.row..s.row + s.n] {
-                        *slot = next;
-                        next += 1;
-                    }
-                }
+        // by length, then cut where the length more than doubles
+        let mut sorted = which.to_vec();
+        sorted.sort_by_key(|&i| spans[i].start);
+        let mut cuts: Vec<Vec<usize>> = Vec::new();
+        for i in sorted {
+            match cuts.last_mut() {
+                Some(g) if spans[i].start < 2 * spans[g[0]].start.max(1) => g.push(i),
+                _ => cuts.push(vec![i]),
             }
-            for &i in which {
-                at[spans[i].row] = next;
-                next += 1;
-            }
-            if at.iter().enumerate().all(|(r, &a)| a as usize == r) {
+        }
+        let total: usize = spans.iter().map(|s| s.n).sum();
+        let mut groups = Vec::with_capacity(cuts.len());
+        for g in &cuts {
+            let kvs: Vec<&SeqKv> = g.iter().map(|&i| &*work[i].kv).collect();
+            let lens: Vec<usize> = g.iter().map(|&i| spans[i].start + 1).collect();
+            let max_len = lens.iter().copied().max().unwrap_or(0);
+            let write = pool.row_index(&kvs, c.n_head_kv, c.head_dim, device)?;
+            let with_len: Vec<(&SeqKv, usize)> =
+                kvs.iter().copied().zip(lens.iter().copied()).collect();
+            let gather = pool.gather_index(&with_len, max_len, device)?;
+            let mask_full = ops::decode_mask(&lens, max_len, None, device)?;
+            let mask_swa = if c.sliding_window.is_some() {
+                ops::decode_mask(&lens, max_len, c.sliding_window, device)?
+            } else {
+                None
+            };
+            let r: Vec<u32> = g.iter().map(|&i| spans[i].row as u32).collect();
+            let identity = r.len() == total && r.iter().enumerate().all(|(k, &x)| x as usize == k);
+            let rows = if identity {
                 None
             } else {
-                Some(Tensor::from_slice(&at, total, device)?)
+                Some(Tensor::from_slice(&r, r.len(), device)?)
+            };
+            groups.push(DecodeGroup {
+                spans: g.clone(),
+                rows,
+                write,
+                gather,
+                mask_full,
+                mask_swa,
+            });
+        }
+        let order: Vec<usize> = cuts.concat();
+        // the outputs come as: the other spans' rows, then the decoding ones
+        // in the order of `order`
+        let mut at = vec![0u32; total];
+        let mut next = 0u32;
+        for (i, s) in spans.iter().enumerate() {
+            if !which.contains(&i) {
+                for slot in &mut at[s.row..s.row + s.n] {
+                    *slot = next;
+                    next += 1;
+                }
             }
+        }
+        for &i in &order {
+            at[spans[i].row] = next;
+            next += 1;
+        }
+        let unpermute = if at.iter().enumerate().all(|(r, &a)| a as usize == r) {
+            None
+        } else {
+            Some(Tensor::from_slice(&at, total, device)?)
         };
         Ok(DecodeTables {
-            spans: which.to_vec(),
-            rows,
-            write,
-            gather,
-            mask_full,
-            mask_swa,
+            groups,
+            spans: order,
             unpermute,
         })
     }
@@ -1004,9 +1029,9 @@ impl Weights {
                 score_scale,
             )?);
         }
-        if let Some(d) = &tables.decode {
-            // the decoding rows: (1, heads, n, d) -> (n, heads, 1, d) for the
-            // queries, (n, heads, d) for the keys and values to store
+        for d in tables.decode.iter().flat_map(|t| &t.groups) {
+            // the decoding rows: (1, heads, rows, d) -> (b, heads, 1, d) for
+            // the queries, (b, heads, d) for the keys and values to store
             let n = d.spans.len();
             let pick = |t: &Tensor| match &d.rows {
                 Some(r) => t.index_select(r, 2),
@@ -1021,6 +1046,7 @@ impl Weights {
             }
             let (k_all, v_all) = pool.gather_rows(il, &d.gather, n)?;
             let mask = if sliding { &d.mask_swa } else { &d.mask_full };
+            // (b, n_head * head_dim): one output row per sequence of the group
             outs.push(ops::attention(
                 &qd,
                 &k_all,

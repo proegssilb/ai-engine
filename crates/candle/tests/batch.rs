@@ -372,3 +372,60 @@ fn only_the_sequences_that_ask_get_logits_and_empty_ones_are_refused() {
     drop(work);
     assert_eq!((seqs[0].len(), seqs[1].len(), seqs[2].len()), (6, 1, 9));
 }
+
+/// One very long sequence beside short ones: they are attended in groups of
+/// similar length (the longest at most twice the shortest), and the outputs
+/// come back in the order of the sequences. The lengths cross that limit on
+/// the way as the short ones grow.
+#[test]
+fn one_long_sequence_beside_short_ones_gives_the_same() {
+    let _serial = serial();
+    for kind in [Kind::Qwen3, Kind::Gemma3] {
+        let Some(file) = make(kind, None) else { return };
+        let model = load(&file.0, None);
+        let what = format!("{kind:?}");
+        check_lengths(&model, &what, &[3, 150, 5, 6, 40, 7], &[0; 6]);
+        check_lengths(&model, &what, &[150, 3, 5, 6, 7], &[0, 0, 2, 0, 5]);
+    }
+}
+
+/// A sequence rolled back and then decoding with others in one batch.
+#[test]
+fn a_rolled_back_sequence_decodes_in_a_batch_as_it_does_alone() {
+    let _serial = serial();
+    for kind in [Kind::Qwen3, Kind::Gemma3] {
+        let Some(file) = make(kind, None) else { return };
+        let model = load(&file.0, None);
+        let prompts = [
+            prompt(&model, 12, 0),
+            prompt(&model, 20, 1),
+            prompt(&model, 30, 2),
+        ];
+        let mut pool = model.new_batch_pool(3 * 128).unwrap();
+        let mut seqs = [BatchSeq::new(), BatchSeq::new(), BatchSeq::new()];
+        let feed: Vec<_> = prompts.iter().cloned().map(Some).collect();
+        step(&model, &mut pool, &mut seqs, &feed);
+        // the second goes back to 10 positions (and into the blocks it keeps)
+        pool.truncate(&mut seqs[1], 10);
+        assert_eq!(seqs[1].len(), 10);
+        let next = |i: usize| (7 + 5 * i) as Token;
+        let feed: Vec<_> = (0..3).map(|i| Some(vec![next(i)])).collect();
+        let got = step(&model, &mut pool, &mut seqs, &feed);
+        let kept = [12, 10, 30];
+        for i in 0..3 {
+            let mut s = model.new_session(128);
+            model
+                .forward_logits(&mut s, &prompts[i][..kept[i]])
+                .unwrap();
+            let want = model.forward_logits(&mut s, &[next(i)]).unwrap();
+            let worst = got[i]
+                .as_ref()
+                .unwrap()
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            assert!(worst <= TOLERANCE, "{kind:?} sequence {i}: {worst}");
+        }
+    }
+}
