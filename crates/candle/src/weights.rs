@@ -459,6 +459,15 @@ impl Weights {
             return Ok(t);
         }
         self.transfers.fetch_add(1, Ordering::Relaxed);
+        // GPU to GPU goes through host memory. candle 0.11's direct copy
+        // (`transfer_to_device`, a device-to-device copy queued on the
+        // destination GPU's stream) gave wrong hidden states on two V100s
+        // without peer access: a model split across both GPUs matched the CPU
+        // on 0 of 16 tokens, while each GPU alone matched 16 of 16. The
+        // hidden state is one row per token, so the detour is cheap.
+        if matches!((from, to), (Place::Cuda(_), Place::Cuda(_))) {
+            return t.to_device(&Device::Cpu)?.to_device(self.device(to));
+        }
         t.to_device(self.device(to))
     }
 
