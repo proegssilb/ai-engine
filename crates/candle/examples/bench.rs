@@ -5,12 +5,16 @@
 //! ```text
 //! cargo run --release -p aie-candle --example bench -- model.gguf \
 //!     [--prompt-tokens 64] [--gen 32] [--threads N] [--moe one-job|per-expert] [--rounds 2] \
-//!     [--device cpu|cuda:N] [--split-gpus] [--model-code own|upstream] [--parity N]
+//!     [--device cpu|cuda:N] [--experts cpu] [--split-gpus] [--model-code own|upstream] [--parity N]
 //! ```
 //!
 //! - `--device cuda:N` runs the whole model on that GPU (needs a build with
 //!   `--features cuda`); the default code of the architecture runs unless
 //!   `--model-code` says otherwise.
+//! - `--experts cpu` (with `--device cuda:N`) is the hybrid placement for big
+//!   MoE models, like llama.cpp's `-ot exps=CPU`: everything on the GPU
+//!   (attention, norms, KV cache, output head) except the routers and
+//!   experts, which stay in RAM and run on the CPU. Our own code only.
 //! - `--split-gpus` splits the layers into two halves, the first on `cuda:0`
 //!   and the second on `cuda:1` (our own code; embeddings stay in RAM).
 //! - `--parity N` also generates `N` tokens greedily, then loads the same
@@ -39,6 +43,8 @@ struct Args {
     /// `None`: the CPU.
     cuda: Option<usize>,
     split_gpus: bool,
+    /// `--experts cpu`: routers and experts in RAM, the rest on the GPU.
+    experts_cpu: bool,
     code: Option<ModelCode>,
     parity: usize,
 }
@@ -51,7 +57,7 @@ fn parse_moe(s: &str) -> Result<MoeMode, String> {
     }
 }
 
-const USAGE: &str = "usage: bench <gguf> [--prompt-tokens N] [--gen N] [--threads N] [--moe one-job|per-expert] [--rounds N] [--device cpu|cuda:N] [--split-gpus] [--model-code own|upstream] [--parity N]";
+const USAGE: &str = "usage: bench <gguf> [--prompt-tokens N] [--gen N] [--threads N] [--moe one-job|per-expert] [--rounds N] [--device cpu|cuda:N] [--experts cpu] [--split-gpus] [--model-code own|upstream] [--parity N]";
 
 fn parse_args() -> Result<Args, String> {
     let mut path = None;
@@ -64,6 +70,7 @@ fn parse_args() -> Result<Args, String> {
         rounds: 2,
         cuda: None,
         split_gpus: false,
+        experts_cpu: false,
         code: None,
         parity: 0,
     };
@@ -86,6 +93,10 @@ fn parse_args() -> Result<Args, String> {
             }
             "--parity" => a.parity = num(value(&arg)?)?,
             "--split-gpus" => a.split_gpus = true,
+            "--experts" => match value(&arg)?.as_str() {
+                "cpu" => a.experts_cpu = true,
+                e => return Err(format!("--experts takes cpu, not {e:?}")),
+            },
             "--device" => {
                 a.cuda = match value(&arg)?.as_str() {
                     "cpu" => None,
@@ -109,6 +120,9 @@ fn parse_args() -> Result<Args, String> {
     }
     if a.split_gpus && a.cuda.is_some() {
         return Err("--split-gpus and --device are exclusive".into());
+    }
+    if a.experts_cpu && a.cuda.is_none() {
+        return Err("--experts cpu needs --device cuda:N".into());
     }
     a.path = path.ok_or(USAGE)?;
     Ok(a)
@@ -178,6 +192,28 @@ fn split_placement(path: &std::path::Path) -> Placement {
     p
 }
 
+/// Everything on `cuda:n` except the routers and experts, which are in RAM
+/// (and the embeddings, which are always in RAM here).
+fn hybrid_placement(path: &std::path::Path, n: usize) -> Placement {
+    let shards = aie_gguf::open_shards(path, true).expect("open the model");
+    let n_layer = Config::from_gguf(&shards[0].gguf).expect("config").n_layer;
+    let mut p = Placement::single(Place::Cuda(n));
+    p.layer_home = vec![Place::Cuda(n); n_layer];
+    p.by_tensor.insert("token_embd.weight".into(), Place::Cpu);
+    for il in 0..n_layer {
+        for t in [
+            "ffn_gate_inp",
+            "ffn_gate_exps",
+            "ffn_up_exps",
+            "ffn_down_exps",
+        ] {
+            p.by_tensor
+                .insert(format!("blk.{il}.{t}.weight"), Place::Cpu);
+        }
+    }
+    p
+}
+
 fn main() {
     let a = parse_args().unwrap_or_else(|e| {
         eprintln!("{e}");
@@ -191,6 +227,11 @@ fn main() {
     };
     if a.split_gpus {
         opts.placement = Some(split_placement(&a.path));
+    } else if let (Some(n), true) = (a.cuda, a.experts_cpu) {
+        opts.placement = Some(hybrid_placement(&a.path, n));
+        // the hybrid layers run through our own code only
+        opts.model_code.get_or_insert(ModelCode::Own);
+        // the CUDA device is made from the placement, by `Devices`
     } else if let Some(n) = a.cuda {
         opts.device =
             candle_core::Device::new_cuda(n).expect("CUDA device (a --features cuda build?)");
@@ -203,6 +244,11 @@ fn main() {
         model.model_code(),
         if a.split_gpus {
             "layers split over cuda:0 and cuda:1".to_string()
+        } else if a.experts_cpu {
+            format!(
+                "cuda:{} with routers and experts in RAM",
+                a.cuda.unwrap_or(0)
+            )
         } else {
             a.cuda.map_or("cpu".to_string(), |n| format!("cuda:{n}"))
         },
@@ -211,7 +257,12 @@ fn main() {
         a.prompt_tokens,
         a.gen_tokens
     );
-    println!("weights per place: {:?}", model.allocated().weights);
+    for (place, bytes) in &model.allocated().weights {
+        println!(
+            "weights on {place}: {:.2} GiB",
+            *bytes as f64 / (1u64 << 30) as f64
+        );
+    }
     let p = prompt(&model, a.prompt_tokens);
     round(&model, &p, a.gen_tokens.min(4)); // warm-up
     println!("round  prefill tok/s  decode tok/s");

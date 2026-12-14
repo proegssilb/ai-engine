@@ -184,6 +184,10 @@ struct Layer {
     attn_post_norm: Option<Tensor>,
     ffn_norm: Tensor,
     ffn: Ffn,
+    /// Where `ffn` runs. Not the layer's home for a hybrid layer (experts in
+    /// RAM, attention on a GPU): the normalized hidden state is sent there
+    /// and the result sent back.
+    ffn_place: Place,
     /// And the feed-forward output.
     ffn_post_norm: Option<Tensor>,
 }
@@ -341,7 +345,7 @@ impl Weights {
                 let router = l.f32(&name("ffn_gate_inp.weight"), &[c.n_expert, c.n_embd])?;
                 let (gate_dims, down_dims) =
                     ([c.n_expert, ff, c.n_embd], [c.n_expert, c.n_embd, ff]);
-                if devices.get(placement.home(il))?.is_cuda() {
+                if devices.get(placement.experts_place(il))?.is_cuda() {
                     // The fused kernel reads the stacks as they are. All of
                     // them stay in memory, so loading counted them once.
                     let (gate_experts, _) = l.experts(&name("ffn_gate_exps.weight"), gate_dims)?;
@@ -402,6 +406,11 @@ impl Weights {
                 },
                 ffn_norm: l.f32(&name("ffn_norm.weight"), &[c.n_embd])?,
                 ffn,
+                ffn_place: if c.arch == Arch::Qwen3Moe {
+                    placement.experts_place(il)
+                } else {
+                    placement.home(il)
+                },
                 ffn_post_norm: if gemma {
                     Some(l.f32(&name("post_ffw_norm.weight"), &[c.n_embd])?)
                 } else {
@@ -581,6 +590,8 @@ impl Weights {
             h = (h + a)?;
 
             let x = ops::rms_norm(&h, &layer.ffn_norm, c.rms_eps)?;
+            // a hybrid layer's experts are elsewhere: send the input there
+            let x = self.move_to(x, home, layer.ffn_place)?;
             let mut f = match &layer.ffn {
                 Ffn::Dense { gate, up, down } => {
                     let hidden = (ops::activate(&gate.forward(&x)?, c.act)? * up.forward(&x)?)?;
@@ -591,6 +602,8 @@ impl Weights {
                 // several tokens is its "prefill" path
                 Ffn::FusedMoe(m) => m.forward(&x.unsqueeze(0)?, x.dim(0)? > 1)?.squeeze(0)?,
             };
+            // ... and bring the result back to the layer's home
+            f = self.move_to(f, layer.ffn_place, home)?;
             if let Some(w) = &layer.ffn_post_norm {
                 f = ops::rms_norm(&f, w, c.rms_eps)?;
             }

@@ -51,7 +51,9 @@ impl fmt::Display for Place {
 ///
 /// A layer's *home* is where its hidden state is computed and its KV cache
 /// lives. Every weight of the layer must be on its home (the engine runs a
-/// layer on one device); [`Placement::check`] says so when one is not. The
+/// layer on one device), with one exception: the MoE router and experts may
+/// be in RAM while the layer's home is a GPU (*hybrid* placement, like
+/// llama.cpp's `-ot exps=CPU`); see [`Placement::experts_place`]. The
 /// tensors outside the layers (embeddings, output norm and head) may be
 /// anywhere: the hidden state is moved to them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +93,13 @@ impl Placement {
         }
     }
 
+    /// Where the MoE block of layer `il` runs: the place of its router and
+    /// expert tensors. It is the layer's home, or the CPU when the home is a
+    /// GPU (a *hybrid* layer; [`Placement::check`] allows nothing else).
+    pub fn experts_place(&self, il: usize) -> Place {
+        self.of(&format!("blk.{il}.ffn_gate_exps.weight"))
+    }
+
     /// The one place everything is on, if there is just one. Only then can
     /// the upstream model code run, which knows a single device.
     pub fn single_place(&self) -> Option<Place> {
@@ -116,10 +125,27 @@ impl Placement {
                 self.layer_home.len()
             ));
         }
-        for name in names {
+        let names: Vec<&str> = names.into_iter().collect();
+        for name in names.iter().copied() {
             if let Some(il) = layer_of(name).filter(|il| *il < n_layer) {
                 let (at, home) = (self.of(name), self.home(il));
-                if at != home {
+                if is_moe_tensor(name) {
+                    // The router and the experts of a layer move together,
+                    // and may only leave a GPU home for RAM.
+                    let first = self.experts_place(il);
+                    if at != first {
+                        return Err(format!(
+                            "tensor {name:?} is placed on {at} but the other experts of layer \
+                             {il} are on {first}: a layer's router and experts must share a place"
+                        ));
+                    }
+                    if at != home && at != Place::Cpu {
+                        return Err(format!(
+                            "tensor {name:?} is placed on {at} but layer {il} runs on {home}: \
+                             experts may only be away from their layer in RAM"
+                        ));
+                    }
+                } else if at != home {
                     return Err(format!(
                         "tensor {name:?} is placed on {at} but layer {il} runs on {home}: \
                          a layer's tensors must all be on its home"
@@ -129,6 +155,20 @@ impl Placement {
         }
         Ok(())
     }
+}
+
+/// Whether `name` is a MoE router or stacked-experts tensor of a layer.
+fn is_moe_tensor(name: &str) -> bool {
+    matches!(
+        name.split_once('.').and_then(|(_, r)| r.split_once('.')),
+        Some((
+            _,
+            "ffn_gate_inp.weight"
+                | "ffn_gate_exps.weight"
+                | "ffn_up_exps.weight"
+                | "ffn_down_exps.weight"
+        ))
+    )
 }
 
 /// The layer number in `blk.<n>.…`.
@@ -248,6 +288,34 @@ mod tests {
         assert!(e.contains("layer 1") && e.contains("CUDA1"), "{e}");
         // homes for the wrong number of layers
         assert!(p.check(names, 3).is_err());
+    }
+
+    #[test]
+    fn experts_may_leave_a_gpu_home_for_ram_and_only_together() {
+        let mut p = Placement::single(Place::Cpu);
+        p.layer_home = vec![Place::Cuda(0), Place::Cuda(1)];
+        let moe = [
+            "blk.0.ffn_gate_inp.weight",
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_down_exps.weight",
+        ];
+        for n in moe {
+            p.by_tensor.insert(n.into(), Place::Cpu);
+        }
+        assert!(p.check(moe, 2).is_ok());
+        assert_eq!(p.experts_place(0), Place::Cpu);
+        // one stack left behind
+        p.by_tensor
+            .insert("blk.0.ffn_up_exps.weight".into(), Place::Cuda(0));
+        let e = p.check(moe, 2).unwrap_err();
+        assert!(e.contains("share a place"), "{e}");
+        // all on another GPU
+        for n in moe {
+            p.by_tensor.insert(n.into(), Place::Cuda(1));
+        }
+        let e = p.check(moe, 2).unwrap_err();
+        assert!(e.contains("only be away from their layer in RAM"), "{e}");
     }
 
     #[test]
