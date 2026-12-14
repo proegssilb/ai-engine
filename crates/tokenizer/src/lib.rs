@@ -41,21 +41,51 @@ const QWEN2_SPLIT: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'
 /// `regex_exprs`). One entry per family: adding a family is adding its
 /// `pre` names and regexes from llama.cpp's table here, plus a vocabulary
 /// test from `vendor/llama.cpp/models`.
-fn pre_tokenizer(pre: &str) -> Option<&'static [&'static str]> {
+fn pre_tokenizer(pre: &str) -> Option<PreTok> {
+    let plain = |splits| PreTok {
+        splits,
+        ignore_merges: false,
+        add_bos: false,
+    };
     match pre {
-        "qwen2" | "deepseek-r1-qwen" => Some(&[QWEN2_SPLIT]),
-        "gpt-2" => Some(&[GPT2_SPLIT]),
+        "qwen2" | "deepseek-r1-qwen" => Some(plain(&[QWEN2_SPLIT])),
+        "gpt-2" => Some(plain(&[GPT2_SPLIT])),
         // digits one by one, then GPT-2's split
-        "smollm" => Some(&[r"\p{N}", GPT2_SPLIT]),
+        "smollm" => Some(plain(&[r"\p{N}", GPT2_SPLIT])),
+        // Llama 3: a word that is a token as a whole is that token, whatever
+        // the merges say (llama.cpp's `ignore_merges`), and BOS is added
+        // unless the file says otherwise. The names are the ones llama.cpp
+        // maps to `LLAMA_VOCAB_PRE_TYPE_LLAMA3` with those same flags
+        // (`lfm2` also does, but turns off space cleaning, so isn't here).
+        "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "falcon-h1" | "midm-2.0"
+        | "jina-v5-nano" => Some(PreTok {
+            splits: &[LLAMA3_SPLIT],
+            ignore_merges: true,
+            add_bos: true,
+        }),
         _ => None,
     }
 }
+
+/// What a `tokenizer.ggml.pre` name stands for.
+struct PreTok {
+    /// The regexes to split with, in order.
+    splits: &'static [&'static str],
+    /// Look a whole pre-tokenized word up in the vocabulary before merging.
+    ignore_merges: bool,
+    /// Add BOS when the file doesn't say (`tokenizer.ggml.add_bos_token`).
+    add_bos: bool,
+}
+
+/// Llama 3's pre-tokenizer, as llama.cpp writes it (`LLAMA_VOCAB_PRE_TYPE_LLAMA3`).
+const LLAMA3_SPLIT: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// GPT-2's pre-tokenizer, as llama.cpp writes it (`LLAMA_VOCAB_PRE_TYPE_GPT2`).
 const GPT2_SPLIT: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)";
 
 /// The pre-tokenizer names [`pre_tokenizer`] knows, for error messages.
-const KNOWN_PRE: &str = "\"qwen2\", \"deepseek-r1-qwen\", \"gpt-2\", \"smollm\"";
+const KNOWN_PRE: &str =
+    "\"qwen2\", \"deepseek-r1-qwen\", \"gpt-2\", \"smollm\", \"llama-bpe\" (and its aliases)";
 
 /// SentencePiece's stand-in for a space ("▁", U+2581).
 const SPM_SPACE: &str = "\u{2581}";
@@ -459,7 +489,12 @@ impl Tokenizer {
         // EOS at 2 and add BOS; BPE ones name theirs and add neither
         let bos = id("tokenizer.ggml.bos_token_id", spm.then_some(1))?;
         let eos = id("tokenizer.ggml.eos_token_id", spm.then_some(2))?;
-        let add_bos = get_bool(g, "tokenizer.ggml.add_bos_token").unwrap_or(spm);
+        // (some BPE pre-tokenizers, Llama 3's, add BOS by default)
+        let pre_adds_bos = !spm
+            && g.get_str("tokenizer.ggml.pre")
+                .and_then(pre_tokenizer)
+                .is_some_and(|p| p.add_bos);
+        let add_bos = get_bool(g, "tokenizer.ggml.add_bos_token").unwrap_or(spm || pre_adds_bos);
         let add_eos = get_bool(g, "tokenizer.ggml.add_eos_token").unwrap_or(false);
         if add_bos && bos.is_none() {
             return Err(err("the model asks for a BOS token but names none"));
@@ -631,7 +666,7 @@ impl Tokenizer {
 /// The byte-level BPE model and pre-tokenizer a GGUF describes.
 fn bpe_from_gguf(g: &Gguf, ids: HashMap<String, Token>) -> Result<tokenizers::Tokenizer> {
     let pre = g.get_str("tokenizer.ggml.pre").unwrap_or("default");
-    let splits = pre_tokenizer(pre).ok_or_else(|| {
+    let pre_tok = pre_tokenizer(pre).ok_or_else(|| {
         err(format!(
             "pre-tokenizer {pre:?} isn't supported yet (only {KNOWN_PRE})"
         ))
@@ -678,9 +713,11 @@ fn bpe_from_gguf(g: &Gguf, ids: HashMap<String, Token>) -> Result<tokenizers::To
     vocab.extend(ids.into_iter().map(|(t, id)| (t, id as u32)));
     let bpe = BPE::builder()
         .vocab_and_merges(vocab, merges)
+        .ignore_merges(pre_tok.ignore_merges)
         .build()
         .map_err(|e| err(format!("building the BPE model: {e}")))?;
-    let mut steps = splits
+    let mut steps = pre_tok
+        .splits
         .iter()
         .map(|re| {
             Split::new(
