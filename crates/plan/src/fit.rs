@@ -160,7 +160,14 @@ pub fn check(a: &Anatomy, plan: &Plan, machine: &Machine, o: &Overheads) -> Repo
     for p in &a.parts {
         let t = plan.tensors.get(&p.name).copied().unwrap_or(Tier::Disk);
         host_weights |= p.layer.is_some() && !matches!(t, Tier::Gpu(_));
-        add(t, p.bytes, |n| &mut n.weights);
+        if plan.tensors.contains_key(&p.name) {
+            // experts placed one by one count where each one is
+            for (tier, bytes) in plan.part_bytes(p) {
+                add(tier, bytes, |n| &mut n.weights);
+            }
+        } else {
+            add(t, p.bytes, |n| &mut n.weights);
+        }
     }
 
     // KV cache lives with each layer's home; a RAM-homed layer keeps it in

@@ -5,7 +5,7 @@ use crate::accounting::{self, Allocated};
 use crate::cache::CacheStats;
 use crate::config::{Arch, Config};
 use crate::kv::{BLOCK_SIZE, BlockPool, SeqKv};
-use crate::moe::{DiskCache, Moe, StackSource, split_experts};
+use crate::moe::{ChunkedMat, DiskCache, Moe, StackSource, split_experts};
 use crate::ops;
 use crate::placement::{Devices, Place, Placement};
 use crate::reader::{AdvisedFile, ReaderPool, Threaded};
@@ -14,7 +14,7 @@ use candle_core::quantized::{QMatMul, QTensor, ggml_file::qtensor_from_ggml, ggu
 use candle_core::{DType, Device, Error, Result, Tensor, bail};
 use candle_nn::{Linear, Module};
 use candle_transformers::fused_moe::FusedMoeGGUF;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -64,6 +64,14 @@ pub struct DiskOptions {
 /// The bytes of one expert and of a whole stack `(experts, rows, cols)` of
 /// `dtype`. A row must be whole blocks (else expert `e` is no byte range),
 /// and nothing may overflow: the read path must not be able to panic.
+/// The layer in `blk.<n>.…` (0 for any other name).
+fn layer_of(name: &str) -> usize {
+    name.strip_prefix("blk.")
+        .and_then(|r| r.split('.').next())
+        .and_then(|l| l.parse().ok())
+        .unwrap_or(0)
+}
+
 fn stack_sizes(
     dtype: candle_core::quantized::GgmlDType,
     [n_expert, rows, cols]: [usize; 3],
@@ -144,6 +152,51 @@ impl<'a> Loader<'a> {
     /// An experts stack `(experts, rows, cols)` that stays in its file: where
     /// its bytes are, counted as disk. Nothing is read.
     fn experts_on_disk(&mut self, name: &str, dims: [usize; 3]) -> Result<StackSource> {
+        let (stack, stack_bytes) = self.stack_source(name, dims)?;
+        let layer = layer_of(name);
+        self.alloc.add_disk(layer, stack_bytes as u64, dims[0]);
+        Ok(self.streaming(stack, name))
+    }
+
+    /// An experts stack with only the experts in `cold` left in the file:
+    /// the others are read now, into memory on the CPU. Counts each expert
+    /// where it lives (the sum is the stack's size). Returns the stack's
+    /// source, for reading the cold ones later, and the resident experts'
+    /// matrices (`None` for a cold expert).
+    fn experts_split(
+        &mut self,
+        name: &str,
+        dims: [usize; 3],
+        cold: &BTreeSet<usize>,
+    ) -> Result<(StackSource, Vec<Option<ChunkedMat>>)> {
+        let [n_expert, ..] = dims;
+        if let Some(e) = cold.iter().find(|e| **e >= n_expert) {
+            bail!("{name:?} has {n_expert} experts, but expert {e} is placed on disk");
+        }
+        let (stack, stack_bytes) = self.stack_source(name, dims)?;
+        let per_expert = stack.expert_bytes();
+        let layer = layer_of(name);
+        let resident = (0..n_expert)
+            .map(|e| {
+                if cold.contains(&e) {
+                    return Ok(None);
+                }
+                // a plain read (the stack's source is the file itself), kept
+                stack.read_expert(e).map(Some).map_err(Error::msg)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        debug_assert_eq!(per_expert * n_expert as u64, stack_bytes as u64);
+        let n_cold = cold.len() as u64;
+        self.alloc
+            .add_weights(Place::Cpu, per_expert * (n_expert as u64 - n_cold));
+        self.alloc.add_cold(layer, per_expert, cold.len());
+        Ok((self.streaming(stack, name), resident))
+    }
+
+    /// Where the experts of the stack `name` are in its file, checked
+    /// against the file's table and length. Nothing is read or counted. The
+    /// source reads the file plainly; see [`streaming`](Self::streaming).
+    fn stack_source(&mut self, name: &str, dims: [usize; 3]) -> Result<(StackSource, usize)> {
         let Some(&i) = self.index.get(name) else {
             bail!("the file has no tensor {name:?}");
         };
@@ -179,30 +232,32 @@ impl<'a> Loader<'a> {
                 "{path}: tensor {name:?} ends at byte {end}, past the end of the file ({file_len} bytes)"
             );
         }
-        let layer = name
-            .strip_prefix("blk.")
-            .and_then(|r| r.split('.').next())
-            .and_then(|l| l.parse().ok())
-            .unwrap_or(0);
-        self.alloc.add_disk(layer, stack_bytes as u64, n_expert);
-        Ok(StackSource {
-            source: match &self.disk {
-                Some(d) => Arc::new(Threaded {
-                    inner: Arc::new(AdvisedFile {
-                        file: f.file.clone(),
-                        drop_cache: d.drop_page_cache,
-                    }),
-                    pool: d.pool.clone(),
-                }),
-                None => f.file.clone(),
-            },
+        let source = StackSource {
+            source: f.file.clone(),
             label: format!("{path}: {name}"),
             offset,
             dtype,
             n_expert,
             rows,
             cols,
-        })
+        };
+        Ok((source, stack_bytes))
+    }
+
+    /// `stack` with reads for streaming: on the reader threads, with the
+    /// page cache advised away, when the model has such options.
+    fn streaming(&self, mut stack: StackSource, name: &str) -> StackSource {
+        let file = self.index.get(name).map(|i| self.files[*i].file.clone());
+        if let (Some(d), Some(file)) = (&self.disk, file) {
+            stack.source = Arc::new(Threaded {
+                inner: Arc::new(AdvisedFile {
+                    file,
+                    drop_cache: d.drop_page_cache,
+                }),
+                pool: d.pool.clone(),
+            });
+        }
+        stack
     }
 
     /// Like [`read_at`](Self::read_at), on the tensor's own place, and
@@ -529,7 +584,7 @@ impl Weights {
         }
 
         let mut l = Loader::open(shards, placement, devices)?;
-        if !placement.on_disk.is_empty() {
+        if !placement.on_disk.is_empty() || placement.cold_experts.values().any(|s| !s.is_empty()) {
             l.disk = Some(DiskReads {
                 pool: ReaderPool::new(disk.reader_threads),
                 drop_page_cache: disk.drop_page_cache,
@@ -612,6 +667,32 @@ impl Weights {
                         // BF16); it rounds its input to this itself
                         dtype: DType::F16,
                     })
+                } else if let Some(cold) = placement.cold_experts_of(il) {
+                    // Some experts resident, the rest in the file (phase 4c).
+                    if moe != MoeMode::OneJob {
+                        bail!("experts on disk need the one-job MoE mode");
+                    }
+                    l.alloc
+                        .add_weights(Place::Cpu, 4 * router.elem_count() as u64);
+                    let (gate, g) =
+                        l.experts_split(&name("ffn_gate_exps.weight"), gate_dims, cold)?;
+                    let (up, u) = l.experts_split(&name("ffn_up_exps.weight"), gate_dims, cold)?;
+                    let (down, d) =
+                        l.experts_split(&name("ffn_down_exps.weight"), down_dims, cold)?;
+                    let resident = g
+                        .into_iter()
+                        .zip(u)
+                        .zip(d)
+                        .map(|((g, u), d)| Some((g?, u?, d?)))
+                        .collect();
+                    Ffn::Moe(Moe::new_split(
+                        router,
+                        [gate, up, down],
+                        resident,
+                        c.n_expert_used,
+                        il,
+                        expert_cache.clone(),
+                    )?)
                 } else if placement.is_disk(&name("ffn_gate_exps.weight")) {
                     if moe != MoeMode::OneJob {
                         bail!("experts on disk need the one-job MoE mode");

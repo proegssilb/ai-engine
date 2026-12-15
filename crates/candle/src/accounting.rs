@@ -18,7 +18,10 @@
 //! | the output head of a tied model on another place than the embeddings | the embedding matrix again | the output place |
 //!
 //! Routed-expert stacks on disk ([`Placement::on_disk`]) are counted in
-//! [`Allocated::disk`], not in any place: the file holds them. Reading the
+//! [`Allocated::disk`], not in any place: the file holds them. A layer split
+//! per expert ([`Placement::cold_experts`]) counts each expert where it is:
+//! the cold ones as disk, the others in their place, and the two add up to
+//! the stack's size. Reading the
 //! experts a step selects needs host memory, which is the estimate
 //! [`disk_scratch_bytes`].
 //!
@@ -62,6 +65,16 @@ impl Allocated {
     pub fn add_disk(&mut self, layer: usize, bytes: u64, n_expert: usize) {
         self.disk += bytes;
         *self.disk_expert_layers.entry(layer).or_insert(0) += bytes / n_expert.max(1) as u64;
+    }
+
+    /// Count `n_cold` experts of `per_expert` bytes (one stack's share of
+    /// one expert) of `layer` as staying on disk, the layer's other experts
+    /// being in memory.
+    pub fn add_cold(&mut self, layer: usize, per_expert: u64, n_cold: usize) {
+        self.disk += per_expert * n_cold as u64;
+        if n_cold > 0 {
+            *self.disk_expert_layers.entry(layer).or_insert(0) += per_expert;
+        }
     }
 
     /// Bytes of one expert of the layer whose experts are the biggest, among
@@ -146,6 +159,26 @@ pub(crate) fn role(cfg: &Config, name: &str) -> Option<Role> {
     }
 }
 
+/// The layer in `blk.<n>.…` (0 for any other name).
+fn layer_of(name: &str) -> usize {
+    name.strip_prefix("blk.")
+        .and_then(|r| r.split('.').next())
+        .and_then(|l| l.parse().ok())
+        .unwrap_or(0)
+}
+
+/// The cold experts of the layer of the experts stack `name`, if the layer
+/// is split per expert (and `name` is one of its stacks).
+fn cold_of<'a>(
+    placement: &'a Placement,
+    name: &str,
+) -> Option<&'a std::collections::BTreeSet<usize>> {
+    if !name.contains("_exps.") {
+        return None;
+    }
+    placement.cold_experts_of(layer_of(name))
+}
+
 /// Count the experts stack `name` of `bytes` as on disk.
 pub(crate) fn add_disk_stack(a: &mut Allocated, cfg: &Config, name: &str, bytes: u64) {
     let layer = name
@@ -178,6 +211,18 @@ pub fn predict(cfg: &Config, shards: &[Shard], placement: &Placement) -> Allocat
         match role {
             Role::Matrix if placement.is_disk(&t.name) => {
                 add_disk_stack(&mut a, cfg, &t.name, t.size);
+            }
+            Role::Matrix if cold_of(placement, &t.name).is_some() => {
+                // some experts resident, some cold: the stack's bytes split
+                // per expert (see `Loader::experts_split`)
+                let layer = layer_of(&t.name);
+                let n_cold = cold_of(placement, &t.name).map_or(0, |s| s.len());
+                let per_expert = t.size / cfg.n_expert.max(1) as u64;
+                a.add_weights(
+                    place,
+                    per_expert * (cfg.n_expert - n_cold.min(cfg.n_expert)) as u64,
+                );
+                a.add_cold(layer, per_expert, n_cold.min(cfg.n_expert));
             }
             Role::Matrix => a.add_weights(place, t.size),
             Role::Norm => a.add_weights(place, f32_bytes(t)),

@@ -265,6 +265,7 @@ mod tests {
             expert_ram_cache_bytes: 0,
             allow_repack: false,
             host_node: None,
+            expert_tiers: Default::default(),
         };
         let m =
             |name: &str, kind: &str, total: u64, model: u64, context: u64, compute: u64| Measured {

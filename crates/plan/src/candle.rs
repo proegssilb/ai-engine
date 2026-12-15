@@ -43,9 +43,21 @@ pub struct Map {
     /// The output norm and projection. Defaults to the last layer's home,
     /// so the final hidden state does not have to travel.
     pub output: Tier,
+    /// The layers whose routed experts are split between RAM and disk, with
+    /// the tier of each expert (only RAM or disk, see [`compile`]). Such a
+    /// layer's `ffn_*_exps` entries in `tensors` are RAM.
+    pub expert_tiers: BTreeMap<u32, Vec<Tier>>,
 }
 
 impl Map {
+    /// The experts of `layer` that stay in the file, ascending, when the
+    /// layer is split per expert; empty otherwise.
+    pub fn cold_experts(&self, layer: u32) -> Vec<usize> {
+        self.expert_tiers.get(&layer).map_or_else(Vec::new, |t| {
+            (0..t.len()).filter(|&e| t[e] == Tier::Disk).collect()
+        })
+    }
+
     /// The GPUs this map uses, in index order, each once.
     pub fn gpus(&self) -> Vec<u32> {
         let mut v: Vec<u32> = self
@@ -80,6 +92,8 @@ pub enum CompileError {
     },
     /// The plan has no tier for a tensor, or no home for a layer.
     Missing(String),
+    /// A per-expert placement the engine cannot run (the reason is the text).
+    ExpertTiers(String),
     /// A tensor is not where its layer runs.
     SplitLayer {
         tensor: String,
@@ -104,6 +118,7 @@ impl fmt::Display for CompileError {
                 write!(f, "{what} is on GPU {index}, but this machine has {gpus}")
             }
             CompileError::Missing(what) => write!(f, "the plan has no placement for {what}"),
+            CompileError::ExpertTiers(why) => write!(f, "per-expert placement: {why}"),
             CompileError::SplitExperts {
                 tensor,
                 layer,
@@ -273,7 +288,42 @@ pub fn compile(a: &Anatomy, plan: &Plan, gpus: u32) -> Result<Map, CompileError>
             });
         }
     }
+    // Per-expert placement: RAM and disk inside a layer, on the stacks' tier.
+    for (&l, tiers) in &plan.expert_tiers {
+        let stacks: Vec<&str> = a
+            .parts
+            .iter()
+            .filter(|p| p.layer == Some(l) && p.subsystem == Subsystem::RoutedExperts)
+            .map(|p| p.name.as_str())
+            .collect();
+        let experts = a.moe.map_or(0, |m| m.experts as usize);
+        if stacks.is_empty() {
+            return Err(CompileError::ExpertTiers(format!(
+                "layer {l} is split per expert but has no routed experts"
+            )));
+        }
+        if tiers.len() != experts {
+            return Err(CompileError::ExpertTiers(format!(
+                "layer {l} lists {} experts, the model has {experts}",
+                tiers.len()
+            )));
+        }
+        if let Some(t) = tiers.iter().find(|t| matches!(t, Tier::Gpu(_))) {
+            return Err(CompileError::ExpertTiers(format!(
+                "layer {l} puts an expert on {t}: the candle backend splits a layer's experts \
+                 between RAM and disk only (experts on a GPU are placed with their whole layer)"
+            )));
+        }
+        if let Some(name) = stacks.iter().find(|n| tensors[**n] != Tier::Ram) {
+            return Err(CompileError::ExpertTiers(format!(
+                "layer {l} is split per expert, so {name} must be in RAM (where its resident \
+                 experts are), not {}",
+                tensors[*name]
+            )));
+        }
+    }
     Ok(Map {
+        expert_tiers: plan.expert_tiers.clone(),
         tensors,
         embeddings: embeddings.unwrap_or(Tier::Ram),
         output: output.unwrap_or_else(|| layer_home.last().copied().unwrap_or(Tier::Ram)),
@@ -603,5 +653,209 @@ mod tests {
         let mut p = planned(&a, vec![Share::all(Tier::Ram)], 1);
         p.tensors.insert("output.weight".into(), Tier::Gpu(0));
         assert!(compile(&a, &p, 1).is_err());
+    }
+
+    /// An intent for the candle engine with the routed experts split
+    /// `ram` : rest-on-disk.
+    fn split_intent(ram: Amount) -> Intent {
+        let mut i = Intent::all_on(Tier::Ram, 128);
+        i.backend = crate::Backend::Candle;
+        i.embeddings = Some(Tier::Ram);
+        i.output = Some(Tier::Ram);
+        i.subsystems.insert(
+            Subsystem::RoutedExperts,
+            vec![Share::new(Tier::Ram, ram), Share::all(Tier::Disk)],
+        );
+        i.subsystems
+            .insert(Subsystem::Router, vec![Share::all(Tier::Ram)]);
+        i
+    }
+
+    #[test]
+    fn splits_inside_a_layer_add_up_and_stay_within_one_expert_of_the_request() {
+        let a = anatomy(3, true, false);
+        let total: u64 = a.parts_of(Subsystem::RoutedExperts).map(|p| p.bytes).sum();
+        let per_expert = total / 12;
+        for tenths in 0..=20u32 {
+            let f = f64::from(tenths) / 20.0;
+            let p = plan(&a, &split_intent(Amount::Fraction(f)), 0).unwrap();
+            let by = p.subsystem_by_tier(&a, Subsystem::RoutedExperts);
+            let (ram, disk) = (
+                by.get(&Tier::Ram).copied().unwrap_or(0),
+                by.get(&Tier::Disk).copied().unwrap_or(0),
+            );
+            assert_eq!(ram + disk, total, "{f}: the shares add up");
+            let want = (f * 12.0).round() as u64;
+            assert_eq!(
+                ram,
+                want * per_expert,
+                "{f}: within one expert of the request"
+            );
+            // the lowest experts are resident, layers fill in order, and
+            // only mixed layers are listed
+            let mut seen_cold = false;
+            for l in 0..3u32 {
+                let tiers = p.expert_tiers.get(&l);
+                let on = a
+                    .parts_of(Subsystem::RoutedExperts)
+                    .filter(|x| x.layer == Some(l))
+                    .map(|x| p.tensors[&x.name])
+                    .collect::<Vec<_>>();
+                if let Some(t) = tiers {
+                    assert!(t.contains(&Tier::Ram) && t.contains(&Tier::Disk), "{t:?}");
+                    assert!(t.windows(2).all(|w| w[0] <= w[1]), "RAM first: {t:?}");
+                    assert!(on.iter().all(|t| *t == Tier::Ram));
+                    assert!(!seen_cold, "a mixed layer comes before all-disk ones");
+                    seen_cold = true;
+                } else if seen_cold {
+                    assert!(on.iter().all(|t| *t == Tier::Disk), "{f} layer {l}");
+                }
+            }
+            // and it compiles, with the stacks of a mixed layer in RAM
+            let m = compile(&a, &p, 0).unwrap();
+            assert_eq!(m.expert_tiers, p.expert_tiers);
+            let mut cold = 0;
+            for l in 0..3 {
+                cold += m.cold_experts(l).len() as u64;
+            }
+            assert_eq!(cold * per_expert, disk - disk_whole_layers(&p, &a));
+        }
+    }
+
+    /// Bytes of the experts on disk in layers that are all on disk.
+    fn disk_whole_layers(p: &Plan, a: &Anatomy) -> u64 {
+        a.parts_of(Subsystem::RoutedExperts)
+            .filter(|x| !p.expert_tiers.contains_key(&x.layer.unwrap()))
+            .filter(|x| p.tensors[&x.name] == Tier::Disk)
+            .map(|x| x.bytes)
+            .sum()
+    }
+
+    #[test]
+    fn shares_that_fit_whole_layers_and_other_backends_plan_as_before() {
+        let a = anatomy(4, true, false);
+        // half of the experts = two whole layers: no per-expert split
+        let p = plan(&a, &split_intent(Amount::Fraction(0.5)), 0).unwrap();
+        assert!(p.expert_tiers.is_empty());
+        let m = compile(&a, &p, 0).unwrap();
+        assert_eq!(m.tensors["blk.0.ffn_up_exps.weight"], Tier::Ram);
+        assert_eq!(m.tensors["blk.3.ffn_up_exps.weight"], Tier::Disk);
+        // llama.cpp's plan of a share that does not fit is still whole layers
+        let mut llama = split_intent(Amount::Fraction(0.6));
+        llama.backend = crate::Backend::Llama;
+        assert!(plan(&a, &llama, 0).unwrap().expert_tiers.is_empty());
+        // GPU shares are not split per expert (phase 4e)
+        let mut gpu = split_intent(Amount::Fraction(0.6));
+        gpu.subsystems.insert(
+            Subsystem::RoutedExperts,
+            vec![
+                Share::new(Tier::Gpu(0), Amount::Fraction(0.6)),
+                Share::all(Tier::Ram),
+            ],
+        );
+        gpu.layers = vec![Share::all(Tier::Gpu(0))];
+        assert!(plan(&a, &gpu, 1).unwrap().expert_tiers.is_empty());
+        // a share by bytes
+        let per_expert = a.bytes_per_expert(0).unwrap();
+        let p = plan(&a, &split_intent(Amount::Bytes(5 * per_expert)), 0).unwrap();
+        let by = p.subsystem_by_tier(&a, Subsystem::RoutedExperts);
+        assert_eq!(by[&Tier::Ram], 5 * per_expert);
+        // too much is still an error
+        assert!(plan(&a, &split_intent(Amount::Fraction(1.5)), 0).is_err());
+    }
+
+    #[test]
+    fn huge_byte_shares_do_not_overflow_or_index_out_of_range() {
+        let a = anatomy(3, true, false);
+        for b in [u64::MAX, u64::MAX / 2, 1 << 62] {
+            // must come back as a plan or an error, never a panic
+            let _ = plan(&a, &split_intent(Amount::Bytes(b)), 0);
+            let mut i = split_intent(Amount::Bytes(b));
+            i.subsystems.insert(
+                Subsystem::RoutedExperts,
+                vec![
+                    Share::new(Tier::Ram, Amount::Bytes(b)),
+                    Share::new(Tier::Disk, Amount::Bytes(b)),
+                ],
+            );
+            let _ = plan(&a, &i, 0);
+        }
+    }
+
+    #[test]
+    fn a_plan_with_a_split_layer_round_trips_and_fits_by_expert() {
+        let a = anatomy(3, true, false);
+        let p = plan(&a, &split_intent(Amount::Fraction(0.6)), 0).unwrap();
+        // 7 of 12 experts: layer 0, and three experts of layer 1
+        assert_eq!(p.expert_tiers.len(), 1);
+        assert_eq!(
+            p.expert_tiers[&1],
+            [Tier::Ram, Tier::Ram, Tier::Ram, Tier::Disk]
+        );
+        let back: Plan = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
+        let m = compile(&a, &back, 0).unwrap();
+        assert_eq!(m.cold_experts(1), [3]);
+        assert!(m.cold_experts(0).is_empty());
+        // the fit check counts disk bytes from the split
+        let by = p.bytes_by_tier(&a);
+        let cap = |free| crate::fit::Capacity {
+            name: "RAM".into(),
+            total: free,
+            free,
+        };
+        let machine = crate::fit::Machine {
+            gpus: vec![],
+            ram: cap(1 << 40),
+        };
+        let r = crate::fit::check(&a, &p, &machine, &Default::default());
+        assert_eq!(r.disk_bytes, by[&Tier::Disk]);
+        let per_expert = a.bytes_per_expert(0).unwrap();
+        // (small tables outside the layers are on disk too, as planned)
+        let exps = p.subsystem_by_tier(&a, Subsystem::RoutedExperts);
+        assert_eq!(exps[&Tier::Disk], 5 * per_expert);
+        let all: u64 = a.parts.iter().map(|p| p.bytes).sum();
+        assert_eq!(by.values().sum::<u64>(), all);
+    }
+
+    #[test]
+    fn invalid_per_expert_placements_are_refused_with_a_reason() {
+        let a = anatomy(2, true, false);
+        let good = plan(&a, &split_intent(Amount::Fraction(0.6)), 0).unwrap();
+        assert!(compile(&a, &good, 0).is_ok());
+        let refused = |p: &Plan, gpus: u32| match compile(&a, p, gpus) {
+            Err(CompileError::ExpertTiers(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        // an expert on a GPU waits for phase 4e
+        let mut p = good.clone();
+        p.expert_tiers.get_mut(&1).unwrap()[0] = Tier::Gpu(0);
+        let e = refused(&p, 1);
+        assert!(
+            e.contains("GPU 0") && e.contains("RAM and disk only"),
+            "{e}"
+        );
+        // the wrong number of experts
+        let mut p = good.clone();
+        p.expert_tiers.get_mut(&1).unwrap().pop();
+        assert!(refused(&p, 0).contains("lists 3 experts"));
+        // a layer that does not exist
+        let mut p = good.clone();
+        p.expert_tiers.insert(9, vec![Tier::Ram; 4]);
+        assert!(refused(&p, 0).contains("layer 9"));
+        // one stack of a split layer on disk: the stacks must stay together
+        let mut p = good.clone();
+        p.tensors
+            .insert("blk.1.ffn_up_exps.weight".into(), Tier::Disk);
+        assert!(matches!(
+            compile(&a, &p, 0),
+            Err(CompileError::SplitExperts { .. })
+        ));
+        // all of them on disk, and experts listed
+        for n in ["gate", "up", "down"] {
+            p.tensors
+                .insert(format!("blk.1.ffn_{n}_exps.weight"), Tier::Disk);
+        }
+        assert!(refused(&p, 0).contains("must be in RAM"));
     }
 }

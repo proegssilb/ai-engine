@@ -277,3 +277,147 @@ fn fadvise_is_on_by_default() {
     assert!(LoadOptions::default().drop_page_cache);
     assert_eq!(LoadOptions::default().expert_ram_cache_bytes, 0);
 }
+
+/// Per layer, the experts `cold(layer)` selects stay in the file.
+fn with_cold(cfg: &Config, cold: impl Fn(usize) -> Vec<usize>) -> Placement {
+    let mut p = Placement::single(Place::Cpu);
+    for il in 0..cfg.n_layer {
+        p.cold_experts.insert(il, cold(il).into_iter().collect());
+    }
+    p
+}
+
+/// Phase 4c: a layer with some experts resident and the rest cold gives the
+/// same logits as all in RAM and all on disk, whichever experts are cold.
+#[test]
+fn experts_split_inside_a_layer_give_the_same_logits() {
+    let _serial = serial();
+    let Some(file) = make(None) else { return };
+    let ram = load(&file.0, None).unwrap();
+    let cfg = ram.config().clone();
+    let (want, want_batched) = (logits(&ram), batched(&ram));
+    let n = cfg.n_expert;
+    let all: Vec<usize> = (0..n).collect();
+    // (name, the cold experts of each layer)
+    let splits: Vec<(&str, Vec<Vec<usize>>)> = vec![
+        ("none cold", vec![vec![]; cfg.n_layer]),
+        ("upper half cold", vec![(n / 2..n).collect(); cfg.n_layer]),
+        ("lowest cold", vec![vec![0]; cfg.n_layer]),
+        ("all but one cold", vec![(1..n).collect(); cfg.n_layer]),
+        (
+            "different in each layer",
+            (0..cfg.n_layer)
+                .map(|il| (0..n).filter(|e| (e + il) % 3 == 0).collect())
+                .collect(),
+        ),
+    ];
+    for (what, cold) in &splits {
+        let p = with_cold(&cfg, |il| cold[il].clone());
+        for budget in [0, 1 << 30] {
+            let model = load_cached(&file.0, Some(p.clone()), budget).unwrap();
+            assert_eq!(logits(&model), want, "{what}, budget {budget}");
+            assert_eq!(
+                batched(&model),
+                want_batched,
+                "{what}, budget {budget}: batched"
+            );
+        }
+    }
+    // every expert cold per expert is the same as the stacks on disk
+    let p = with_cold(&cfg, |_| all.clone());
+    let split = load(&file.0, Some(p)).unwrap();
+    let whole = load(&file.0, Some(with_disk(&cfg, |_| true))).unwrap();
+    assert_eq!(logits(&split), want);
+    assert_eq!(logits(&whole), want);
+    assert_eq!(split.allocated(), whole.allocated());
+    assert_eq!(
+        split.expert_cache_stats().bytes_read,
+        whole.expert_cache_stats().bytes_read
+    );
+}
+
+/// Only the cold experts are read, and bytes in memory plus bytes on disk
+/// are the stacks' size, as the dry run says before loading.
+#[test]
+fn split_layers_read_only_cold_experts_and_the_accounting_agrees() {
+    let _serial = serial();
+    let Some(file) = make(Some(2)) else { return };
+    let ram = load(&file.0, None).unwrap();
+    let cfg = ram.config().clone();
+    let shards = aie_gguf::open_shards(&file.0, true).unwrap();
+    let exps: u64 = shards
+        .iter()
+        .flat_map(|s| &s.gguf.tensors)
+        .filter(|t| t.name.contains("_exps."))
+        .map(|t| t.size)
+        .sum();
+    let n = cfg.n_expert;
+    let per_expert = exps / (cfg.n_layer * n) as u64;
+    let p = with_cold(&cfg, |_| (n / 2..n).collect());
+    let model = load(&file.0, Some(p.clone())).unwrap();
+    let (a, r) = (model.allocated(), ram.allocated());
+    let cold_bytes = per_expert * ((n - n / 2) * cfg.n_layer) as u64;
+    assert_eq!(a.disk, cold_bytes);
+    // RAM + disk = the all-RAM model's RAM
+    assert_eq!(a.weights[&Place::Cpu] + a.disk, r.weights[&Place::Cpu]);
+    assert_eq!(a.disk_expert_bytes(), per_expert);
+    assert_eq!(&aie_candle::predict(&cfg, &shards, &p), a);
+    // a uneven split, and one layer split while the other is whole on disk
+    let uneven = with_cold(&cfg, |il| (0..=il.min(n - 1)).collect());
+    let m = load(&file.0, Some(uneven.clone())).unwrap();
+    assert_eq!(&aie_candle::predict(&cfg, &shards, &uneven), m.allocated());
+    assert_eq!(
+        m.allocated().weights[&Place::Cpu] + m.allocated().disk,
+        r.weights[&Place::Cpu]
+    );
+    let mut mixed = with_cold(&cfg, |_| vec![]);
+    mixed.cold_experts.remove(&0);
+    mixed.cold_experts.insert(1, (0..2).collect());
+    let layer0 = with_disk(&cfg, |il| il == 0);
+    mixed.on_disk = layer0.on_disk;
+    let m = load(&file.0, Some(mixed.clone())).unwrap();
+    assert_eq!(&aie_candle::predict(&cfg, &shards, &mixed), m.allocated());
+    assert_eq!(m.allocated().disk, per_expert * (n + 2) as u64);
+
+    // bytes read: with no cache, every selected cold expert is read, and no
+    // resident one; so a split reads less than all on disk
+    let whole = load(&file.0, Some(with_disk(&cfg, |_| true))).unwrap();
+    let _ = logits(&whole);
+    let _ = logits(&model);
+    let (w, s) = (whole.expert_cache_stats(), model.expert_cache_stats());
+    assert!(
+        s.bytes_read > 0 && s.bytes_read < w.bytes_read,
+        "{s:?} {w:?}"
+    );
+    // all resident per expert: nothing is read
+    let none = load(&file.0, Some(with_cold(&cfg, |_| vec![]))).unwrap();
+    let _ = logits(&none);
+    assert_eq!(none.expert_cache_stats().bytes_read, 0);
+    assert_eq!(none.allocated(), ram.allocated());
+}
+
+#[test]
+fn invalid_expert_splits_are_refused() {
+    let _serial = serial();
+    let Some(file) = make(None) else { return };
+    let cfg = load(&file.0, None).unwrap().config().clone();
+    // an expert that does not exist
+    let p = with_cold(&cfg, |_| vec![cfg.n_expert]);
+    let e = load(&file.0, Some(p)).err().expect("refused");
+    assert!(e.contains("expert"), "{e}");
+    // a layer that does not exist
+    let mut p = with_cold(&cfg, |_| vec![]);
+    p.cold_experts.insert(cfg.n_layer, [0].into());
+    let e = load(&file.0, Some(p)).err().expect("refused");
+    assert!(e.contains("layers"), "{e}");
+    // both whole on disk and per expert
+    let mut p = with_disk(&cfg, |il| il == 0);
+    p.cold_experts.insert(0, [1].into());
+    let e = load(&file.0, Some(p)).err().expect("refused");
+    assert!(e.contains("not both"), "{e}");
+    // experts on another device than the CPU
+    let mut p = with_cold(&cfg, |_| vec![1]);
+    p.by_tensor
+        .insert("blk.0.ffn_up_exps.weight".into(), Place::Cuda(0));
+    assert!(load(&file.0, Some(p)).is_err());
+}

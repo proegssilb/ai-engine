@@ -219,6 +219,7 @@ fn decide(
                 expert_ram_cache_bytes: 0,
                 allow_repack: false,
                 host_node: None,
+                expert_tiers: Default::default(),
             };
             Ok((plan, s))
         }
@@ -1489,6 +1490,7 @@ mod tests {
             expert_ram_cache_bytes: 0,
             allow_repack: false,
             host_node: None,
+            expert_tiers: Default::default(),
         };
         let report = Report {
             weights: [
@@ -1551,6 +1553,7 @@ mod tests {
             expert_ram_cache_bytes: 0,
             allow_repack: false,
             host_node: None,
+            expert_tiers: Default::default(),
         };
         let report = Report {
             weights: [
@@ -1590,6 +1593,7 @@ mod tests {
             expert_ram_cache_bytes: 0,
             allow_repack: false,
             host_node: None,
+            expert_tiers: Default::default(),
         };
         let r = disk_ranges(&shards, &plan);
         let off = |s: &aie_gguf::Shard, n: &str| s.gguf.file_offset(s.gguf.tensor(n).unwrap());

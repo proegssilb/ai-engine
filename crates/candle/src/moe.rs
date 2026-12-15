@@ -401,6 +401,42 @@ impl Moe {
         cache: Arc<DiskCache>,
     ) -> Result<Moe> {
         let n_expert = gate.n_expert;
+        Moe::new_split(
+            router,
+            [gate, up, down],
+            (0..n_expert).map(|_| None).collect(),
+            n_used,
+            layer,
+            cache,
+        )
+    }
+
+    /// A block with some experts in memory and the rest in the file
+    /// (placement per expert): `resident[e]` is expert `e`'s three matrices
+    /// (gate, up, down), or `None` when it stays in the file, where
+    /// `stacks` says it is. A table with no `None` is an all-RAM layer, with
+    /// every `None` a streamed one. The outputs are the same either way: a
+    /// resident expert is the chunks a read would have made.
+    pub(crate) fn new_split(
+        router: Tensor,
+        stacks: [StackSource; 3],
+        resident: Vec<Option<(ChunkedMat, ChunkedMat, ChunkedMat)>>,
+        n_used: usize,
+        layer: usize,
+        cache: Arc<DiskCache>,
+    ) -> Result<Moe> {
+        let [gate, up, down] = stacks;
+        let n_expert = gate.n_expert;
+        if resident.len() != n_expert {
+            candle_core::bail!(
+                "the residency table has {} entries for {n_expert} experts",
+                resident.len()
+            );
+        }
+        let resident: Vec<Option<StreamedExpert>> = resident
+            .into_iter()
+            .map(|r| r.map(|(g, u, d)| (Arc::new(g), Arc::new(u), Arc::new(d))))
+            .collect();
         if up.n_expert != n_expert || down.n_expert != n_expert {
             candle_core::bail!("the expert stacks of a layer must have the same number of experts");
         }
@@ -411,6 +447,7 @@ impl Moe {
             experts: Experts::Streamed(Box::new(Streamed {
                 stacks: [gate, up, down],
                 n_expert,
+                resident,
                 layer: u32::try_from(layer).unwrap_or(u32::MAX),
                 cache,
             })),
@@ -458,18 +495,20 @@ impl Moe {
             Experts::Plain(experts) => run_per_expert(experts, routed, x, act),
             Experts::Streamed(s) => {
                 let xv: Vec<f32> = x.flatten_all()?.to_vec1()?;
+                // only the selected cold experts are read, for this call; the
+                // resident ones are already here
                 let wanted: Vec<usize> = routed
                     .iter()
                     .enumerate()
-                    .filter(|(_, (t, _))| !t.is_empty())
+                    .filter(|(e, (t, _))| !t.is_empty() && s.resident[*e].is_none())
                     .map(|(e, _)| e)
                     .collect();
-                // only the selected experts exist, for this call
                 let loaded = s.read(&wanted)?;
                 let get = |e: usize| {
-                    loaded
+                    s.resident
                         .get(e)
                         .and_then(|x| x.as_ref())
+                        .or_else(|| loaded.get(e).and_then(|x| x.as_ref()))
                         .map(|(g, u, d)| (&**g, &**u, &**d))
                 };
                 let out = run_chunked_with(&get, routed, &xv, n_embd, act)?;
@@ -521,7 +560,7 @@ impl StackSource {
     }
 
     /// Read expert `e`'s matrix and cut it into chunks.
-    fn read_expert(&self, e: usize) -> std::result::Result<ChunkedMat, String> {
+    pub(crate) fn read_expert(&self, e: usize) -> std::result::Result<ChunkedMat, String> {
         let size = self.expert_bytes();
         let at = (e as u64)
             .checked_mul(size)
@@ -554,10 +593,13 @@ impl StackSource {
 /// The cache of the experts read from disk, shared by all layers.
 pub(crate) type DiskCache = ExpertCache<ChunkedMat>;
 
-/// The experts of one layer that stay on disk: gate, up, down.
+/// The experts of one layer that stay on disk (some or all): gate, up, down.
 struct Streamed {
     stacks: [StackSource; 3],
     n_expert: usize,
+    /// By expert: its matrices when it is kept in memory, `None` when it is
+    /// read from the file when selected.
+    resident: Vec<Option<StreamedExpert>>,
     layer: u32,
     cache: Arc<DiskCache>,
 }
