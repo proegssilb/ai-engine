@@ -14,6 +14,8 @@ export class ModelEdit implements EditState {
   layerPct = $state<Pct>({})
   bulkPct = $state<Pct>({})
   cacheGiB = $state(0)
+  /** candle: the hot-expert cache in host RAM */
+  ramCacheGiB = $state(0)
   nCtx = $state(4096)
   /** socket for the host side; null = automatic (next to its GPU) */
   hostNode = $state<number | null>(null)
@@ -44,6 +46,7 @@ export class ModelEdit implements EditState {
       this.copies = i.copies
       this.backend = i.backend
       this.cacheGiB = i.expert_cache_bytes / (1 << 30)
+      this.ramCacheGiB = (i.expert_ram_cache_bytes ?? 0) / (1 << 30)
       this.layerPct = toPercents(i.layers, lt, layerBytes)
       const bulkTotal = p.anatomy.subsystems[bulkLabel] ?? 0
       this.bulkPct = i.subsystems[bulkKey] ? toPercents(i.subsystems[bulkKey], bt, bulkTotal) : { ...this.layerPct, disk: 0 }
@@ -58,6 +61,8 @@ export class ModelEdit implements EditState {
     this.embeddings = null
     this.output = null
     this.nCtx = p.loaded?.n_ctx ?? 4096
+    this.cacheGiB = 0
+    this.ramCacheGiB = 0
     // start from where the pieces are now, so an edit changes what you see
     const from = (role: 'core' | 'bulk', keys: string[]): Pct | null => {
       const sv = mv?.subs.find((s) => s.role === role)
@@ -87,6 +92,7 @@ export class ModelEdit implements EditState {
       mode: this.mode,
       nCtx: this.nCtx,
       cacheGiB: this.cacheGiB,
+      ramCacheGiB: this.ramCacheGiB,
       hostNode: this.hostNode,
       copies: this.copies,
       backend: this.backend,

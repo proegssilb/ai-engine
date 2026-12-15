@@ -157,6 +157,8 @@ export interface Placement {
     other_parts?: OtherPart[]
   }
   intent: Intent | null
+  /** a saved placement that isn't loaded: experts per tier for each layer (candle) */
+  intended_expert_tiers?: ExpertTiers
   /** a saved placement that isn't loaded: subsystem -> tier key -> bytes it would use */
   intended?: Record<string, Record<string, number>>
   loaded: null | {
@@ -176,10 +178,38 @@ export interface Placement {
     misplaced_detail?: { subsystem: string; planned: string; actual: string; tensors: number; bytes: number }[]
     /** how the expert cache is split over GPUs (empty when it isn't in use) */
     expert_cache: { gpu: number; bytes: number }[]
+    /** candle: per layer, how many routed experts are on each tier */
+    expert_tiers?: ExpertTiers | null
+    routing_profile?: RoutingProfileState
     stats: Stats | null
     host: HostReport | null
     warnings: string[]
   }
+}
+
+/** Experts per tier for each MoE layer (aie placement API `expert_tiers`). */
+export interface ExpertTiers {
+  layers: { layer: number; experts: number; /** tier key (gpuN, ram, disk) -> experts */ by_tier: Record<string, number> }[]
+  total: Record<string, number>
+}
+
+/** The candle engine's hot-expert cache (all 0 when no experts are on disk). */
+export interface ExpertCache {
+  budget: number
+  resident: number
+  hits: number
+  misses: number
+  evictions: number
+  rejected?: number
+  bytes_read: number
+  read_ns: number
+}
+
+/** The routing profile: kept in a file by the daemon, counted live by the engine. */
+export interface RoutingProfileState {
+  enabled: boolean
+  saved: { steps: number; halflife: number; n_layer: number; n_expert: number; modified: number | null } | null
+  live_steps: number | null
 }
 
 export interface Stats {
@@ -192,6 +222,7 @@ export interface Stats {
   last_decode_tps: number
   disk_tier_bytes: number
   disk_tier_resident: number
+  expert_cache?: ExpertCache
   ram_tier: RamTier | null
 }
 

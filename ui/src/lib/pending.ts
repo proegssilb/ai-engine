@@ -23,6 +23,8 @@ export interface Intent {
   embeddings: Tier | null
   output: Tier | null
   expert_cache_bytes: number
+  /** candle: the hot-expert cache in host RAM (absent in older saved intents = 0). Kept as saved, so a UI save does not reset it. */
+  expert_ram_cache_bytes?: number
   allow_repack: boolean
   host_node?: number | null
   copies?: Copies
@@ -40,6 +42,8 @@ export interface EditState {
   mode: 'auto' | 'custom'
   nCtx: number
   cacheGiB: number
+  /** candle: the hot-expert cache in host RAM */
+  ramCacheGiB?: number
   /** socket for the host side; null = automatic (next to its GPU) */
   hostNode: number | null
   layerPct: Pct
@@ -53,7 +57,7 @@ export interface EditState {
 }
 
 export function newState(): EditState {
-  return { mode: 'auto', nCtx: 4096, cacheGiB: 0, hostNode: null, layerPct: {}, bulkPct: {}, embeddings: null, output: null }
+  return { mode: 'auto', nCtx: 4096, cacheGiB: 0, ramCacheGiB: 0, hostNode: null, layerPct: {}, bulkPct: {}, embeddings: null, output: null }
 }
 
 /** What the planner needs to know about the model and the machine. */
@@ -124,6 +128,7 @@ export function toIntent(st: EditState, ctx: Ctx): Intent | null {
     embeddings: st.embeddings ? tierFromKey(st.embeddings) : null,
     output: st.output ? tierFromKey(st.output) : null,
     expert_cache_bytes: Math.round(st.cacheGiB * (1 << 30)),
+    expert_ram_cache_bytes: Math.round((st.ramCacheGiB ?? 0) * (1 << 30)),
     allow_repack: false,
     host_node: ctx.sockets > 1 ? st.hostNode : null,
     ...(st.copies ? { copies: st.copies } : {}),

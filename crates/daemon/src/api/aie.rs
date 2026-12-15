@@ -73,6 +73,8 @@ pub async fn live_stats(w: &Worker) -> Value {
             "evictions": st.expert_cache_evictions,
             "bytes_read": st.expert_cache_bytes_read,
             "read_ns": st.expert_cache_read_ns,
+            // reads the cache did not keep (admission refused them)
+            "rejected": st.expert_cache_rejected,
         },
         "disk_tier_resident": st.disk_tier_resident,
         "ram_tier": serde_json::from_str::<Value>(&st.ram_tier_json).unwrap_or(Value::Null),
@@ -223,6 +225,87 @@ fn planned_by_subsystem(a: &Anatomy, plan: &Plan) -> BTreeMap<String, BTreeMap<S
     by_sub
 }
 
+/// Where each MoE layer's routed experts are, expert by expert: per layer the
+/// number of experts on each tier (`gpuN`, `ram`, `disk`), then the totals.
+/// A layer the plan does not split has all its experts where its stacks are.
+/// Empty for a model without routed experts.
+fn expert_tier_counts(a: &Anatomy, plan: &Plan) -> Value {
+    let n = a.moe.map_or(0, |m| m.experts as usize);
+    let mut layers: BTreeMap<u32, Vec<Tier>> = BTreeMap::new();
+    for p in a.parts_of(aie_anatomy::Subsystem::RoutedExperts) {
+        let Some(l) = p.layer else { continue };
+        if layers.contains_key(&l) {
+            continue;
+        }
+        let tiers = match plan.expert_tiers.get(&l).filter(|t| !t.is_empty()) {
+            Some(t) => t.clone(),
+            None => match plan.tensors.get(&p.name) {
+                Some(&t) => vec![t; n],
+                None => continue,
+            },
+        };
+        layers.insert(l, tiers);
+    }
+    let mut total: BTreeMap<String, u64> = BTreeMap::new();
+    let per_layer: Vec<Value> = layers
+        .iter()
+        .map(|(l, tiers)| {
+            let mut by: BTreeMap<String, u64> = BTreeMap::new();
+            for t in tiers {
+                *by.entry(tier_key(t)).or_default() += 1;
+                *total.entry(tier_key(t)).or_default() += 1;
+            }
+            json!({ "layer": l, "experts": tiers.len(), "by_tier": by })
+        })
+        .collect();
+    json!({ "layers": per_layer, "total": total })
+}
+
+/// The routing profile's state for a model: whether the daemon keeps one, what
+/// its file holds, and how many forward steps the running engine has counted
+/// (`None` when it counts nothing: llama.cpp, or no routed experts).
+async fn routing_profile_state(st: &State, w: &Worker) -> Value {
+    let path = st.0.workers.profile_path(&w.model_path);
+    let enabled = path.is_some();
+    let saved = match path {
+        Some(p) => tokio::task::spawn_blocking(move || {
+            let modified = std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+            aie_worker::profile::load(&p).ok().map(|pr| {
+                json!({
+                    "steps": pr.steps,
+                    "halflife": pr.halflife,
+                    "n_layer": pr.n_layer,
+                    "n_expert": pr.n_expert,
+                    "modified": modified,
+                })
+            })
+        })
+        .await
+        .ok()
+        .flatten(),
+        None => None,
+    };
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        w.client()
+            .routing_profile(aie_proto::worker::RoutingProfileRequest {}),
+    )
+    .await;
+    let live = reply
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|r| {
+            serde_json::from_str::<aie_plan::candle::RoutingProfile>(&r.into_inner().profile_json)
+                .ok()
+        })
+        .map(|p| p.steps);
+    json!({ "enabled": enabled, "saved": saved, "live_steps": live })
+}
+
 /// What a running copy holds per device, with its GPUs numbered as the
 /// daemon sees them (a copy limited to GPU 1 calls it `CUDA0`).
 fn host_usage(a: &Anatomy, w: &Worker) -> Option<crate::apply::Usage> {
@@ -354,6 +437,7 @@ pub async fn get_placement(
         && let Ok(plan) = aie_plan::plan(&a, &i, intent_gpus(&i))
     {
         out["intended"] = json!(planned_by_subsystem(&a, &plan));
+        out["intended_expert_tiers"] = expert_tier_counts(&a, &plan);
     }
     if let Some(w) = st.0.workers.get(&r.name).await {
         let plan: Option<Plan> = serde_json::from_str(&w.status.plan_json).ok();
@@ -374,6 +458,10 @@ pub async fn get_placement(
             })
             .unwrap_or_default();
         let stats = live_stats(&w).await;
+        let expert_tiers = plan
+            .as_ref()
+            .map_or(Value::Null, |p| expert_tier_counts(&a, p));
+        let routing_profile = routing_profile_state(&st, &w).await;
         out["loaded"] = json!({
             "description": w.status.description,
             "n_ctx": w.n_ctx,
@@ -393,6 +481,10 @@ pub async fn get_placement(
                 _ => vec![],
             },
             "expert_cache": expert_cache,
+            // per layer, how many routed experts are on each tier
+            "expert_tiers": expert_tiers,
+            // the candle engine's usage profile: kept in a file, and counted live
+            "routing_profile": routing_profile,
             // which socket the host side is pinned to, and where it really is
             "host": stats["host"].clone(),
             "stats": stats,
@@ -880,6 +972,52 @@ mod tests {
         assert_eq!(summed.values().sum::<u64>(), 150);
         // the planned GPU bytes count the experts there, not the whole stack
         assert_eq!(weights_on_gpus(&a, Some(&p), None), 10 + 50);
+    }
+
+    #[test]
+    fn expert_tier_counts_per_layer_follow_the_plan() {
+        let part = |name: &str, layer, bytes| Part {
+            name: name.into(),
+            subsystem: Subsystem::RoutedExperts,
+            layer: Some(layer),
+            ty: aie_gguf::GgmlType::F32,
+            bytes,
+        };
+        let a = Anatomy {
+            moe: Some(aie_anatomy::MoeShape {
+                experts: 4,
+                experts_used: 2,
+            }),
+            parts: vec![part("e0", 0, 40), part("e1", 1, 40), part("e2", 2, 40)],
+            ..anatomy()
+        };
+        let (g0, r, d) = (Tier::Gpu(0), Tier::Ram, Tier::Disk);
+        let p = Plan {
+            layer_home: vec![g0, r, r],
+            tensors: [
+                ("e0".to_string(), g0),
+                ("e1".to_string(), r),
+                ("e2".to_string(), Tier::Disk),
+            ]
+            .into(),
+            n_ctx: 1,
+            expert_cache_bytes: 0,
+            expert_ram_cache_bytes: 0,
+            allow_repack: false,
+            host_node: None,
+            expert_tiers: [(1, vec![r, r, d, d])].into(),
+        };
+        let v = expert_tier_counts(&a, &p);
+        assert_eq!(v["layers"][0]["by_tier"], json!({ "gpu0": 4 }));
+        assert_eq!(v["layers"][1]["by_tier"], json!({ "ram": 2, "disk": 2 }));
+        assert_eq!(v["layers"][2]["by_tier"], json!({ "disk": 4 }));
+        assert_eq!(v["layers"][1]["layer"], 1);
+        assert_eq!(v["total"], json!({ "gpu0": 4, "ram": 2, "disk": 6 }));
+        // a dense model has none
+        assert_eq!(
+            expert_tier_counts(&anatomy(), &p),
+            json!({ "layers": [], "total": {} })
+        );
     }
 
     #[test]

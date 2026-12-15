@@ -10,6 +10,12 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
+- Placement API and UI for candle: `loaded.expert_tiers` (experts per tier for
+  each layer), `loaded.routing_profile`, `stats.expert_cache.rejected`, and
+  `intended_expert_tiers` for a saved placement. The UI edits the RAM
+  hot-expert cache size (and no longer resets `expert_ram_cache_bytes` when
+  saving an intent), shows a per-layer GPU/RAM/disk strip of experts and the
+  cache's hit rate and bytes streamed beside the RAM bar.
 - Choose the engine per model: `"backend": "candle"` in a saved intent runs
   the model on the pure-Rust candle backend instead of llama.cpp (the
   default). For now it runs on the CPU only, from one GGUF file, with every
