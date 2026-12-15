@@ -407,6 +407,149 @@ one-request-per-worker limit; this is what closes #19.
 
 **Phase 4: the disk tier and expert placement.** Hot-expert cache, streamed
 cold experts, per-expert placement in the planner and the UI, NUMA binding.
+One PR per step, ordered "make it work, then make it good": 4a-4f are
+correctness and completeness (slow I/O is fine), 4g is speed.
+
+*Starting point.* llama.cpp: `Tier::Disk` is the mmap'd file, the kernel
+decides (`BufDest::Cpu`, residency by `mincore`); the planner shares a
+subsystem between tiers a whole layer's tensor at a time; `expert_cache_bytes`
+is a GPU budget for llama.cpp's own expert cache; `host_node` binds the host
+side to a NUMA node (`crates/worker/src/numa.rs` through the `aie-sys`
+wrappers). candle today: `compile` refuses `Tier::Disk` (`CompileError::Disk`),
+the worker warns that `host_node` is ignored, and the loader reads each tensor
+whole. Experts are stacked tensors `ffn_{gate,up,down}_exps`
+`(n_expert, rows, cols)`: expert `e` is one contiguous byte range of each stack
+(`Anatomy::bytes_per_expert`). On the CPU, `moe.rs` holds
+`Experts::Chunked(Vec<Expert>)`, one entry per expert, so mixed residency fits.
+On CUDA, `Ffn::FusedMoe` (`FusedMoeGGUF`) takes the whole stack as one tensor,
+so per-expert residency does not fit. Hybrid (GPU attention, RAM experts) runs
+the same CPU `Moe`.
+
+*Design.* Disk means the bytes stay in the GGUF. A cold expert is fetched with
+`FileExt::read_exact_at` into a `Vec<u8>` and chunked as today: no `mmap`, no
+`unsafe`. A `Disk` share of `routed_experts` means "this many experts have no
+RAM of their own"; the engine, not the user, picks which (D6). For candle,
+`expert_cache_bytes` is the RAM budget of the hot cache serving them.
+
+**4a: streamed cold experts, whole layers, CPU path.**
+- Goal: experts on disk run, with the same logits as in RAM, and no cache
+  (every selected expert is read every step). Any model larger than RAM runs.
+- Code: `aie-plan/candle.rs`: `compile` accepts `Tier::Disk` for `ffn_*_exps`
+  only (everything else on disk stays refused, with the reason; the router
+  stays in RAM). `aie-candle`: `Loader` keeps an `Arc<File>` per shard and each
+  stack's offset; `moe.rs` gets `Experts::Streamed`, which reads the selected
+  experts in a pool job, then runs the two compute jobs. Hybrid GPU/disk comes
+  free (same `Moe`); `FusedMoe` on a GPU refuses disk with a reason.
+  `accounting.rs`: a `disk` row and scratch for one layer's selected experts.
+  `candle_backend.rs`: drop the disk refusal.
+- CI: tiny `qwen3moe` GGUF (`tests/common`): bit-identical logits, experts in
+  RAM vs disk, via `Session`, the batcher and `Devices::all_cpu` hybrid;
+  `compile` tests; a `Source` wrapper over `read_exact_at` counts bytes read
+  (only selected experts), plus the short-read error path.
+- VM: Qwen3-30B-A3B with cgroup `memory.max` 10 GiB, experts on disk; the first
+  number (expected far below llama.cpp, which has a page cache).
+
+**4b: the hot-expert cache.**
+- Goal: recently used experts stay in a bounded RAM cache.
+- Code: `crates/candle/src/cache.rs`: `ExpertCache` keyed by (layer, expert),
+  LRU, `Arc<Expert>` entries (an eviction cannot free what a running job
+  holds), single-flight reads. Counters: hits, misses, bytes, read time.
+  `expert_cache_bytes` is its budget; `accounting.rs` counts it in the Host row
+  so the daemon's fit check sees it; the worker's status carries the counters.
+- CI: eviction order, budget never exceeded (tiny budgets), single-flight under
+  threads, budget 0 = 4a, logits unchanged for any budget, counters over the
+  worker socket test.
+- VM: hit rate and tok/s against budget (0, 4, 8, 17 GiB).
+
+**4c: per-expert placement in the planner.**
+- Goal: "experts: 60% RAM, rest disk" splits experts inside a layer, not
+  whole layers.
+- Code: `Plan` gets `expert_tiers: BTreeMap<u32, Vec<Tier>>` (`serde(default)`,
+  so saved plans load); `planner.rs` splits a layer's `RoutedExperts` share by
+  `bytes_per_expert` when shares do not fit whole layers; `candle::Map` carries
+  it; `fit.rs` counts bytes from it; `compile` refuses per-expert GPU shares
+  (see 4g). `aie-candle` `Placement` takes per-layer residency and `Experts`
+  becomes per-expert `Resident | Cold`. The first rule picks the lowest
+  indices (deterministic, so tests are exact); 4d replaces it.
+- CI: planner property tests (shares add up, counts within one expert of the
+  request, old plans unchanged), `compile` round trip, tiny model with half the
+  experts resident: same logits, bytes read only for cold ones, predicted
+  accounting equals allocated (the existing test).
+
+**4d: which experts are hot.**
+- Goal: keep the experts the model really uses, not the first N.
+- Code: per-expert hit counters in `Moe`; a profile file in the daemon's state
+  directory keyed by model hash, written on unload and periodically; at load
+  the expert choice reads it (`aie_plan::candle::Hints`); with none, 4c's rule.
+  The cache admits an expert only if its count beats the coldest entry (a long
+  prefill touching everything must not flush it).
+- CI: profile round trip; a tiny model with a biased router ends with its hot
+  experts resident and reads fewer bytes on the second run; scan-resistance
+  test on the cache.
+- VM: hit rate on a mixed prompt set (chat, code) vs the 4c rule.
+
+**4e: API and UI.**
+- Goal: the user sees and edits all of it on candle models.
+- Code: daemon plan view (`api/aie.rs`): per-expert tier counts, cache budget,
+  live cache stats; `expert_cache` means GPU for llama and RAM for candle (label
+  by backend). `ui/`: `edit.svelte.ts` and `pending.ts` already carry
+  `subsystems` and `expert_cache_bytes`; enable the Disk slider and cache size
+  for candle, add a per-layer strip of resident/cold experts to `ModelCard`,
+  show bytes streamed and hit rate beside `RamBar` (our cache is owned memory,
+  not fuzzy page cache). Update `reference/placement-guarantees.md`: the candle
+  disk tier is reads we make; the page cache under them is still the kernel's.
+- CI: daemon API tests with a fake status, `pending.test.ts`, a `demo.ts`
+  candle MoE fixture.
+
+**4f: NUMA binding for candle.**
+- Goal: `host_node` (and the automatic choice) works: threads and memory of the
+  host side on one node.
+- Safe route: the worker's `numa.rs` already does it through `aie-sys`
+  (`sched_setaffinity`, `set_mempolicy`); that `unsafe` exists and is the
+  reviewed part. Candle adds none: call `numa::choose` + `numa::apply` in
+  `prepare` before loading (first touch under the policy puts weights and the
+  cache on the node) and give candle's rayon pool a `start_handler` calling
+  `numa::init_thread`. If the global pool cannot take a handler, apply the
+  affinity process-wide before the pool starts (threads inherit it). If neither
+  works, do not bind: document `numactl --cpunodebind --membind` or systemd
+  `CPUAffinity=`/`NUMAPolicy=` for the service and refuse `host_node` on candle
+  with that instruction. We found no safe crate that sets affinity or memory
+  policy without its own `unsafe` or FFI.
+- CI: the existing fake-sysfs tests; a worker test that the candle path reports
+  `numa::Applied` as llama does and the "ignores host_node" warning is gone.
+- VM: single node, so nothing to measure; needs a two-socket machine.
+
+**4g: speed (each item kept only if it wins on the VM).**
+- Overlap I/O with compute: reader threads fetch the experts the next prompt
+  chunk will need, or the previous step's experts for the next layer; a wrong
+  guess costs one wasted read, never correctness.
+- Fewer, bigger reads: one read per expert when the three matrices are
+  adjacent, file order, a whole layer's stack in one sequential read during
+  prefill; `fadvise(DONTNEED)` through `rustix` (safe API) if the page cache
+  doubles the hot cache. No O_DIRECT (needs aligned buffers).
+- GPU-resident hot experts per expert: needs a slot stack `(slots, rows, cols)`
+  on the GPU with an id remap before `FusedMoeGGUF`, and slots cannot be
+  rewritten through `QTensor`. Spike first; if it needs unsafe or a candle
+  fork, drop it and keep per-layer GPU experts.
+
+*Acceptance (VM, Qwen3-30B-A3B Q4_K_M; candle vs llama.cpp under the same
+cgroup `memory.max`; Qwen3-0.6B for smoke runs only).* Baseline in 4a:
+llama.cpp with experts on the disk tier at 10 GiB and at 24 GiB, decode and
+prefill tok/s, warm and cold (`drop_caches`). Targets: cache at least the
+model's size: decode within 5% of candle with experts in RAM; 8-10 GiB cache:
+decode at least 0.8x llama.cpp at the same RAM, hit rate above 80% on a chat
+prompt set after warm-up; first token with everything cold within 1.2x of
+llama.cpp; GPU attention + disk experts (V100, 8 GiB cache) at least 0.8x
+llama.cpp `-ot exps=CPU` on the mapped file. Logits equal the all-RAM run at
+every step (in CI on tiny models).
+
+*Open questions for the owner.* (1) `expert_cache_bytes` keeps its GPU meaning
+for llama and means RAM for candle, or a new field? (2) If per-expert GPU
+residency needs unsafe or a candle patch, scope it out of Phase 4? (3) NUMA on
+candle through the `aie-sys` wrappers (no new unsafe), or document-only?
+(4) A daemon-owned profile file per model: acceptable new state? (5) The tiny
+test models take their vocab from `vendor/llama.cpp/models`; Phase 5 needs a
+replacement fixture.
 
 **Phase 5: candle by default, then remove llama.cpp.** After a release on
 candle by default with llama.cpp as the fallback, delete `crates/llama`,
