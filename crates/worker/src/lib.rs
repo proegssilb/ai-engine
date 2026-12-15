@@ -322,6 +322,9 @@ struct Loaded {
     /// its own).
     in_flight: std::sync::atomic::AtomicUsize,
     model: Arc<dyn aie_backend::Model>,
+    /// The same model as the candle engine's type, for what only it reports
+    /// (the hot-expert cache's counters); `None` on llama.cpp.
+    candle: Option<Arc<aie_candle::Model>>,
     status: pb::StatusReply,
     /// File ranges (offset, length) of weights on the disk tier, per file
     /// of the model.
@@ -857,6 +860,7 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
     Ok(Loaded {
         serving: Serving::queue(ctx),
         in_flight: Default::default(),
+        candle: None,
         model,
         status,
         disk_ranges,
@@ -920,6 +924,16 @@ impl Worker for Service {
                 st.kv_blocks_total = s.kv_blocks_total as u64;
                 st.kv_blocks_free = s.kv_blocks_free as u64;
             }
+        }
+        if let Some(m) = &self.0.candle {
+            let c = m.expert_cache_stats();
+            st.expert_cache_budget = c.budget;
+            st.expert_cache_resident = c.resident_bytes;
+            st.expert_cache_hits = c.hits;
+            st.expert_cache_misses = c.misses;
+            st.expert_cache_evictions = c.evictions;
+            st.expert_cache_bytes_read = c.bytes_read;
+            st.expert_cache_read_ns = c.read_ns;
         }
         st.ram_tier_json = serde_json::to_string(&ram_tier::status()).unwrap_or_default();
         st.host_json = numa::report_json(

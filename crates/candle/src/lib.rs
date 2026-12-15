@@ -55,6 +55,7 @@
 
 mod accounting;
 mod batch;
+mod cache;
 mod config;
 pub mod gpu;
 mod kv;
@@ -72,8 +73,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-pub use accounting::{Allocated, disk_scratch_bytes, kv_per_token, predict, scratch_bytes};
+pub use accounting::{
+    Allocated, disk_scratch_bytes, expert_cache_bytes, kv_per_token, predict, scratch_bytes,
+};
 pub use batch::{BatchOptions, Batcher};
+pub use cache::CacheStats;
 pub use config::{Arch, Config};
 pub use placement::{Devices, Place, Placement};
 pub use sampler::Sampler;
@@ -164,6 +168,11 @@ pub struct LoadOptions {
     pub devices: Devices,
     /// How the experts of a Qwen 3 MoE run on the CPU (our own code only).
     pub moe: MoeMode,
+    /// RAM for the hot-expert cache: recently used experts that live on disk
+    /// stay in memory, up to this many bytes (0 = read every selected expert
+    /// every step). It is the intent's `expert_cache_bytes`, which for
+    /// llama.cpp is a GPU budget but for this engine is host RAM.
+    pub expert_cache_bytes: u64,
 }
 
 /// How a mixture-of-experts layer runs on the CPU. Chosen when loading,
@@ -187,6 +196,7 @@ impl Default for LoadOptions {
             placement: None,
             devices: Devices::new(),
             moe: MoeMode::default(),
+            expert_cache_bytes: 0,
         }
     }
 }
@@ -262,6 +272,7 @@ impl Model {
                     &placement,
                     &opts.devices,
                     opts.moe,
+                    opts.expert_cache_bytes,
                 )
                 .map_err(|e| at(&e))?;
                 let n = w.n_vocab();
@@ -336,6 +347,15 @@ impl Model {
     /// its own loading.
     pub fn allocated(&self) -> &Allocated {
         &self.alloc
+    }
+
+    /// What the hot-expert cache has done (all zero when no expert is on
+    /// disk, and for upstream's model code).
+    pub fn expert_cache_stats(&self) -> CacheStats {
+        match &self.engine {
+            Engine::Own(w) => w.expert_cache_stats(),
+            Engine::Upstream(_) => CacheStats::default(),
+        }
     }
 
     /// How many times a hidden state (or the logits) moved between places

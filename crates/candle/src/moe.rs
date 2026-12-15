@@ -16,6 +16,7 @@
 //! no chunks) selectable, to compare the two on one machine.
 
 use crate::MoeMode;
+use crate::cache::{ExpertCache, Key};
 use crate::config::Activation;
 use crate::ops;
 use candle_core::quantized::ggml_file::qtensor_from_ggml;
@@ -38,7 +39,7 @@ const MIN_TOP_SUM: f32 = 6.103_515_6e-5;
 /// One weight matrix `(rows, cols)` cut into runs of rows. Each chunk is its
 /// own list of typed blocks, built by candle from raw bytes (so no unsafe code
 /// is needed here).
-struct ChunkedMat {
+pub(crate) struct ChunkedMat {
     chunks: Vec<Box<dyn QuantizedType>>,
     /// Rows in every chunk but possibly the last. A multiple of 4, because
     /// candle's kernels work on groups of 4 rows.
@@ -396,6 +397,8 @@ impl Moe {
         up: StackSource,
         down: StackSource,
         n_used: usize,
+        layer: usize,
+        cache: Arc<DiskCache>,
     ) -> Result<Moe> {
         let n_expert = gate.n_expert;
         if up.n_expert != n_expert || down.n_expert != n_expert {
@@ -408,6 +411,8 @@ impl Moe {
             experts: Experts::Streamed(Box::new(Streamed {
                 stacks: [gate, up, down],
                 n_expert,
+                layer: u32::try_from(layer).unwrap_or(u32::MAX),
+                cache,
             })),
             n_used,
         })
@@ -465,7 +470,7 @@ impl Moe {
                     loaded
                         .get(e)
                         .and_then(|x| x.as_ref())
-                        .map(|(g, u, d)| (g, u, d))
+                        .map(|(g, u, d)| (&**g, &**u, &**d))
                 };
                 let out = run_chunked_with(&get, routed, &xv, n_embd, act)?;
                 Tensor::from_vec(out, (n, n_embd), x.device())
@@ -540,42 +545,65 @@ impl StackSource {
     }
 }
 
+/// The cache of the experts read from disk, shared by all layers.
+pub(crate) type DiskCache = ExpertCache<ChunkedMat>;
+
 /// The experts of one layer that stay on disk: gate, up, down.
 struct Streamed {
     stacks: [StackSource; 3],
     n_expert: usize,
+    layer: u32,
+    cache: Arc<DiskCache>,
 }
 
 impl Streamed {
-    /// Read the experts in `wanted` (as one pool job over expert and matrix),
-    /// into a table indexed by expert number that is `None` for the rest.
-    fn read(&self, wanted: &[usize]) -> Result<Vec<Option<Expert>>> {
-        let parts: Vec<OnceLock<std::result::Result<ChunkedMat, String>>> =
-            (0..wanted.len() * 3).map(|_| OnceLock::new()).collect();
+    /// Get the experts in `wanted` (as one pool job over expert and matrix:
+    /// from the cache, or read from the file), into a table indexed by
+    /// expert number that is `None` for the rest.
+    ///
+    /// The job blocks only on the cache's single-flight wait, which ends
+    /// when another thread's plain file read does (see `cache.rs`).
+    fn read(&self, wanted: &[usize]) -> Result<Vec<Option<StreamedExpert>>> {
+        type Part = std::result::Result<Arc<ChunkedMat>, String>;
+        let parts: Vec<OnceLock<Part>> = (0..wanted.len() * 3).map(|_| OnceLock::new()).collect();
         run_job(parts.len(), |i| {
             let r = match (self.stacks.get(i % 3), wanted.get(i / 3)) {
-                (Some(stack), Some(&e)) => stack.read_expert(e),
+                (Some(stack), Some(&e)) => {
+                    let key = Key {
+                        layer: self.layer,
+                        stack: (i % 3) as u8,
+                        expert: u32::try_from(e).unwrap_or(u32::MAX),
+                    };
+                    self.cache
+                        .get_or_load(key, stack.expert_bytes(), || stack.read_expert(e))
+                }
                 _ => Err("an expert read was out of range".to_string()),
             };
             if let Some(part) = parts.get(i) {
                 let _ = part.set(r);
             }
         });
-        let mut table: Vec<Option<Expert>> = (0..self.n_expert).map(|_| None).collect();
+        let mut table: Vec<Option<StreamedExpert>> = (0..self.n_expert).map(|_| None).collect();
         let mut parts = parts.into_iter();
         for &e in wanted {
-            let mut next = || -> Result<ChunkedMat> {
+            let mut next = || -> Result<Arc<ChunkedMat>> {
                 parts
                     .next()
                     .and_then(|p| p.into_inner())
                     .ok_or_else(|| candle_core::Error::msg("an expert read did not run"))?
                     .map_err(candle_core::Error::msg)
             };
-            table[e] = Some((next()?, next()?, next()?));
+            let triple = (next()?, next()?, next()?);
+            if let Some(slot) = table.get_mut(e) {
+                *slot = Some(triple);
+            }
         }
         Ok(table)
     }
 }
+
+/// The three matrices of an expert read from disk, shared with the cache.
+type StreamedExpert = (Arc<ChunkedMat>, Arc<ChunkedMat>, Arc<ChunkedMat>);
 
 /// The experts of one layer, as a plain loop: each expert that got tokens
 /// runs three `QMatMul`s on just those tokens. `routed[e]` holds the tokens
@@ -894,7 +922,16 @@ mod tests {
         let (su, cu) = source(&up, 5, 0);
         let (sd, cd) = source(&down, 0, 0);
         let per_expert = sg.expert_bytes() + su.expert_bytes() + sd.expert_bytes();
-        let streamed = Moe::new_streamed(router.clone(), sg, su, sd, 2).unwrap();
+        let streamed = Moe::new_streamed(
+            router.clone(),
+            sg,
+            su,
+            sd,
+            2,
+            0,
+            Arc::new(DiskCache::new(0)),
+        )
+        .unwrap();
         let resident = Moe::new(
             router,
             split_experts(gate, MoeMode::OneJob, &Device::Cpu).unwrap(),
@@ -938,6 +975,55 @@ mod tests {
         }
     }
 
+    /// With a cache, a repeated step reads nothing, whatever the budget the
+    /// output is the same, and the counters say what happened.
+    #[test]
+    fn the_cache_serves_repeated_steps_and_never_changes_the_output() {
+        let (h, inter, n_expert) = (64, 32, 6);
+        let dtype = GgmlDType::Q8_0;
+        let gate = stack(dtype, n_expert, inter, h, 1);
+        let up = stack(dtype, n_expert, inter, h, 2);
+        let down = stack(dtype, n_expert, h, inter, 3);
+        let router = Tensor::from_vec(noise(n_expert * h, 4), (n_expert, h), &Device::Cpu).unwrap();
+        let x = Tensor::from_vec(noise(5 * h, 9), (5, h), &Device::Cpu).unwrap();
+        let run = |m: &Moe| -> Vec<f32> {
+            m.forward(&x, Activation::Silu)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1()
+                .unwrap()
+        };
+        let mut want = None;
+        // none, a few experts, all of them
+        for budget in [0u64, 3 * 2176, 1 << 20] {
+            let (sg, cg) = source(&gate, 0, 0);
+            let (su, _) = source(&up, 0, 0);
+            let (sd, _) = source(&down, 0, 0);
+            let cache = Arc::new(DiskCache::new(budget));
+            let m = Moe::new_streamed(router.clone(), sg, su, sd, 2, 0, cache.clone()).unwrap();
+            let first = run(&m);
+            let read_once = cg.read.load(Ordering::Relaxed);
+            let second = run(&m);
+            assert_eq!(first, second, "budget {budget}");
+            assert_eq!(*want.get_or_insert(first.clone()), first, "budget {budget}");
+            let st = cache.stats();
+            assert!(st.resident_bytes <= budget);
+            let read_twice = cg.read.load(Ordering::Relaxed);
+            match budget {
+                0 => {
+                    assert_eq!((st.hits, read_twice), (0, 2 * read_once));
+                }
+                1_048_576 => {
+                    assert_eq!(read_twice, read_once, "the second step is all hits");
+                    assert_eq!(st.hits, st.misses);
+                    assert_eq!(st.evictions, 0);
+                }
+                _ => assert!(st.evictions > 0),
+            }
+        }
+    }
+
     #[test]
     fn a_short_read_is_an_error_naming_the_stack() {
         let (h, inter, n_expert) = (64, 32, 4);
@@ -950,7 +1036,8 @@ mod tests {
         // the file ends in the middle of the last expert of `down`
         let (sd, _) = source(&down, 0, 10);
         // every expert is selected by one of 8 tokens, whatever the router
-        let m = Moe::new_streamed(router, sg, su, sd, n_expert).unwrap();
+        let m = Moe::new_streamed(router, sg, su, sd, n_expert, 0, Arc::new(DiskCache::new(0)))
+            .unwrap();
         let x = Tensor::from_vec(noise(8 * h, 9), (8, h), &Device::Cpu).unwrap();
         let e = m.forward(&x, Activation::Silu).unwrap_err().to_string();
         assert!(

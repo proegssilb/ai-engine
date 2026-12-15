@@ -451,11 +451,17 @@ RAM of their own"; the engine, not the user, picks which (D6). For candle,
 
 **4b: the hot-expert cache.**
 - Goal: recently used experts stay in a bounded RAM cache.
-- Code: `crates/candle/src/cache.rs`: `ExpertCache` keyed by (layer, expert),
-  LRU, `Arc<Expert>` entries (an eviction cannot free what a running job
-  holds), single-flight reads. Counters: hits, misses, bytes, read time.
-  `expert_cache_bytes` is its budget; `accounting.rs` counts it in the Host row
-  so the daemon's fit check sees it; the worker's status carries the counters.
+- Code: `crates/candle/src/cache.rs`: `ExpertCache`, keyed by (layer, stack,
+  expert), LRU, `Arc` entries (an eviction cannot free what a running job
+  holds), single-flight reads (a Mutex/Condvar flight per key: a thread that
+  misses on a key being read waits for that read; the reader does only a file
+  read, never takes a pool slot or another lock, so a waiter inside a pool
+  job always wakes, also when the reader fails or panics). Counters: hits,
+  misses, evictions, bytes and time read. `expert_cache_bytes` is its budget
+  (host RAM on candle, a GPU budget on llama.cpp); `accounting.rs` counts
+  `min(budget, bytes on disk)` in the Host row (with the read scratch) so the
+  daemon's fit check sees it; the worker's status and `/api/aie/stats`
+  (`expert_cache`) carry the counters; `bench --expert-cache-mb N`.
 - CI: eviction order, budget never exceeded (tiny budgets), single-flight under
   threads, budget 0 = 4a, logits unchanged for any budget, counters over the
   worker socket test.

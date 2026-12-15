@@ -378,6 +378,55 @@ async fn serves_a_mixture_of_experts_model_with_the_experts_on_disk() {
     }
 }
 
+/// The hot-expert cache (phase 4b): the intent's `expert_cache_bytes` is host
+/// RAM here. The text is the same, the host row counts the cache (as the dry
+/// run does), and the status counters move: a second identical prompt reads
+/// nothing from the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_expert_cache_is_counted_in_the_host_row_and_in_the_status() {
+    let _serial = serial();
+    let Some(file) = model_file(Kind::Qwen3Moe) else {
+        return;
+    };
+    let mut disk = candle_intent(256);
+    disk.subsystems.insert(
+        aie_anatomy::Subsystem::RoutedExperts,
+        vec![aie_plan::Share::all(Tier::Disk)],
+    );
+    let (mut plain, _s0) = start(config(file.0.clone(), disk.clone()), "cache-0").await;
+    let want = collect(&mut plain, prompt(TEXT, 8)).await.0;
+    let plain_st = plain.status(StatusRequest {}).await.unwrap().into_inner();
+    assert_eq!(plain_st.expert_cache_budget, 0);
+    assert!(plain_st.expert_cache_misses > 0);
+    assert_eq!(plain_st.expert_cache_hits, 0);
+    let plain_rows: Vec<aie_worker::Measured> =
+        serde_json::from_str(&plain_st.memory_json).unwrap();
+
+    disk.expert_cache_bytes = 1 << 30;
+    let dry = aie_worker::dry_run(&config(file.0.clone(), disk.clone())).unwrap();
+    let (mut c, _s) = start(config(file.0.clone(), disk), "cache-1g").await;
+    assert_eq!(collect(&mut c, prompt(TEXT, 8)).await.0, want);
+    let first = c.status(StatusRequest {}).await.unwrap().into_inner();
+    assert_eq!(first.expert_cache_budget, 1 << 30);
+    assert!(first.expert_cache_misses > 0 && first.expert_cache_bytes_read > 0);
+    assert!(first.expert_cache_resident > 0);
+    // the cache takes what is on disk and no more, counted in the host row
+    let rows: Vec<aie_worker::Measured> = serde_json::from_str(&first.memory_json).unwrap();
+    assert_eq!(rows, dry.measured);
+    assert_eq!(
+        rows[0].compute,
+        plain_rows[0].compute + first.disk_tier_bytes
+    );
+    assert_eq!(collect(&mut c, prompt(TEXT, 8)).await.0, want);
+    let second = c.status(StatusRequest {}).await.unwrap().into_inner();
+    assert_eq!(
+        second.expert_cache_bytes_read,
+        first.expert_cache_bytes_read
+    );
+    assert_eq!(second.expert_cache_misses, first.expert_cache_misses);
+    assert!(second.expert_cache_hits > first.expert_cache_hits);
+}
+
 /// With `max_batch` 2, two requests at once get their own, correct text:
 /// the same as when each runs alone. The status says what is running.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

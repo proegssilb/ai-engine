@@ -258,3 +258,10 @@ pub fn disk_scratch_bytes(cfg: &Config, a: &Allocated, n_ctx: u64) -> u64 {
     let selected = (cfg.n_expert as u64).min(n * cfg.n_expert_used as u64);
     2 * selected * a.disk_expert_bytes()
 }
+
+/// The host RAM the hot-expert cache can take: its budget, but no more than
+/// the experts that live on disk (nothing else is cached). Counted in the
+/// host row next to [`disk_scratch_bytes`], by the dry run and the load alike.
+pub fn expert_cache_bytes(a: &Allocated, budget: u64) -> u64 {
+    budget.min(a.disk)
+}

@@ -2,9 +2,10 @@
 
 use crate::MoeMode;
 use crate::accounting::{self, Allocated};
+use crate::cache::CacheStats;
 use crate::config::{Arch, Config};
 use crate::kv::{BLOCK_SIZE, BlockPool, SeqKv};
-use crate::moe::{Moe, StackSource, split_experts};
+use crate::moe::{DiskCache, Moe, StackSource, split_experts};
 use crate::ops;
 use crate::placement::{Devices, Place, Placement};
 use aie_gguf::{Shard, TensorInfo};
@@ -431,6 +432,8 @@ pub struct Weights {
     alloc: Allocated,
     /// How many times a tensor crossed from one place to another.
     transfers: AtomicUsize,
+    /// The hot-expert cache of the experts on disk.
+    expert_cache: Arc<DiskCache>,
 }
 
 impl Weights {
@@ -440,7 +443,9 @@ impl Weights {
         placement: &Placement,
         devices: &Devices,
         moe: MoeMode,
+        expert_cache_bytes: u64,
     ) -> Result<Weights> {
+        let expert_cache = Arc::new(DiskCache::new(expert_cache_bytes));
         // Things this engine would silently get wrong: refuse them.
         for t in shards.iter().flat_map(|s| &s.gguf.tensors) {
             if t.name.starts_with("rope_factors_") {
@@ -581,7 +586,15 @@ impl Weights {
                     let gate = l.experts_on_disk(&name("ffn_gate_exps.weight"), gate_dims)?;
                     let up = l.experts_on_disk(&name("ffn_up_exps.weight"), gate_dims)?;
                     let down = l.experts_on_disk(&name("ffn_down_exps.weight"), down_dims)?;
-                    Ffn::Moe(Moe::new_streamed(router, gate, up, down, c.n_expert_used)?)
+                    Ffn::Moe(Moe::new_streamed(
+                        router,
+                        gate,
+                        up,
+                        down,
+                        c.n_expert_used,
+                        il,
+                        expert_cache.clone(),
+                    )?)
                 } else {
                     // the router's host copy (see `Moe`)
                     l.alloc
@@ -649,7 +662,13 @@ impl Weights {
             layers,
             alloc,
             transfers: AtomicUsize::new(0),
+            expert_cache,
         })
+    }
+
+    /// What the hot-expert cache has done so far.
+    pub fn expert_cache_stats(&self) -> CacheStats {
+        self.expert_cache.stats()
     }
 
     /// What the model holds, per place, counted while loading.

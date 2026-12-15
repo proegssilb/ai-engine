@@ -275,6 +275,15 @@ pub(crate) fn threads_for(cfg: &Config) -> usize {
     }
 }
 
+/// The host memory beyond weights and KV that reading experts from disk
+/// takes: the read buffers of a step, and the hot-expert cache (the intent's
+/// `expert_cache_bytes`, which for candle is host RAM, capped at the bytes
+/// that are on disk). Both the dry run and the live report use it.
+fn host_scratch(p: &Prepared, a: &aie_candle::Allocated, n_ctx: u64) -> u64 {
+    aie_candle::disk_scratch_bytes(&p.model_cfg, a, n_ctx)
+        + aie_candle::expert_cache_bytes(a, p.plan.expert_cache_bytes)
+}
+
 /// Plan and memory for a placement, without loading the weights.
 pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
     let p = prepare(cfg)?;
@@ -295,7 +304,7 @@ pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
             &predicted,
             kv,
             scratch,
-            aie_candle::disk_scratch_bytes(&p.model_cfg, &predicted, cfg.context.n_ctx.into()),
+            host_scratch(&p, &predicted, cfg.context.n_ctx.into()),
             aie_candle::gpu::mem_info,
         ),
         plan: p.plan,
@@ -314,6 +323,7 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
         &cfg.model,
         &aie_candle::LoadOptions {
             placement: Some(p.placement.clone()),
+            expert_cache_bytes: p.plan.expert_cache_bytes,
             ..aie_candle::LoadOptions::with_threads(threads)
         },
     )
@@ -340,8 +350,7 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
         Serving::queue(model.new_session(n_ctx))
     };
     let weight_bytes = files_size(&p.shards)?;
-    let disk_scratch =
-        aie_candle::disk_scratch_bytes(&p.model_cfg, model.allocated(), n_ctx.into());
+    let disk_scratch = host_scratch(&p, model.allocated(), n_ctx.into());
     let rows = memory_rows(
         model.allocated(),
         kv_tokens,
@@ -402,6 +411,7 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
     Ok(Loaded {
         serving,
         in_flight: Default::default(),
+        candle: Some(model.clone()),
         model,
         status,
         disk_ranges: Vec::new(),
@@ -412,7 +422,8 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
         threads: threads as i32,
         host_alloc: numa::HostAlloc {
             kv_cache: kv_on_host,
-            // the buffers that read experts from disk, as the dry run counts
+            // the buffers that read experts from disk and the expert cache,
+            // as the dry run counts them
             compute: disk_scratch,
         },
         chat: ChatMeta::read(meta),
