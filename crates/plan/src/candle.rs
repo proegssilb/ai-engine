@@ -769,6 +769,24 @@ mod tests {
     }
 
     #[test]
+    fn huge_byte_shares_do_not_overflow_or_index_out_of_range() {
+        let a = anatomy(3, true, false);
+        for b in [u64::MAX, u64::MAX / 2, 1 << 62] {
+            // must come back as a plan or an error, never a panic
+            let _ = plan(&a, &split_intent(Amount::Bytes(b)), 0);
+            let mut i = split_intent(Amount::Bytes(b));
+            i.subsystems.insert(
+                Subsystem::RoutedExperts,
+                vec![
+                    Share::new(Tier::Ram, Amount::Bytes(b)),
+                    Share::new(Tier::Disk, Amount::Bytes(b)),
+                ],
+            );
+            let _ = plan(&a, &i, 0);
+        }
+    }
+
+    #[test]
     fn a_plan_with_a_split_layer_round_trips_and_fits_by_expert() {
         let a = anatomy(3, true, false);
         let p = plan(&a, &split_intent(Amount::Fraction(0.6)), 0).unwrap();
