@@ -20,6 +20,14 @@ pub struct ContextParams {
     pub op_offload: bool,
     /// `None` = llama.cpp decides.
     pub flash_attn: Option<bool>,
+    /// Requests the candle engine runs at once (continuous batching); 0 =
+    /// one at a time, queued in the worker. llama.cpp ignores it.
+    #[serde(default)]
+    pub max_batch: usize,
+    /// Token positions of KV cache the candle batcher shares between its
+    /// requests; 0 = `n_ctx * max_batch`. llama.cpp ignores it.
+    #[serde(default)]
+    pub kv_tokens: u64,
 }
 
 impl Default for ContextParams {
@@ -34,6 +42,8 @@ impl Default for ContextParams {
             moe_cache_bytes: 0,
             op_offload: true,
             flash_attn: None,
+            max_batch: 0,
+            kv_tokens: 0,
         }
     }
 }

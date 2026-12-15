@@ -17,15 +17,13 @@
 //! than being quietly ignored. Serving (`generate`, `tokenize`, `status`) is
 //! shared with llama.cpp: it only sees the [`aie_backend`] traits.
 
-use crate::{ChatMeta, Config, DryRun, Loaded, Placement, numa};
+use crate::{ChatMeta, Config, DryRun, Loaded, Placement, Serving, numa};
 use aie_anatomy::Subsystem;
 use aie_candle::Place;
 use aie_plan::Tier;
 use aie_plan::candle::Map;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::Mutex;
 
 /// What both the load and the dry run start from: the files' headers, the
 /// plan, and where the engine will put every tensor, after refusing
@@ -156,8 +154,50 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
     })
 }
 
+/// How many token positions of KV cache the engine allocates, and how much
+/// scratch it needs, for these settings. `batched` is false for a model
+/// served one request at a time (the worker's queue): one context's worth.
+///
+/// A batcher's pool holds `kv_tokens` positions (0 = `n_ctx` for each of
+/// `max_batch` requests) and each step also holds one row of logits per
+/// request: `vocab` floats each.
+fn kv_and_scratch(
+    ctx: &aie_llama::ContextParams,
+    batched: bool,
+    model: &aie_candle::Config,
+    vocab: u64,
+) -> (u64, u64) {
+    let n_ctx = u64::from(ctx.n_ctx);
+    let scratch = aie_candle::scratch_bytes(model, n_ctx);
+    if !batched {
+        return (n_ctx, scratch);
+    }
+    let slots = ctx.max_batch.max(1) as u64;
+    let tokens = if ctx.kv_tokens > 0 {
+        ctx.kv_tokens
+    } else {
+        n_ctx.saturating_mul(slots)
+    };
+    (
+        tokens,
+        scratch.saturating_add(slots.saturating_mul(vocab).saturating_mul(4)),
+    )
+}
+
+/// The vocabulary size, from the shape of the embedding matrix (0 if the
+/// files have none).
+fn vocab_size(shards: &[aie_gguf::Shard]) -> u64 {
+    shards
+        .iter()
+        .flat_map(|s| &s.gguf.tensors)
+        .find(|t| t.name == "token_embd.weight")
+        .and_then(|t| t.dims.get(1).copied())
+        .unwrap_or(0)
+}
+
 /// One memory row per place the model uses: the weights and the KV pool
 /// for `n_ctx` tokens (rounded up to whole blocks) that the engine's accounting gives for it.
+/// (`n_ctx` is the pool's size in tokens: see [`kv_and_scratch`].)
 ///
 /// A GPU row also carries the GPU's `(free, total)` memory from `gpu_mem`
 /// (the daemon ignores a device row whose total is 0) and the engine's
@@ -222,13 +262,19 @@ pub(crate) fn threads_for(cfg: &Config) -> usize {
 pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
     let p = prepare(cfg)?;
     let predicted = aie_candle::predict(&p.model_cfg, &p.shards, &p.placement);
+    // the same choice as `load_candle` makes, from the model code the load
+    // would pick (no options force one)
+    let single = p.shards.len() == 1 && p.placement.single_place().is_some();
+    let own =
+        aie_candle::default_model_code(p.model_cfg.arch, single) == aie_candle::ModelCode::Own;
+    let (kv, scratch) = kv_and_scratch(
+        &cfg.context,
+        cfg.context.max_batch >= 1 && own,
+        &p.model_cfg,
+        vocab_size(&p.shards),
+    );
     Ok(DryRun {
-        measured: memory_rows(
-            &predicted,
-            u64::from(cfg.context.n_ctx),
-            aie_candle::scratch_bytes(&p.model_cfg, u64::from(cfg.context.n_ctx)),
-            aie_candle::gpu::mem_info,
-        ),
+        measured: memory_rows(&predicted, kv, scratch, aie_candle::gpu::mem_info),
         plan: p.plan,
     })
 }
@@ -252,12 +298,29 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
     let load_ms = t0.elapsed().as_millis() as u64;
 
     let n_ctx = cfg.context.n_ctx;
-    let session = model.new_session(n_ctx);
+    // Batching needs the engine's own model code; upstream's models, and a
+    // `max_batch` of 0, are served one request at a time.
+    let batched = cfg.context.max_batch >= 1 && model.model_code() == aie_candle::ModelCode::Own;
+    let (kv_tokens, scratch) =
+        kv_and_scratch(&cfg.context, batched, &p.model_cfg, vocab_size(&p.shards));
+    let serving = if batched {
+        let engine = model
+            .batcher(aie_candle::BatchOptions {
+                max_batch: cfg.context.max_batch,
+                kv_tokens: kv_tokens as usize,
+                step_tokens: aie_candle::BatchOptions::default().step_tokens,
+                n_ctx,
+            })
+            .map_err(|e| e.to_string())?;
+        Serving::Batch(engine)
+    } else {
+        Serving::queue(model.new_session(n_ctx))
+    };
     let weight_bytes = files_size(&p.shards)?;
     let rows = memory_rows(
         model.allocated(),
-        u64::from(n_ctx),
-        aie_candle::scratch_bytes(&p.model_cfg, u64::from(n_ctx)),
+        kv_tokens,
+        scratch,
         aie_candle::gpu::mem_info,
     );
     let kv_on_host = rows
@@ -309,8 +372,8 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
     };
     let meta = &p.shards.first().ok_or("the model has no files")?.gguf;
     Ok(Loaded {
-        ctx: Arc::new(Mutex::new(Box::new(session))),
-        cache_owner: Default::default(),
+        serving,
+        in_flight: Default::default(),
         model,
         status,
         disk_ranges: Vec::new(),

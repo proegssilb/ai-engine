@@ -58,6 +58,9 @@ pub async fn live_stats(w: &Worker) -> Value {
         // only decoded tokens took prefill time
         "prefill_tps": rate(st.prompt_tokens.saturating_sub(st.cached_tokens), st.prefill_ns),
         "decode_tps": rate(st.completion_tokens.saturating_sub(st.requests), st.decode_ns),
+        // the candle batcher's KV pool, in blocks of 16 tokens (0 for llama.cpp)
+        "kv_blocks_total": st.kv_blocks_total,
+        "kv_blocks_free": st.kv_blocks_free,
         "last_prefill_tps": st.last_prefill_tps,
         "last_decode_tps": st.last_decode_tps,
         "disk_tier_bytes": st.disk_tier_bytes,
@@ -75,6 +78,10 @@ pub async fn stats(st: State) -> Json<Value> {
         let mut s = live_stats(&w).await;
         if let Value::Object(m) = &mut s {
             m.insert("copy".into(), json!(w.copy));
+            // of this daemon's claims on the copy: running now, how many it
+            // runs at once, and the ones that wait (#19)
+            m.insert("active".into(), json!(w.active()));
+            m.insert("max_batch".into(), json!(w.capacity()));
             m.insert("queued".into(), json!(w.queued()));
         }
         match out.get_mut(&w.name) {

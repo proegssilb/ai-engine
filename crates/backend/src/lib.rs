@@ -32,6 +32,23 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Error {
+    const KV_EXHAUSTED: &'static str = "the request needs ";
+
+    /// A request that needs more KV cache blocks than the whole pool has.
+    pub fn kv_exhausted(needed: usize, total: usize) -> Error {
+        Error(format!(
+            "{}{needed} KV blocks but the pool has {total}",
+            Self::KV_EXHAUSTED
+        ))
+    }
+
+    /// Whether this is the error of [`Error::kv_exhausted`].
+    pub fn is_kv_exhausted(&self) -> bool {
+        self.0.starts_with(Self::KV_EXHAUSTED) && self.0.contains(" KV blocks ")
+    }
+}
+
 impl From<String> for Error {
     fn from(s: String) -> Self {
         Error(s)
@@ -97,6 +114,9 @@ pub struct Request {
     /// reuses the longest start it shares with it. `None` is one shared
     /// key for everyone who has no conversation of their own.
     pub cache_key: Option<u64>,
+    /// Keep the cache when the request ends, for a later one with the same
+    /// key. False frees it at once.
+    pub retain: bool,
     /// Set it to true to cancel: the engine stops the request as soon as it
     /// notices (between steps) and calls `done` with [`Stop::Caller`].
     pub cancel: Arc<AtomicBool>,
@@ -120,6 +140,12 @@ pub trait Engine: Send + Sync {
     /// an engine that has stopped) means the request was not queued, and
     /// none of its callbacks will be called.
     fn submit(&self, request: Request) -> Result<()>;
+
+    /// Why the engine has stopped for good, if it has: it refuses every
+    /// request and a new one must be made. `None` while it works.
+    fn failed(&self) -> Option<String> {
+        None
+    }
 
     /// A snapshot of the load, for status pages.
     fn stats(&self) -> EngineStats;
@@ -263,5 +289,16 @@ mod tests {
         assert_eq!(u.push(&[0xff, b'b']), "\u{fffd}b");
         assert_eq!(u.push(&euro[..1]), "");
         assert_eq!(u.finish(), "\u{fffd}");
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::Error;
+
+    #[test]
+    fn kv_exhausted_is_recognised() {
+        assert!(Error::kv_exhausted(9, 4).is_kv_exhausted());
+        assert!(!Error("empty prompt".into()).is_kv_exhausted());
     }
 }

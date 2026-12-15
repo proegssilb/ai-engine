@@ -385,7 +385,24 @@ one-request-per-worker limit; this is what closes #19.
   (prefix reuse, oldest evicted first). A failing or panicking step fails every
   request and kills the engine. Per-request prefill/decode times are the wall
   time of the shared steps. Own model code only.
-- **3d: worker and daemon** (one worker serving several requests).
+- **3d: worker and daemon** (one worker serving several requests). *Done.*
+  The worker has two ways to serve (`Serving` in `crates/worker/src/lib.rs`):
+  the queue (one context, requests in turn: llama.cpp, and candle with
+  `max_batch` 0 or upstream model code) and the batcher (candle's own model
+  code with `max_batch >= 1`). Both stream through `RequestStream`. A hang-up
+  sets the request's cancel flag. `StatusReply` carries `max_batch`,
+  `active_requests`, `queued_requests` and the KV block counts; the daemon
+  treats a copy as having `max_batch` places (`Worker::capacity`), fills one
+  copy's places before starting another, and `ps` shows `active`, `max_batch`
+  and `queued`. Config: `max_batch` (default 1: behaviour as before, now
+  through the batcher) and `kv_tokens` (default `n_ctx * max_batch`). The
+  memory accounting counts the pool, not `n_ctx`. `anonymous_cache = false`
+  sends `no_retain`, so such requests leave nothing in the batcher's cache.
+  If the batcher dies (a failing step, or a panic in a kernel that poisons
+  candle's global thread pool) the worker answers with an error and exits;
+  the daemon starts a new one with the next request. Still to do: the VM
+  throughput benchmark (`scripts/vm-candle-batch.sh`), after which the
+  default `max_batch` goes to 4.
 
 **Phase 4: the disk tier and expert placement.** Hot-expert cache, streamed
 cold experts, per-expert placement in the planner and the UI, NUMA binding.

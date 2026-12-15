@@ -745,7 +745,10 @@ pub async fn ps(st: State) -> Json<Value> {
             "context_length": w.n_ctx,
             // which copy, when the placement serves several (#17)
             "copy": w.copy,
-            // requests waiting for this copy, which serves one at a time (#19)
+            // Not Ollama's: requests running on this copy, how many it runs
+            // at once, and those waiting for a place (#19)
+            "active": w.active(),
+            "max_batch": w.capacity(),
             "queued": w.queued(),
         }));
     }

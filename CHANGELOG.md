@@ -15,6 +15,17 @@ stage of [docs/vision.md](docs/vision.md)).
   default). For now it runs on the CPU only, from one GGUF file, with every
   weight placed in RAM; other placements are refused with the reason.
   See [docs/backend-replacement.md](docs/backend-replacement.md).
+- Continuous batching for the candle backend: `max_batch` (config file or
+  `AIE_MAX_BATCH`, default 1) requests run together in one engine, sharing a
+  KV pool of `kv_tokens` (`AIE_KV_TOKENS`, default `n_ctx * max_batch`).
+  `ps` and `/api/aie/stats` show `active` and `max_batch` next to `queued`;
+  a worker's status reports its batch and KV block use.
+  `scripts/vm-candle-batch.sh` measures the throughput. Closes #19.
+  `max_batch` is at most 256. With the default of 1, candle models that run
+  on the engine's own model code go through the batcher with one slot, so
+  prompt caching follows the batcher's per-key retained sequences;
+  `AIE_MAX_BATCH=0` keeps the old one-request-at-a-time queue (models on
+  upstream's code always use it).
 
 ## [0.1.0] - 2026-12-13
 
