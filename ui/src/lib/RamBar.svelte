@@ -110,7 +110,7 @@
   {#each cacheLines as c (c.m.name)}
     <div class="legend muted" data-testid="expert-cache-line">
       <span style="color: {c.m.color}">{c.m.letter}</span>
-      <span title="The hot-expert cache of {c.m.title}: memory the engine owns, unlike the page cache below.">expert cache {size(c.cache.resident)}{#if c.cache.budget > 0} of {size(c.cache.budget)}{/if}</span>
+      <span title="The hot-expert cache of {c.m.title}: memory the engine owns, unlike the page cache below.">expert cache {size(c.cache.resident)}{#if c.cache.budget > 0}{" of "}{size(c.cache.budget)}{/if}</span>
       <span>{c.cache.hitRate === null ? 'no lookups' : `${Math.round(100 * c.cache.hitRate)}% hits`}</span>
       <span>{size(c.cache.bytes_read)} streamed</span>
     </div>
