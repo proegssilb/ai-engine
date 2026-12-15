@@ -536,7 +536,7 @@ impl Moe {
                 }
             }
             if !pairs.is_empty() {
-                on_gpu.push(g.run(x, &pairs, n > FUSED_MOE_PREFILL_ROWS, act)?);
+                on_gpu.push(g.run(x, &pairs, n > fused_moe_prefill_rows(), act)?);
             }
         }
         let cpu = self.forward_cpu(x, routed, act)?;
@@ -728,9 +728,23 @@ impl Streamed {
 /// The three matrices of an expert read from disk, shared with the cache.
 type StreamedExpert = (Arc<ChunkedMat>, Arc<ChunkedMat>, Arc<ChunkedMat>);
 
-/// From this many rows on, a fused-MoE call uses the kernel made for
-/// prefill; below it, the per-row kernel (see `Weights::forward_batch`).
-pub(crate) const FUSED_MOE_PREFILL_ROWS: usize = 32;
+/// Above this many rows a fused-MoE call uses the kernel made for prefill;
+/// up to it, the per-row kernel (see `Weights::forward_batch`). Measured on a
+/// V100, the prefill kernel (it dequantizes whole experts) was ~2.8x slower
+/// than the per-row one at 33 to 37 rows, so the default is well above that.
+/// `AIE_CANDLE_FUSED_MOE_PREFILL_ROWS=<n>` overrides it, to find the
+/// crossover on a given GPU (`32` was the earlier default).
+pub(crate) fn fused_moe_prefill_rows() -> usize {
+    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| {
+        std::env::var("AIE_CANDLE_FUSED_MOE_PREFILL_ROWS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(DEFAULT_FUSED_MOE_PREFILL_ROWS)
+    })
+}
+
+const DEFAULT_FUSED_MOE_PREFILL_ROWS: usize = 128;
 
 /// The hot experts of one layer on one GPU (phase 4e): the matrices of the
 /// chosen experts stacked as `(slots, rows, cols)` for gate, up and down,
