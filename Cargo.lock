@@ -59,6 +59,7 @@ version = "0.1.0"
 dependencies = [
  "aie-backend",
  "aie-gguf",
+ "aie-kernels",
  "aie-llama",
  "aie-sys",
  "aie-tokenizer",
@@ -94,6 +95,14 @@ dependencies = [
 [[package]]
 name = "aie-gguf"
 version = "0.1.0"
+
+[[package]]
+name = "aie-kernels"
+version = "0.1.0"
+dependencies = [
+ "candle-core",
+ "cudaforge",
+]
 
 [[package]]
 name = "aie-llama"

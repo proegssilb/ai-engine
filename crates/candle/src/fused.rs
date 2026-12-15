@@ -1,0 +1,56 @@
+//! The whole-GPU MoE layer: candle-transformers' `FusedMoeGGUF`, with the
+//! routing (softmax, top k, weights) done by one `aie-kernels` launch instead
+//! of seven candle ops. The expert matmuls are still candle's
+//! `moe_gemm_gguf`.
+
+use candle_core::quantized::QTensor;
+use candle_core::{D, DType, Result, Tensor};
+use candle_nn::{Activation, Linear, Module};
+use std::sync::Arc;
+
+pub(crate) struct FusedMoe {
+    /// The router, `[experts, width]` in F32.
+    pub gate: Linear,
+    pub gate_experts: Arc<QTensor>,
+    pub up_experts: Arc<QTensor>,
+    pub down_experts: Arc<QTensor>,
+    pub act: Activation,
+    /// Divide the picked experts' weights by their sum.
+    pub norm_topk_prob: bool,
+    pub num_experts_per_tok: usize,
+    /// What the kernel's prefill path rounds its input to.
+    pub dtype: DType,
+}
+
+impl FusedMoe {
+    /// `xs` is `[tokens, width]`; `is_prefill` picks `moe_gemm_gguf`'s
+    /// many-rows kernel.
+    pub fn forward(&self, xs: &Tensor, is_prefill: bool) -> Result<Tensor> {
+        let (num_tokens, hidden_dim) = xs.dims2()?;
+        let original_dtype = xs.dtype();
+        let xs = xs.to_dtype(DType::F32)?;
+        let logits = self.gate.forward(&xs)?;
+        let routing =
+            aie_kernels::topk_softmax(&logits, self.num_experts_per_tok, self.norm_topk_prob)?;
+        // (expert, slot) pairs ordered by expert, as moe_gemm_gguf wants them
+        let (expert_ids, sorted_token_ids) = routing.ids.flatten_all()?.sort_last_dim(true)?;
+        let gemm = |input: &Tensor, experts: &QTensor, weights: &Option<Tensor>| {
+            candle_nn::moe::moe_gemm_gguf(
+                input,
+                experts,
+                weights,
+                &sorted_token_ids,
+                &expert_ids,
+                self.num_experts_per_tok,
+                is_prefill,
+                self.dtype,
+            )
+        };
+        let gate = gemm(&xs, &self.gate_experts, &None)?;
+        let up = gemm(&xs, &self.up_experts, &None)?;
+        let down_inputs = (up * gate.apply(&self.act)?)?;
+        let ys = gemm(&down_inputs, &self.down_experts, &Some(routing.weights))?;
+        let ys = ys.reshape((num_tokens, (), hidden_dim))?.sum(D::Minus2)?;
+        ys.to_dtype(original_dtype)
+    }
+}
