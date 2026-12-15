@@ -19,6 +19,9 @@
 //!   experts each step selects are read with positioned reads, and with
 //!   `--expert-cache-mb N` the most recently used ones stay in a cache of
 //!   N MiB of RAM (phase 4b; the default 0 is phase 4a: nothing cached).
+//!   `--drop-page-cache off` keeps the kernel's page cache of what is read
+//!   (the default `on` drops it after each read, so the cache is not
+//!   doubled; under a memory cap that can leave memory unused).
 //!   On the CPU it is the whole model with experts on
 //!   disk; with `--device cuda:N` it is the hybrid placement (attention on the
 //!   GPU, routers in RAM, experts on disk). Our own code only. Bench it under
@@ -65,6 +68,9 @@ struct Args {
     batch: usize,
     /// `--expert-cache-mb N`: RAM for the hot-expert cache, in bytes.
     expert_ram_cache_bytes: u64,
+    /// `--drop-page-cache on|off`: `posix_fadvise(DONTNEED)` after each
+    /// expert read from disk (default on).
+    drop_page_cache: bool,
 }
 
 fn parse_moe(s: &str) -> Result<MoeMode, String> {
@@ -75,7 +81,7 @@ fn parse_moe(s: &str) -> Result<MoeMode, String> {
     }
 }
 
-const USAGE: &str = "usage: bench <gguf> [--prompt-tokens N] [--gen N] [--threads N] [--moe one-job|per-expert] [--rounds N] [--device cpu|cuda:N] [--experts cpu|disk] [--split-gpus] [--model-code own|upstream] [--parity N] [--batch N] [--expert-cache-mb N]";
+const USAGE: &str = "usage: bench <gguf> [--prompt-tokens N] [--gen N] [--threads N] [--moe one-job|per-expert] [--rounds N] [--device cpu|cuda:N] [--experts cpu|disk] [--split-gpus] [--model-code own|upstream] [--parity N] [--batch N] [--expert-cache-mb N] [--drop-page-cache on|off]";
 
 fn parse_args() -> Result<Args, String> {
     let mut path = None;
@@ -94,6 +100,7 @@ fn parse_args() -> Result<Args, String> {
         parity: 0,
         batch: 0,
         expert_ram_cache_bytes: 0,
+        drop_page_cache: true,
     };
     if let Ok(v) = std::env::var("AIE_CANDLE_MOE") {
         a.moe = parse_moe(&v)?;
@@ -114,6 +121,13 @@ fn parse_args() -> Result<Args, String> {
             }
             "--batch" => a.batch = num(value(&arg)?)?,
             "--expert-cache-mb" => a.expert_ram_cache_bytes = (num(value(&arg)?)? as u64) << 20,
+            "--drop-page-cache" => {
+                a.drop_page_cache = match value(&arg)?.as_str() {
+                    "on" | "1" | "true" => true,
+                    "off" | "0" | "false" => false,
+                    v => return Err(format!("--drop-page-cache takes on or off, not {v:?}")),
+                }
+            }
             "--parity" => a.parity = num(value(&arg)?)?,
             "--split-gpus" => a.split_gpus = true,
             "--experts" => match value(&arg)?.as_str() {
@@ -313,7 +327,7 @@ fn report_cache(model: &Model) {
     }
     let lookups = (c.hits + c.misses).max(1);
     println!(
-        "expert cache: budget {} MiB, holds {} MiB in {} experts; {} hits, {} misses ({:.1}% hit), {} evictions; read {:.2} GiB in {:.1} s",
+        "expert cache: budget {} MiB, holds {} MiB in {} experts; {} hits, {} misses ({:.1}% hit), {} evictions, {} not admitted; read {:.2} GiB in {:.1} s",
         c.budget >> 20,
         c.resident_bytes >> 20,
         c.entries,
@@ -321,6 +335,7 @@ fn report_cache(model: &Model) {
         c.misses,
         100.0 * c.hits as f64 / lookups as f64,
         c.evictions,
+        c.rejected,
         c.bytes_read as f64 / (1u64 << 30) as f64,
         c.read_ns as f64 / 1e9
     );
@@ -336,6 +351,7 @@ fn main() {
         moe: a.moe,
         model_code: a.code,
         expert_ram_cache_bytes: a.expert_ram_cache_bytes,
+        drop_page_cache: a.drop_page_cache,
         ..Default::default()
     };
     if a.split_gpus {
@@ -365,9 +381,10 @@ fn main() {
             "layers split over cuda:0 and cuda:1".to_string()
         } else if a.experts_disk {
             format!(
-                "{} with routed experts on disk (cache {} MiB)",
+                "{} with routed experts on disk (cache {} MiB, page cache dropped: {})",
                 a.cuda.map_or("cpu".to_string(), |n| format!("cuda:{n}")),
-                a.expert_ram_cache_bytes >> 20
+                a.expert_ram_cache_bytes >> 20,
+                a.drop_page_cache
             )
         } else if a.experts_cpu {
             format!(

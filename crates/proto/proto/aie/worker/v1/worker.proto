@@ -12,9 +12,20 @@ service Worker {
   // the last event is Done. Dropping the stream cancels generation.
   rpc Generate(GenerateRequest) returns (stream GenerateEvent);
   rpc Tokenize(TokenizeRequest) returns (TokenizeReply);
+  // The candle engine's routing profile so far (which experts the router
+  // picked, decayed counts), for the daemon to keep per model. Empty on
+  // llama.cpp and on models without routed experts.
+  rpc RoutingProfile(RoutingProfileRequest) returns (RoutingProfileReply);
 }
 
 message StatusRequest {}
+
+message RoutingProfileRequest {}
+
+message RoutingProfileReply {
+  // aie_plan::candle::RoutingProfile as JSON; empty when there is none.
+  string profile_json = 1;
+}
 
 message StatusReply {
   string model_path = 1;
@@ -86,6 +97,9 @@ message StatusReply {
   uint64 expert_cache_evictions = 34;
   uint64 expert_cache_bytes_read = 35;
   uint64 expert_cache_read_ns = 36;
+  // Reads the cache did not keep: the experts they would have pushed out
+  // were used more (admission by usage counts).
+  uint64 expert_cache_rejected = 37;
 }
 
 message ChatMessage {

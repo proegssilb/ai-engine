@@ -19,6 +19,7 @@ use crate::MoeMode;
 use crate::cache::{ExpertCache, Key};
 use crate::config::Activation;
 use crate::ops;
+use crate::usage::Usage;
 use candle_core::quantized::ggml_file::qtensor_from_ggml;
 use candle_core::quantized::{GgmlDType, QMatMul, QTensor, QuantizedType};
 use candle_core::{DType, Device, Result, Tensor};
@@ -334,6 +335,9 @@ pub struct Moe {
     router_rows: Vec<f32>,
     experts: Experts,
     n_used: usize,
+    /// Where to count which experts get tokens: the layer's number and the
+    /// model's counts (none = not counted).
+    usage: Option<(usize, Arc<Usage>)>,
 }
 
 /// The experts of one layer, in the form [`MoeMode`] asked for.
@@ -386,7 +390,14 @@ impl Moe {
             router_rows,
             experts,
             n_used,
+            usage: None,
         })
+    }
+
+    /// Count the experts this block picks in `usage`, as layer `layer`.
+    pub(crate) fn with_usage(mut self, layer: usize, usage: Arc<Usage>) -> Moe {
+        self.usage = Some((layer, usage));
+        self
     }
 
     /// A block whose experts stay in the file: `gate`, `up` and `down` say
@@ -452,6 +463,7 @@ impl Moe {
                 cache,
             })),
             n_used,
+            usage: None,
         })
     }
 
@@ -485,6 +497,16 @@ impl Moe {
                 routed[e].0.push(token);
                 routed[e].1.push(w);
             }
+        }
+        if let Some((layer, usage)) = &self.usage {
+            usage.record(
+                *layer,
+                routed
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (t, _))| !t.is_empty())
+                    .map(|(e, _)| e),
+            );
         }
         match &self.experts {
             Experts::Chunked(experts) => {

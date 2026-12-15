@@ -35,6 +35,9 @@ struct Prepared {
     placement: aie_candle::Placement,
     model_cfg: aie_candle::Config,
     warnings: Vec<String>,
+    /// What the routing profile says about the model (empty: no profile, or
+    /// one that does not fit it).
+    hints: aie_plan::candle::Hints,
 }
 
 /// The candle engine's place for a tier: RAM is the CPU, `Gpu(n)` is CUDA
@@ -80,6 +83,7 @@ fn plan_for_candle(
     anatomy: &aie_anatomy::Anatomy,
     intent: &aie_plan::Intent,
     gpus: u32,
+    hints: &aie_plan::candle::Hints,
 ) -> Result<aie_plan::Plan, String> {
     let mut intent = intent.clone();
     // the planner splits experts inside a layer for this engine only
@@ -101,7 +105,7 @@ fn plan_for_candle(
         // head put there
         let mut first = intent.clone();
         first.output = Some(Tier::Ram);
-        let home = aie_plan::plan(anatomy, &first, gpus)
+        let home = aie_plan::plan_with_hints(anatomy, &first, gpus, hints)
             .map_err(|e| e.to_string())?
             .layer_home
             .last()
@@ -109,7 +113,28 @@ fn plan_for_candle(
             .unwrap_or(Tier::Ram);
         intent.output = Some(home);
     }
-    aie_plan::plan(anatomy, &intent, gpus).map_err(|e| e.to_string())
+    aie_plan::plan_with_hints(anatomy, &intent, gpus, hints).map_err(|e| e.to_string())
+}
+
+/// The hints in the routing profile file, if there is one and it fits the
+/// model. A file that does not (damaged, another model's, another version)
+/// is ignored with a warning: the profile is never trusted.
+fn read_hints(
+    path: Option<&Path>,
+    anatomy: &aie_anatomy::Anatomy,
+    warnings: &mut Vec<String>,
+) -> aie_plan::candle::Hints {
+    let Some(path) = path.filter(|p| p.exists()) else {
+        return Default::default();
+    };
+    match crate::profile::load(path).and_then(|p| aie_plan::candle::Hints::from_profile(p, anatomy))
+    {
+        Ok(h) => h,
+        Err(e) => {
+            warnings.push(format!("ignoring the routing profile: {e}"));
+            Default::default()
+        }
+    }
 }
 
 /// Refuse a placement that names GPUs (`named` is the highest GPU number + 1,
@@ -149,7 +174,17 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
     // automatic spread over GPUs see the machine. Without CUDA there are
     // none (and `named` is 0, checked above).
     let gpus = u32::try_from(aie_candle::gpu::device_count()).unwrap_or(u32::MAX);
-    let plan = plan_for_candle(&anatomy, intent, gpus)?;
+    let mut warnings = Vec::new();
+    let hints = if anatomy.moe.is_some() {
+        read_hints(
+            cfg.candle.routing_profile.as_deref(),
+            &anatomy,
+            &mut warnings,
+        )
+    } else {
+        Default::default()
+    };
+    let plan = plan_for_candle(&anatomy, intent, gpus, &hints)?;
     let map = aie_plan::candle::compile(&anatomy, &plan, gpus).map_err(|e| e.to_string())?;
     if let Tier::Gpu(n) = map.embeddings {
         return Err(format!(
@@ -157,7 +192,6 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
              on the host, so place them in RAM"
         ));
     }
-    let mut warnings = Vec::new();
     if intent.host_node.is_some() {
         warnings.push(
             "the candle backend ignores host_node: it doesn't bind to a NUMA node yet".into(),
@@ -172,6 +206,7 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
         plan,
         model_cfg,
         warnings,
+        hints,
     })
 }
 
@@ -331,6 +366,10 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
         &aie_candle::LoadOptions {
             placement: Some(p.placement.clone()),
             expert_ram_cache_bytes: p.plan.expert_ram_cache_bytes,
+            drop_page_cache: cfg.candle.drop_page_cache,
+            // the profile's counts are where this run's start, so the
+            // profile keeps accumulating across loads
+            usage_seed: p.hints.profile().map(|pr| pr.counts.clone()),
             ..aie_candle::LoadOptions::with_threads(threads)
         },
     )
@@ -502,7 +541,7 @@ mod tests {
             Subsystem::RoutedExperts,
             vec![aie_plan::Share::all(Tier::Ram)],
         );
-        let plan = plan_for_candle(&a, &intent, 1).unwrap();
+        let plan = plan_for_candle(&a, &intent, 1, &Default::default()).unwrap();
         let map = aie_plan::candle::compile(&a, &plan, 1).unwrap();
         let p = to_placement(&map);
         assert_eq!(p.home(1), Place::Cuda(0));
@@ -525,7 +564,7 @@ mod tests {
             Subsystem::RoutedExperts,
             vec![aie_plan::Share::all(Tier::Disk)],
         );
-        let plan = plan_for_candle(&a, &intent, 0).unwrap();
+        let plan = plan_for_candle(&a, &intent, 0, &Default::default()).unwrap();
         let map = aie_plan::candle::compile(&a, &plan, 0).unwrap();
         let p = to_placement(&map);
         assert_eq!(p.on_disk.len(), 6, "{:?}", p.on_disk);
@@ -542,7 +581,7 @@ mod tests {
                 aie_plan::Share::all(Tier::Ram),
             ],
         );
-        let plan = plan_for_candle(&a, &intent, 0).unwrap();
+        let plan = plan_for_candle(&a, &intent, 0, &Default::default()).unwrap();
         let p = to_placement(&aie_plan::candle::compile(&a, &plan, 0).unwrap());
         assert_eq!(p.on_disk.len(), 3);
         // attention on disk is refused with the reason
@@ -550,7 +589,7 @@ mod tests {
         intent
             .subsystems
             .insert(Subsystem::Attention, vec![aie_plan::Share::all(Tier::Disk)]);
-        let plan = plan_for_candle(&a, &intent, 0).unwrap();
+        let plan = plan_for_candle(&a, &intent, 0, &Default::default()).unwrap();
         let e = aie_plan::candle::compile(&a, &plan, 0)
             .unwrap_err()
             .to_string();
@@ -570,7 +609,7 @@ mod tests {
                 aie_plan::Share::all(Tier::Disk),
             ],
         );
-        let plan = plan_for_candle(&a, &intent, 0).unwrap();
+        let plan = plan_for_candle(&a, &intent, 0, &Default::default()).unwrap();
         let map = aie_plan::candle::compile(&a, &plan, 0).unwrap();
         let p = to_placement(&map);
         // 5 of the 8 experts in RAM: layer 0 and the first expert of layer 1

@@ -49,6 +49,18 @@ pub struct Config {
     /// Token positions of KV cache a candle worker shares between its
     /// requests; 0 = `n_ctx * max_batch`. `AIE_KV_TOKENS` overrides the file.
     pub kv_tokens: u64,
+    /// Whether a candle worker tells the kernel to drop the page-cache pages
+    /// of the experts it reads from disk (`posix_fadvise(DONTNEED)`). On by
+    /// default, so its expert cache is not doubled by the page cache; under
+    /// a memory cap that can leave memory unused, so it can be turned off.
+    /// `AIE_CANDLE_DROP_PAGE_CACHE` (0 or 1) overrides the file.
+    pub candle_drop_page_cache: bool,
+    /// Whether the daemon keeps a routing profile per candle model (which
+    /// experts the router picks) and plans with it: the most used experts
+    /// stay in RAM when only some fit. On by default; off, experts are the
+    /// lowest numbers first and no profile is read or written.
+    /// `AIE_ROUTING_PROFILES` (0 or 1) overrides the file.
+    pub routing_profiles: bool,
     /// API keys for the endpoints that change models or placements (see
     /// `api::auth`). Empty: they are open. From `api_keys` in config.toml
     /// plus `AIE_API_KEY`.
@@ -74,6 +86,8 @@ struct File {
     anonymous_cache: Option<bool>,
     max_batch: Option<usize>,
     kv_tokens: Option<u64>,
+    candle_drop_page_cache: Option<bool>,
+    routing_profiles: Option<bool>,
     api_keys: Option<Vec<String>>,
 }
 
@@ -96,6 +110,8 @@ impl Config {
             anonymous_cache: true,
             max_batch: 4,
             kv_tokens: 0,
+            candle_drop_page_cache: true,
+            routing_profiles: true,
             api_keys: Vec::new(),
             worker_exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ai-engine")),
         }
@@ -154,6 +170,12 @@ impl Config {
             if let Some(v) = f.kv_tokens {
                 c.kv_tokens = v;
             }
+            if let Some(v) = f.candle_drop_page_cache {
+                c.candle_drop_page_cache = v;
+            }
+            if let Some(v) = f.routing_profiles {
+                c.routing_profiles = v;
+            }
             if let Some(v) = f.api_keys {
                 // a blank key would be one anybody could send
                 if v.iter().any(|k| k.trim().is_empty()) {
@@ -178,6 +200,14 @@ impl Config {
                 .trim()
                 .parse()
                 .map_err(|_| format!("AIE_KV_TOKENS: not a number: {v:?}"))?;
+        }
+        for (var, field) in [
+            ("AIE_CANDLE_DROP_PAGE_CACHE", &mut c.candle_drop_page_cache),
+            ("AIE_ROUTING_PROFILES", &mut c.routing_profiles),
+        ] {
+            if let Ok(v) = std::env::var(var) {
+                *field = parse_bool(&v).ok_or(format!("{var}: not 0 or 1: {v:?}"))?;
+            }
         }
         if let Ok(k) = std::env::var("AIE_API_KEY")
             && !k.trim().is_empty()
@@ -253,6 +283,15 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
     (any && num.is_empty()).then(|| Duration::from_secs_f64(total))
 }
 
+/// `1`, `true`, `on`, `yes` or `0`, `false`, `off`, `no` (any case).
+pub fn parse_bool(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// The most requests one batching engine may run together.
 pub const MAX_BATCH_LIMIT: usize = 256;
 
@@ -274,6 +313,27 @@ mod tests {
         assert_eq!(check_max_batch(0), Ok(0));
         assert_eq!(check_max_batch(256), Ok(256));
         assert!(check_max_batch(257).unwrap_err().contains("256"));
+    }
+
+    #[test]
+    fn switches_read_the_usual_spellings() {
+        for t in ["1", "true", "ON", " yes "] {
+            assert_eq!(parse_bool(t), Some(true), "{t}");
+        }
+        for f in ["0", "false", "Off", "no"] {
+            assert_eq!(parse_bool(f), Some(false), "{f}");
+        }
+        assert_eq!(parse_bool(""), None);
+        assert_eq!(parse_bool("2"), None);
+        // both settings are on by default and can be named in config.toml
+        let c = Config::new("/h".into());
+        assert!(c.candle_drop_page_cache && c.routing_profiles);
+        let f: File =
+            toml::from_str("candle_drop_page_cache = false\nrouting_profiles = false").unwrap();
+        assert_eq!(
+            (f.candle_drop_page_cache, f.routing_profiles),
+            (Some(false), Some(false))
+        );
     }
 
     #[test]

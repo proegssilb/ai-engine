@@ -10,6 +10,7 @@
 mod candle_backend;
 pub mod chat;
 pub mod numa;
+pub mod profile;
 /// llama.cpp's dry-run memory row, for callers of [`dry_run`].
 pub use aie_llama::fit::Measured;
 pub mod ram_tier;
@@ -72,6 +73,33 @@ pub struct Config {
     /// placement unloads them first. A real load ignores it.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub reclaim: std::collections::BTreeMap<String, u64>,
+    /// Settings for the candle engine only.
+    #[serde(default)]
+    pub candle: CandleSettings,
+}
+
+/// What the daemon tells a candle worker beyond the placement.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CandleSettings {
+    /// Tell the kernel to drop the page-cache pages of each expert read from
+    /// disk (`posix_fadvise(DONTNEED)`), so the expert cache is not doubled
+    /// by the page cache. On by default; under a memory cap it may leave
+    /// memory unused, so it can be turned off.
+    pub drop_page_cache: bool,
+    /// The routing profile file of this model (phase 4d): read when
+    /// planning (if it exists and fits the model), to keep the most used
+    /// experts in RAM. The daemon writes it; the worker never does.
+    pub routing_profile: Option<PathBuf>,
+}
+
+impl Default for CandleSettings {
+    fn default() -> Self {
+        CandleSettings {
+            drop_page_cache: true,
+            routing_profile: None,
+        }
+    }
 }
 
 impl Config {
@@ -936,6 +964,7 @@ impl Worker for Service {
             st.expert_cache_evictions = c.evictions;
             st.expert_cache_bytes_read = c.bytes_read;
             st.expert_cache_read_ns = c.read_ns;
+            st.expert_cache_rejected = c.rejected;
         }
         st.ram_tier_json = serde_json::to_string(&ram_tier::status()).unwrap_or_default();
         st.host_json = numa::report_json(
@@ -952,6 +981,21 @@ impl Worker for Service {
             .map(|(path, ranges)| aie_llama::residency::resident_file_bytes(path, ranges))
             .sum();
         Ok(Response::new(st))
+    }
+
+    async fn routing_profile(
+        &self,
+        _: Request<pb::RoutingProfileRequest>,
+    ) -> Result<Response<pb::RoutingProfileReply>, Status> {
+        let profile_json = self
+            .0
+            .candle
+            .as_ref()
+            .and_then(|m| m.routing_usage())
+            .and_then(|u| profile::from_usage(&u))
+            .and_then(|p| serde_json::to_string(&p).ok())
+            .unwrap_or_default();
+        Ok(Response::new(pb::RoutingProfileReply { profile_json }))
     }
 
     async fn tokenize(
@@ -1359,6 +1403,7 @@ mod tests {
             pin: Default::default(),
             context: Default::default(),
             reclaim: Default::default(),
+            candle: Default::default(),
         };
         let mut intent = Intent::all_on(Tier::Ram, 128);
         assert_eq!(

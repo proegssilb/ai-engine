@@ -207,6 +207,31 @@ pub struct Manager {
     /// Start workers in a systemd user scope with swap forbidden: holds the
     /// RAM tier without root, mlock or a driver (spikes/memory, phase C).
     swap_free_scope: bool,
+    /// When each copy's routing profile was last saved (see
+    /// [`Manager::save_profile`]).
+    profile_saved: StdMutex<HashMap<(String, u32), Instant>>,
+}
+
+/// How often a running candle worker's routing profile is saved.
+const PROFILE_EVERY: Duration = Duration::from_secs(60);
+
+/// What names a model's routing profile: its blob's digest when the file is
+/// in a store (a store path is a link to `blobs/sha256/<digest>`), else a
+/// hash of its real path. A split model is named by its first file.
+pub fn profile_key(model: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let real = std::fs::canonicalize(model).unwrap_or_else(|_| model.to_path_buf());
+    let name = real.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let in_blobs = real
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|d| d == "sha256");
+    if in_blobs && name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return name.to_ascii_lowercase();
+    }
+    let hash = Sha256::digest(real.as_os_str().as_encoded_bytes());
+    let hex: String = hash.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    format!("path-{hex}")
 }
 
 /// Can workers be started with swap forbidden from here? Only outside a
@@ -257,7 +282,57 @@ impl Manager {
             sessions: StdMutex::new(HashMap::new()),
             session_hash: std::hash::RandomState::new(),
             swap_free_scope,
+            profile_saved: StdMutex::new(HashMap::new()),
         })
+    }
+
+    /// Where a model's routing profile lives (`<home>/profiles/<key>.json`),
+    /// `None` when profiles are switched off.
+    pub fn profile_path(&self, model: &Path) -> Option<PathBuf> {
+        self.cfg.routing_profiles.then(|| {
+            self.cfg
+                .home
+                .join("profiles")
+                .join(format!("{}.json", profile_key(model)))
+        })
+    }
+
+    /// Ask a worker for its routing profile and keep it in the model's file.
+    /// Best effort: a worker that is gone, slow, or has nothing to say
+    /// (llama.cpp, no routed experts, nothing routed yet) leaves the file as
+    /// it was. The worker started from the file's counts, so what it sends
+    /// already includes them.
+    pub async fn save_profile(&self, w: &Worker) {
+        let Some(path) = self.profile_path(&w.model_path) else {
+            return;
+        };
+        self.profile_saved
+            .lock()
+            .unwrap()
+            .insert((w.name.clone(), w.copy), Instant::now());
+        let mut client = w.client();
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.routing_profile(aie_proto::worker::RoutingProfileRequest {}),
+        )
+        .await;
+        let Ok(Ok(reply)) = reply else {
+            return;
+        };
+        let Ok(profile) = serde_json::from_str::<aie_plan::candle::RoutingProfile>(
+            &reply.into_inner().profile_json,
+        ) else {
+            return;
+        };
+        if profile.steps == 0 {
+            return;
+        }
+        let name = w.name.clone();
+        let saved =
+            tokio::task::spawn_blocking(move || aie_worker::profile::save(&path, &profile)).await;
+        if let Ok(Err(e)) = saved {
+            eprintln!("routing profile of {name}: {e}");
+        }
     }
 
     pub fn config(&self) -> &Config {
@@ -517,6 +592,12 @@ impl Manager {
                 kv_tokens: self.cfg.kv_tokens,
                 ..Default::default()
             },
+            candle: aie_worker::CandleSettings {
+                drop_page_cache: self.cfg.candle_drop_page_cache,
+                // the worker reads it when it plans; a missing or unfitting
+                // file is ignored there
+                routing_profile: self.profile_path(&spec.path),
+            },
         }
     }
 
@@ -699,6 +780,7 @@ impl Manager {
             return false;
         };
         for w in &ws {
+            self.save_profile(w).await;
             stop(w).await;
         }
         !ws.is_empty()
@@ -707,6 +789,7 @@ impl Manager {
     /// Stop one copy.
     async fn unload_one(&self, w: &Arc<Worker>) {
         self.forget(w).await;
+        self.save_profile(w).await;
         stop(w).await;
     }
 
@@ -760,6 +843,22 @@ impl Manager {
 
     /// Unload idle workers whose keep-alive has run out; call periodically.
     pub async fn reap(&self) {
+        // keep the routing profiles of running models fresh, in case the
+        // daemon or a worker dies before it can save at unload
+        if self.cfg.routing_profiles {
+            for w in self.list().await {
+                let due = {
+                    let mut saved = self.profile_saved.lock().unwrap();
+                    let at = saved
+                        .entry((w.name.clone(), w.copy))
+                        .or_insert_with(Instant::now);
+                    at.elapsed() >= PROFILE_EVERY
+                };
+                if due && !w.retired.load(Ordering::SeqCst) {
+                    self.save_profile(&w).await;
+                }
+            }
+        }
         let expired: Vec<Arc<Worker>> = self
             .list()
             .await
@@ -882,6 +981,63 @@ fn error_reason(stderr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_models_profile_is_named_by_its_blob_digest_or_its_path() {
+        let d = std::env::temp_dir().join(format!("aie-profkey-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let blobs = d.join("store/blobs/sha256");
+        std::fs::create_dir_all(&blobs).unwrap();
+        let digest = "ab".repeat(32);
+        std::fs::write(blobs.join(&digest), b"x").unwrap();
+        std::fs::create_dir_all(d.join("models")).unwrap();
+        let link = d.join("models/m.gguf");
+        std::os::unix::fs::symlink(blobs.join(&digest), &link).unwrap();
+        // through a store link or directly: the digest
+        assert_eq!(profile_key(&link), digest);
+        assert_eq!(profile_key(&blobs.join(&digest)), digest);
+        // a file elsewhere: a hash of where it is, stable, and its own
+        let (a, b) = (d.join("a.gguf"), d.join("b.gguf"));
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&b, b"x").unwrap();
+        let (ka, kb) = (profile_key(&a), profile_key(&b));
+        assert!(ka.starts_with("path-") && ka.len() == 5 + 32, "{ka}");
+        assert_eq!(profile_key(&a), ka);
+        assert_ne!(ka, kb);
+        // never anything that could leave the profiles directory
+        assert!(!ka.contains('/') && !profile_key(Path::new("../x/..")).contains('/'));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn candle_settings_reach_the_worker_and_profiles_can_be_switched_off() {
+        let home = std::env::temp_dir().join("aie-workers-test-settings");
+        let spec = LoadSpec {
+            name: "m".into(),
+            path: home.join("m.gguf"),
+            placement: Placement::Auto {
+                n_ctx_min: 512,
+                margin: 0,
+            },
+            n_ctx: 512,
+        };
+        let mut cfg = Config::new(home.clone());
+        let on = Manager::new(cfg.clone()).worker_config(&spec);
+        assert!(on.candle.drop_page_cache);
+        let want = home
+            .join("profiles")
+            .join(format!("{}.json", profile_key(&spec.path)));
+        assert_eq!(on.candle.routing_profile, Some(want));
+        cfg.candle_drop_page_cache = false;
+        cfg.routing_profiles = false;
+        let off = Manager::new(cfg).worker_config(&spec);
+        assert!(!off.candle.drop_page_cache);
+        assert_eq!(off.candle.routing_profile, None);
+        // and the setting survives the trip to the worker as JSON
+        let back: aie_worker::Config =
+            serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert!(!back.candle.drop_page_cache);
+    }
 
     #[test]
     fn only_a_candle_worker_gets_thread_variables() {

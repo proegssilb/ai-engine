@@ -65,6 +65,7 @@ mod placement;
 mod reader;
 mod sampler;
 mod upstream;
+pub mod usage;
 mod weights;
 
 use aie_backend::{Error, Generation, Result, Sampling, Stop, Token};
@@ -180,6 +181,13 @@ pub struct LoadOptions {
     /// Threads that do the disk reads for streamed experts (at least 1), so
     /// the pool's threads wait on a channel instead of in `pread`.
     pub reader_threads: usize,
+    /// Steps per halving of the experts' usage counts (0 = never): see
+    /// [`usage`]. The counts drive the cache's admission and the routing
+    /// profile.
+    pub usage_halflife: u64,
+    /// Counts to start from, `[layer][expert]` (a routing profile's). A
+    /// table of another shape is ignored.
+    pub usage_seed: Option<Vec<Vec<f32>>>,
 }
 
 /// How a mixture-of-experts layer runs on the CPU. Chosen when loading,
@@ -206,6 +214,8 @@ impl Default for LoadOptions {
             expert_ram_cache_bytes: 0,
             drop_page_cache: true,
             reader_threads: 2,
+            usage_halflife: usage::DEFAULT_HALFLIFE,
+            usage_seed: None,
         }
     }
 }
@@ -218,6 +228,17 @@ impl LoadOptions {
             ..Default::default()
         }
     }
+}
+
+/// What [`Model::routing_usage`] reports.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoutingUsage {
+    /// `[layer][expert]`, in steps (see [`usage`]).
+    pub counts: Vec<Vec<f32>>,
+    /// Forward steps counted since loading (the busiest layer's).
+    pub steps: u64,
+    /// Steps per halving.
+    pub halflife: u64,
 }
 
 enum Engine {
@@ -285,6 +306,10 @@ impl Model {
                         ram_cache_bytes: opts.expert_ram_cache_bytes,
                         drop_page_cache: opts.drop_page_cache,
                         reader_threads: opts.reader_threads,
+                    },
+                    weights::UsageOptions {
+                        halflife: opts.usage_halflife,
+                        seed: opts.usage_seed.as_deref(),
                     },
                 )
                 .map_err(|e| at(&e))?;
@@ -368,6 +393,16 @@ impl Model {
         match &self.engine {
             Engine::Own(w) => w.expert_cache_stats(),
             Engine::Upstream(_) => CacheStats::default(),
+        }
+    }
+
+    /// The decaying per-expert usage counts, `[layer][expert]` (empty for
+    /// models without routed experts, and for upstream's model code), with
+    /// the steps counted and the halving period.
+    pub fn routing_usage(&self) -> Option<RoutingUsage> {
+        match &self.engine {
+            Engine::Own(w) => w.routing_usage(),
+            Engine::Upstream(_) => None,
         }
     }
 

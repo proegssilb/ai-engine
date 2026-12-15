@@ -18,7 +18,7 @@ pub mod fit;
 pub mod llama;
 mod planner;
 
-pub use planner::{PlanError, plan};
+pub use planner::{PlanError, plan, plan_with_hints};
 
 use aie_anatomy::Subsystem;
 use std::collections::BTreeMap;
