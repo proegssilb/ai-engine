@@ -172,7 +172,7 @@ fn homes(a: &Anatomy, intent: &Intent) -> Result<Vec<Tier>, PlanError> {
             Amount::Bytes(b) => ((b as f64) / (avg as f64)).round() as usize,
             Amount::Rest => 0,
         };
-        fixed += c;
+        fixed = fixed.saturating_add(c);
         counts.push((s.tier, c, s.amount == Amount::Rest));
     }
     let rests = counts.iter().filter(|c| c.2).count();
@@ -255,8 +255,10 @@ fn assign(
         Amount::Bytes(b) => b,
         Amount::Rest => 0,
     };
-    let claimed: u64 = shares.iter().map(target).sum();
-    if claimed > total + total / 1000 {
+    let claimed = shares
+        .iter()
+        .fold(0u64, |acc, s| acc.saturating_add(target(s)));
+    if claimed > total.saturating_add(total / 1000) {
         return Err(PlanError::OverCommitted { what: what.into() });
     }
 
@@ -342,10 +344,14 @@ fn split_experts(
         return Ok(BTreeMap::new());
     }
     let avg = (total_bytes as f64 / total as f64).max(1.0);
-    let count = |s: &Share| match s.amount {
-        Amount::Fraction(x) => (x * total as f64).round() as usize,
-        Amount::Bytes(b) => (b as f64 / avg).round() as usize,
-        Amount::Rest => 0,
+    // float-to-int casts saturate; clamping to the total keeps sums sane
+    let count = |s: &Share| {
+        match s.amount {
+            Amount::Fraction(x) => (x * total as f64).round() as usize,
+            Amount::Bytes(b) => (b as f64 / avg).round() as usize,
+            Amount::Rest => 0,
+        }
+        .min(total)
     };
     // one count per tier, RAM before disk
     let mut want: BTreeMap<u8, (Tier, usize)> = BTreeMap::new();
@@ -356,9 +362,9 @@ fn split_experts(
         if s.amount == Amount::Rest {
             rest = Some(s.tier);
         }
-        e.1 += count(s);
+        e.1 = e.1.saturating_add(count(s)).min(total);
     }
-    let fixed: usize = want.values().map(|v| v.1).sum();
+    let fixed: usize = want.values().fold(0usize, |acc, v| acc.saturating_add(v.1));
     if fixed > total + shares.len() {
         return Err(PlanError::OverCommitted { what: what.into() });
     }
@@ -393,6 +399,7 @@ fn split_experts(
         slots.extend(std::iter::repeat_n(*t, *c));
     }
     slots.truncate(total);
+    slots.resize(total, Tier::Disk);
     let mut mixed = BTreeMap::new();
     for (k, &l) in layers.iter().enumerate() {
         let tiers = &slots[k * n_experts..(k + 1) * n_experts];
