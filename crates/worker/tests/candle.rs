@@ -267,14 +267,14 @@ async fn placements_candle_cannot_honour_are_refused_with_a_reason() {
     let mut disk = candle_intent(128);
     disk.embeddings = Some(Tier::Disk);
     let e = aie_worker::dry_run(&config(model.0.clone(), disk.clone())).unwrap_err();
-    assert!(e.contains("can't serve from disk until phase 4"), "{e}");
+    assert!(e.contains("only stream routed experts"), "{e}");
     // and a load says the same, instead of starting a worker
     let socket =
         std::env::temp_dir().join(format!("aie-candle-refused-{}.sock", std::process::id()));
     let e = run(config(model.0.clone(), disk), &socket)
         .await
         .unwrap_err();
-    assert!(e.contains("can't serve from disk until phase 4"), "{e}");
+    assert!(e.contains("only stream routed experts"), "{e}");
 
     // the dry run of a good placement is all RAM, with its one memory row
     let ok = aie_worker::dry_run(&config(model.0.clone(), candle_intent(128))).unwrap();
@@ -327,6 +327,55 @@ async fn serves_a_split_model_like_a_whole_one() {
     // the dry run's prediction is what the load counted
     let memory: Vec<aie_worker::Measured> = serde_json::from_str(&st.memory_json).unwrap();
     assert_eq!(memory, dry.measured);
+}
+
+/// Routed experts on the disk tier (phase 4a): the same text as with the
+/// experts in RAM, in a split model too (experts in any file), the bytes
+/// reported as disk (and not in the host row), and the dry run agrees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serves_a_mixture_of_experts_model_with_the_experts_on_disk() {
+    let _serial = serial();
+    let (Some(whole), Some(split)) = (
+        model_file(Kind::Qwen3Moe),
+        split_model_file(Kind::Qwen3Moe, Some(3)),
+    ) else {
+        return;
+    };
+    let mut disk = candle_intent(256);
+    disk.subsystems.insert(
+        aie_anatomy::Subsystem::RoutedExperts,
+        vec![aie_plan::Share::all(Tier::Disk)],
+    );
+    let (mut ram, _s0) = start(config(whole.0.clone(), candle_intent(256)), "exp-ram").await;
+    let ram_status = ram.status(StatusRequest {}).await.unwrap().into_inner();
+    let want = collect(&mut ram, prompt(TEXT, 8)).await.0;
+    let ram_rows: Vec<aie_worker::Measured> =
+        serde_json::from_str(&ram_status.memory_json).unwrap();
+
+    for (name, file) in [("exp-whole", &whole), ("exp-split", &split)] {
+        let dry = aie_worker::dry_run(&config(file.0.clone(), disk.clone())).unwrap();
+        let (mut c, _s) = start(config(file.0.clone(), disk.clone()), name).await;
+        assert_eq!(collect(&mut c, prompt(TEXT, 8)).await.0, want, "{name}");
+        let st = c.status(StatusRequest {}).await.unwrap().into_inner();
+        assert!(st.disk_tier_bytes > 0, "{name}");
+        assert_eq!(st.misplaced, 0);
+        let plan: aie_plan::Plan = serde_json::from_str(&st.plan_json).unwrap();
+        let on_disk = plan.tensors.values().filter(|t| **t == Tier::Disk).count();
+        assert_eq!(on_disk, 6, "{name}: three stacks in each of two layers");
+        let rows: Vec<aie_worker::Measured> = serde_json::from_str(&st.memory_json).unwrap();
+        assert_eq!(
+            rows, dry.measured,
+            "{name}: the dry run is what the load counted"
+        );
+        // the experts are not in the host row; the buffers that read them are
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].model + st.disk_tier_bytes,
+            ram_rows[0].model,
+            "{name}"
+        );
+        assert!(rows[0].compute > 0, "{name}: read buffers counted");
+    }
 }
 
 /// With `max_batch` 2, two requests at once get their own, correct text:

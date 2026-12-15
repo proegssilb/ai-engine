@@ -11,8 +11,10 @@
 //! is); the worker turns a [`Map`] into the engine's own `Placement`.
 //!
 //! What it checks:
-//! - no tensor is on [`Tier::Disk`]: the engine reads every weight into
-//!   memory it owns (until the disk tier arrives in phase 4);
+//! - only the routed experts (`ffn_*_exps`) may be on [`Tier::Disk`] (phase
+//!   4a): the engine reads the selected experts from the file at each step.
+//!   Every other tensor is read into memory the engine owns. A layer's three
+//!   expert stacks are on disk together, and its router stays in RAM;
 //! - every GPU named exists;
 //! - every tensor of a layer is on the layer's home. The engine runs a layer
 //!   on one device, so attention, norms and the dense feed-forward cannot be
@@ -27,7 +29,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 /// Where the candle engine puts every tensor of a model. Every tier here is
-/// [`Tier::Ram`] or [`Tier::Gpu`]: [`compile`] never lets disk through.
+/// [`Tier::Ram`] or [`Tier::Gpu`], except the routed-expert stacks, which may
+/// be [`Tier::Disk`]: [`compile`] lets no other tensor through on disk.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Map {
     /// The tier of every tensor, by name.
@@ -63,7 +66,7 @@ impl Map {
 /// Why a plan cannot run on the candle engine.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CompileError {
-    /// A tensor (or a layer) is on disk.
+    /// A tensor (or a layer) is on disk, and is not a routed-experts stack.
     Disk(String),
     /// A tier names a GPU the machine does not have.
     NoSuchGpu { what: String, index: u32, gpus: u32 },
@@ -94,7 +97,8 @@ impl fmt::Display for CompileError {
         match self {
             CompileError::Disk(what) => write!(
                 f,
-                "{what} is placed on disk: the candle backend can't serve from disk until phase 4"
+                "{what} is placed on disk: the candle backend can only stream routed experts \
+                 (ffn_*_exps) from disk; everything else must be in RAM or on a GPU"
             ),
             CompileError::NoSuchGpu { what, index, gpus } => {
                 write!(f, "{what} is on GPU {index}, but this machine has {gpus}")
@@ -142,14 +146,18 @@ impl std::error::Error for CompileError {}
 /// Turn `plan` into a per-tensor [`Map`] for a machine with `gpus` GPUs.
 pub fn compile(a: &Anatomy, plan: &Plan, gpus: u32) -> Result<Map, CompileError> {
     // One check for every tier we are about to accept.
-    let usable = |t: Tier, what: &dyn Fn() -> String| match t {
-        Tier::Disk => Err(CompileError::Disk(what())),
+    let in_machine = |t: Tier, what: &dyn Fn() -> String| match t {
         Tier::Gpu(index) if index >= gpus => Err(CompileError::NoSuchGpu {
             what: what(),
             index,
             gpus,
         }),
         t => Ok(t),
+    };
+    // Disk is only for routed experts (`in_machine` is the check for those).
+    let usable = |t: Tier, what: &dyn Fn() -> String| match t {
+        Tier::Disk => Err(CompileError::Disk(what())),
+        t => in_machine(t, what),
     };
 
     if plan.layer_home.len() != a.layers as usize {
@@ -175,13 +183,18 @@ pub fn compile(a: &Anatomy, plan: &Plan, gpus: u32) -> Result<Map, CompileError>
             .ok_or_else(|| CompileError::Missing(format!("tensor {}", p.name)))?;
         let tier = match (p.layer, p.subsystem) {
             (Some(l), s) => {
-                let tier = usable(planned, &|| format!("tensor {}", p.name))?;
+                let streamed = s == Subsystem::RoutedExperts && planned == Tier::Disk;
+                let tier = if streamed {
+                    Tier::Disk
+                } else {
+                    usable(planned, &|| format!("tensor {}", p.name))?
+                };
                 let home = layer_home[l as usize];
                 let moe = matches!(s, Subsystem::Router | Subsystem::RoutedExperts);
                 // Hybrid MoE: a router or experts in RAM under a GPU home is
                 // fine, once the whole group is seen to be in RAM together.
                 let hybrid_ok = moe && tier == Tier::Ram && matches!(home, Tier::Gpu(_));
-                if tier != home && !hybrid_ok {
+                if tier != home && !hybrid_ok && !streamed {
                     return Err(CompileError::SplitLayer {
                         tensor: p.name.clone(),
                         layer: l,
@@ -212,10 +225,25 @@ pub fn compile(a: &Anatomy, plan: &Plan, gpus: u32) -> Result<Map, CompileError>
     // A layer's router and experts move together: all on the home, or all in
     // RAM. (Shared-expert tensors are not part of the engine's models; if an
     // architecture gets them, they are a `SplitLayer` until supported.)
+    // Streamed experts are computed in RAM, so the router joins them there.
     let mut group: BTreeMap<u32, (&str, Tier)> = BTreeMap::new();
+    let mut stacks: BTreeMap<u32, (&str, Tier)> = BTreeMap::new();
     for p in &a.parts {
         if let (Some(l), Subsystem::Router | Subsystem::RoutedExperts) = (p.layer, p.subsystem) {
-            let tier = tensors[&p.name];
+            let raw = tensors[&p.name];
+            if p.subsystem == Subsystem::RoutedExperts {
+                // the three stacks of a layer are on disk together or not at all
+                let (_, first) = *stacks.entry(l).or_insert((p.name.as_str(), raw));
+                if (raw == Tier::Disk) != (first == Tier::Disk) {
+                    return Err(CompileError::SplitExperts {
+                        tensor: p.name.clone(),
+                        layer: l,
+                        tier: raw,
+                        others: first,
+                    });
+                }
+            }
+            let tier = if raw == Tier::Disk { Tier::Ram } else { raw };
             let (_, first) = *group.entry(l).or_insert((p.name.as_str(), tier));
             if tier != first {
                 return Err(CompileError::SplitExperts {
@@ -375,7 +403,7 @@ mod tests {
         p.tensors.insert("token_embd.weight".into(), Tier::Disk);
         let e = compile(&a, &p, 0).unwrap_err().to_string();
         assert!(
-            e.contains("token_embd.weight") && e.contains("can't serve from disk until phase 4"),
+            e.contains("token_embd.weight") && e.contains("only stream routed experts"),
             "{e}"
         );
         // the planner itself leaves unset embeddings on disk
@@ -388,6 +416,92 @@ mod tests {
         p.layer_home[1] = Tier::Disk;
         let e = compile(&a, &p, 0).unwrap_err().to_string();
         assert!(e.contains("layer 1") && e.contains("disk"), "{e}");
+    }
+
+    /// An intent with the routed experts on disk (router and the rest in RAM).
+    fn experts_on_disk(a: &Anatomy, experts: Vec<Share>) -> Plan {
+        let mut i = Intent::all_on(Tier::Ram, 128);
+        i.embeddings = Some(Tier::Ram);
+        i.output = Some(Tier::Ram);
+        i.subsystems.insert(Subsystem::RoutedExperts, experts);
+        // the worker puts the router with the experts' RAM; here, in RAM
+        i.subsystems
+            .insert(Subsystem::Router, vec![Share::all(Tier::Ram)]);
+        plan(a, &i, 0).unwrap()
+    }
+
+    #[test]
+    fn routed_experts_may_be_on_disk_and_nothing_else() {
+        let a = anatomy(2, true, false);
+        let p = experts_on_disk(&a, vec![Share::all(Tier::Disk)]);
+        let m = compile(&a, &p, 0).unwrap();
+        for l in 0..2 {
+            for n in ["gate", "up", "down"] {
+                assert_eq!(
+                    m.tensors[&format!("blk.{l}.ffn_{n}_exps.weight")],
+                    Tier::Disk
+                );
+            }
+            assert_eq!(
+                m.tensors[&format!("blk.{l}.ffn_gate_inp.weight")],
+                Tier::Ram
+            );
+            assert_eq!(m.tensors[&format!("blk.{l}.attn_q.weight")], Tier::Ram);
+        }
+        // part of the layers: the others stay in RAM
+        let p = experts_on_disk(
+            &a,
+            vec![
+                Share::new(Tier::Disk, Amount::Fraction(0.5)),
+                Share::all(Tier::Ram),
+            ],
+        );
+        let m = compile(&a, &p, 0).unwrap();
+        let disk = m.tensors.values().filter(|t| **t == Tier::Disk).count();
+        assert_eq!(disk, 3);
+        // any other tensor on disk is refused, and the message says why
+        for name in [
+            "blk.0.attn_q.weight",
+            "blk.1.ffn_norm.weight",
+            "blk.0.ffn_gate_inp.weight",
+        ] {
+            let mut q = experts_on_disk(&a, vec![Share::all(Tier::Disk)]);
+            q.tensors.insert(name.into(), Tier::Disk);
+            let e = compile(&a, &q, 0).unwrap_err();
+            assert!(matches!(e, CompileError::Disk(_)), "{name}: {e}");
+            let e = e.to_string();
+            assert!(
+                e.contains(name) && e.contains("only stream routed experts"),
+                "{e}"
+            );
+        }
+        // a stack in RAM next to stacks on disk
+        let mut q = experts_on_disk(&a, vec![Share::all(Tier::Disk)]);
+        q.tensors
+            .insert("blk.0.ffn_up_exps.weight".into(), Tier::Ram);
+        assert!(matches!(
+            compile(&a, &q, 0),
+            Err(CompileError::SplitExperts { .. })
+        ));
+    }
+
+    #[test]
+    fn experts_on_disk_under_a_gpu_home_compile_with_the_router_in_ram() {
+        let a = anatomy(2, true, false);
+        let mut p = planned(&a, vec![Share::all(Tier::Gpu(0))], 1);
+        for n in MOE_NAMES {
+            p.tensors.insert(format!("blk.1.{n}"), Tier::Ram);
+        }
+        for n in &MOE_NAMES[1..] {
+            p.tensors.insert(format!("blk.1.{n}"), Tier::Disk);
+        }
+        let m = compile(&a, &p, 1).unwrap();
+        assert_eq!(m.tensors["blk.1.ffn_down_exps.weight"], Tier::Disk);
+        assert_eq!(m.tensors["blk.1.ffn_gate_inp.weight"], Tier::Ram);
+        // a router on the GPU next to experts on disk is not allowed
+        p.tensors
+            .insert("blk.1.ffn_gate_inp.weight".into(), Tier::Gpu(0));
+        assert!(compile(&a, &p, 1).is_err());
     }
 
     #[test]

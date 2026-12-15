@@ -23,8 +23,8 @@ use candle_core::quantized::{GgmlDType, QMatMul, QTensor, QuantizedType};
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{Linear, Module};
 use std::borrow::Cow;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// About how many weights one chunk holds. A work item is then a few
 /// microseconds of dot products: small enough to share out evenly over the
@@ -160,6 +160,9 @@ struct Active {
 /// The `(gate, up, down)` matrices of one expert.
 type Expert = (ChunkedMat, ChunkedMat, ChunkedMat);
 
+/// An [`Expert`] borrowed.
+type ExpertRef<'a> = (&'a ChunkedMat, &'a ChunkedMat, &'a ChunkedMat);
+
 /// The experts that `routed` sends tokens to: `routed[e]` holds the tokens
 /// sent to expert `e` and their weights.
 fn active_experts(routed: Vec<(Vec<usize>, Vec<f32>)>, x: &[f32], n_embd: usize) -> Vec<Active> {
@@ -199,20 +202,53 @@ fn run_chunked(
     n_embd: usize,
     act: Activation,
 ) -> Vec<f32> {
+    run_chunked_with(
+        &|e| experts.get(e).map(|(g, u, d)| (g, u, d)),
+        routed,
+        x,
+        n_embd,
+        act,
+    )
+    .expect("every expert is loaded")
+}
+
+/// [`run_chunked`] with the experts given by `expert(e)`, which is only
+/// called for experts that got tokens.
+fn run_chunked_with<'a>(
+    expert: &dyn Fn(usize) -> Option<ExpertRef<'a>>,
+    routed: Vec<(Vec<usize>, Vec<f32>)>,
+    x: &[f32],
+    n_embd: usize,
+    act: Activation,
+) -> Result<Vec<f32>> {
     let n_tokens = x.len() / n_embd;
     let active = active_experts(routed, x, n_embd);
+    if active.is_empty() {
+        return Ok(vec![0f32; n_tokens * n_embd]);
+    }
+    // Resolve every expert here, before any pool job: a missing one is an
+    // error, and a panic inside a job would poison candle's global pool.
+    let ex: Vec<ExpertRef<'a>> = active
+        .iter()
+        .map(|a| {
+            expert(a.e)
+                .ok_or_else(|| candle_core::Error::msg(format!("expert {} was not loaded", a.e)))
+        })
+        .collect::<Result<_>>()?;
+    let expert = |ai: usize| ex[ai];
 
     // Job 1: hidden = act(gate x) * (up x), one item per (expert, chunk).
     // Gate and up have the same shape, so they share the chunk layout.
-    let n_chunks = experts[0].0.chunks.len();
-    let inter = experts[0].0.rows;
+    let n_chunks = expert(0).0.chunks.len();
+    let inter = expert(0).0.rows;
     let hidden_parts: Vec<OnceLock<Vec<f32>>> = (0..active.len() * n_chunks)
         .map(|_| OnceLock::new())
         .collect();
     run_job(hidden_parts.len(), |i| {
-        let a = &active[i / n_chunks];
+        let ai = i / n_chunks;
+        let a = &active[ai];
         let c = i % n_chunks;
-        let (gate, up, _) = &experts[a.e];
+        let (gate, up, _) = expert(ai);
         let mut g = gate.matmul_chunk(c, a.tokens.len(), &a.xe);
         let u = up.matmul_chunk(c, a.tokens.len(), &a.xe);
         for (g, u) in g.iter_mut().zip(&u) {
@@ -229,7 +265,7 @@ fn run_chunked(
             let n = a.tokens.len();
             let mut h = vec![0f32; n * inter];
             for c in 0..n_chunks {
-                let (r0, r1) = experts[a.e].0.range(c);
+                let (r0, r1) = expert(ai).0.range(c);
                 let w = r1 - r0;
                 let part = hidden_parts[ai * n_chunks + c].get().expect("job 1 ran");
                 for t in 0..n {
@@ -241,14 +277,14 @@ fn run_chunked(
         .collect();
 
     // Job 2: the down projection, one item per (expert, chunk).
-    let n_down = experts[0].2.chunks.len();
+    let n_down = expert(0).2.chunks.len();
     let out_parts: Vec<OnceLock<Vec<f32>>> = (0..active.len() * n_down)
         .map(|_| OnceLock::new())
         .collect();
     run_job(out_parts.len(), |i| {
         let ai = i / n_down;
         let a = &active[ai];
-        let down = &experts[a.e].2;
+        let down = &expert(ai).2;
         let _ = out_parts[i].set(down.matmul_chunk(i % n_down, a.tokens.len(), &hidden[ai]));
     });
 
@@ -256,7 +292,7 @@ fn run_chunked(
     let mut out = vec![0f32; n_tokens * n_embd];
     for (ai, a) in active.iter().enumerate() {
         for c in 0..n_down {
-            let (r0, r1) = experts[a.e].2.range(c);
+            let (r0, r1) = expert(ai).2.range(c);
             let w = r1 - r0;
             let part = out_parts[ai * n_down + c].get().expect("job 2 ran");
             for (ti, &t) in a.tokens.iter().enumerate() {
@@ -267,7 +303,7 @@ fn run_chunked(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// The `n_used` best experts of one token with their weights, best first.
@@ -303,6 +339,8 @@ pub struct Moe {
 enum Experts {
     Chunked(Vec<Expert>),
     Plain(Vec<(QMatMul, QMatMul, QMatMul)>),
+    /// Experts that stay in the GGUF file and are read when selected.
+    Streamed(Box<Streamed>),
 }
 
 impl Experts {
@@ -310,6 +348,7 @@ impl Experts {
         match self {
             Experts::Chunked(v) => v.len(),
             Experts::Plain(v) => v.len(),
+            Experts::Streamed(s) => s.n_expert,
         }
     }
 }
@@ -345,6 +384,31 @@ impl Moe {
             router: Linear::new(router, None),
             router_rows,
             experts,
+            n_used,
+        })
+    }
+
+    /// A block whose experts stay in the file: `gate`, `up` and `down` say
+    /// where each stack is. Nothing is read until a token selects an expert.
+    pub fn new_streamed(
+        router: Tensor,
+        gate: StackSource,
+        up: StackSource,
+        down: StackSource,
+        n_used: usize,
+    ) -> Result<Moe> {
+        let n_expert = gate.n_expert;
+        if up.n_expert != n_expert || down.n_expert != n_expert {
+            candle_core::bail!("the expert stacks of a layer must have the same number of experts");
+        }
+        let router_rows = router.flatten_all()?.to_vec1::<f32>()?;
+        Ok(Moe {
+            router: Linear::new(router, None),
+            router_rows,
+            experts: Experts::Streamed(Box::new(Streamed {
+                stacks: [gate, up, down],
+                n_expert,
+            })),
             n_used,
         })
     }
@@ -387,7 +451,129 @@ impl Moe {
                 Tensor::from_vec(out, (n, n_embd), x.device())
             }
             Experts::Plain(experts) => run_per_expert(experts, routed, x, act),
+            Experts::Streamed(s) => {
+                let xv: Vec<f32> = x.flatten_all()?.to_vec1()?;
+                let wanted: Vec<usize> = routed
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (t, _))| !t.is_empty())
+                    .map(|(e, _)| e)
+                    .collect();
+                // only the selected experts exist, for this call
+                let loaded = s.read(&wanted)?;
+                let get = |e: usize| {
+                    loaded
+                        .get(e)
+                        .and_then(|x| x.as_ref())
+                        .map(|(g, u, d)| (g, u, d))
+                };
+                let out = run_chunked_with(&get, routed, &xv, n_embd, act)?;
+                Tensor::from_vec(out, (n, n_embd), x.device())
+            }
         }
+    }
+}
+
+/// Where bytes can be read from at an offset, without a cursor: a file
+/// (`FileExt::read_exact_at`), or a test's wrapper that counts or breaks reads.
+pub trait ReadAt: Send + Sync {
+    /// Fill `buf` from `offset`, or fail (a short read is an error).
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()>;
+}
+
+impl ReadAt for std::fs::File {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        std::os::unix::fs::FileExt::read_exact_at(self, buf, offset)
+    }
+}
+
+/// One stacked experts tensor `(n_expert, rows, cols)` inside a file.
+#[derive(Clone)]
+pub struct StackSource {
+    pub source: Arc<dyn ReadAt>,
+    /// For error messages: the file and the tensor.
+    pub label: String,
+    /// Absolute offset of the first byte of the stack in the file.
+    pub offset: u64,
+    pub dtype: GgmlDType,
+    pub n_expert: usize,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+impl StackSource {
+    /// Bytes of one expert's matrix.
+    pub fn expert_bytes(&self) -> u64 {
+        // checked when the stack is opened (`stack_sizes`)
+        (self.rows * (self.cols / self.dtype.block_size().max(1)) * self.dtype.type_size()) as u64
+    }
+
+    /// Read expert `e`'s matrix and cut it into chunks.
+    fn read_expert(&self, e: usize) -> std::result::Result<ChunkedMat, String> {
+        let size = self.expert_bytes();
+        let at = (e as u64)
+            .checked_mul(size)
+            .and_then(|o| o.checked_add(self.offset))
+            .ok_or_else(|| format!("expert {e} of {}: offset overflows", self.label))?;
+        if e >= self.n_expert {
+            return Err(format!(
+                "expert {e} of {}: the stack has {} experts",
+                self.label, self.n_expert
+            ));
+        }
+        let len = usize::try_from(size)
+            .map_err(|_| format!("expert {e} of {}: {size} bytes do not fit", self.label))?;
+        let mut buf = vec![0u8; len];
+        self.source.read_exact_at(&mut buf, at).map_err(|err| {
+            format!(
+                "reading expert {e} of {} ({size} bytes at {at}): {err}",
+                self.label
+            )
+        })?;
+        Ok(ChunkedMat::new(
+            self.dtype,
+            &buf,
+            self.rows,
+            self.cols,
+            CHUNK_WEIGHTS,
+        ))
+    }
+}
+
+/// The experts of one layer that stay on disk: gate, up, down.
+struct Streamed {
+    stacks: [StackSource; 3],
+    n_expert: usize,
+}
+
+impl Streamed {
+    /// Read the experts in `wanted` (as one pool job over expert and matrix),
+    /// into a table indexed by expert number that is `None` for the rest.
+    fn read(&self, wanted: &[usize]) -> Result<Vec<Option<Expert>>> {
+        let parts: Vec<OnceLock<std::result::Result<ChunkedMat, String>>> =
+            (0..wanted.len() * 3).map(|_| OnceLock::new()).collect();
+        run_job(parts.len(), |i| {
+            let r = match (self.stacks.get(i % 3), wanted.get(i / 3)) {
+                (Some(stack), Some(&e)) => stack.read_expert(e),
+                _ => Err("an expert read was out of range".to_string()),
+            };
+            if let Some(part) = parts.get(i) {
+                let _ = part.set(r);
+            }
+        });
+        let mut table: Vec<Option<Expert>> = (0..self.n_expert).map(|_| None).collect();
+        let mut parts = parts.into_iter();
+        for &e in wanted {
+            let mut next = || -> Result<ChunkedMat> {
+                parts
+                    .next()
+                    .and_then(|p| p.into_inner())
+                    .ok_or_else(|| candle_core::Error::msg("an expert read did not run"))?
+                    .map_err(candle_core::Error::msg)
+            };
+            table[e] = Some((next()?, next()?, next()?));
+        }
+        Ok(table)
     }
 }
 
@@ -643,6 +829,134 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Bytes that count what is read from them, and fail past their end.
+    struct Counting {
+        bytes: Vec<u8>,
+        read: AtomicUsize,
+        reads: AtomicUsize,
+    }
+
+    impl ReadAt for Counting {
+        fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+            let (o, n) = (offset as usize, buf.len());
+            let Some(src) = self.bytes.get(o..o + n) else {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            };
+            buf.copy_from_slice(src);
+            self.read.fetch_add(n, Ordering::Relaxed);
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    /// A random `(n_expert, rows, cols)` stack, quantized.
+    fn stack(dtype: GgmlDType, n: usize, rows: usize, cols: usize, seed: u32) -> QTensor {
+        let t =
+            Tensor::from_vec(noise(n * rows * cols, seed), (n, rows, cols), &Device::Cpu).unwrap();
+        QTensor::quantize(&t, dtype).unwrap()
+    }
+
+    fn source(q: &QTensor, pad: u64, trim: usize) -> (StackSource, Arc<Counting>) {
+        let (n, rows, cols) = q.shape().dims3().unwrap();
+        let mut bytes = vec![0xAB; pad as usize];
+        bytes.extend_from_slice(&q.data().unwrap());
+        bytes.truncate(bytes.len() - trim);
+        let c = Arc::new(Counting {
+            bytes,
+            read: AtomicUsize::new(0),
+            reads: AtomicUsize::new(0),
+        });
+        let s = StackSource {
+            source: c.clone(),
+            label: "test.gguf: stack".into(),
+            offset: pad,
+            dtype: q.dtype(),
+            n_expert: n,
+            rows,
+            cols,
+        };
+        (s, c)
+    }
+
+    /// Experts read from a source give the same output as resident experts,
+    /// and only the selected experts' bytes are read.
+    #[test]
+    fn streamed_experts_match_resident_and_read_only_the_selected() {
+        let (h, inter, n_expert) = (64, 32, 6);
+        let dtype = GgmlDType::Q8_0;
+        let gate = stack(dtype, n_expert, inter, h, 1);
+        let up = stack(dtype, n_expert, inter, h, 2);
+        let down = stack(dtype, n_expert, h, inter, 3);
+        let router = Tensor::from_vec(noise(n_expert * h, 4), (n_expert, h), &Device::Cpu).unwrap();
+        let (sg, cg) = source(&gate, 17, 0);
+        let (su, cu) = source(&up, 5, 0);
+        let (sd, cd) = source(&down, 0, 0);
+        let per_expert = sg.expert_bytes() + su.expert_bytes() + sd.expert_bytes();
+        let streamed = Moe::new_streamed(router.clone(), sg, su, sd, 2).unwrap();
+        let resident = Moe::new(
+            router,
+            split_experts(gate, MoeMode::OneJob, &Device::Cpu).unwrap(),
+            split_experts(up, MoeMode::OneJob, &Device::Cpu).unwrap(),
+            split_experts(down, MoeMode::OneJob, &Device::Cpu).unwrap(),
+            2,
+        )
+        .unwrap();
+        for n_tokens in [1usize, 5] {
+            let x = Tensor::from_vec(noise(n_tokens * h, 9), (n_tokens, h), &Device::Cpu).unwrap();
+            let want: Vec<f32> = resident
+                .forward(&x, Activation::Silu)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1()
+                .unwrap();
+            for c in [&cg, &cu, &cd] {
+                c.read.store(0, Ordering::Relaxed);
+                c.reads.store(0, Ordering::Relaxed);
+            }
+            let got: Vec<f32> = streamed
+                .forward(&x, Activation::Silu)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1()
+                .unwrap();
+            assert_eq!(got, want, "{n_tokens} tokens");
+            let read: usize = [&cg, &cu, &cd]
+                .iter()
+                .map(|c| c.read.load(Ordering::Relaxed))
+                .sum();
+            let reads = cg.reads.load(Ordering::Relaxed);
+            // every selected expert once per matrix, and no more
+            assert_eq!(read as u64, reads as u64 * per_expert, "{n_tokens} tokens");
+            if n_tokens == 1 {
+                assert_eq!(reads, 2, "one token selects two experts");
+            }
+            assert!((2..=n_expert).contains(&reads));
+        }
+    }
+
+    #[test]
+    fn a_short_read_is_an_error_naming_the_stack() {
+        let (h, inter, n_expert) = (64, 32, 4);
+        let gate = stack(GgmlDType::Q8_0, n_expert, inter, h, 1);
+        let up = stack(GgmlDType::Q8_0, n_expert, inter, h, 2);
+        let down = stack(GgmlDType::Q8_0, n_expert, h, inter, 3);
+        let router = Tensor::from_vec(noise(n_expert * h, 4), (n_expert, h), &Device::Cpu).unwrap();
+        let (sg, _) = source(&gate, 0, 0);
+        let (su, _) = source(&up, 0, 0);
+        // the file ends in the middle of the last expert of `down`
+        let (sd, _) = source(&down, 0, 10);
+        // every expert is selected by one of 8 tokens, whatever the router
+        let m = Moe::new_streamed(router, sg, su, sd, n_expert).unwrap();
+        let x = Tensor::from_vec(noise(8 * h, 9), (8, h), &Device::Cpu).unwrap();
+        let e = m.forward(&x, Activation::Silu).unwrap_err().to_string();
+        assert!(
+            e.contains("test.gguf: stack") && e.contains("expert 3"),
+            "{e}"
+        );
     }
 
     #[test]

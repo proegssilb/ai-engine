@@ -4,7 +4,7 @@ use crate::MoeMode;
 use crate::accounting::{self, Allocated};
 use crate::config::{Arch, Config};
 use crate::kv::{BLOCK_SIZE, BlockPool, SeqKv};
-use crate::moe::{Moe, split_experts};
+use crate::moe::{Moe, StackSource, split_experts};
 use crate::ops;
 use crate::placement::{Devices, Place, Placement};
 use aie_gguf::{Shard, TensorInfo};
@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One file of the model, opened for reading tensors.
 struct OpenShard {
-    file: File,
+    file: Arc<File>,
     content: gguf_file::Content,
 }
 
@@ -38,6 +38,29 @@ struct Loader<'a> {
     devices: &'a Devices,
     /// What has been loaded so far, by place.
     alloc: Allocated,
+}
+
+/// The bytes of one expert and of a whole stack `(experts, rows, cols)` of
+/// `dtype`. A row must be whole blocks (else expert `e` is no byte range),
+/// and nothing may overflow: the read path must not be able to panic.
+fn stack_sizes(
+    dtype: candle_core::quantized::GgmlDType,
+    [n_expert, rows, cols]: [usize; 3],
+) -> std::result::Result<(usize, usize), String> {
+    let block = dtype.block_size();
+    if block == 0 || cols % block != 0 {
+        return Err(format!(
+            "{cols} columns is not a multiple of the {dtype:?} block size ({block})"
+        ));
+    }
+    let expert = rows
+        .checked_mul(cols / block)
+        .and_then(|b| b.checked_mul(dtype.type_size()))
+        .ok_or("the size of an expert overflows")?;
+    let stack = n_expert
+        .checked_mul(expert)
+        .ok_or("the size of the stack overflows")?;
+    Ok((expert, stack))
 }
 
 impl<'a> Loader<'a> {
@@ -60,7 +83,10 @@ impl<'a> Loader<'a> {
             let mut file = File::open(&shard.path)
                 .map_err(|e| Error::msg(format!("{}: {e}", shard.path.display())))?;
             let content = gguf_file::Content::read(&mut file)?;
-            files.push(OpenShard { file, content });
+            files.push(OpenShard {
+                file: Arc::new(file),
+                content,
+            });
         }
         Ok(Loader {
             files,
@@ -89,7 +115,63 @@ impl<'a> Loader<'a> {
         };
         let device = self.devices.get(place)?;
         let f = &mut self.files[i];
-        f.content.tensor(&mut f.file, name, &device)
+        let mut reader: &File = &f.file;
+        f.content.tensor(&mut reader, name, &device)
+    }
+
+    /// An experts stack `(experts, rows, cols)` that stays in its file: where
+    /// its bytes are, counted as disk. Nothing is read.
+    fn experts_on_disk(&mut self, name: &str, dims: [usize; 3]) -> Result<StackSource> {
+        let Some(&i) = self.index.get(name) else {
+            bail!("the file has no tensor {name:?}");
+        };
+        let f = &self.files[i];
+        let path = self.shards[i].path.display();
+        let Some(info) = f.content.tensor_infos.get(name) else {
+            bail!("{path}: no tensor {name:?}");
+        };
+        if info.shape.dims() != dims {
+            bail!(
+                "tensor {name:?} is {:?}, expected {dims:?}",
+                info.shape.dims()
+            );
+        }
+        let dtype = info.ggml_dtype;
+        let [n_expert, rows, cols] = dims;
+        let (_, stack_bytes) =
+            stack_sizes(dtype, dims).map_err(|e| Error::msg(format!("{path}: {name:?}: {e}")))?;
+        let too_big = || Error::msg(format!("{path}: tensor {name:?} is too large to address"));
+        let offset = f
+            .content
+            .tensor_data_offset
+            .checked_add(info.offset)
+            .ok_or_else(too_big)?;
+        let end = offset.checked_add(stack_bytes as u64).ok_or_else(too_big)?;
+        let file_len = f
+            .file
+            .metadata()
+            .map_err(|e| Error::msg(format!("{path}: {e}")))?
+            .len();
+        if end > file_len {
+            bail!(
+                "{path}: tensor {name:?} ends at byte {end}, past the end of the file ({file_len} bytes)"
+            );
+        }
+        let layer = name
+            .strip_prefix("blk.")
+            .and_then(|r| r.split('.').next())
+            .and_then(|l| l.parse().ok())
+            .unwrap_or(0);
+        self.alloc.add_disk(layer, stack_bytes as u64, n_expert);
+        Ok(StackSource {
+            source: f.file.clone(),
+            label: format!("{path}: {name}"),
+            offset,
+            dtype,
+            n_expert,
+            rows,
+            cols,
+        })
     }
 
     /// Like [`read_at`](Self::read_at), on the tensor's own place, and
@@ -489,6 +571,17 @@ impl Weights {
                         // BF16); it rounds its input to this itself
                         dtype: DType::F16,
                     })
+                } else if placement.is_disk(&name("ffn_gate_exps.weight")) {
+                    if moe != MoeMode::OneJob {
+                        bail!("experts on disk need the one-job MoE mode");
+                    }
+                    // the router's host copy (see `Moe`)
+                    l.alloc
+                        .add_weights(Place::Cpu, 4 * router.elem_count() as u64);
+                    let gate = l.experts_on_disk(&name("ffn_gate_exps.weight"), gate_dims)?;
+                    let up = l.experts_on_disk(&name("ffn_up_exps.weight"), gate_dims)?;
+                    let down = l.experts_on_disk(&name("ffn_down_exps.weight"), down_dims)?;
+                    Ffn::Moe(Moe::new_streamed(router, gate, up, down, c.n_expert_used)?)
                 } else {
                     // the router's host copy (see `Moe`)
                     l.alloc
@@ -1095,5 +1188,19 @@ mod tests {
             .unwrap();
         assert!(e.to_string().contains("\"a.weight\" is in both"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stacks_on_disk_refuse_rows_that_are_not_whole_blocks() {
+        use candle_core::quantized::GgmlDType;
+        // Q8_0 blocks hold 32 values
+        let e = stack_sizes(GgmlDType::Q8_0, [2, 4, 48]).unwrap_err();
+        assert!(e.contains("not a multiple"), "{e}");
+        assert_eq!(
+            stack_sizes(GgmlDType::Q8_0, [2, 4, 64]),
+            Ok((4 * 2 * 34, 2 * 4 * 2 * 34))
+        );
+        let e = stack_sizes(GgmlDType::F32, [usize::MAX, 2, 4]).unwrap_err();
+        assert!(e.contains("overflow"), "{e}");
     }
 }
