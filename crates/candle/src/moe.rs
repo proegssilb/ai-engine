@@ -36,8 +36,11 @@ use std::sync::{Arc, OnceLock};
 /// Measured on Qwen3-30B-A3B shapes (128 experts, 2048 -> 768 -> 2048,
 /// Q4_K gate/up, Q6_K down): at 131072 weights the quantization of the
 /// activation was over half of each item; 524288 made a 64-token prefill
-/// layer 1.6x faster and decode 1.3x. `AIE_CANDLE_MOE_CHUNK_WEIGHTS=<n>`
-/// overrides it (read once; chunks are cut when the model loads).
+/// layer 1.6x faster in isolation. End to end on an 8-core Ryzen 5800X with
+/// the real model, prefill went from 34 to 45 tok/s (1048576: 45.5) and
+/// decode stayed at ~7.7 tok/s, since most decode time is outside the MoE.
+/// `AIE_CANDLE_MOE_CHUNK_WEIGHTS=<n>` overrides it (read once; chunks are
+/// cut when the model loads).
 const DEFAULT_CHUNK_WEIGHTS: usize = 524_288;
 
 /// The chunk size in weights ([`DEFAULT_CHUNK_WEIGHTS`] unless the
