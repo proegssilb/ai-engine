@@ -1,3 +1,4 @@
+use crate::candle::Hints;
 use crate::{Amount, Backend, Intent, Plan, Share, Tier};
 use aie_anatomy::{Anatomy, Subsystem};
 use std::collections::BTreeMap;
@@ -66,6 +67,19 @@ impl std::error::Error for PlanError {}
 
 /// Turn an intent into a concrete plan for a model on a machine with `gpus` GPUs.
 pub fn plan(a: &Anatomy, intent: &Intent, gpus: u32) -> Result<Plan, PlanError> {
+    plan_with_hints(a, intent, gpus, &Hints::default())
+}
+
+/// [`plan`], told how the model has been used: when the candle engine keeps
+/// only some of the routed experts in RAM, they are the most used ones
+/// (phase 4d) rather than the lowest numbers. Hints change which experts,
+/// never how many or how many bytes.
+pub fn plan_with_hints(
+    a: &Anatomy,
+    intent: &Intent,
+    gpus: u32,
+    hints: &Hints,
+) -> Result<Plan, PlanError> {
     let check_tier = |t: Tier| match t {
         Tier::Gpu(i) if i >= gpus => Err(PlanError::NoSuchGpu { index: i, gpus }),
         _ => Ok(()),
@@ -105,7 +119,7 @@ pub fn plan(a: &Anatomy, intent: &Intent, gpus: u32) -> Result<Plan, PlanError> 
     {
         let whole = sub_tier.get_mut(&Subsystem::RoutedExperts);
         if let Some(whole) = whole {
-            expert_tiers = split_experts(a, shares, moe.experts as usize, whole)?;
+            expert_tiers = split_experts(a, shares, moe.experts as usize, whole, hints)?;
         }
     }
 
@@ -320,8 +334,11 @@ fn assign(
 /// the whole-layer result of [`assign`] (`whole`, one tier per layer) is not
 /// exact: shares become counts of experts (`Fraction` of all the experts,
 /// `Bytes` over the average expert), laid out in layer order, RAM first, the
-/// lowest expert numbers first (a rule that keeps tests exact; which experts
-/// are really hot is phase 4d's). Returns the layers that come out mixed,
+/// lowest expert numbers first (a rule that keeps tests exact). With `hints`,
+/// RAM goes to the experts used most, over all layers: a layer whose experts
+/// are all hot ends up whole in RAM, one with none whole on disk, and ties go
+/// to the lower layer and expert number (so empty hints give the first
+/// rule). Returns the layers that come out mixed,
 /// and puts every other layer's tier into `whole`; a mixed layer's stacks
 /// are RAM in `whole` (the resident experts' tier).
 ///
@@ -332,6 +349,7 @@ fn split_experts(
     shares: &[Share],
     n_experts: usize,
     whole: &mut [Option<Tier>],
+    hints: &Hints,
 ) -> Result<BTreeMap<u32, Vec<Tier>>, PlanError> {
     let what = Subsystem::RoutedExperts.label();
     if n_experts == 0 || shares.iter().any(|s| matches!(s.tier, Tier::Gpu(_))) {
@@ -387,9 +405,10 @@ fn split_experts(
     }
     // does the whole-layer result already have these counts?
     let have = |t: Tier| whole.iter().flatten().filter(|x| **x == t).count() * n_experts;
-    if want
-        .values()
-        .all(|(t, c)| have(*t) == *c && (*t == Tier::Ram || *t == Tier::Disk))
+    if hints.is_empty()
+        && want
+            .values()
+            .all(|(t, c)| have(*t) == *c && (*t == Tier::Ram || *t == Tier::Disk))
     {
         return Ok(BTreeMap::new());
     }
@@ -400,9 +419,20 @@ fn split_experts(
     }
     slots.truncate(total);
     slots.resize(total, Tier::Disk);
+    // `slots` are in priority order: the first go to the most used experts
+    // (with no hints, the first in layer order)
+    let mut order: Vec<usize> = (0..total).collect();
+    if !hints.is_empty() {
+        let used = |i: usize| hints.use_of(layers[i / n_experts], i % n_experts);
+        order.sort_by(|&x, &y| used(y).total_cmp(&used(x)));
+    }
+    let mut by_expert = vec![Tier::Disk; total];
+    for (slot, &i) in slots.iter().zip(&order) {
+        by_expert[i] = *slot;
+    }
     let mut mixed = BTreeMap::new();
     for (k, &l) in layers.iter().enumerate() {
-        let tiers = &slots[k * n_experts..(k + 1) * n_experts];
+        let tiers = &by_expert[k * n_experts..(k + 1) * n_experts];
         let first = tiers[0];
         if tiers.iter().all(|t| *t == first) {
             whole[l] = Some(first);

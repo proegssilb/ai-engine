@@ -23,6 +23,10 @@
 //!   llama.cpp's `-ot exps=CPU`). They must all be on the same tier, and
 //!   that tier must be RAM; experts on another GPU are refused.
 
+mod hints;
+
+pub use hints::{Hints, PROFILE_VERSION, RoutingProfile};
+
 use crate::{Plan, Tier};
 use aie_anatomy::{Anatomy, Subsystem};
 use std::collections::BTreeMap;
@@ -857,5 +861,122 @@ mod tests {
                 .insert(format!("blk.1.ffn_{n}_exps.weight"), Tier::Disk);
         }
         assert!(refused(&p, 0).contains("must be in RAM"));
+    }
+
+    /// A profile for the tiny model (4 experts per layer) with these counts.
+    fn profile_of(a: &Anatomy, counts: Vec<Vec<f32>>) -> RoutingProfile {
+        RoutingProfile {
+            version: PROFILE_VERSION,
+            n_layer: a.layers,
+            n_expert: 4,
+            halflife: 100,
+            steps: 1,
+            counts,
+        }
+    }
+
+    fn hot(a: &Anatomy, counts: Vec<Vec<f32>>) -> Hints {
+        Hints::from_profile(profile_of(a, counts), a).unwrap()
+    }
+
+    /// The (layer, expert) pairs a plan keeps in RAM.
+    fn resident(p: &Plan, a: &Anatomy) -> Vec<(u32, usize)> {
+        let mut v = Vec::new();
+        for l in 0..a.layers {
+            let ram_stack = p.tensors[&format!("blk.{l}.ffn_up_exps.weight")] == Tier::Ram;
+            match p.expert_tiers.get(&l) {
+                Some(t) => v.extend((0..t.len()).filter(|&e| t[e] == Tier::Ram).map(|e| (l, e))),
+                None if ram_stack => v.extend((0..4).map(|e| (l, e))),
+                None => {}
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn the_planner_keeps_the_most_used_experts_in_ram() {
+        let a = anatomy(3, true, false);
+        let counts = vec![
+            vec![0.0, 1.0, 0.0, 0.0],
+            vec![0.0, 0.0, 9.0, 8.0],
+            vec![5.0, 0.0, 0.0, 7.0],
+        ];
+        let intent = split_intent(Amount::Fraction(0.5)); // 6 of 12
+        let hints = hot(&a, counts);
+        let p = plan_with_hints_for_test(&a, &intent, &hints);
+        let mut got = resident(&p, &a);
+        got.sort();
+        // 9, 8, 7, 5, then 1 and the lowest-numbered of the zeros
+        assert_eq!(got, [(0, 0), (0, 1), (1, 2), (1, 3), (2, 0), (2, 3)]);
+        // same bytes as without hints, and it compiles with the cold ones named
+        let plain = plan(&a, &intent, 0).unwrap();
+        assert_eq!(p.bytes_by_tier(&a), plain.bytes_by_tier(&a));
+        let m = compile(&a, &p, 0).unwrap();
+        assert_eq!(m.cold_experts(0), [2, 3]);
+        assert_eq!(m.cold_experts(1), [0, 1]);
+        assert_eq!(m.cold_experts(2), [1, 2]);
+        // with no hints it is the lowest numbers, as in 4c
+        assert_eq!(
+            resident(&plain, &a).len(),
+            resident(&p, &a).len(),
+            "the same number of experts"
+        );
+        assert_eq!(resident(&plain, &a)[..4], [(0, 0), (0, 1), (0, 2), (0, 3)]);
+    }
+
+    #[test]
+    fn a_layer_whose_routing_was_not_counted_is_not_ranked_coldest() {
+        let a = anatomy(3, true, false);
+        // layer 0 ran in a fused GPU kernel: an empty row, not zeros
+        let counts = vec![vec![], vec![0.5; 4], vec![4.0; 4]];
+        let h = hot(&a, counts);
+        let p = plan_with_hints_for_test(&a, &split_intent(Amount::Fraction(0.5)), &h);
+        let mut got = resident(&p, &a);
+        got.sort();
+        // layer 2 is hottest, then the unknown layer (at the average, 2.25),
+        // and the cold counted layer 1 goes to disk
+        assert_eq!(got, [(0, 0), (0, 1), (2, 0), (2, 1), (2, 2), (2, 3)]);
+    }
+
+    fn plan_with_hints_for_test(a: &Anatomy, i: &Intent, h: &Hints) -> Plan {
+        crate::plan_with_hints(a, i, 0, h).unwrap()
+    }
+
+    #[test]
+    fn hints_that_say_nothing_change_nothing_and_counts_stay_exact() {
+        let a = anatomy(3, true, false);
+        let flat = hot(&a, vec![vec![2.0; 4]; 3]);
+        for tenths in 0..=20u32 {
+            let intent = split_intent(Amount::Fraction(f64::from(tenths) / 20.0));
+            let plain = plan(&a, &intent, 0).unwrap();
+            let p = plan_with_hints_for_test(&a, &intent, &flat);
+            assert_eq!(p, plain, "{tenths}/20");
+            // lopsided counts move experts around but not their number
+            let lop = hot(
+                &a,
+                (0..3)
+                    .map(|l| (0..4).map(|e| ((l * 4 + e) % 5) as f32).collect())
+                    .collect(),
+            );
+            let q = plan_with_hints_for_test(&a, &intent, &lop);
+            assert_eq!(q.bytes_by_tier(&a), plain.bytes_by_tier(&a), "{tenths}/20");
+            assert_eq!(resident(&q, &a).len(), resident(&plain, &a).len());
+            compile(&a, &q, 0).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_profile_for_another_model_gives_no_hints() {
+        let a = anatomy(3, true, false);
+        let mut p = profile_of(&a, vec![vec![1.0; 4]; 3]);
+        p.n_layer = 5;
+        assert!(Hints::from_profile(p, &a).unwrap_err().contains("5 layers"));
+        let mut p = profile_of(&a, vec![vec![1.0; 4]; 3]);
+        p.counts[1].pop();
+        assert!(Hints::from_profile(p, &a).is_err());
+        // a model without experts takes none
+        let dense = anatomy(3, false, false);
+        let p = profile_of(&dense, vec![vec![]; 3]);
+        assert!(Hints::from_profile(p, &dense).is_err());
     }
 }

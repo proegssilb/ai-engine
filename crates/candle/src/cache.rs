@@ -14,6 +14,13 @@
 //! - **Single flight**: the first thread to miss on a key reads it; threads
 //!   that miss on the same key meanwhile wait for that read instead of
 //!   repeating it.
+//! - **Admission** (with a [`Usage`]): when a read does not fit, the cache
+//!   makes room by dropping the entries with the lowest decayed usage count
+//!   (the oldest first among equals), but only if the new expert's count is
+//!   at least theirs. Otherwise the read is handed to the caller and not kept,
+//!   so an expert used once cannot push out one used all the time, and a
+//!   scan over every expert flushes only what was no hotter than itself.
+//!   Without usage counts the cache is a plain LRU.
 //! - Budget 0, or an expert bigger than the whole budget, is not cached: the
 //!   read runs and the bytes are handed to the caller only (phase 4a).
 //!
@@ -28,10 +35,13 @@
 //! guard. No thread waits while holding the cache's mutex. Nothing here
 //! panics on a poisoned lock.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
+
+use crate::usage::Usage;
 
 /// What an entry is: one matrix (gate, up or down) of one expert.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -56,6 +66,9 @@ pub struct CacheStats {
     /// Lookups that read the file (every lookup, with budget 0).
     pub misses: u64,
     pub evictions: u64,
+    /// Reads that were not kept because the entries they would have pushed
+    /// out were used more (admission).
+    pub rejected: u64,
     /// Bytes read from the file, and the time that took (summed over
     /// threads, so it can exceed wall time).
     pub bytes_read: u64,
@@ -90,8 +103,11 @@ pub struct ExpertCache<V> {
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
+    rejected: AtomicU64,
     bytes_read: AtomicU64,
     read_ns: AtomicU64,
+    /// Usage counts for admission; none = least recently used.
+    usage: Option<Arc<Usage>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -112,7 +128,9 @@ impl<V> Claim<'_, V> {
         {
             let mut st = lock(&self.cache.state);
             st.map.remove(&self.key);
-            if let Ok(value) = &result {
+            if let Ok(value) = &result
+                && self.cache.admit(&mut st, self.key, size)
+            {
                 st.tick += 1;
                 let tick = st.tick;
                 st.map.insert(
@@ -144,7 +162,18 @@ impl<V> Drop for Claim<'_, V> {
 impl<V> ExpertCache<V> {
     /// A cache holding at most `budget` bytes.
     pub fn new(budget: u64) -> Self {
+        Self::build(budget, None)
+    }
+
+    /// A cache that admits by `usage` (see the module docs).
+    pub fn with_usage(budget: u64, usage: Arc<Usage>) -> Self {
+        Self::build(budget, Some(usage))
+    }
+
+    fn build(budget: u64, usage: Option<Arc<Usage>>) -> Self {
         ExpertCache {
+            usage,
+            rejected: AtomicU64::new(0),
             budget,
             state: Mutex::new(State {
                 map: HashMap::new(),
@@ -158,6 +187,61 @@ impl<V> ExpertCache<V> {
             bytes_read: AtomicU64::new(0),
             read_ns: AtomicU64::new(0),
         }
+    }
+
+    /// The usage count of what a key is a part of.
+    fn score(&self, key: &Key) -> u32 {
+        self.usage
+            .as_ref()
+            .map_or(0, |u| u.weight(key.layer as usize, key.expert as usize))
+    }
+
+    /// Whether a read of `size` bytes may go in. With usage counts, when it
+    /// does not fit, the entries it would push out must all be no hotter
+    /// than it; they are dropped here. Without counts, always: `evict`
+    /// makes room, least recently used first.
+    fn admit(&self, st: &mut State<V>, key: Key, size: u64) -> bool {
+        if self.usage.is_none() || st.resident + size <= self.budget {
+            return true;
+        }
+        let mine = self.score(&key);
+        let entries: Vec<(u32, u64, Key, u64)> = st
+            .order
+            .iter()
+            .filter_map(|(tick, k)| match st.map.get(k) {
+                Some(Slot::Ready { size, .. }) => Some((self.score(k), *tick, *k, *size)),
+                _ => None,
+            })
+            .collect();
+        // a heap (O(n) to build) gives the coldest first, and only as many
+        // are taken out as the bytes needed, instead of sorting them all
+        let mut heap: BinaryHeap<(Reverse<(u32, u64)>, usize)> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (Reverse((e.0, e.1)), i))
+            .collect();
+        let mut resident = st.resident;
+        let mut victims = Vec::new();
+        while resident + size > self.budget {
+            let Some((Reverse((score, tick)), i)) = heap.pop() else {
+                break;
+            };
+            if score > mine {
+                self.rejected.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            let (_, _, k, sz) = entries[i];
+            resident -= sz;
+            victims.push((tick, k, sz));
+        }
+        for (tick, k, sz) in victims {
+            st.order.remove(&tick);
+            if st.map.remove(&k).is_some() {
+                st.resident -= sz;
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        true
     }
 
     /// Drop least recently used entries until the budget holds.
@@ -182,6 +266,7 @@ impl<V> ExpertCache<V> {
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
+            rejected: self.rejected.load(Ordering::Relaxed),
             bytes_read: self.bytes_read.load(Ordering::Relaxed),
             read_ns: self.read_ns.load(Ordering::Relaxed),
         }
@@ -454,5 +539,107 @@ mod tests {
         assert_eq!(loads.load(Ordering::SeqCst), 20);
         assert_eq!(c.stats().misses, 20);
         assert_eq!(c.stats().hits, 8 * 20 - 20);
+    }
+
+    fn counted(budget: u64, hot: &[(u32, usize)]) -> (ExpertCache<u32>, Arc<Usage>) {
+        let u = Arc::new(Usage::new(1, 64, 0));
+        for &(e, n) in hot {
+            for _ in 0..n {
+                u.record(0, [e as usize]);
+            }
+        }
+        (ExpertCache::with_usage(budget, u.clone()), u)
+    }
+
+    #[test]
+    fn a_one_off_expert_does_not_push_out_a_hot_one() {
+        let (c, u) = counted(20, &[(1, 10), (2, 10)]);
+        get(&c, 1, 10);
+        get(&c, 2, 10);
+        // expert 7 is used once and does not fit: it is read, not kept
+        u.record(0, [7]);
+        assert_eq!(*get(&c, 7, 10), 7);
+        let s = c.stats();
+        assert_eq!((s.entries, s.rejected, s.evictions), (2, 1, 0));
+        let before = c.stats().hits;
+        get(&c, 1, 10);
+        get(&c, 2, 10);
+        assert_eq!(c.stats().hits, before + 2);
+    }
+
+    #[test]
+    fn an_expert_that_became_hotter_takes_the_place_of_the_coldest() {
+        let (c, u) = counted(20, &[(1, 10), (2, 3)]);
+        get(&c, 1, 10);
+        get(&c, 2, 10);
+        for _ in 0..5 {
+            u.record(0, [3]);
+        }
+        get(&c, 3, 10);
+        let s = c.stats();
+        assert_eq!((s.entries, s.rejected, s.evictions), (2, 0, 1));
+        let loads = AtomicUsize::new(0);
+        for e in [1, 3] {
+            c.get_or_load(key(e), 10, || {
+                loads.fetch_add(1, Ordering::SeqCst);
+                Ok(e)
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            loads.load(Ordering::SeqCst),
+            0,
+            "1 and 3 are cached, 2 left"
+        );
+    }
+
+    #[test]
+    fn a_scan_over_every_expert_keeps_the_hot_ones() {
+        // 4 hot experts fit; a scan touches 40 others once each
+        let hot: Vec<(u32, usize)> = (0..4).map(|e| (e, 20)).collect();
+        let (c, u) = counted(40, &hot);
+        for e in 0..4 {
+            get(&c, e, 10);
+        }
+        for e in 10..50 {
+            u.record(0, [e as usize]);
+            get(&c, e, 10);
+        }
+        let loads = AtomicUsize::new(0);
+        for e in 0..4 {
+            c.get_or_load(key(e), 10, || {
+                loads.fetch_add(1, Ordering::SeqCst);
+                Ok(e)
+            })
+            .unwrap();
+        }
+        assert_eq!(loads.load(Ordering::SeqCst), 0, "the hot four survived");
+        // the same scan through a plain LRU flushes them
+        let lru = ExpertCache::new(40);
+        for e in (0..4).chain(10..50) {
+            get(&lru, e, 10);
+        }
+        assert_eq!(lru.stats().rejected, 0);
+        let again = lru.stats().misses;
+        get(&lru, 0, 10);
+        assert_eq!(lru.stats().misses, again + 1);
+    }
+
+    #[test]
+    fn equally_used_experts_make_room_oldest_first_and_the_budget_holds() {
+        let (c, u) = counted(30, &[]);
+        for e in 0..20u32 {
+            u.record(0, [e as usize]);
+            get(&c, e, 10);
+            assert!(c.stats().resident_bytes <= 30);
+        }
+        let s = c.stats();
+        assert_eq!((s.entries, s.rejected), (3, 0));
+        // the newest three are the ones kept
+        let misses = s.misses;
+        for e in 17..20 {
+            get(&c, e, 10);
+        }
+        assert_eq!(c.stats().misses, misses);
     }
 }

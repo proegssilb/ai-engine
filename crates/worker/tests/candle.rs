@@ -35,6 +35,7 @@ fn candle_intent(n_ctx: u64) -> Intent {
 fn config(model: std::path::PathBuf, intent: Intent) -> Config {
     Config {
         reclaim: Default::default(),
+        candle: Default::default(),
         model,
         context: aie_worker::ContextParams {
             n_ctx: intent.n_ctx as u32,
@@ -419,6 +420,145 @@ async fn serves_a_model_with_the_experts_split_inside_a_layer() {
     let rows: Vec<aie_worker::Measured> = serde_json::from_str(&st.memory_json).unwrap();
     assert_eq!(rows, dry.measured, "the dry run is what the load counted");
     assert_eq!(rows[0].model + st.disk_tier_bytes, ram_rows[0].model);
+}
+
+/// A worker's routing profile, as the daemon asks for it.
+async fn profile_of(c: &mut Client) -> aie_plan::candle::RoutingProfile {
+    let r = c
+        .routing_profile(aie_proto::worker::RoutingProfileRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    serde_json::from_str(&r.profile_json).expect("a profile")
+}
+
+fn half_in_ram() -> Intent {
+    let mut split = candle_intent(256);
+    split.subsystems.insert(
+        aie_anatomy::Subsystem::RoutedExperts,
+        vec![
+            aie_plan::Share::new(Tier::Ram, aie_plan::Amount::Fraction(0.5)),
+            aie_plan::Share::all(Tier::Disk),
+        ],
+    );
+    split
+}
+
+/// Which experts are in RAM, by (layer, expert), from a worker's plan.
+fn resident(plan: &aie_plan::Plan, n_layer: usize, n_expert: usize) -> Vec<(usize, usize)> {
+    let mut v = vec![];
+    for l in 0..n_layer {
+        let whole = plan.tensors[&format!("blk.{l}.ffn_up_exps.weight")] == Tier::Ram;
+        for e in 0..n_expert {
+            let ram = match plan.expert_tiers.get(&(l as u32)) {
+                Some(t) => t[e] == Tier::Ram,
+                None => whole,
+            };
+            if ram {
+                v.push((l, e));
+            }
+        }
+    }
+    v
+}
+
+/// Phase 4d: a worker that has served a prompt reports which experts the
+/// router used; a worker planned with that profile keeps those experts in
+/// RAM (same text, fewer bytes read than with the lowest numbers), and one
+/// given a profile that does not fit the model ignores it, saying so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routing_profile_picks_the_experts_that_stay_in_ram() {
+    let _serial = serial();
+    let Some(file) = model_file(Kind::Qwen3Moe) else {
+        return;
+    };
+    let (mut ram, _s0) = start(config(file.0.clone(), candle_intent(256)), "prof-ram").await;
+    let want = collect(&mut ram, prompt(TEXT, 8)).await.0;
+    let profile = profile_of(&mut ram).await;
+    assert!(profile.steps > 0);
+    assert!(profile.counts.iter().flatten().any(|c| *c > 0.0));
+    let (n_layer, n_expert) = (profile.n_layer as usize, profile.n_expert as usize);
+    let dir = std::env::temp_dir().join(format!("aie-prof-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("model.json");
+    aie_worker::profile::save(&path, &profile).unwrap();
+
+    // without a profile: the lowest numbers, layer by layer
+    let (mut plain, _s1) = start(config(file.0.clone(), half_in_ram()), "prof-none").await;
+    assert_eq!(collect(&mut plain, prompt(TEXT, 8)).await.0, want);
+    let plain_st = plain.status(StatusRequest {}).await.unwrap().into_inner();
+    let plain_plan: aie_plan::Plan = serde_json::from_str(&plain_st.plan_json).unwrap();
+
+    // with one: the most used
+    let mut cfg = config(file.0.clone(), half_in_ram());
+    cfg.candle.routing_profile = Some(path.clone());
+    let dry = aie_worker::dry_run(&cfg).unwrap();
+    let (mut hot, _s2) = start(cfg, "prof-hot").await;
+    assert_eq!(collect(&mut hot, prompt(TEXT, 8)).await.0, want);
+    let hot_st = hot.status(StatusRequest {}).await.unwrap().into_inner();
+    assert!(hot_st.warnings.is_empty(), "{:?}", hot_st.warnings);
+    let hot_plan: aie_plan::Plan = serde_json::from_str(&hot_st.plan_json).unwrap();
+    let in_ram = resident(&hot_plan, n_layer, n_expert);
+    assert_eq!(in_ram.len(), resident(&plain_plan, n_layer, n_expert).len());
+    let coldest_resident = in_ram
+        .iter()
+        .map(|&(l, e)| profile.counts[l][e])
+        .fold(f32::MAX, f32::min);
+    let hottest_cold = (0..n_layer)
+        .flat_map(|l| (0..n_expert).map(move |e| (l, e)))
+        .filter(|x| !in_ram.contains(x))
+        .map(|(l, e)| profile.counts[l][e])
+        .fold(0.0, f32::max);
+    assert!(
+        coldest_resident >= hottest_cold,
+        "{coldest_resident} {hottest_cold}"
+    );
+    assert_ne!(hot_plan.expert_tiers, plain_plan.expert_tiers);
+    // the same bytes in RAM and on disk, so the same memory report
+    assert_eq!(hot_st.disk_tier_bytes, plain_st.disk_tier_bytes);
+    let rows: Vec<aie_worker::Measured> = serde_json::from_str(&hot_st.memory_json).unwrap();
+    assert_eq!(rows, dry.measured);
+    assert!(
+        hot_st.expert_cache_bytes_read < plain_st.expert_cache_bytes_read,
+        "{} vs {}",
+        hot_st.expert_cache_bytes_read,
+        plain_st.expert_cache_bytes_read
+    );
+    // it starts from the counts it was given, and reports them again
+    let again = profile_of(&mut hot).await;
+    assert!(
+        again.counts.iter().flatten().sum::<f32>() > profile.counts.iter().flatten().sum::<f32>()
+    );
+
+    // a profile of another model is ignored, with a warning
+    let mut wrong = profile.clone();
+    wrong.n_layer += 1;
+    wrong.counts.push(vec![0.0; n_expert]);
+    aie_worker::profile::save(&path, &wrong).unwrap();
+    let mut cfg = config(file.0.clone(), half_in_ram());
+    cfg.candle.routing_profile = Some(path.clone());
+    let (mut ign, _s3) = start(cfg, "prof-wrong").await;
+    assert_eq!(collect(&mut ign, prompt(TEXT, 8)).await.0, want);
+    let st = ign.status(StatusRequest {}).await.unwrap().into_inner();
+    assert!(
+        st.warnings
+            .iter()
+            .any(|w| w.contains("ignoring the routing profile")),
+        "{:?}",
+        st.warnings
+    );
+    assert_eq!(st.plan_json, plain_st.plan_json);
+    // so is a file that is not a profile at all (here with the page-cache
+    // hint off, which changes nothing but what the kernel keeps)
+    std::fs::write(&path, "{ not json").unwrap();
+    let mut cfg = config(file.0.clone(), half_in_ram());
+    cfg.candle.routing_profile = Some(path.clone());
+    cfg.candle.drop_page_cache = false;
+    let (mut junk, _s4) = start(cfg, "prof-junk").await;
+    assert_eq!(collect(&mut junk, prompt(TEXT, 8)).await.0, want);
+    let st = junk.status(StatusRequest {}).await.unwrap().into_inner();
+    assert!(st.warnings.iter().any(|w| w.contains("routing profile")));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The hot-expert cache (phase 4b): the intent's `expert_ram_cache_bytes` is host

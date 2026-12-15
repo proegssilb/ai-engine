@@ -9,6 +9,7 @@ use crate::moe::{ChunkedMat, DiskCache, Moe, StackSource, split_experts};
 use crate::ops;
 use crate::placement::{Devices, Place, Placement};
 use crate::reader::{AdvisedFile, ReaderPool, Threaded};
+use crate::usage::Usage;
 use aie_gguf::{Shard, TensorInfo};
 use candle_core::quantized::{QMatMul, QTensor, ggml_file::qtensor_from_ggml, gguf_file};
 use candle_core::{DType, Device, Error, Result, Tensor, bail};
@@ -59,6 +60,23 @@ pub struct DiskOptions {
     pub drop_page_cache: bool,
     /// Reader threads.
     pub reader_threads: usize,
+}
+
+/// The expert usage counts of [`Weights::load`].
+#[derive(Clone, Copy, Debug)]
+pub struct UsageOptions<'a> {
+    /// Steps per halving (0 = never).
+    pub halflife: u64,
+    /// Counts to start from.
+    pub seed: Option<&'a [Vec<f32>]>,
+}
+
+/// `moe`, counting its picks when the model keeps counts.
+fn counted(moe: Moe, il: usize, usage: &Option<Arc<Usage>>) -> Moe {
+    match usage {
+        Some(u) => moe.with_usage(il, u.clone()),
+        None => moe,
+    }
 }
 
 /// The bytes of one expert and of a whole stack `(experts, rows, cols)` of
@@ -519,6 +537,8 @@ pub struct Weights {
     transfers: AtomicUsize,
     /// The hot-expert cache of the experts on disk.
     expert_cache: Arc<DiskCache>,
+    /// Which experts the router picked, for the cache and the profile.
+    usage: Option<Arc<Usage>>,
 }
 
 impl Weights {
@@ -529,8 +549,19 @@ impl Weights {
         devices: &Devices,
         moe: MoeMode,
         disk: DiskOptions,
+        usage_opts: UsageOptions<'_>,
     ) -> Result<Weights> {
-        let expert_cache = Arc::new(DiskCache::new(disk.ram_cache_bytes));
+        let usage = (cfg.arch == Arch::Qwen3Moe && cfg.n_expert > 0).then(|| {
+            let u = Usage::new(cfg.n_layer, cfg.n_expert, usage_opts.halflife);
+            if let Some(seed) = usage_opts.seed {
+                u.seed(seed);
+            }
+            Arc::new(u)
+        });
+        let expert_cache = Arc::new(match &usage {
+            Some(u) => DiskCache::with_usage(disk.ram_cache_bytes, u.clone()),
+            None => DiskCache::new(disk.ram_cache_bytes),
+        });
         // Things this engine would silently get wrong: refuse them.
         for t in shards.iter().flat_map(|s| &s.gguf.tensors) {
             if t.name.starts_with("rope_factors_") {
@@ -649,6 +680,11 @@ impl Weights {
                 if devices.get(placement.experts_place(il))?.is_cuda() {
                     // The fused kernel reads the stacks as they are. All of
                     // them stay in memory, so loading counted them once.
+                    // The kernel routes on the GPU and tells the host
+                    // nothing, so this layer's usage is unknown, not zero.
+                    if let Some(u) = &usage {
+                        u.mark_uncounted(il);
+                    }
                     let (gate_experts, _) = l.experts(&name("ffn_gate_exps.weight"), gate_dims)?;
                     let (up_experts, _) = l.experts(&name("ffn_up_exps.weight"), gate_dims)?;
                     let (down_experts, _) = l.experts(&name("ffn_down_exps.weight"), down_dims)?;
@@ -685,14 +721,18 @@ impl Weights {
                         .zip(d)
                         .map(|((g, u), d)| Some((g?, u?, d?)))
                         .collect();
-                    Ffn::Moe(Moe::new_split(
-                        router,
-                        [gate, up, down],
-                        resident,
-                        c.n_expert_used,
+                    Ffn::Moe(counted(
+                        Moe::new_split(
+                            router,
+                            [gate, up, down],
+                            resident,
+                            c.n_expert_used,
+                            il,
+                            expert_cache.clone(),
+                        )?,
                         il,
-                        expert_cache.clone(),
-                    )?)
+                        &usage,
+                    ))
                 } else if placement.is_disk(&name("ffn_gate_exps.weight")) {
                     if moe != MoeMode::OneJob {
                         bail!("experts on disk need the one-job MoE mode");
@@ -703,15 +743,19 @@ impl Weights {
                     let gate = l.experts_on_disk(&name("ffn_gate_exps.weight"), gate_dims)?;
                     let up = l.experts_on_disk(&name("ffn_up_exps.weight"), gate_dims)?;
                     let down = l.experts_on_disk(&name("ffn_down_exps.weight"), down_dims)?;
-                    Ffn::Moe(Moe::new_streamed(
-                        router,
-                        gate,
-                        up,
-                        down,
-                        c.n_expert_used,
+                    Ffn::Moe(counted(
+                        Moe::new_streamed(
+                            router,
+                            gate,
+                            up,
+                            down,
+                            c.n_expert_used,
+                            il,
+                            expert_cache.clone(),
+                        )?,
                         il,
-                        expert_cache.clone(),
-                    )?)
+                        &usage,
+                    ))
                 } else {
                     // the router's host copy (see `Moe`)
                     l.alloc
@@ -728,7 +772,11 @@ impl Weights {
                     let gate = experts("ffn_gate_exps.weight", gate_dims)?;
                     let up = experts("ffn_up_exps.weight", gate_dims)?;
                     let down = experts("ffn_down_exps.weight", down_dims)?;
-                    Ffn::Moe(Moe::new(router, gate, up, down, c.n_expert_used)?)
+                    Ffn::Moe(counted(
+                        Moe::new(router, gate, up, down, c.n_expert_used)?,
+                        il,
+                        &usage,
+                    ))
                 }
             } else {
                 // the width is whatever the gate matrix says
@@ -780,6 +828,17 @@ impl Weights {
             alloc,
             transfers: AtomicUsize::new(0),
             expert_cache,
+            usage,
+        })
+    }
+
+    /// The experts' usage counts so far (`None` without routed experts).
+    pub fn routing_usage(&self) -> Option<crate::RoutingUsage> {
+        let u = self.usage.as_ref()?;
+        Some(crate::RoutingUsage {
+            counts: u.snapshot(),
+            steps: u.steps(),
+            halflife: u.halflife(),
         })
     }
 
