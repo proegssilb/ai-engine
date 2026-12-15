@@ -1,4 +1,4 @@
-use crate::{Amount, Intent, Plan, Share, Tier};
+use crate::{Amount, Backend, Intent, Plan, Share, Tier};
 use aie_anatomy::{Anatomy, Subsystem};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -98,6 +98,17 @@ pub fn plan(a: &Anatomy, intent: &Intent, gpus: u32) -> Result<Plan, PlanError> 
         sub_tier.insert(s, assign(&sizes, shares, &layer_home, s.label())?);
     }
 
+    // Routed experts of the candle engine may be split inside a layer.
+    let mut expert_tiers: BTreeMap<u32, Vec<Tier>> = BTreeMap::new();
+    if intent.backend == Backend::Candle
+        && let (Some(shares), Some(moe)) = (intent.subsystems.get(&Subsystem::RoutedExperts), a.moe)
+    {
+        let whole = sub_tier.get_mut(&Subsystem::RoutedExperts);
+        if let Some(whole) = whole {
+            expert_tiers = split_experts(a, shares, moe.experts as usize, whole)?;
+        }
+    }
+
     // llama.cpp puts the output layer after the last offloaded layer: the last
     // GPU that has layers, or the CPU (the mapped file) if none does.
     let last_gpu = layer_home
@@ -128,6 +139,7 @@ pub fn plan(a: &Anatomy, intent: &Intent, gpus: u32) -> Result<Plan, PlanError> 
         expert_ram_cache_bytes: intent.expert_ram_cache_bytes,
         allow_repack: intent.allow_repack,
         host_node: intent.host_node,
+        expert_tiers,
     })
 }
 
@@ -300,4 +312,97 @@ fn assign(
         }
     }
     Ok(out)
+}
+
+/// Split the routed experts between RAM and disk one expert at a time, when
+/// the whole-layer result of [`assign`] (`whole`, one tier per layer) is not
+/// exact: shares become counts of experts (`Fraction` of all the experts,
+/// `Bytes` over the average expert), laid out in layer order, RAM first, the
+/// lowest expert numbers first (a rule that keeps tests exact; which experts
+/// are really hot is phase 4d's). Returns the layers that come out mixed,
+/// and puts every other layer's tier into `whole`; a mixed layer's stacks
+/// are RAM in `whole` (the resident experts' tier).
+///
+/// Only RAM and disk shares are split. With a GPU share, or when the layers
+/// already hold the counts asked for, nothing changes.
+fn split_experts(
+    a: &Anatomy,
+    shares: &[Share],
+    n_experts: usize,
+    whole: &mut [Option<Tier>],
+) -> Result<BTreeMap<u32, Vec<Tier>>, PlanError> {
+    let what = Subsystem::RoutedExperts.label();
+    if n_experts == 0 || shares.iter().any(|s| matches!(s.tier, Tier::Gpu(_))) {
+        return Ok(BTreeMap::new());
+    }
+    let layers: Vec<usize> = (0..whole.len()).filter(|&l| whole[l].is_some()).collect();
+    let total = layers.len() * n_experts;
+    let total_bytes: u64 = a.layer_bytes(Subsystem::RoutedExperts).iter().sum();
+    if total == 0 || total_bytes == 0 {
+        return Ok(BTreeMap::new());
+    }
+    let avg = (total_bytes as f64 / total as f64).max(1.0);
+    let count = |s: &Share| match s.amount {
+        Amount::Fraction(x) => (x * total as f64).round() as usize,
+        Amount::Bytes(b) => (b as f64 / avg).round() as usize,
+        Amount::Rest => 0,
+    };
+    // one count per tier, RAM before disk
+    let mut want: BTreeMap<u8, (Tier, usize)> = BTreeMap::new();
+    let rank = |t: Tier| u8::from(t == Tier::Disk);
+    let mut rest = None;
+    for s in shares {
+        let e = want.entry(rank(s.tier)).or_insert((s.tier, 0));
+        if s.amount == Amount::Rest {
+            rest = Some(s.tier);
+        }
+        e.1 += count(s);
+    }
+    let fixed: usize = want.values().map(|v| v.1).sum();
+    if fixed > total + shares.len() {
+        return Err(PlanError::OverCommitted { what: what.into() });
+    }
+    let left = total.saturating_sub(fixed);
+    match rest {
+        Some(t) => want.get_mut(&rank(t)).unwrap().1 += left,
+        // rounding crumbs of fractions meant to cover everything
+        None if left > 0 && left <= shares.len() => {
+            let big = want.values_mut().max_by_key(|v| v.1).unwrap();
+            big.1 += left;
+        }
+        None if left > 0 => {
+            return Err(PlanError::Uncovered {
+                what: what.into(),
+                placed: fixed as u64,
+                total: total as u64,
+            });
+        }
+        None => {}
+    }
+    // does the whole-layer result already have these counts?
+    let have = |t: Tier| whole.iter().flatten().filter(|x| **x == t).count() * n_experts;
+    if want
+        .values()
+        .all(|(t, c)| have(*t) == *c && (*t == Tier::Ram || *t == Tier::Disk))
+    {
+        return Ok(BTreeMap::new());
+    }
+    // lay the experts out: RAM, then disk, through the layers in order
+    let mut slots: Vec<Tier> = Vec::with_capacity(total);
+    for (t, c) in want.values() {
+        slots.extend(std::iter::repeat_n(*t, *c));
+    }
+    slots.truncate(total);
+    let mut mixed = BTreeMap::new();
+    for (k, &l) in layers.iter().enumerate() {
+        let tiers = &slots[k * n_experts..(k + 1) * n_experts];
+        let first = tiers[0];
+        if tiers.iter().all(|t| *t == first) {
+            whole[l] = Some(first);
+        } else {
+            whole[l] = Some(Tier::Ram);
+            mixed.insert(l as u32, tiers.to_vec());
+        }
+    }
+    Ok(mixed)
 }

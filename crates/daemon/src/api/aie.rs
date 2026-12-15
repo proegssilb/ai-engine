@@ -828,6 +828,7 @@ mod tests {
             expert_ram_cache_bytes: 0,
             allow_repack: false,
             host_node: None,
+            expert_tiers: Default::default(),
         };
         let report = json!({ "weights": {
             "a": { "Tier": { "Gpu": 0 } },
@@ -871,6 +872,7 @@ mod tests {
             expert_ram_cache_bytes: 0,
             allow_repack: false,
             host_node: None,
+            expert_tiers: Default::default(),
         };
         // ... the check found a on GPU 1, b in a buffer outside the tiers
         // (so the plan's GPU 0 stands), and c only through copies (host)

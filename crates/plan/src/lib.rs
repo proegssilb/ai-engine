@@ -236,15 +236,49 @@ pub struct Plan {
     /// (the worker resolves it and reports the node it used).
     #[serde(default)]
     pub host_node: Option<u32>,
+    /// Layers whose routed experts are placed one by one (candle backend,
+    /// phase 4c): the tier of every expert of the layer, by expert number.
+    /// Only layers with a mixed placement are listed; for those, the layer's
+    /// `ffn_*_exps` entries in `tensors` say where the layer's *resident*
+    /// experts are (RAM), and this says which of them are not. A layer that
+    /// is not listed has all its experts where `tensors` puts its stacks.
+    /// Absent in plans saved before this field existed, which load as
+    /// before.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub expert_tiers: BTreeMap<u32, Vec<Tier>>,
 }
 
 impl Plan {
+    /// The bytes of one part of the model per tier: all on its tensor's tier,
+    /// except the routed experts of a layer in [`Plan::expert_tiers`], whose
+    /// bytes are split by expert. The shares add up to `p.bytes` (a remainder
+    /// that does not divide by the expert count stays with the tensor's tier).
+    pub fn part_bytes(&self, p: &aie_anatomy::Part) -> Vec<(Tier, u64)> {
+        let Some(&tensor) = self.tensors.get(&p.name) else {
+            return Vec::new();
+        };
+        let per_expert = match (p.subsystem, p.layer) {
+            (Subsystem::RoutedExperts, Some(l)) => self.expert_tiers.get(&l),
+            _ => None,
+        };
+        let Some(tiers) = per_expert.filter(|t| !t.is_empty()) else {
+            return vec![(tensor, p.bytes)];
+        };
+        let each = p.bytes / tiers.len() as u64;
+        let mut out: BTreeMap<Tier, u64> = BTreeMap::new();
+        for t in tiers {
+            *out.entry(*t).or_insert(0) += each;
+        }
+        *out.entry(tensor).or_insert(0) += p.bytes - each * tiers.len() as u64;
+        out.into_iter().collect()
+    }
+
     /// Bytes per tier, from an anatomy's tensor sizes.
     pub fn bytes_by_tier(&self, a: &aie_anatomy::Anatomy) -> BTreeMap<Tier, u64> {
         let mut m = BTreeMap::new();
         for p in &a.parts {
-            if let Some(t) = self.tensors.get(&p.name) {
-                *m.entry(*t).or_insert(0) += p.bytes;
+            for (t, b) in self.part_bytes(p) {
+                *m.entry(t).or_insert(0) += b;
             }
         }
         m
@@ -254,8 +288,8 @@ impl Plan {
     pub fn subsystem_by_tier(&self, a: &aie_anatomy::Anatomy, s: Subsystem) -> BTreeMap<Tier, u64> {
         let mut m = BTreeMap::new();
         for p in a.parts_of(s) {
-            if let Some(t) = self.tensors.get(&p.name) {
-                *m.entry(*t).or_insert(0) += p.bytes;
+            for (t, b) in self.part_bytes(p) {
+                *m.entry(t).or_insert(0) += b;
             }
         }
         m
@@ -291,6 +325,34 @@ mod tests {
 #[cfg(test)]
 mod backend_tests {
     use super::*;
+
+    #[test]
+    fn plans_without_expert_tiers_load_and_save_unchanged() {
+        let plan = Plan {
+            layer_home: vec![Tier::Ram],
+            tensors: [("a".to_string(), Tier::Ram)].into(),
+            n_ctx: 8,
+            expert_cache_bytes: 0,
+            expert_ram_cache_bytes: 0,
+            allow_repack: false,
+            host_node: None,
+            expert_tiers: BTreeMap::new(),
+        };
+        let text = serde_json::to_string(&plan).unwrap();
+        assert!(!text.contains("expert_tiers"));
+        let back: Plan = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, plan);
+        let mut split = plan.clone();
+        split
+            .expert_tiers
+            .insert(3, vec![Tier::Ram, Tier::Disk, Tier::Disk]);
+        let text = serde_json::to_string(&split).unwrap();
+        assert!(
+            text.contains(r#""expert_tiers":{"3":["Ram","Disk","Disk"]}"#),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<Plan>(&text).unwrap(), split);
+    }
 
     #[test]
     fn saved_intents_and_plans_without_expert_ram_cache_load_as_zero() {

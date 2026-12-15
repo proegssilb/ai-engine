@@ -57,6 +57,11 @@ fn to_placement(map: &Map) -> aie_candle::Placement {
             .collect(),
         default: place_of(map.layer_home.first().copied().unwrap_or(Tier::Ram)),
         layer_home: map.layer_home.iter().map(|t| place_of(*t)).collect(),
+        cold_experts: map
+            .expert_tiers
+            .keys()
+            .map(|l| (*l as usize, map.cold_experts(*l).into_iter().collect()))
+            .collect(),
         on_disk: map
             .tensors
             .iter()
@@ -77,6 +82,8 @@ fn plan_for_candle(
     gpus: u32,
 ) -> Result<aie_plan::Plan, String> {
     let mut intent = intent.clone();
+    // the planner splits experts inside a layer for this engine only
+    intent.backend = aie_plan::Backend::Candle;
     intent.embeddings.get_or_insert(Tier::Ram);
     // Hybrid MoE: the router goes where the experts go (the engine runs them
     // together), so an intent that only places `routed_experts` is enough.
@@ -550,6 +557,30 @@ mod tests {
         assert!(e.contains("only stream routed experts"), "{e}");
     }
 
+    /// "Experts: 60% RAM, the rest on disk" splits a layer's experts: the
+    /// placement has the cold ones listed, none of the stacks on disk.
+    #[test]
+    fn a_share_that_does_not_fit_whole_layers_splits_experts_in_a_layer() {
+        let a = moe_anatomy();
+        let mut intent = aie_plan::Intent::all_on(Tier::Ram, 128);
+        intent.subsystems.insert(
+            Subsystem::RoutedExperts,
+            vec![
+                aie_plan::Share::new(Tier::Ram, aie_plan::Amount::Fraction(0.6)),
+                aie_plan::Share::all(Tier::Disk),
+            ],
+        );
+        let plan = plan_for_candle(&a, &intent, 0).unwrap();
+        let map = aie_plan::candle::compile(&a, &plan, 0).unwrap();
+        let p = to_placement(&map);
+        // 5 of the 8 experts in RAM: layer 0 and the first expert of layer 1
+        assert!(p.on_disk.is_empty());
+        assert_eq!(p.cold_experts.len(), 1);
+        assert_eq!(p.cold_experts_of(1).unwrap(), &[1, 2, 3].into());
+        assert!(p.cold_experts_of(0).is_none());
+        assert!(p.check(a.parts.iter().map(|t| t.name.as_str()), 2).is_ok());
+    }
+
     #[test]
     fn tiers_and_places_convert_both_ways() {
         let map = Map {
@@ -561,6 +592,7 @@ mod tests {
             layer_home: vec![Tier::Gpu(2), Tier::Ram],
             embeddings: Tier::Ram,
             output: Tier::Ram,
+            expert_tiers: Default::default(),
         };
         let p = to_placement(&map);
         assert_eq!(p.of("a"), Place::Cpu);

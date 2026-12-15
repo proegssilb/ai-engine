@@ -378,6 +378,49 @@ async fn serves_a_mixture_of_experts_model_with_the_experts_on_disk() {
     }
 }
 
+/// Experts split inside a layer (phase 4c): "60% of the experts in RAM, the
+/// rest on disk" gives the same text as all in RAM, the plan lists the split
+/// layer, RAM plus disk is what all-RAM holds, and the dry run agrees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serves_a_model_with_the_experts_split_inside_a_layer() {
+    let _serial = serial();
+    let Some(file) = model_file(Kind::Qwen3Moe) else {
+        return;
+    };
+    let mut split = candle_intent(256);
+    split.subsystems.insert(
+        aie_anatomy::Subsystem::RoutedExperts,
+        vec![
+            aie_plan::Share::new(Tier::Ram, aie_plan::Amount::Fraction(0.6)),
+            aie_plan::Share::all(Tier::Disk),
+        ],
+    );
+    let (mut ram, _s0) = start(config(file.0.clone(), candle_intent(256)), "split-ram").await;
+    let ram_status = ram.status(StatusRequest {}).await.unwrap().into_inner();
+    let want = collect(&mut ram, prompt(TEXT, 8)).await.0;
+    let ram_rows: Vec<aie_worker::Measured> =
+        serde_json::from_str(&ram_status.memory_json).unwrap();
+
+    let dry = aie_worker::dry_run(&config(file.0.clone(), split.clone())).unwrap();
+    let (mut c, _s) = start(config(file.0.clone(), split), "split-60").await;
+    assert_eq!(collect(&mut c, prompt(TEXT, 8)).await.0, want);
+    let st = c.status(StatusRequest {}).await.unwrap().into_inner();
+    assert_eq!(st.misplaced, 0);
+    let plan: aie_plan::Plan = serde_json::from_str(&st.plan_json).unwrap();
+    assert!(!plan.expert_tiers.is_empty(), "a layer is split");
+    // no stack is on disk whole in the layer that is split
+    for l in plan.expert_tiers.keys() {
+        assert_eq!(
+            plan.tensors[&format!("blk.{l}.ffn_up_exps.weight")],
+            Tier::Ram
+        );
+    }
+    assert!(st.disk_tier_bytes > 0);
+    let rows: Vec<aie_worker::Measured> = serde_json::from_str(&st.memory_json).unwrap();
+    assert_eq!(rows, dry.measured, "the dry run is what the load counted");
+    assert_eq!(rows[0].model + st.disk_tier_bytes, ram_rows[0].model);
+}
+
 /// The hot-expert cache (phase 4b): the intent's `expert_ram_cache_bytes` is host
 /// RAM here (`expert_cache_bytes`, llama.cpp's GPU budget, is ignored). The text is the same, the host row counts the cache (as the dry
 /// run does), and the status counters move: a second identical prompt reads

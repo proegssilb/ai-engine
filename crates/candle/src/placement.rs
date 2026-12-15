@@ -70,6 +70,14 @@ pub struct Placement {
     /// [`Place`] is the CPU (where they are computed); no other tensor may be
     /// listed.
     pub on_disk: BTreeSet<String>,
+    /// Per layer, the experts that stay in the GGUF file while the rest of
+    /// that layer's experts are read into memory (phase 4c: some experts of
+    /// a layer resident, the others cold). A layer is either here or has its
+    /// stacks in [`Placement::on_disk`], not both. The ids must be below the
+    /// model's expert count (checked when loading, which knows it). The
+    /// experts run on the CPU, like streamed ones. An empty set is the same
+    /// as no entry.
+    pub cold_experts: BTreeMap<usize, BTreeSet<usize>>,
 }
 
 impl Placement {
@@ -80,7 +88,14 @@ impl Placement {
             default: place,
             layer_home: Vec::new(),
             on_disk: BTreeSet::new(),
+            cold_experts: BTreeMap::new(),
         }
+    }
+
+    /// The experts of layer `il` that stay in the file when only some do
+    /// (`None` when the layer has no per-expert split).
+    pub fn cold_experts_of(&self, il: usize) -> Option<&BTreeSet<usize>> {
+        self.cold_experts.get(&il).filter(|s| !s.is_empty())
     }
 
     /// Whether the tensor `name` stays on disk (see [`Placement::on_disk`]).
@@ -158,6 +173,36 @@ impl Placement {
                     return Err(format!(
                         "tensor {name:?} is on disk but {other:?} is not: a layer's expert \
                          stacks must all be on disk or all in memory"
+                    ));
+                }
+            }
+        }
+        for (il, cold) in self.cold_experts.iter().filter(|(_, s)| !s.is_empty()) {
+            if *il >= n_layer {
+                return Err(format!(
+                    "experts of layer {il} are cold but the model has {n_layer} layers"
+                ));
+            }
+            let first = format!("blk.{il}.ffn_gate_exps.weight");
+            if !names.contains(&first.as_str()) {
+                return Err(format!(
+                    "experts of layer {il} are cold but the layer has no routed experts"
+                ));
+            }
+            for kind in ["gate", "up", "down"] {
+                let stack = format!("blk.{il}.ffn_{kind}_exps.weight");
+                if self.is_disk(&stack) {
+                    return Err(format!(
+                        "layer {il} has its experts on disk and {} of them cold: a layer is \
+                         split per expert or on disk whole, not both",
+                        cold.len()
+                    ));
+                }
+                if self.of(&stack) != Place::Cpu {
+                    return Err(format!(
+                        "layer {il} has cold experts but {stack:?} is placed on {}: experts \
+                         split between memory and disk run on the CPU",
+                        self.of(&stack)
                     ));
                 }
             }
