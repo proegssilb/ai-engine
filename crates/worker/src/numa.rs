@@ -325,6 +325,9 @@ fn thread_ids() -> Vec<u32> {
         .collect()
 }
 
+/// errno for "no such thread" (a thread that exited after it was listed).
+const ESRCH: i32 = 3;
+
 /// The kernel's MPOL_PREFERRED, as reported by `get_mempolicy`.
 const MPOL_PREFERRED: i32 = 1;
 
@@ -388,9 +391,14 @@ fn apply_with(
     }
     let mut affinity_error = None;
     for tid in thread_ids().into_iter().filter(|_| !skip_affinity) {
-        if let Err(e) = set_affinity(tid, &cpus) {
-            affinity_error = Some(format!("sched_setaffinity failed (errno {e})"));
-            break;
+        match set_affinity(tid, &cpus) {
+            // the thread exited between listing and pinning: nothing to pin
+            Err(ESRCH) => continue,
+            Ok(()) => continue,
+            Err(e) => {
+                affinity_error = Some(format!("sched_setaffinity failed (errno {e})"));
+                break;
+            }
         }
     }
     let (policy, policy_verified, policy_error) = if !with_policy {
