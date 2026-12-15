@@ -28,9 +28,28 @@ mod routing;
 
 pub use routing::{Routing, topk_softmax};
 
-/// Whether a kernel is used where it can be (`AIE_CANDLE_KERNELS=0` turns
-/// every one off, for comparing against the reference). Read once.
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// 0: not read yet, 1: on, 2: off.
+static ENABLED: AtomicU8 = AtomicU8::new(0);
+
+/// Whether a kernel is used where it can be. On unless
+/// `AIE_CANDLE_KERNELS=0` (read on first use) or [`set_enabled`] says
+/// otherwise.
 pub fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("AIE_CANDLE_KERNELS").map_or(true, |v| v.trim() != "0"))
+    match ENABLED.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var("AIE_CANDLE_KERNELS").map_or(true, |v| v.trim() != "0");
+            set_enabled(on);
+            on
+        }
+    }
+}
+
+/// Turn every kernel on or off for the whole process (tests compare a model
+/// with and without them).
+pub fn set_enabled(on: bool) {
+    ENABLED.store(if on { 1 } else { 2 }, Ordering::Relaxed);
 }
