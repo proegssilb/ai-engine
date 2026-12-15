@@ -136,30 +136,38 @@ fn weights_on_gpus(a: &Anatomy, plan: Option<&Plan>, report: Option<&Value>) -> 
     let measured = report
         .and_then(|r| r.get("weights"))
         .and_then(Value::as_object);
-    let planned_gpu = |name: &str| {
-        plan.and_then(|pl| pl.tensors.get(name))
-            .is_some_and(|t| matches!(t, Tier::Gpu(_)))
+    // what the plan puts on GPUs (experts placed one by one count per expert)
+    let planned_gpu = |p: &aie_anatomy::Part| -> u64 {
+        plan.map_or(0, |pl| {
+            pl.part_bytes(p)
+                .into_iter()
+                .filter(|(t, _)| matches!(t, Tier::Gpu(_)))
+                .map(|(_, b)| b)
+                .sum()
+        })
     };
     a.parts
         .iter()
-        .filter(|p| {
+        .map(|p| {
             let seen = measured.and_then(|m| m.get(&p.name));
+            let on_gpu = |yes: bool| if yes { p.bytes } else { 0 };
             match seen.and_then(|w| w.get("Tier")) {
-                Some(t) => serde_json::from_value::<Tier>(t.clone())
-                    .is_ok_and(|t| matches!(t, Tier::Gpu(_))),
-                None if seen.is_some_and(|w| w == "HostViaCopy") => false,
+                Some(t) => on_gpu(
+                    serde_json::from_value::<Tier>(t.clone())
+                        .is_ok_and(|t| matches!(t, Tier::Gpu(_))),
+                ),
+                None if seen.is_some_and(|w| w == "HostViaCopy") => 0,
                 // a host buffer of llama.cpp's (CPU_REPACK, CUDA_Host) isn't VRAM
                 None if seen
                     .and_then(|w| w.get("Buffer"))
                     .and_then(Value::as_str)
                     .is_some_and(|b| b.starts_with("CPU") || b.ends_with("_Host")) =>
                 {
-                    false
+                    0
                 }
-                None => planned_gpu(&p.name),
+                None => planned_gpu(p),
             }
         })
-        .map(|p| p.bytes)
         .sum()
 }
 
@@ -204,12 +212,12 @@ fn other_parts(a: &Anatomy) -> Vec<Value> {
 fn planned_by_subsystem(a: &Anatomy, plan: &Plan) -> BTreeMap<String, BTreeMap<String, u64>> {
     let mut by_sub: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
     for part in &a.parts {
-        if let Some(t) = plan.tensors.get(&part.name) {
+        for (t, bytes) in plan.part_bytes(part) {
             *by_sub
                 .entry(part.subsystem.label().to_string())
                 .or_default()
-                .entry(tier_key(t))
-                .or_default() += part.bytes;
+                .entry(tier_key(&t))
+                .or_default() += bytes;
         }
     }
     by_sub
@@ -810,6 +818,68 @@ mod tests {
             ])
         );
         assert_eq!(other_outside_layers(&a), 3);
+    }
+
+    #[test]
+    fn per_expert_splits_land_on_their_tiers() {
+        let part = |name: &str, sub, layer, bytes| Part {
+            name: name.into(),
+            subsystem: sub,
+            layer,
+            ty: aie_gguf::GgmlType::F32,
+            bytes,
+        };
+        let a = Anatomy {
+            parts: vec![
+                part("att", Subsystem::Attention, Some(0), 10),
+                part("exps0", Subsystem::RoutedExperts, Some(0), 40),
+                part("exps1", Subsystem::RoutedExperts, Some(1), 100),
+            ],
+            ..anatomy()
+        };
+        let plan = |split: Vec<(u32, Vec<Tier>)>| Plan {
+            layer_home: vec![Tier::Gpu(0), Tier::Gpu(0)],
+            tensors: [
+                ("att".to_string(), Tier::Gpu(0)),
+                ("exps0".to_string(), Tier::Ram),
+                ("exps1".to_string(), Tier::Ram),
+            ]
+            .into(),
+            n_ctx: 1,
+            expert_cache_bytes: 0,
+            expert_ram_cache_bytes: 0,
+            allow_repack: false,
+            host_node: None,
+            expert_tiers: split.into_iter().collect(),
+        };
+        let (g0, g1, r, d) = (Tier::Gpu(0), Tier::Gpu(1), Tier::Ram, Tier::Disk);
+        // layer 0 over RAM/disk, layer 1 over GPU0/GPU1/RAM/RAM (4 experts)
+        let p = plan(vec![(0, vec![r, d, r, d]), (1, vec![g0, g1, r, r])]);
+        let sub = planned_by_subsystem(&a, &p);
+        assert_eq!(sub["attention"]["gpu0"], 10);
+        assert_eq!(
+            sub["routed experts"],
+            BTreeMap::from([
+                ("gpu0".to_string(), 25),
+                ("gpu1".to_string(), 25),
+                ("ram".to_string(), 20 + 50),
+                ("disk".to_string(), 20),
+            ])
+        );
+        // by subsystem and by tier agree and add up to the total
+        let tiers: BTreeMap<String, u64> = p
+            .bytes_by_tier(&a)
+            .iter()
+            .map(|(t, b)| (tier_key(t), *b))
+            .collect();
+        let mut summed: BTreeMap<String, u64> = BTreeMap::new();
+        for (k, b) in sub.values().flatten() {
+            *summed.entry(k.clone()).or_default() += b;
+        }
+        assert_eq!(summed, tiers);
+        assert_eq!(summed.values().sum::<u64>(), 150);
+        // the planned GPU bytes count the experts there, not the whole stack
+        assert_eq!(weights_on_gpus(&a, Some(&p), None), 10 + 50);
     }
 
     #[test]
