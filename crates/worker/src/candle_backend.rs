@@ -340,11 +340,13 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
         Serving::queue(model.new_session(n_ctx))
     };
     let weight_bytes = files_size(&p.shards)?;
+    let disk_scratch =
+        aie_candle::disk_scratch_bytes(&p.model_cfg, model.allocated(), n_ctx.into());
     let rows = memory_rows(
         model.allocated(),
         kv_tokens,
         scratch,
-        aie_candle::disk_scratch_bytes(&p.model_cfg, model.allocated(), n_ctx.into()),
+        disk_scratch,
         aie_candle::gpu::mem_info,
     );
     let kv_on_host = rows
@@ -410,7 +412,8 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
         threads: threads as i32,
         host_alloc: numa::HostAlloc {
             kv_cache: kv_on_host,
-            compute: 0,
+            // the buffers that read experts from disk, as the dry run counts
+            compute: disk_scratch,
         },
         chat: ChatMeta::read(meta),
     })

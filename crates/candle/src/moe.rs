@@ -160,6 +160,9 @@ struct Active {
 /// The `(gate, up, down)` matrices of one expert.
 type Expert = (ChunkedMat, ChunkedMat, ChunkedMat);
 
+/// An [`Expert`] borrowed.
+type ExpertRef<'a> = (&'a ChunkedMat, &'a ChunkedMat, &'a ChunkedMat);
+
 /// The experts that `routed` sends tokens to: `routed[e]` holds the tokens
 /// sent to expert `e` and their weights.
 fn active_experts(routed: Vec<(Vec<usize>, Vec<f32>)>, x: &[f32], n_embd: usize) -> Vec<Active> {
@@ -199,35 +202,53 @@ fn run_chunked(
     n_embd: usize,
     act: Activation,
 ) -> Vec<f32> {
-    run_chunked_with(&|e| &experts[e], routed, x, n_embd, act)
+    run_chunked_with(
+        &|e| experts.get(e).map(|(g, u, d)| (g, u, d)),
+        routed,
+        x,
+        n_embd,
+        act,
+    )
+    .expect("every expert is loaded")
 }
 
 /// [`run_chunked`] with the experts given by `expert(e)`, which is only
 /// called for experts that got tokens.
 fn run_chunked_with<'a>(
-    expert: &(dyn Fn(usize) -> &'a Expert + Sync),
+    expert: &dyn Fn(usize) -> Option<ExpertRef<'a>>,
     routed: Vec<(Vec<usize>, Vec<f32>)>,
     x: &[f32],
     n_embd: usize,
     act: Activation,
-) -> Vec<f32> {
+) -> Result<Vec<f32>> {
     let n_tokens = x.len() / n_embd;
     let active = active_experts(routed, x, n_embd);
     if active.is_empty() {
-        return vec![0f32; n_tokens * n_embd];
+        return Ok(vec![0f32; n_tokens * n_embd]);
     }
+    // Resolve every expert here, before any pool job: a missing one is an
+    // error, and a panic inside a job would poison candle's global pool.
+    let ex: Vec<ExpertRef<'a>> = active
+        .iter()
+        .map(|a| {
+            expert(a.e)
+                .ok_or_else(|| candle_core::Error::msg(format!("expert {} was not loaded", a.e)))
+        })
+        .collect::<Result<_>>()?;
+    let expert = |ai: usize| ex[ai];
 
     // Job 1: hidden = act(gate x) * (up x), one item per (expert, chunk).
     // Gate and up have the same shape, so they share the chunk layout.
-    let n_chunks = expert(active[0].e).0.chunks.len();
-    let inter = expert(active[0].e).0.rows;
+    let n_chunks = expert(0).0.chunks.len();
+    let inter = expert(0).0.rows;
     let hidden_parts: Vec<OnceLock<Vec<f32>>> = (0..active.len() * n_chunks)
         .map(|_| OnceLock::new())
         .collect();
     run_job(hidden_parts.len(), |i| {
-        let a = &active[i / n_chunks];
+        let ai = i / n_chunks;
+        let a = &active[ai];
         let c = i % n_chunks;
-        let (gate, up, _) = expert(a.e);
+        let (gate, up, _) = expert(ai);
         let mut g = gate.matmul_chunk(c, a.tokens.len(), &a.xe);
         let u = up.matmul_chunk(c, a.tokens.len(), &a.xe);
         for (g, u) in g.iter_mut().zip(&u) {
@@ -244,7 +265,7 @@ fn run_chunked_with<'a>(
             let n = a.tokens.len();
             let mut h = vec![0f32; n * inter];
             for c in 0..n_chunks {
-                let (r0, r1) = expert(a.e).0.range(c);
+                let (r0, r1) = expert(ai).0.range(c);
                 let w = r1 - r0;
                 let part = hidden_parts[ai * n_chunks + c].get().expect("job 1 ran");
                 for t in 0..n {
@@ -256,14 +277,14 @@ fn run_chunked_with<'a>(
         .collect();
 
     // Job 2: the down projection, one item per (expert, chunk).
-    let n_down = expert(active[0].e).2.chunks.len();
+    let n_down = expert(0).2.chunks.len();
     let out_parts: Vec<OnceLock<Vec<f32>>> = (0..active.len() * n_down)
         .map(|_| OnceLock::new())
         .collect();
     run_job(out_parts.len(), |i| {
         let ai = i / n_down;
         let a = &active[ai];
-        let down = &expert(a.e).2;
+        let down = &expert(ai).2;
         let _ = out_parts[i].set(down.matmul_chunk(i % n_down, a.tokens.len(), &hidden[ai]));
     });
 
@@ -271,7 +292,7 @@ fn run_chunked_with<'a>(
     let mut out = vec![0f32; n_tokens * n_embd];
     for (ai, a) in active.iter().enumerate() {
         for c in 0..n_down {
-            let (r0, r1) = expert(a.e).2.range(c);
+            let (r0, r1) = expert(ai).2.range(c);
             let w = r1 - r0;
             let part = out_parts[ai * n_down + c].get().expect("job 2 ran");
             for (ti, &t) in a.tokens.iter().enumerate() {
@@ -282,7 +303,7 @@ fn run_chunked_with<'a>(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// The `n_used` best experts of one token with their weights, best first.
@@ -440,8 +461,13 @@ impl Moe {
                     .collect();
                 // only the selected experts exist, for this call
                 let loaded = s.read(&wanted)?;
-                let get = |e: usize| loaded[e].as_ref().expect("a selected expert was read");
-                let out = run_chunked_with(&get, routed, &xv, n_embd, act);
+                let get = |e: usize| {
+                    loaded
+                        .get(e)
+                        .and_then(|x| x.as_ref())
+                        .map(|(g, u, d)| (g, u, d))
+                };
+                let out = run_chunked_with(&get, routed, &xv, n_embd, act)?;
                 Tensor::from_vec(out, (n, n_embd), x.device())
             }
         }
@@ -478,14 +504,26 @@ pub struct StackSource {
 impl StackSource {
     /// Bytes of one expert's matrix.
     pub fn expert_bytes(&self) -> u64 {
-        (self.rows * self.cols / self.dtype.block_size() * self.dtype.type_size()) as u64
+        // checked when the stack is opened (`stack_sizes`)
+        (self.rows * (self.cols / self.dtype.block_size().max(1)) * self.dtype.type_size()) as u64
     }
 
     /// Read expert `e`'s matrix and cut it into chunks.
     fn read_expert(&self, e: usize) -> std::result::Result<ChunkedMat, String> {
         let size = self.expert_bytes();
-        let at = self.offset + e as u64 * size;
-        let mut buf = vec![0u8; size as usize];
+        let at = (e as u64)
+            .checked_mul(size)
+            .and_then(|o| o.checked_add(self.offset))
+            .ok_or_else(|| format!("expert {e} of {}: offset overflows", self.label))?;
+        if e >= self.n_expert {
+            return Err(format!(
+                "expert {e} of {}: the stack has {} experts",
+                self.label, self.n_expert
+            ));
+        }
+        let len = usize::try_from(size)
+            .map_err(|_| format!("expert {e} of {}: {size} bytes do not fit", self.label))?;
+        let mut buf = vec![0u8; len];
         self.source.read_exact_at(&mut buf, at).map_err(|err| {
             format!(
                 "reading expert {e} of {} ({size} bytes at {at}): {err}",
@@ -515,7 +553,13 @@ impl Streamed {
         let parts: Vec<OnceLock<std::result::Result<ChunkedMat, String>>> =
             (0..wanted.len() * 3).map(|_| OnceLock::new()).collect();
         run_job(parts.len(), |i| {
-            let _ = parts[i].set(self.stacks[i % 3].read_expert(wanted[i / 3]));
+            let r = match (self.stacks.get(i % 3), wanted.get(i / 3)) {
+                (Some(stack), Some(&e)) => stack.read_expert(e),
+                _ => Err("an expert read was out of range".to_string()),
+            };
+            if let Some(part) = parts.get(i) {
+                let _ = part.set(r);
+            }
         });
         let mut table: Vec<Option<Expert>> = (0..self.n_expert).map(|_| None).collect();
         let mut parts = parts.into_iter();
@@ -524,7 +568,7 @@ impl Streamed {
                 parts
                     .next()
                     .and_then(|p| p.into_inner())
-                    .expect("every read ran")
+                    .ok_or_else(|| candle_core::Error::msg("an expert read did not run"))?
                     .map_err(candle_core::Error::msg)
             };
             table[e] = Some((next()?, next()?, next()?));

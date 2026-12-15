@@ -40,6 +40,29 @@ struct Loader<'a> {
     alloc: Allocated,
 }
 
+/// The bytes of one expert and of a whole stack `(experts, rows, cols)` of
+/// `dtype`. A row must be whole blocks (else expert `e` is no byte range),
+/// and nothing may overflow: the read path must not be able to panic.
+fn stack_sizes(
+    dtype: candle_core::quantized::GgmlDType,
+    [n_expert, rows, cols]: [usize; 3],
+) -> std::result::Result<(usize, usize), String> {
+    let block = dtype.block_size();
+    if block == 0 || cols % block != 0 {
+        return Err(format!(
+            "{cols} columns is not a multiple of the {dtype:?} block size ({block})"
+        ));
+    }
+    let expert = rows
+        .checked_mul(cols / block)
+        .and_then(|b| b.checked_mul(dtype.type_size()))
+        .ok_or("the size of an expert overflows")?;
+    let stack = n_expert
+        .checked_mul(expert)
+        .ok_or("the size of the stack overflows")?;
+    Ok((expert, stack))
+}
+
 impl<'a> Loader<'a> {
     fn open(shards: &'a [Shard], placement: &'a Placement, devices: &'a Devices) -> Result<Self> {
         let mut index = HashMap::new();
@@ -115,9 +138,15 @@ impl<'a> Loader<'a> {
         }
         let dtype = info.ggml_dtype;
         let [n_expert, rows, cols] = dims;
-        let expert_bytes = rows * cols / dtype.block_size() * dtype.type_size();
-        let offset = f.content.tensor_data_offset + info.offset;
-        let end = offset + (n_expert * expert_bytes) as u64;
+        let (_, stack_bytes) =
+            stack_sizes(dtype, dims).map_err(|e| Error::msg(format!("{path}: {name:?}: {e}")))?;
+        let too_big = || Error::msg(format!("{path}: tensor {name:?} is too large to address"));
+        let offset = f
+            .content
+            .tensor_data_offset
+            .checked_add(info.offset)
+            .ok_or_else(too_big)?;
+        let end = offset.checked_add(stack_bytes as u64).ok_or_else(too_big)?;
         let file_len = f
             .file
             .metadata()
@@ -133,8 +162,7 @@ impl<'a> Loader<'a> {
             .and_then(|r| r.split('.').next())
             .and_then(|l| l.parse().ok())
             .unwrap_or(0);
-        self.alloc
-            .add_disk(layer, (n_expert * expert_bytes) as u64, n_expert);
+        self.alloc.add_disk(layer, stack_bytes as u64, n_expert);
         Ok(StackSource {
             source: f.file.clone(),
             label: format!("{path}: {name}"),
@@ -1160,5 +1188,19 @@ mod tests {
             .unwrap();
         assert!(e.to_string().contains("\"a.weight\" is in both"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stacks_on_disk_refuse_rows_that_are_not_whole_blocks() {
+        use candle_core::quantized::GgmlDType;
+        // Q8_0 blocks hold 32 values
+        let e = stack_sizes(GgmlDType::Q8_0, [2, 4, 48]).unwrap_err();
+        assert!(e.contains("not a multiple"), "{e}");
+        assert_eq!(
+            stack_sizes(GgmlDType::Q8_0, [2, 4, 64]),
+            Ok((4 * 2 * 34, 2 * 4 * 2 * 34))
+        );
+        let e = stack_sizes(GgmlDType::F32, [usize::MAX, 2, 4]).unwrap_err();
+        assert!(e.contains("overflow"), "{e}");
     }
 }
