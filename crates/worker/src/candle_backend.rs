@@ -8,8 +8,9 @@
 //!
 //! * a GPU in the placement is refused by a build without CUDA, with a
 //!   message saying so; the embeddings must be in RAM (the engine reads a few
-//!   rows per token on the host); and the disk tier is refused (the engine
-//!   reads every weight into memory it owns until phase 4);
+//!   rows per token on the host); and the disk tier is accepted for the routed
+//!   experts only (phase 4a: the selected experts are read from the file at
+//!   each step; every other tensor on disk is refused);
 //! * no NUMA binding and no pinned RAM tier. What the engine loaded is what
 //!   the plan said, so nothing can be misplaced.
 //!
@@ -37,7 +38,8 @@ struct Prepared {
 }
 
 /// The candle engine's place for a tier: RAM is the CPU, `Gpu(n)` is CUDA
-/// device `n`. (Disk never gets here: [`aie_plan::candle::compile`] refuses it.)
+/// device `n`. Disk (routed experts only, see [`aie_plan::candle::compile`])
+/// is computed on the CPU, and listed in `Placement::on_disk`.
 fn place_of(t: Tier) -> Place {
     match t {
         Tier::Gpu(n) => Place::Cuda(n as usize),
@@ -55,6 +57,12 @@ fn to_placement(map: &Map) -> aie_candle::Placement {
             .collect(),
         default: place_of(map.layer_home.first().copied().unwrap_or(Tier::Ram)),
         layer_home: map.layer_home.iter().map(|t| place_of(*t)).collect(),
+        on_disk: map
+            .tensors
+            .iter()
+            .filter(|(_, t)| **t == Tier::Disk)
+            .map(|(name, _)| name.clone())
+            .collect(),
     }
 }
 
@@ -72,7 +80,13 @@ fn plan_for_candle(
     intent.embeddings.get_or_insert(Tier::Ram);
     // Hybrid MoE: the router goes where the experts go (the engine runs them
     // together), so an intent that only places `routed_experts` is enough.
-    if let Some(shares) = intent.subsystems.get(&Subsystem::RoutedExperts).cloned() {
+    // Experts on disk are computed in RAM, and their router is read there.
+    if let Some(mut shares) = intent.subsystems.get(&Subsystem::RoutedExperts).cloned() {
+        for s in &mut shares {
+            if s.tier == Tier::Disk {
+                s.tier = Tier::Ram;
+            }
+        }
         intent.subsystems.entry(Subsystem::Router).or_insert(shares);
     }
     if intent.output.is_none() {
@@ -203,11 +217,14 @@ fn vocab_size(shards: &[aie_gguf::Shard]) -> u64 {
 /// (the daemon ignores a device row whose total is 0) and the engine's
 /// scratch estimate as `compute`: candle allocates its temporaries as it
 /// goes (and candle's fused expert kernel its buffers), so `scratch` is an
-/// estimate, not a measurement. The host row has no scratch.
+/// estimate, not a measurement. The host row has `host_scratch` (the buffers
+/// that read experts from disk, zero when none are); experts on disk are in no
+/// row: they are not in memory (the status carries them as `disk_tier_bytes`).
 fn memory_rows(
     a: &aie_candle::Allocated,
     n_ctx: u64,
     scratch: u64,
+    host_scratch: u64,
     gpu_mem: impl Fn(usize) -> Option<(u64, u64)>,
 ) -> Vec<aie_llama::fit::Measured> {
     let kv = a.kv_pool_bytes(n_ctx);
@@ -215,7 +232,7 @@ fn memory_rows(
         .into_iter()
         .map(|place| {
             let (name, kind, (free, total), compute) = match place {
-                Place::Cpu => ("Host".to_string(), "host", (0, 0), 0),
+                Place::Cpu => ("Host".to_string(), "host", (0, 0), host_scratch),
                 Place::Cuda(n) => (
                     format!("CUDA{n}"),
                     "device",
@@ -274,7 +291,13 @@ pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
         vocab_size(&p.shards),
     );
     Ok(DryRun {
-        measured: memory_rows(&predicted, kv, scratch, aie_candle::gpu::mem_info),
+        measured: memory_rows(
+            &predicted,
+            kv,
+            scratch,
+            aie_candle::disk_scratch_bytes(&p.model_cfg, &predicted, cfg.context.n_ctx.into()),
+            aie_candle::gpu::mem_info,
+        ),
         plan: p.plan,
     })
 }
@@ -321,6 +344,7 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
         model.allocated(),
         kv_tokens,
         scratch,
+        aie_candle::disk_scratch_bytes(&p.model_cfg, model.allocated(), n_ctx.into()),
         aie_candle::gpu::mem_info,
     );
     let kv_on_host = rows
@@ -349,6 +373,8 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
         description: model.description(),
         n_ctx,
         weight_bytes,
+        // streamed experts: bytes the engine reads from the files
+        disk_tier_bytes: model.allocated().disk,
         placement_json,
         misplaced: 0,
         load_ms,
@@ -393,6 +419,7 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
 /// The tier a tensor was loaded on, from the engine's placement.
 fn tier_of(p: &Prepared, name: &str) -> Tier {
     match p.placement.of(name) {
+        Place::Cpu if p.placement.is_disk(name) => Tier::Disk,
         Place::Cpu => Tier::Ram,
         Place::Cuda(n) => Tier::Gpu(n as u32),
     }
@@ -432,8 +459,11 @@ mod tests {
                 w = w.tensor(p(&format!("ffn_{n}_exps.weight")), f, &[64, 32, 4]);
             }
         }
+        // tests run side by side: every file needs a name of its own
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path =
-            std::env::temp_dir().join(format!("aie-worker-hybrid-{}.gguf", std::process::id()));
+            std::env::temp_dir().join(format!("aie-worker-hybrid-{}-{n}.gguf", std::process::id()));
         w.write_header_file(&path).unwrap();
         let g = aie_gguf::Gguf::open_header(&path).unwrap();
         let _ = std::fs::remove_file(&path);
@@ -462,6 +492,50 @@ mod tests {
         assert_eq!(p.of("output.weight"), Place::Cuda(0));
     }
 
+    /// An intent with the experts on disk streams them: the experts are in
+    /// the placement's disk set, computed on the CPU, with the router in RAM.
+    /// With partial shares only some layers stream. Anything else on disk is
+    /// refused.
+    #[test]
+    fn an_experts_on_disk_intent_makes_a_streaming_placement() {
+        let a = moe_anatomy();
+        let mut intent = aie_plan::Intent::all_on(Tier::Ram, 128);
+        intent.subsystems.insert(
+            Subsystem::RoutedExperts,
+            vec![aie_plan::Share::all(Tier::Disk)],
+        );
+        let plan = plan_for_candle(&a, &intent, 0).unwrap();
+        let map = aie_plan::candle::compile(&a, &plan, 0).unwrap();
+        let p = to_placement(&map);
+        assert_eq!(p.on_disk.len(), 6, "{:?}", p.on_disk);
+        assert!(p.is_disk("blk.1.ffn_up_exps.weight"));
+        assert!(!p.is_disk("blk.1.ffn_gate_inp.weight"));
+        assert_eq!(p.experts_place(1), Place::Cpu);
+        assert_eq!(map.tensors["blk.0.ffn_gate_inp.weight"], Tier::Ram);
+        assert!(p.check(a.parts.iter().map(|t| t.name.as_str()), 2).is_ok());
+        // half the layers
+        intent.subsystems.insert(
+            Subsystem::RoutedExperts,
+            vec![
+                aie_plan::Share::new(Tier::Disk, aie_plan::Amount::Fraction(0.5)),
+                aie_plan::Share::all(Tier::Ram),
+            ],
+        );
+        let plan = plan_for_candle(&a, &intent, 0).unwrap();
+        let p = to_placement(&aie_plan::candle::compile(&a, &plan, 0).unwrap());
+        assert_eq!(p.on_disk.len(), 3);
+        // attention on disk is refused with the reason
+        let mut intent = aie_plan::Intent::all_on(Tier::Ram, 128);
+        intent
+            .subsystems
+            .insert(Subsystem::Attention, vec![aie_plan::Share::all(Tier::Disk)]);
+        let plan = plan_for_candle(&a, &intent, 0).unwrap();
+        let e = aie_plan::candle::compile(&a, &plan, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("only stream routed experts"), "{e}");
+    }
+
     #[test]
     fn tiers_and_places_convert_both_ways() {
         let map = Map {
@@ -487,7 +561,7 @@ mod tests {
         a.add_weights(Place::Cpu, 100);
         a.add_weights(Place::Cuda(1), 40);
         a.kv_per_token.insert(Place::Cuda(1), 8);
-        let rows = memory_rows(&a, 10, 7, |n| (n == 1).then_some((50, 1000)));
+        let rows = memory_rows(&a, 10, 7, 5, |n| (n == 1).then_some((50, 1000)));
         assert_eq!(rows.len(), 2);
         assert_eq!(
             (rows[0].name.as_str(), rows[0].kind.as_str()),
@@ -500,12 +574,12 @@ mod tests {
         );
         // 10 tokens of context are one block of 16
         assert_eq!((rows[1].model, rows[1].context), (40, 128));
-        // the GPU row has its memory and the scratch, the host row neither
+        // the GPU row has its memory and the scratch, the host row only the disk-read buffers
         assert_eq!(
             (rows[1].free, rows[1].total, rows[1].compute),
             (50, 1000, 7)
         );
-        assert_eq!((rows[0].free, rows[0].total, rows[0].compute), (0, 0, 0));
+        assert_eq!((rows[0].free, rows[0].total, rows[0].compute), (0, 0, 5));
     }
 
     #[test]

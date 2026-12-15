@@ -72,7 +72,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-pub use accounting::{Allocated, kv_per_token, predict, scratch_bytes};
+pub use accounting::{Allocated, disk_scratch_bytes, kv_per_token, predict, scratch_bytes};
 pub use batch::{BatchOptions, Batcher};
 pub use config::{Arch, Config};
 pub use placement::{Devices, Place, Placement};
@@ -269,6 +269,9 @@ impl Model {
                 (Engine::Own(w), n, alloc)
             }
             ModelCode::Upstream => {
+                if !placement.on_disk.is_empty() {
+                    return Err(at(&"experts on disk need the engine's own model code"));
+                }
                 if !single {
                     return Err(at(&format!(
                         "the upstream model code runs one file on one device, but this model is \

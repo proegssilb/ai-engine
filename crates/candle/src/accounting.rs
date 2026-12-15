@@ -17,6 +17,11 @@
 //! | `rope_freqs.weight` (Llama) | `elements * 4`, as a `Vec<f32>` | the CPU |
 //! | the output head of a tied model on another place than the embeddings | the embedding matrix again | the output place |
 //!
+//! Routed-expert stacks on disk ([`Placement::on_disk`]) are counted in
+//! [`Allocated::disk`], not in any place: the file holds them. Reading the
+//! experts a step selects needs host memory, which is the estimate
+//! [`disk_scratch_bytes`].
+//!
 //! The KV cache is not a weight: it depends on the context, so it is given
 //! per token ([`Allocated::kv_per_token`]) and sized when a session is made.
 //! It lives in blocks of [`BLOCK_SIZE`] tokens, and the pool is allocated
@@ -38,12 +43,31 @@ pub struct Allocated {
     /// Bytes of KV cache for each token of context (keys and values of the
     /// layers homed there).
     pub kv_per_token: BTreeMap<Place, u64>,
+    /// Bytes of weights that stay in the GGUF files (streamed experts). They
+    /// are not in `weights`: no RAM or GPU memory is held for them.
+    pub disk: u64,
+    /// For each layer with experts on disk, the bytes of ONE expert (its
+    /// gate, up and down matrices together). See [`disk_scratch_bytes`].
+    pub disk_expert_layers: BTreeMap<usize, u64>,
 }
 
 impl Allocated {
     /// Count `bytes` of weights on `place`.
     pub fn add_weights(&mut self, place: Place, bytes: u64) {
         *self.weights.entry(place).or_insert(0) += bytes;
+    }
+
+    /// Count `bytes` of one expert stack of `layer` (which has `n_expert`
+    /// experts) as staying on disk.
+    pub fn add_disk(&mut self, layer: usize, bytes: u64, n_expert: usize) {
+        self.disk += bytes;
+        *self.disk_expert_layers.entry(layer).or_insert(0) += bytes / n_expert.max(1) as u64;
+    }
+
+    /// Bytes of one expert of the layer whose experts are the biggest, among
+    /// those on disk (0 when none are).
+    pub fn disk_expert_bytes(&self) -> u64 {
+        self.disk_expert_layers.values().copied().max().unwrap_or(0)
     }
 
     /// Bytes of weights on every place together.
@@ -122,6 +146,16 @@ pub(crate) fn role(cfg: &Config, name: &str) -> Option<Role> {
     }
 }
 
+/// Count the experts stack `name` of `bytes` as on disk.
+pub(crate) fn add_disk_stack(a: &mut Allocated, cfg: &Config, name: &str, bytes: u64) {
+    let layer = name
+        .strip_prefix("blk.")
+        .and_then(|r| r.split('.').next())
+        .and_then(|l| l.parse().ok())
+        .unwrap_or(0);
+    a.add_disk(layer, bytes, cfg.n_expert);
+}
+
 /// Bytes of an f32 copy of a tensor.
 pub(crate) fn f32_bytes(t: &TensorInfo) -> u64 {
     t.elements() * 4
@@ -142,6 +176,9 @@ pub fn predict(cfg: &Config, shards: &[Shard], placement: &Placement) -> Allocat
         };
         let place = placement.of(&t.name);
         match role {
+            Role::Matrix if placement.is_disk(&t.name) => {
+                add_disk_stack(&mut a, cfg, &t.name, t.size);
+            }
             Role::Matrix => a.add_weights(place, t.size),
             Role::Norm => a.add_weights(place, f32_bytes(t)),
             Role::Router => {
@@ -206,4 +243,18 @@ pub fn scratch_bytes(cfg: &Config, n_ctx: u64) -> u64 {
     let ffn = 3 * n * ff * 4;
     let attn = 4 * n * (cfg.n_head * cfg.head_dim) as u64 * 4;
     scores + ffn + attn
+}
+
+/// The host memory a step needs to read the experts it selects from disk, on
+/// top of [`scratch_bytes`]. A step of `n = min(prefill chunk, n_ctx)` rows
+/// selects at most `min(n_expert, n * n_expert_used)` distinct experts in a
+/// layer; each is read and cut into row chunks (a copy of its bytes), and the
+/// raw read buffers of the experts in flight add up to at most as much
+/// again, so this counts twice the bytes of the selected experts. 0 when no
+/// expert is on disk. An upper bound for one layer: the chunks are dropped
+/// when the layer is done.
+pub fn disk_scratch_bytes(cfg: &Config, a: &Allocated, n_ctx: u64) -> u64 {
+    let n = (crate::PREFILL_CHUNK as u64).min(n_ctx.max(1));
+    let selected = (cfg.n_expert as u64).min(n * cfg.n_expert_used as u64);
+    2 * selected * a.disk_expert_bytes()
 }

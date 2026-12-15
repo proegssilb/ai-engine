@@ -4,7 +4,7 @@ use crate::MoeMode;
 use crate::accounting::{self, Allocated};
 use crate::config::{Arch, Config};
 use crate::kv::{BLOCK_SIZE, BlockPool, SeqKv};
-use crate::moe::{Moe, split_experts};
+use crate::moe::{Moe, StackSource, split_experts};
 use crate::ops;
 use crate::placement::{Devices, Place, Placement};
 use aie_gguf::{Shard, TensorInfo};
@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One file of the model, opened for reading tensors.
 struct OpenShard {
-    file: File,
+    file: Arc<File>,
     content: gguf_file::Content,
 }
 
@@ -60,7 +60,10 @@ impl<'a> Loader<'a> {
             let mut file = File::open(&shard.path)
                 .map_err(|e| Error::msg(format!("{}: {e}", shard.path.display())))?;
             let content = gguf_file::Content::read(&mut file)?;
-            files.push(OpenShard { file, content });
+            files.push(OpenShard {
+                file: Arc::new(file),
+                content,
+            });
         }
         Ok(Loader {
             files,
@@ -89,7 +92,58 @@ impl<'a> Loader<'a> {
         };
         let device = self.devices.get(place)?;
         let f = &mut self.files[i];
-        f.content.tensor(&mut f.file, name, &device)
+        let mut reader: &File = &f.file;
+        f.content.tensor(&mut reader, name, &device)
+    }
+
+    /// An experts stack `(experts, rows, cols)` that stays in its file: where
+    /// its bytes are, counted as disk. Nothing is read.
+    fn experts_on_disk(&mut self, name: &str, dims: [usize; 3]) -> Result<StackSource> {
+        let Some(&i) = self.index.get(name) else {
+            bail!("the file has no tensor {name:?}");
+        };
+        let f = &self.files[i];
+        let path = self.shards[i].path.display();
+        let Some(info) = f.content.tensor_infos.get(name) else {
+            bail!("{path}: no tensor {name:?}");
+        };
+        if info.shape.dims() != dims {
+            bail!(
+                "tensor {name:?} is {:?}, expected {dims:?}",
+                info.shape.dims()
+            );
+        }
+        let dtype = info.ggml_dtype;
+        let [n_expert, rows, cols] = dims;
+        let expert_bytes = rows * cols / dtype.block_size() * dtype.type_size();
+        let offset = f.content.tensor_data_offset + info.offset;
+        let end = offset + (n_expert * expert_bytes) as u64;
+        let file_len = f
+            .file
+            .metadata()
+            .map_err(|e| Error::msg(format!("{path}: {e}")))?
+            .len();
+        if end > file_len {
+            bail!(
+                "{path}: tensor {name:?} ends at byte {end}, past the end of the file ({file_len} bytes)"
+            );
+        }
+        let layer = name
+            .strip_prefix("blk.")
+            .and_then(|r| r.split('.').next())
+            .and_then(|l| l.parse().ok())
+            .unwrap_or(0);
+        self.alloc
+            .add_disk(layer, (n_expert * expert_bytes) as u64, n_expert);
+        Ok(StackSource {
+            source: f.file.clone(),
+            label: format!("{path}: {name}"),
+            offset,
+            dtype,
+            n_expert,
+            rows,
+            cols,
+        })
     }
 
     /// Like [`read_at`](Self::read_at), on the tensor's own place, and
@@ -489,6 +543,17 @@ impl Weights {
                         // BF16); it rounds its input to this itself
                         dtype: DType::F16,
                     })
+                } else if placement.is_disk(&name("ffn_gate_exps.weight")) {
+                    if moe != MoeMode::OneJob {
+                        bail!("experts on disk need the one-job MoE mode");
+                    }
+                    // the router's host copy (see `Moe`)
+                    l.alloc
+                        .add_weights(Place::Cpu, 4 * router.elem_count() as u64);
+                    let gate = l.experts_on_disk(&name("ffn_gate_exps.weight"), gate_dims)?;
+                    let up = l.experts_on_disk(&name("ffn_up_exps.weight"), gate_dims)?;
+                    let down = l.experts_on_disk(&name("ffn_down_exps.weight"), down_dims)?;
+                    Ffn::Moe(Moe::new_streamed(router, gate, up, down, c.n_expert_used)?)
                 } else {
                     // the router's host copy (see `Moe`)
                     l.alloc

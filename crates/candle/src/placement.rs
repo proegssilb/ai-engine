@@ -14,7 +14,7 @@
 //!   activations between layers, a table of rotations per device) with no GPU.
 
 use candle_core::{Device, DeviceLocation, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -65,6 +65,11 @@ pub struct Placement {
     pub default: Place,
     /// The home of each layer; empty means every layer is on `default`.
     pub layer_home: Vec<Place>,
+    /// Routed-expert stacks (`blk.N.ffn_{gate,up,down}_exps.weight`) that
+    /// stay in the GGUF file and are read when a token selects them. Their
+    /// [`Place`] is the CPU (where they are computed); no other tensor may be
+    /// listed.
+    pub on_disk: BTreeSet<String>,
 }
 
 impl Placement {
@@ -74,7 +79,13 @@ impl Placement {
             by_tensor: BTreeMap::new(),
             default: place,
             layer_home: Vec::new(),
+            on_disk: BTreeSet::new(),
         }
+    }
+
+    /// Whether the tensor `name` stays on disk (see [`Placement::on_disk`]).
+    pub fn is_disk(&self, name: &str) -> bool {
+        self.on_disk.contains(name)
     }
 
     /// The home of layer `il`.
@@ -126,6 +137,31 @@ impl Placement {
             ));
         }
         let names: Vec<&str> = names.into_iter().collect();
+        for name in &self.on_disk {
+            let exps = is_moe_tensor(name) && name.contains("_exps.");
+            if !exps {
+                return Err(format!(
+                    "tensor {name:?} is placed on disk: only the routed experts \
+                     (ffn_*_exps) can be streamed from disk"
+                ));
+            }
+            if self.of(name) != Place::Cpu {
+                return Err(format!(
+                    "tensor {name:?} is on disk but placed on {}: streamed experts run on the CPU",
+                    self.of(name)
+                ));
+            }
+            let il = layer_of(name).unwrap_or(0);
+            for kind in ["gate", "up", "down"] {
+                let other = format!("blk.{il}.ffn_{kind}_exps.weight");
+                if names.contains(&other.as_str()) && !self.is_disk(&other) {
+                    return Err(format!(
+                        "tensor {name:?} is on disk but {other:?} is not: a layer's expert \
+                         stacks must all be on disk or all in memory"
+                    ));
+                }
+            }
+        }
         for name in names.iter().copied() {
             if let Some(il) = layer_of(name).filter(|il| *il < n_layer) {
                 let (at, home) = (self.of(name), self.home(il));
@@ -327,5 +363,38 @@ mod tests {
         assert!(real.get(Place::Cpu).unwrap().is_cpu());
         #[cfg(not(feature = "cuda"))]
         assert!(real.get(Place::Cuda(0)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod disk_tests {
+    use super::*;
+
+    #[test]
+    fn only_whole_expert_stacks_can_be_on_disk() {
+        let names = [
+            "blk.0.attn_q.weight",
+            "blk.0.ffn_gate_inp.weight",
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_down_exps.weight",
+        ];
+        let mut p = Placement::single(Place::Cpu);
+        for n in &names[2..] {
+            p.on_disk.insert((*n).into());
+        }
+        assert!(p.check(names, 1).is_ok());
+        // a stack left in memory
+        p.on_disk.remove("blk.0.ffn_down_exps.weight");
+        let e = p.check(names, 1).unwrap_err();
+        assert!(e.contains("on disk or all in memory"), "{e}");
+        // not an expert stack
+        let mut q = Placement::single(Place::Cpu);
+        q.on_disk.insert("blk.0.attn_q.weight".into());
+        let e = q.check(names, 1).unwrap_err();
+        assert!(e.contains("only the routed experts"), "{e}");
+        q.on_disk.clear();
+        q.on_disk.insert("blk.0.ffn_gate_inp.weight".into());
+        assert!(q.check(names, 1).is_err());
     }
 }
