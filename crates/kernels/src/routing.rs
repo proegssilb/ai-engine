@@ -184,6 +184,20 @@ mod tests {
                 assert!(row.windows(2).all(|p| p[0] >= p[1]));
             }
         }
+        // NaN and infinite logits still pick real experts, with finite weights
+        let mut v: Vec<f32> = (0..2 * 64).map(|i| i as f32 / 10.0).collect();
+        v[3] = f32::NAN;
+        v[64..].fill(f32::NAN);
+        v[70] = f32::INFINITY;
+        v[71] = f32::NEG_INFINITY;
+        let l = Tensor::from_vec(v, (2, 64), &gpu).unwrap();
+        let r = topk_softmax(&l, 8, true).unwrap();
+        for row in r.ids.to_vec2::<u32>().unwrap() {
+            assert!(row.iter().all(|e| *e < 64), "{row:?}");
+        }
+        for row in r.weights.to_vec2::<f32>().unwrap() {
+            assert!(row.iter().all(|w| w.is_finite()), "{row:?}");
+        }
         // too many experts for the kernel: the reference still answers
         let l = logits(2, 300, &gpu);
         assert_close(

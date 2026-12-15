@@ -89,7 +89,9 @@ pub(crate) fn topk_softmax(logits: &Tensor, k: usize, normalize: bool) -> Result
     // reads row t only for t < n_tok and only experts e < n_exp; it writes
     // ids/weights at t * k + j for t < n_tok, j < k, inside the n_tok * k
     // elements allocated. n_exp <= 256 and k <= 32 were checked above, the
-    // limits the kernel's per-lane arrays rely on. The launch is queued on
+    // limits the kernel's per-lane arrays rely on. The kernel clamps every
+    // logit to a finite value, so each pick is an expert < n_exp even for
+    // NaN or infinite input (candle's expert kernels index by these ids). The launch is queued on
     // the device's stream, after the work that produced `logits`; the
     // buffers outlive it because candle's stream orders their reuse.
     unsafe { b.launch(cfg) }.w()?;

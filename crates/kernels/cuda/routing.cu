@@ -9,6 +9,7 @@
 
 #include <stdint.h>
 #include <math.h>
+#include <float.h>
 
 #define MAX_PER_LANE 8
 #define FULL_MASK 0xffffffffu
@@ -22,10 +23,11 @@ extern "C" __global__ void topk_softmax_f32(
     const int k,
     const int normalize)
 {
-    const int warp = (int)((blockIdx.x * (unsigned)blockDim.x + threadIdx.x) / 32u);
+    // 64-bit so a large grid can't wrap and skip rows
+    const size_t warp = ((size_t)blockIdx.x * (size_t)blockDim.x + threadIdx.x) / 32u;
     const int lane = (int)(threadIdx.x % 32u);
     // whole warps leave together, so the shuffles below see all 32 lanes
-    if (warp >= n_tok) {
+    if (warp >= (size_t)n_tok) {
         return;
     }
     const float *row = logits + (size_t)warp * (size_t)n_exp;
@@ -35,7 +37,10 @@ extern "C" __global__ void topk_softmax_f32(
 #pragma unroll
     for (int i = 0; i < MAX_PER_LANE; i++) {
         const int e = lane + 32 * i;
-        v[i] = e < n_exp ? row[e] : -INFINITY;
+        // clamp to finite (NaN -> -FLT_MAX): the max is then finite, every
+        // probability is a number, and the largest is exp(0) = 1, so the
+        // sums below are >= 1 and every pick is a real expert
+        v[i] = e < n_exp ? fminf(fmaxf(row[e], -FLT_MAX), FLT_MAX) : -INFINITY;
         mx = fmaxf(mx, v[i]);
     }
 #pragma unroll
@@ -107,7 +112,7 @@ extern "C" __global__ void topk_softmax_f32(
         denom = top;
     }
     if (lane < k) {
-        const size_t at = (size_t)warp * (size_t)k + (size_t)lane;
+        const size_t at = warp * (size_t)k + (size_t)lane;
         ids[at] = my_id;
         weights[at] = my_w / denom;
     }
