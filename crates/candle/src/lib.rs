@@ -62,6 +62,7 @@ mod kv;
 mod moe;
 mod ops;
 mod placement;
+mod reader;
 mod sampler;
 mod upstream;
 mod weights;
@@ -170,9 +171,15 @@ pub struct LoadOptions {
     pub moe: MoeMode,
     /// RAM for the hot-expert cache: recently used experts that live on disk
     /// stay in memory, up to this many bytes (0 = read every selected expert
-    /// every step). It is the intent's `expert_cache_bytes`, which for
-    /// llama.cpp is a GPU budget but for this engine is host RAM.
-    pub expert_cache_bytes: u64,
+    /// every step). It is the intent's `expert_ram_cache_bytes`.
+    pub expert_ram_cache_bytes: u64,
+    /// Tell the kernel to drop the page-cache pages of each expert range read
+    /// from disk (`posix_fadvise(DONTNEED)`, best effort), so the hot cache
+    /// is not doubled by the page cache. On by default.
+    pub drop_page_cache: bool,
+    /// Threads that do the disk reads for streamed experts (at least 1), so
+    /// the pool's threads wait on a channel instead of in `pread`.
+    pub reader_threads: usize,
 }
 
 /// How a mixture-of-experts layer runs on the CPU. Chosen when loading,
@@ -196,7 +203,9 @@ impl Default for LoadOptions {
             placement: None,
             devices: Devices::new(),
             moe: MoeMode::default(),
-            expert_cache_bytes: 0,
+            expert_ram_cache_bytes: 0,
+            drop_page_cache: true,
+            reader_threads: 2,
         }
     }
 }
@@ -272,7 +281,11 @@ impl Model {
                     &placement,
                     &opts.devices,
                     opts.moe,
-                    opts.expert_cache_bytes,
+                    weights::DiskOptions {
+                        ram_cache_bytes: opts.expert_ram_cache_bytes,
+                        drop_page_cache: opts.drop_page_cache,
+                        reader_threads: opts.reader_threads,
+                    },
                 )
                 .map_err(|e| at(&e))?;
                 let n = w.n_vocab();

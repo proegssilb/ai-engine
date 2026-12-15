@@ -4,8 +4,8 @@
 //! Experts on disk ([`crate::Placement::on_disk`]) are read when a token
 //! selects them. Without a cache, every selected expert is read every step.
 //! With one, recently used experts stay in RAM, up to a byte budget. For
-//! candle, the intent's `expert_cache_bytes` is this budget (host RAM; for
-//! llama.cpp the same field is a GPU budget).
+//! candle, the intent's `expert_ram_cache_bytes` is this budget (host RAM;
+//! llama.cpp ignores it).
 //!
 //! - Entries are `Arc`s: evicting an entry drops the cache's reference only,
 //!   so a running job keeps what it is computing with. Such a straggler is

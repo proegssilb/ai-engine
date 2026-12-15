@@ -15,6 +15,12 @@ stage of [docs/vision.md](docs/vision.md)).
   default). For now it runs on the CPU only, from one GGUF file, with every
   weight placed in RAM; other placements are refused with the reason.
   See [docs/backend-replacement.md](docs/backend-replacement.md).
+- Candle's hot-expert cache for experts streamed from disk has its own
+  budget, `expert_ram_cache_bytes` in the intent (default 0, so saved intents
+  load unchanged); `expert_cache_bytes` stays llama.cpp's GPU budget and candle
+  ignores it. Disk reads run on dedicated reader threads, and each range read
+  is followed by a best-effort `posix_fadvise(DONTNEED)` so the page cache does
+  not hold a second copy of the cache.
 - Continuous batching for the candle backend: `max_batch` (config file or
   `AIE_MAX_BATCH`, default 4) requests run together in one engine, sharing a
   KV pool of `kv_tokens` (`AIE_KV_TOKENS`, default `n_ctx * max_batch`).

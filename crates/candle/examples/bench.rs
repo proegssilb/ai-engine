@@ -64,7 +64,7 @@ struct Args {
     /// `--batch N`: how many sequences to decode together (0: the normal rounds).
     batch: usize,
     /// `--expert-cache-mb N`: RAM for the hot-expert cache, in bytes.
-    expert_cache_bytes: u64,
+    expert_ram_cache_bytes: u64,
 }
 
 fn parse_moe(s: &str) -> Result<MoeMode, String> {
@@ -93,7 +93,7 @@ fn parse_args() -> Result<Args, String> {
         code: None,
         parity: 0,
         batch: 0,
-        expert_cache_bytes: 0,
+        expert_ram_cache_bytes: 0,
     };
     if let Ok(v) = std::env::var("AIE_CANDLE_MOE") {
         a.moe = parse_moe(&v)?;
@@ -113,7 +113,7 @@ fn parse_args() -> Result<Args, String> {
                 std::process::exit(0);
             }
             "--batch" => a.batch = num(value(&arg)?)?,
-            "--expert-cache-mb" => a.expert_cache_bytes = (num(value(&arg)?)? as u64) << 20,
+            "--expert-cache-mb" => a.expert_ram_cache_bytes = (num(value(&arg)?)? as u64) << 20,
             "--parity" => a.parity = num(value(&arg)?)?,
             "--split-gpus" => a.split_gpus = true,
             "--experts" => match value(&arg)?.as_str() {
@@ -335,7 +335,7 @@ fn main() {
         threads: a.threads,
         moe: a.moe,
         model_code: a.code,
-        expert_cache_bytes: a.expert_cache_bytes,
+        expert_ram_cache_bytes: a.expert_ram_cache_bytes,
         ..Default::default()
     };
     if a.split_gpus {
@@ -367,7 +367,7 @@ fn main() {
             format!(
                 "{} with routed experts on disk (cache {} MiB)",
                 a.cuda.map_or("cpu".to_string(), |n| format!("cuda:{n}")),
-                a.expert_cache_bytes >> 20
+                a.expert_ram_cache_bytes >> 20
             )
         } else if a.experts_cpu {
             format!(

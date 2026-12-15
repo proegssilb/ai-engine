@@ -24,7 +24,8 @@ mod sched;
 pub use map::{Advice, AnonMap};
 pub use mem::{mincore, move_pages_status, page_size};
 pub use process::{
-    DiskSpace, MemlockLimit, UNLIMITED, disk_space, memlock_limit, sigpipe_default, terminate, uid,
+    DiskSpace, MemlockLimit, UNLIMITED, disk_space, drop_page_cache, memlock_limit,
+    sigpipe_default, terminate, uid,
 };
 pub use sched::{
     MAX_CPUS, MAX_NODES, get_affinity, get_mempolicy, set_affinity, set_mempolicy_preferred,

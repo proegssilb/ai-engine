@@ -825,6 +825,7 @@ mod tests {
             .into(),
             n_ctx: 1,
             expert_cache_bytes: 0,
+            expert_ram_cache_bytes: 0,
             allow_repack: false,
             host_node: None,
         };
@@ -867,6 +868,7 @@ mod tests {
             .into(),
             n_ctx: 1,
             expert_cache_bytes: 0,
+            expert_ram_cache_bytes: 0,
             allow_repack: false,
             host_node: None,
         };

@@ -378,8 +378,8 @@ async fn serves_a_mixture_of_experts_model_with_the_experts_on_disk() {
     }
 }
 
-/// The hot-expert cache (phase 4b): the intent's `expert_cache_bytes` is host
-/// RAM here. The text is the same, the host row counts the cache (as the dry
+/// The hot-expert cache (phase 4b): the intent's `expert_ram_cache_bytes` is host
+/// RAM here (`expert_cache_bytes`, llama.cpp's GPU budget, is ignored). The text is the same, the host row counts the cache (as the dry
 /// run does), and the status counters move: a second identical prompt reads
 /// nothing from the file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -402,7 +402,14 @@ async fn the_expert_cache_is_counted_in_the_host_row_and_in_the_status() {
     let plain_rows: Vec<aie_worker::Measured> =
         serde_json::from_str(&plain_st.memory_json).unwrap();
 
+    // llama's GPU budget does nothing for candle
     disk.expert_cache_bytes = 1 << 30;
+    let (mut ignored, _s1) = start(config(file.0.clone(), disk.clone()), "cache-gpu-field").await;
+    assert_eq!(collect(&mut ignored, prompt(TEXT, 8)).await.0, want);
+    let ig = ignored.status(StatusRequest {}).await.unwrap().into_inner();
+    assert_eq!(ig.expert_cache_budget, 0);
+    disk.expert_cache_bytes = 0;
+    disk.expert_ram_cache_bytes = 1 << 30;
     let dry = aie_worker::dry_run(&config(file.0.clone(), disk.clone())).unwrap();
     let (mut c, _s) = start(config(file.0.clone(), disk), "cache-1g").await;
     assert_eq!(collect(&mut c, prompt(TEXT, 8)).await.0, want);

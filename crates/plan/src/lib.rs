@@ -93,6 +93,10 @@ pub struct Intent {
     pub output: Option<Tier>,
     /// GPU memory for llama.cpp's expert cache, split across GPUs like the layers.
     pub expert_cache_bytes: u64,
+    /// Host RAM for candle's hot-expert cache (experts streamed from disk).
+    /// llama.cpp ignores it.
+    #[serde(default)]
+    pub expert_ram_cache_bytes: u64,
     /// Let llama.cpp repack CPU weights. Faster CPU kernels, but repacked
     /// weights leave the tier they were placed in (decision D4).
     pub allow_repack: bool,
@@ -207,6 +211,7 @@ impl Intent {
             embeddings: None,
             output: None,
             expert_cache_bytes: 0,
+            expert_ram_cache_bytes: 0,
             allow_repack: false,
             host_node: None,
             copies: Copies::default(),
@@ -224,6 +229,8 @@ pub struct Plan {
     pub tensors: BTreeMap<String, Tier>,
     pub n_ctx: u64,
     pub expert_cache_bytes: u64,
+    #[serde(default)]
+    pub expert_ram_cache_bytes: u64,
     pub allow_repack: bool,
     /// The user's choice of NUMA node for the host side; `None` = automatic
     /// (the worker resolves it and reports the node it used).
@@ -284,6 +291,24 @@ mod tests {
 #[cfg(test)]
 mod backend_tests {
     use super::*;
+
+    #[test]
+    fn saved_intents_and_plans_without_expert_ram_cache_load_as_zero() {
+        let mut i = Intent::all_on(Tier::Ram, 512);
+        i.expert_ram_cache_bytes = 7;
+        let mut v = serde_json::to_value(&i).unwrap();
+        assert_eq!(v["expert_ram_cache_bytes"], 7);
+        v.as_object_mut().unwrap().remove("expert_ram_cache_bytes");
+        let old: Intent = serde_json::from_value(v).unwrap();
+        assert_eq!(old.expert_ram_cache_bytes, 0);
+        // the GPU budget of llama.cpp is a separate field
+        i.expert_cache_bytes = 9;
+        let back: Intent = serde_json::from_str(&serde_json::to_string(&i).unwrap()).unwrap();
+        assert_eq!(
+            (back.expert_cache_bytes, back.expert_ram_cache_bytes),
+            (9, 7)
+        );
+    }
 
     #[test]
     fn old_intents_load_as_llama_and_llama_intents_serialise_unchanged() {

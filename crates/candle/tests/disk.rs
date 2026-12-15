@@ -30,11 +30,11 @@ fn load(path: &Path, placement: Option<Placement>) -> Result<Arc<Model>, String>
 fn load_cached(
     path: &Path,
     placement: Option<Placement>,
-    expert_cache_bytes: u64,
+    expert_ram_cache_bytes: u64,
 ) -> Result<Arc<Model>, String> {
     let opts = LoadOptions {
         model_code: Some(ModelCode::Own),
-        expert_cache_bytes,
+        expert_ram_cache_bytes,
         placement,
         devices: Devices::all_cpu(),
         ..LoadOptions::with_threads(2)
@@ -237,4 +237,43 @@ fn the_expert_cache_never_changes_the_logits_and_serves_repeats() {
     assert_eq!(second.misses, first.misses);
     assert!(second.hits > first.hits);
     assert_eq!(second.evictions, 0);
+}
+
+/// Reads on the reader threads, with and without `fadvise`, with one thread
+/// or several: the logits do not change.
+#[test]
+fn reader_threads_and_fadvise_never_change_the_logits() {
+    let _serial = serial();
+    let Some(file) = make(None) else { return };
+    let ram = load(&file.0, None).unwrap();
+    let want = logits(&ram);
+    let p = with_disk(ram.config(), |_| true);
+    for (drop_page_cache, reader_threads, budget) in [
+        (true, 1, 0),
+        (false, 1, 0),
+        (true, 4, 1 << 30),
+        (false, 0, 1 << 30),
+    ] {
+        let opts = LoadOptions {
+            model_code: Some(ModelCode::Own),
+            expert_ram_cache_bytes: budget,
+            drop_page_cache,
+            reader_threads,
+            placement: Some(p.clone()),
+            devices: Devices::all_cpu(),
+            ..LoadOptions::with_threads(2)
+        };
+        let model = Model::load(&file.0, &opts).unwrap();
+        assert_eq!(
+            logits(&model),
+            want,
+            "fadvise {drop_page_cache}, {reader_threads} readers, budget {budget}"
+        );
+    }
+}
+
+#[test]
+fn fadvise_is_on_by_default() {
+    assert!(LoadOptions::default().drop_page_cache);
+    assert_eq!(LoadOptions::default().expert_ram_cache_bytes, 0);
 }

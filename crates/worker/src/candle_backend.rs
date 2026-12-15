@@ -277,11 +277,11 @@ pub(crate) fn threads_for(cfg: &Config) -> usize {
 
 /// The host memory beyond weights and KV that reading experts from disk
 /// takes: the read buffers of a step, and the hot-expert cache (the intent's
-/// `expert_cache_bytes`, which for candle is host RAM, capped at the bytes
+/// `expert_ram_cache_bytes`, host RAM, capped at the bytes
 /// that are on disk). Both the dry run and the live report use it.
 fn host_scratch(p: &Prepared, a: &aie_candle::Allocated, n_ctx: u64) -> u64 {
     aie_candle::disk_scratch_bytes(&p.model_cfg, a, n_ctx)
-        + aie_candle::expert_cache_bytes(a, p.plan.expert_cache_bytes)
+        + aie_candle::expert_cache_bytes(a, p.plan.expert_ram_cache_bytes)
 }
 
 /// Plan and memory for a placement, without loading the weights.
@@ -323,7 +323,7 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
         &cfg.model,
         &aie_candle::LoadOptions {
             placement: Some(p.placement.clone()),
-            expert_cache_bytes: p.plan.expert_cache_bytes,
+            expert_ram_cache_bytes: p.plan.expert_ram_cache_bytes,
             ..aie_candle::LoadOptions::with_threads(threads)
         },
     )

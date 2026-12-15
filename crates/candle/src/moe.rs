@@ -484,6 +484,13 @@ impl Moe {
 pub trait ReadAt: Send + Sync {
     /// Fill `buf` from `offset`, or fail (a short read is an error).
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()>;
+
+    /// `len` bytes from `offset`, in a new buffer.
+    fn read_vec_at(&self, len: usize, offset: u64) -> std::io::Result<Vec<u8>> {
+        let mut buf = vec![0u8; len];
+        self.read_exact_at(&mut buf, offset)?;
+        Ok(buf)
+    }
 }
 
 impl ReadAt for std::fs::File {
@@ -528,8 +535,7 @@ impl StackSource {
         }
         let len = usize::try_from(size)
             .map_err(|_| format!("expert {e} of {}: {size} bytes do not fit", self.label))?;
-        let mut buf = vec![0u8; len];
-        self.source.read_exact_at(&mut buf, at).map_err(|err| {
+        let buf = self.source.read_vec_at(len, at).map_err(|err| {
             format!(
                 "reading expert {e} of {} ({size} bytes at {at}): {err}",
                 self.label

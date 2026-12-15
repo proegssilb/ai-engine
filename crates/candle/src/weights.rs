@@ -8,6 +8,7 @@ use crate::kv::{BLOCK_SIZE, BlockPool, SeqKv};
 use crate::moe::{DiskCache, Moe, StackSource, split_experts};
 use crate::ops;
 use crate::placement::{Devices, Place, Placement};
+use crate::reader::{AdvisedFile, ReaderPool, Threaded};
 use aie_gguf::{Shard, TensorInfo};
 use candle_core::quantized::{QMatMul, QTensor, ggml_file::qtensor_from_ggml, gguf_file};
 use candle_core::{DType, Device, Error, Result, Tensor, bail};
@@ -39,6 +40,25 @@ struct Loader<'a> {
     devices: &'a Devices,
     /// What has been loaded so far, by place.
     alloc: Allocated,
+    /// How streamed experts are read; `None` = plain reads on the caller.
+    disk: Option<DiskReads>,
+}
+
+/// How the experts on disk are read (see `reader.rs`).
+struct DiskReads {
+    pool: Arc<ReaderPool>,
+    drop_page_cache: bool,
+}
+
+/// The disk side of [`Weights::load`].
+#[derive(Clone, Copy, Debug)]
+pub struct DiskOptions {
+    /// RAM for the hot-expert cache, in bytes.
+    pub ram_cache_bytes: u64,
+    /// `posix_fadvise(DONTNEED)` on each range read.
+    pub drop_page_cache: bool,
+    /// Reader threads.
+    pub reader_threads: usize,
 }
 
 /// The bytes of one expert and of a whole stack `(experts, rows, cols)` of
@@ -96,6 +116,7 @@ impl<'a> Loader<'a> {
             placement,
             devices,
             alloc: Allocated::default(),
+            disk: None,
         })
     }
 
@@ -165,7 +186,16 @@ impl<'a> Loader<'a> {
             .unwrap_or(0);
         self.alloc.add_disk(layer, stack_bytes as u64, n_expert);
         Ok(StackSource {
-            source: f.file.clone(),
+            source: match &self.disk {
+                Some(d) => Arc::new(Threaded {
+                    inner: Arc::new(AdvisedFile {
+                        file: f.file.clone(),
+                        drop_cache: d.drop_page_cache,
+                    }),
+                    pool: d.pool.clone(),
+                }),
+                None => f.file.clone(),
+            },
             label: format!("{path}: {name}"),
             offset,
             dtype,
@@ -443,9 +473,9 @@ impl Weights {
         placement: &Placement,
         devices: &Devices,
         moe: MoeMode,
-        expert_cache_bytes: u64,
+        disk: DiskOptions,
     ) -> Result<Weights> {
-        let expert_cache = Arc::new(DiskCache::new(expert_cache_bytes));
+        let expert_cache = Arc::new(DiskCache::new(disk.ram_cache_bytes));
         // Things this engine would silently get wrong: refuse them.
         for t in shards.iter().flat_map(|s| &s.gguf.tensors) {
             if t.name.starts_with("rope_factors_") {
@@ -499,6 +529,12 @@ impl Weights {
         }
 
         let mut l = Loader::open(shards, placement, devices)?;
+        if !placement.on_disk.is_empty() {
+            l.disk = Some(DiskReads {
+                pool: ReaderPool::new(disk.reader_threads),
+                drop_page_cache: disk.drop_page_cache,
+            });
+        }
         let q_dim = c.n_head * c.head_dim;
         let kv_dim = c.n_head_kv * c.head_dim;
 
