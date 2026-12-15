@@ -338,6 +338,9 @@ pub struct Moe {
     /// Where to count which experts get tokens: the layer's number and the
     /// model's counts (none = not counted).
     usage: Option<(usize, Arc<Usage>)>,
+    /// Compact stacks of the layer's GPU experts, one per device (phase 4e);
+    /// empty when no expert is on a GPU.
+    gpu: Vec<GpuStack>,
 }
 
 /// The experts of one layer, in the form [`MoeMode`] asked for.
@@ -391,12 +394,22 @@ impl Moe {
             experts,
             n_used,
             usage: None,
+            gpu: Vec::new(),
         })
     }
 
     /// Count the experts this block picks in `usage`, as layer `layer`.
     pub(crate) fn with_usage(mut self, layer: usize, usage: Arc<Usage>) -> Moe {
         self.usage = Some((layer, usage));
+        self
+    }
+
+    /// Serve the experts in `gpu` from their compact GPU stacks. The block's
+    /// own table must have no resident matrices for them (a GPU expert is not
+    /// also in RAM), which [`Moe::new_split`] does not check: the loader
+    /// builds both from one placement.
+    pub(crate) fn with_gpu(mut self, gpu: Vec<GpuStack>) -> Moe {
+        self.gpu = gpu;
         self
     }
 
@@ -464,6 +477,7 @@ impl Moe {
             })),
             n_used,
             usage: None,
+            gpu: Vec::new(),
         })
     }
 
@@ -488,7 +502,7 @@ impl Moe {
 
     /// `x` is `(n, n_embd)`.
     pub fn forward(&self, x: &Tensor, act: Activation) -> Result<Tensor> {
-        let (n, n_embd) = x.dims2()?;
+        let (n, _) = x.dims2()?;
         let probs = self.router_probs(x)?;
         // for each expert: the tokens sent to it and their weights
         let mut routed: Vec<(Vec<usize>, Vec<f32>)> = vec![(vec![], vec![]); self.experts.len()];
@@ -508,6 +522,40 @@ impl Moe {
                     .map(|(e, _)| e),
             );
         }
+        // The GPU experts' share first: their kernels are queued on the
+        // devices now and read back after the CPU's share is done, so the
+        // two overlap. The experts they run leave `routed` (the weights are
+        // already the router's, normalized over all of a token's experts).
+        let mut on_gpu: Vec<Tensor> = Vec::new();
+        for g in &self.gpu {
+            let mut pairs = Vec::new();
+            for (e, (tokens, weights)) in routed.iter_mut().enumerate() {
+                if let Some(slot) = g.slot(e).filter(|_| !tokens.is_empty()) {
+                    let all = tokens.drain(..).zip(weights.drain(..));
+                    pairs.extend(all.map(|(t, w)| (t as u32, slot, w)));
+                }
+            }
+            if !pairs.is_empty() {
+                on_gpu.push(g.run(x, &pairs, n > FUSED_MOE_PREFILL_ROWS, act)?);
+            }
+        }
+        let cpu = self.forward_cpu(x, routed, act)?;
+        let mut out = cpu;
+        for part in on_gpu {
+            out = (out + part.to_device(x.device())?)?;
+        }
+        Ok(out)
+    }
+
+    /// The CPU's share of [`Moe::forward`]: `routed` holds the experts that
+    /// are not on a GPU.
+    fn forward_cpu(
+        &self,
+        x: &Tensor,
+        routed: Vec<(Vec<usize>, Vec<f32>)>,
+        act: Activation,
+    ) -> Result<Tensor> {
+        let (n, n_embd) = x.dims2()?;
         match &self.experts {
             Experts::Chunked(experts) => {
                 let xv: Vec<f32> = x.flatten_all()?.to_vec1()?;
@@ -583,6 +631,18 @@ impl StackSource {
 
     /// Read expert `e`'s matrix and cut it into chunks.
     pub(crate) fn read_expert(&self, e: usize) -> std::result::Result<ChunkedMat, String> {
+        let buf = self.read_expert_bytes(e)?;
+        Ok(ChunkedMat::new(
+            self.dtype,
+            &buf,
+            self.rows,
+            self.cols,
+            CHUNK_WEIGHTS,
+        ))
+    }
+
+    /// Read the raw bytes of expert `e`'s matrix.
+    pub(crate) fn read_expert_bytes(&self, e: usize) -> std::result::Result<Vec<u8>, String> {
         let size = self.expert_bytes();
         let at = (e as u64)
             .checked_mul(size)
@@ -596,19 +656,12 @@ impl StackSource {
         }
         let len = usize::try_from(size)
             .map_err(|_| format!("expert {e} of {}: {size} bytes do not fit", self.label))?;
-        let buf = self.source.read_vec_at(len, at).map_err(|err| {
+        self.source.read_vec_at(len, at).map_err(|err| {
             format!(
                 "reading expert {e} of {} ({size} bytes at {at}): {err}",
                 self.label
             )
-        })?;
-        Ok(ChunkedMat::new(
-            self.dtype,
-            &buf,
-            self.rows,
-            self.cols,
-            CHUNK_WEIGHTS,
-        ))
+        })
     }
 }
 
@@ -674,6 +727,165 @@ impl Streamed {
 
 /// The three matrices of an expert read from disk, shared with the cache.
 type StreamedExpert = (Arc<ChunkedMat>, Arc<ChunkedMat>, Arc<ChunkedMat>);
+
+/// From this many rows on, a fused-MoE call uses the kernel made for
+/// prefill; below it, the per-row kernel (see `Weights::forward_batch`).
+pub(crate) const FUSED_MOE_PREFILL_ROWS: usize = 32;
+
+/// The hot experts of one layer on one GPU (phase 4e): the matrices of the
+/// chosen experts stacked as `(slots, rows, cols)` for gate, up and down,
+/// built once when loading and never written again, and the table from
+/// expert number to slot.
+///
+/// The router and the choice of experts stay on the host
+/// ([`Moe::forward`]); this only runs the (token, slot, weight) pairs it is
+/// handed. The kernel is candle's `moe_gemm_gguf`, called on the compact
+/// stack with the slot numbers in place of expert numbers, as if each pair
+/// were its own token (`topk = 1`) so that a token with some experts here
+/// and some elsewhere needs no padding. On a device that is not a CUDA one
+/// (the CPU standing in for a GPU in tests) a plain loop computes the same
+/// thing from the same tensors.
+pub(crate) struct GpuStack {
+    device: Device,
+    /// By expert number: its slot, or -1 when it is not on this device.
+    lookup: Vec<i32>,
+    /// Gate, up and down, each `(slots, rows, cols)` on `device`.
+    stacks: [Arc<QTensor>; 3],
+}
+
+impl GpuStack {
+    /// `ids` are the experts whose matrices fill the slots in order (slot
+    /// `i` is expert `ids[i]`), out of `n_expert`; `stacks` are gate, up and
+    /// down, each with `ids.len()` slots, on `device`.
+    pub(crate) fn new(
+        device: Device,
+        n_expert: usize,
+        ids: &[usize],
+        stacks: [QTensor; 3],
+    ) -> Result<GpuStack> {
+        let mut lookup = vec![-1i32; n_expert];
+        for (slot, &e) in ids.iter().enumerate() {
+            match lookup.get_mut(e) {
+                Some(l) if *l < 0 => *l = slot as i32,
+                Some(_) => candle_core::bail!("expert {e} is on a GPU twice"),
+                None => candle_core::bail!("expert {e} is on a GPU but the layer has {n_expert}"),
+            }
+        }
+        for s in &stacks {
+            if s.shape().dims3()?.0 != ids.len() {
+                candle_core::bail!("a GPU expert stack does not have {} slots", ids.len());
+            }
+        }
+        Ok(GpuStack {
+            device,
+            lookup,
+            stacks: stacks.map(Arc::new),
+        })
+    }
+
+    /// The slot of expert `e` on this device.
+    pub(crate) fn slot(&self, e: usize) -> Option<u32> {
+        self.lookup.get(e).and_then(|s| u32::try_from(*s).ok())
+    }
+
+    /// Run `pairs` = (token, slot, weight) on the device, for the host
+    /// activations `x` `(n_tokens, n_embd)`. Returns the weighted sum per
+    /// token, `(n_tokens, n_embd)`, still on the device: the work is queued
+    /// but not waited for.
+    pub(crate) fn run(
+        &self,
+        x: &Tensor,
+        pairs: &[(u32, u32, f32)],
+        prefill: bool,
+        act: Activation,
+    ) -> Result<Tensor> {
+        let (n_tokens, n_embd) = x.dims2()?;
+        let n = pairs.len();
+        let dev = &self.device;
+        let tokens = Tensor::from_vec(pairs.iter().map(|p| p.0).collect::<Vec<_>>(), n, dev)?;
+        let slots = Tensor::from_vec(pairs.iter().map(|p| p.1).collect::<Vec<_>>(), n, dev)?;
+        let weights = Tensor::from_vec(pairs.iter().map(|p| p.2).collect::<Vec<_>>(), (n, 1), dev)?;
+        // one row per pair, grouped by slot (the kernel's expert order)
+        let rows = x.to_device(dev)?.index_select(&tokens, 0)?;
+        let (slot_ids, pair_ids) = slots.sort_last_dim(true)?;
+        let [gate, up, down] = &self.stacks;
+        let g = grouped_matmul(gate, &rows, None, &pair_ids, &slot_ids, prefill)?;
+        let u = grouped_matmul(up, &rows, None, &pair_ids, &slot_ids, prefill)?;
+        let hidden = (ops::activate(&g, act)? * u)?;
+        let y = grouped_matmul(down, &hidden, Some(&weights), &pair_ids, &slot_ids, prefill)?;
+        Tensor::zeros((n_tokens, n_embd), DType::F32, dev)?.index_add(&tokens, &y, 0)
+    }
+}
+
+/// `out[r] = (input[r] * stack[slot]^T) * weight[r]` for every row `r` named
+/// in `pair_ids`, where `slot_ids[i]` is the slot of row `pair_ids[i]`
+/// (sorted by slot), `(rows, stack rows)`; the weight is left out when
+/// `weights` is `None`. On CUDA this is candle's fused kernel.
+fn grouped_matmul(
+    stack: &QTensor,
+    input: &Tensor,
+    weights: Option<&Tensor>,
+    pair_ids: &Tensor,
+    slot_ids: &Tensor,
+    prefill: bool,
+) -> Result<Tensor> {
+    if input.device().is_cuda() {
+        let w = weights.cloned();
+        // the kernel's prefill path takes F16 (a V100 has no BF16)
+        return candle_nn::moe::moe_gemm_gguf(
+            input,
+            stack,
+            &w,
+            pair_ids,
+            slot_ids,
+            1,
+            prefill,
+            DType::F16,
+        );
+    }
+    let (n, cols) = input.dims2()?;
+    let (n_slots, rows, _) = stack.shape().dims3()?;
+    let data = stack.data()?;
+    let size = data.len() / n_slots.max(1);
+    let x: Vec<f32> = input.flatten_all()?.to_vec1()?;
+    let w: Option<Vec<f32>> = weights.map(|w| w.flatten_all()?.to_vec1()).transpose()?;
+    let (pair_ids, slot_ids): (Vec<u32>, Vec<u32>) = (pair_ids.to_vec1()?, slot_ids.to_vec1()?);
+    let mut out = vec![0f32; n * rows];
+    let mut i = 0;
+    while i < slot_ids.len() {
+        let slot = slot_ids[i] as usize;
+        let end = slot_ids[i..]
+            .iter()
+            .position(|s| *s as usize != slot)
+            .map_or(slot_ids.len(), |p| i + p);
+        if slot >= n_slots {
+            candle_core::bail!("slot {slot} of a stack of {n_slots}");
+        }
+        let bytes = &data[slot * size..(slot + 1) * size];
+        let q = qtensor_from_ggml(stack.dtype(), bytes, vec![rows, cols], &Device::Cpu)?;
+        let m = QMatMul::from_qtensor(q)?;
+        let picked = &pair_ids[i..end];
+        let gathered: Vec<f32> = picked
+            .iter()
+            .flat_map(|&r| {
+                x[r as usize * cols..(r as usize + 1) * cols]
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        let xe = Tensor::from_vec(gathered, (picked.len(), cols), &Device::Cpu)?;
+        let y: Vec<Vec<f32>> = m.forward(&xe)?.to_vec2()?;
+        for (&r, y) in picked.iter().zip(y) {
+            let scale = w.as_ref().map_or(1.0, |w| w[r as usize]);
+            let dst = &mut out[r as usize * rows..(r as usize + 1) * rows];
+            for (d, v) in dst.iter_mut().zip(y) {
+                *d = v * scale;
+            }
+        }
+        i = end;
+    }
+    Tensor::from_vec(out, (n, rows), input.device())
+}
 
 /// The experts of one layer, as a plain loop: each expert that got tokens
 /// runs three `QMatMul`s on just those tokens. `routed[e]` holds the tokens
@@ -875,6 +1087,96 @@ mod tests {
     #[test]
     fn chunked_f32_matches_plain_several_tokens() {
         check(GgmlDType::F32, 5, 1e-4);
+    }
+
+    /// A compact stack of experts 1 and 3 out of 4, run on pairs, gives what
+    /// the chunked CPU path gives for those experts, and the lookup maps
+    /// the others to nothing.
+    #[test]
+    fn gpu_stack_matches_the_cpu_path_for_its_experts() {
+        for (dtype, tol) in [(GgmlDType::F32, 1e-4), (GgmlDType::Q8_0, 2e-2)] {
+            let (h, inter, n_expert, n_tokens) = (64, 32, 4, 6);
+            let act = Activation::Silu;
+            let mats: Vec<[QTensor; 3]> = (0..n_expert as u32)
+                .map(|e| {
+                    [
+                        matrix(dtype, inter, h, 10 * e + 1),
+                        matrix(dtype, inter, h, 10 * e + 2),
+                        matrix(dtype, h, inter, 10 * e + 3),
+                    ]
+                })
+                .collect();
+            let ids = [1usize, 3];
+            let stack = |k: usize, rows: usize, cols: usize| {
+                let bytes: Vec<u8> = ids
+                    .iter()
+                    .flat_map(|&e| mats[e][k].data().unwrap().to_vec())
+                    .collect();
+                qtensor_from_ggml(dtype, &bytes, vec![ids.len(), rows, cols], &Device::Cpu).unwrap()
+            };
+            let gpu = GpuStack::new(
+                Device::Cpu,
+                n_expert,
+                &ids,
+                [stack(0, inter, h), stack(1, inter, h), stack(2, h, inter)],
+            )
+            .unwrap();
+            assert_eq!(
+                (0..n_expert).map(|e| gpu.slot(e)).collect::<Vec<_>>(),
+                [None, Some(0), None, Some(1)]
+            );
+            let x = noise(n_tokens * h, 7);
+            // token t picks expert 3 (weight .6) and, on odd tokens, 1 (.4)
+            let mut pairs = vec![];
+            let mut routed = vec![(vec![], vec![]); n_expert];
+            for t in 0..n_tokens {
+                pairs.push((t as u32, 1, 0.6));
+                routed[3].0.push(t);
+                routed[3].1.push(0.6);
+                if t % 2 == 1 {
+                    pairs.push((t as u32, 0, 0.4));
+                    routed[1].0.push(t);
+                    routed[1].1.push(0.4);
+                }
+            }
+            // an order that is not grouped by slot
+            pairs.reverse();
+            let xt = Tensor::from_vec(x.clone(), (n_tokens, h), &Device::Cpu).unwrap();
+            let got: Vec<f32> = gpu
+                .run(&xt, &pairs, false, act)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1()
+                .unwrap();
+            let experts: Vec<Expert> = mats
+                .iter()
+                .map(|[g, u, d]| {
+                    let cm =
+                        |q: &QTensor, r, c| ChunkedMat::new(dtype, &q.data().unwrap(), r, c, 4 * c);
+                    (cm(g, inter, h), cm(u, inter, h), cm(d, h, inter))
+                })
+                .collect();
+            let want = run_chunked(&experts, routed, &x, h, act);
+            let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g - w).abs() <= tol * scale, "{dtype:?}: {g} vs {w}");
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_stack_refuses_a_bad_expert_list() {
+        let two = |n: usize| {
+            let bytes = vec![0u8; n * 4 * 8 * 4];
+            qtensor_from_ggml(GgmlDType::F32, &bytes, vec![n, 4, 8], &Device::Cpu).unwrap()
+        };
+        let stacks = || [two(2), two(2), two(2)];
+        assert!(GpuStack::new(Device::Cpu, 4, &[1, 1], stacks()).is_err());
+        assert!(GpuStack::new(Device::Cpu, 4, &[1, 4], stacks()).is_err());
+        assert!(GpuStack::new(Device::Cpu, 4, &[1], stacks()).is_err());
+        assert!(GpuStack::new(Device::Cpu, 4, &[1, 2], stacks()).is_ok());
     }
 
     #[test]

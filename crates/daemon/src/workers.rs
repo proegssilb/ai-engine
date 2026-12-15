@@ -88,6 +88,7 @@ impl Worker {
         };
         plan.layer_home.iter_mut().for_each(map);
         plan.tensors.values_mut().for_each(map);
+        plan.expert_tiers.values_mut().flatten().for_each(map);
         plan
     }
 
