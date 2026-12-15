@@ -38,9 +38,24 @@ pub fn topk_softmax(logits: &Tensor, k: usize, normalize: bool) -> Result<Routin
     reference(logits, k, normalize)
 }
 
+static NUDGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For tests only: make the reference scale the router logits by
+/// `1 + 2^-20` (a change about the size of rounding) before routing. Comparing
+/// a model with and without the nudge shows how far rounding-sized routing
+/// changes move its final logits, the bar a kernel is held to.
+#[doc(hidden)]
+pub fn set_reference_nudge(on: bool) {
+    NUDGE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// [`topk_softmax`] in candle ops (what `candle_transformers::fused_moe` does).
 pub(crate) fn reference(logits: &Tensor, k: usize, normalize: bool) -> Result<Routing> {
-    let probs = candle_nn_softmax(&logits.to_dtype(DType::F32)?)?;
+    let mut logits = logits.to_dtype(DType::F32)?;
+    if NUDGE.load(std::sync::atomic::Ordering::Relaxed) {
+        logits = logits.affine(1.0 + 2f64.powi(-20), 0.0)?;
+    }
+    let probs = candle_nn_softmax(&logits)?;
     let ids = probs
         .arg_sort_last_dim(false)?
         .narrow(D::Minus1, 0, k)?

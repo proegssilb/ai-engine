@@ -2,13 +2,16 @@
 //! on a real model on the first GPU. Needs the `cuda` feature, a GPU, and
 //! `AIE_CANDLE_TEST_MODELS` (see `real_models.rs`); otherwise it does nothing.
 //!
-//! The model generates 64 tokens greedily with the kernels; then both
-//! versions are fed the prompt and those tokens one at a time, and their
-//! logits are compared step by step. The kernels sum in a different order,
-//! so the logits differ by rounding, and a near tie between two experts can
-//! route a token differently. What must hold: the same top token at least
-//! 62 of 64 steps, every miss a near tie (gap under 0.5 logits), and the
-//! typical (median) step's largest logit difference small.
+//! The model generates 64 tokens greedily with the kernels; then it is fed
+//! the prompt and those tokens one at a time three ways: with the kernels,
+//! with the reference, and with the reference on router logits nudged by a
+//! rounding-sized amount (`set_reference_nudge`). The kernels sum in a
+//! different order, so their routing differs from the reference's by
+//! rounding, and a near tie between two experts in any of 48 layers can
+//! route a token differently. The nudged run measures how far such
+//! rounding-sized changes move the final logits on this model: the kernel
+//! must stay within a small multiple of that, agree on the top token at
+//! least 62 of 64 steps, and miss only on near ties (gap under 0.5).
 
 #![cfg(feature = "cuda")]
 
@@ -53,6 +56,54 @@ fn forced(
     out
 }
 
+struct Diff {
+    agree: usize,
+    steps: usize,
+    worst_gap: f32,
+    median: f32,
+    max: f32,
+}
+
+impl std::fmt::Display for Diff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "top token agrees {}/{}, worst miss gap {:.3}, largest logit difference median {:.4} max {:.4}",
+            self.agree, self.steps, self.worst_gap, self.median, self.max
+        )
+    }
+}
+
+/// Step by step: does `a` pick `b`'s top token, how far below `b`'s top is
+/// a miss, and the largest difference over the vocabulary.
+fn compare(a: &[Vec<f32>], b: &[Vec<f32>]) -> Diff {
+    let mut agree = 0;
+    let mut worst_gap = 0.0f32;
+    let mut diffs = Vec::new();
+    for (x, y) in a.iter().zip(b) {
+        diffs.push(
+            x.iter()
+                .zip(y)
+                .map(|(p, q)| (p - q).abs())
+                .fold(0.0f32, f32::max),
+        );
+        let (tx, ty) = (argmax(x), argmax(y));
+        if tx == ty {
+            agree += 1;
+        } else {
+            worst_gap = worst_gap.max(y[ty] - y[tx]);
+        }
+    }
+    diffs.sort_by(f32::total_cmp);
+    Diff {
+        agree,
+        steps: a.len(),
+        worst_gap,
+        median: diffs[diffs.len() / 2],
+        max: *diffs.last().unwrap(),
+    }
+}
+
 fn argmax(v: &[f32]) -> usize {
     v.iter()
         .enumerate()
@@ -85,43 +136,36 @@ fn kernels_match_the_reference_on_real_models() {
             let with = forced(&model, &prompt, &tokens);
             aie_kernels::set_enabled(false);
             let without = forced(&model, &prompt, &tokens);
+            aie_kernels::set_reference_nudge(true);
+            let nudged = forced(&model, &prompt, &tokens);
+            aie_kernels::set_reference_nudge(false);
             aie_kernels::set_enabled(true);
 
-            let mut agree = 0;
-            let mut worst_gap = 0.0f32;
-            let mut diffs = Vec::new();
-            for (a, b) in with.iter().zip(&without) {
-                let d = a
-                    .iter()
-                    .zip(b)
-                    .map(|(x, y)| (x - y).abs())
-                    .fold(0.0f32, f32::max);
-                diffs.push(d);
-                let (ta, tb) = (argmax(a), argmax(b));
-                if ta == tb {
-                    agree += 1;
-                } else {
-                    // how far below the reference's top the kernel's pick is
-                    worst_gap = worst_gap.max(b[tb] - b[ta]);
-                }
-            }
-            diffs.sort_by(f32::total_cmp);
-            let median = diffs[diffs.len() / 2];
-            let max = *diffs.last().unwrap();
-            let n = with.len();
+            let kernel = compare(&with, &without);
+            let noise = compare(&nudged, &without);
             eprintln!(
-                "{} {text:?}: top token agrees {agree}/{n}, worst miss gap {worst_gap:.3}, \
-                 largest logit difference median {median:.4} max {max:.4}",
+                "{} {text:?}\n  kernel vs reference: {kernel}\n  nudged reference vs reference: {noise}",
                 path.display()
             );
-            assert!(agree + 2 >= n, "only {agree} of {n} steps agree");
+            let n = with.len();
             assert!(
-                worst_gap < 0.5,
-                "a miss {worst_gap} logits below the top is not a near tie"
+                kernel.agree + 2 >= n,
+                "only {} of {n} steps agree",
+                kernel.agree
             );
             assert!(
-                median < 0.25,
-                "typical logit difference {median} is more than rounding"
+                kernel.worst_gap < 0.5,
+                "a miss {} logits below the top is not a near tie",
+                kernel.worst_gap
+            );
+            // rounding noise, with room for the kernel's different (not
+            // worse) order of summing
+            let bar = (3.0 * noise.median).max(0.05);
+            assert!(
+                kernel.median <= bar,
+                "typical logit difference {} is more than rounding ({} for a nudge)",
+                kernel.median,
+                noise.median
             );
         }
     }

@@ -26,7 +26,7 @@
 mod cuda;
 mod routing;
 
-pub use routing::{Routing, topk_softmax};
+pub use routing::{Routing, set_reference_nudge, topk_softmax};
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
