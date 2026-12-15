@@ -212,6 +212,11 @@ pub struct Manager {
     profile_saved: StdMutex<HashMap<(String, u32), Instant>>,
 }
 
+/// How long a save at unload waits for the worker, per copy (copies run together).
+const UNLOAD_SAVE_LIMIT: Duration = Duration::from_secs(1);
+/// The same for the periodic save.
+const TICK_SAVE_LIMIT: Duration = Duration::from_secs(2);
+
 /// How often a running candle worker's routing profile is saved.
 const PROFILE_EVERY: Duration = Duration::from_secs(60);
 
@@ -302,7 +307,8 @@ impl Manager {
     /// (llama.cpp, no routed experts, nothing routed yet) leaves the file as
     /// it was. The worker started from the file's counts, so what it sends
     /// already includes them.
-    pub async fn save_profile(&self, w: &Worker) {
+    /// `limit` bounds the worker's answer: a hung worker costs that long, no more.
+    pub async fn save_profile(&self, w: &Worker, limit: Duration) {
         let Some(path) = self.profile_path(&w.model_path) else {
             return;
         };
@@ -312,7 +318,7 @@ impl Manager {
             .insert((w.name.clone(), w.copy), Instant::now());
         let mut client = w.client();
         let reply = tokio::time::timeout(
-            Duration::from_secs(5),
+            limit,
             client.routing_profile(aie_proto::worker::RoutingProfileRequest {}),
         )
         .await;
@@ -442,6 +448,7 @@ impl Manager {
     }
 
     async fn forget(&self, w: &Arc<Worker>) {
+        self.forget_saved(&w.name, Some(w.copy));
         let mut all = self.workers.lock().await;
         if let Some(ws) = all.get_mut(&w.name) {
             ws.retain(|x| !Arc::ptr_eq(x, w));
@@ -449,6 +456,14 @@ impl Manager {
                 all.remove(&w.name);
             }
         }
+    }
+
+    /// Drop the save-time records of a model's copy (or all its copies).
+    fn forget_saved(&self, name: &str, copy: Option<u32>) {
+        self.profile_saved
+            .lock()
+            .unwrap()
+            .retain(|(n, c), _| n != name || copy.is_some_and(|k| k != *c));
     }
 
     /// Claim the copy a request should use: the first copy with a free place
@@ -779,8 +794,12 @@ impl Manager {
         let Some(ws) = self.workers.lock().await.remove(name) else {
             return false;
         };
+        // all copies at once, each bounded: a hung worker delays the stop by
+        // UNLOAD_SAVE_LIMIT, not by 5 s per copy
+        futures_util::future::join_all(ws.iter().map(|w| self.save_profile(w, UNLOAD_SAVE_LIMIT)))
+            .await;
+        self.forget_saved(name, None);
         for w in &ws {
-            self.save_profile(w).await;
             stop(w).await;
         }
         !ws.is_empty()
@@ -789,7 +808,9 @@ impl Manager {
     /// Stop one copy.
     async fn unload_one(&self, w: &Arc<Worker>) {
         self.forget(w).await;
-        self.save_profile(w).await;
+        self.save_profile(w, UNLOAD_SAVE_LIMIT).await;
+        // the save recorded its time again; the copy is going away
+        self.forget_saved(&w.name, Some(w.copy));
         stop(w).await;
     }
 
@@ -846,18 +867,24 @@ impl Manager {
         // keep the routing profiles of running models fresh, in case the
         // daemon or a worker dies before it can save at unload
         if self.cfg.routing_profiles {
+            let mut due = Vec::new();
             for w in self.list().await {
-                let due = {
+                let is_due = {
                     let mut saved = self.profile_saved.lock().unwrap();
                     let at = saved
                         .entry((w.name.clone(), w.copy))
                         .or_insert_with(Instant::now);
                     at.elapsed() >= PROFILE_EVERY
                 };
-                if due && !w.retired.load(Ordering::SeqCst) {
-                    self.save_profile(&w).await;
+                if is_due && !w.retired.load(Ordering::SeqCst) {
+                    due.push(w);
                 }
             }
+            // concurrently and bounded, so one hung worker can't hold up the tick
+            futures_util::future::join_all(
+                due.iter().map(|w| self.save_profile(w, TICK_SAVE_LIMIT)),
+            )
+            .await;
         }
         let expired: Vec<Arc<Worker>> = self
             .list()

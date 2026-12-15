@@ -35,7 +35,8 @@
 //! guard. No thread waits while holding the cache's mutex. Nothing here
 //! panics on a poisoned lock.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
@@ -204,7 +205,7 @@ impl<V> ExpertCache<V> {
             return true;
         }
         let mine = self.score(&key);
-        let mut by_heat: Vec<(u32, u64, Key, u64)> = st
+        let entries: Vec<(u32, u64, Key, u64)> = st
             .order
             .iter()
             .filter_map(|(tick, k)| match st.map.get(k) {
@@ -212,17 +213,24 @@ impl<V> ExpertCache<V> {
                 _ => None,
             })
             .collect();
-        by_heat.sort_unstable_by_key(|&(score, tick, _, _)| (score, tick));
+        // a heap (O(n) to build) gives the coldest first, and only as many
+        // are taken out as the bytes needed, instead of sorting them all
+        let mut heap: BinaryHeap<(Reverse<(u32, u64)>, usize)> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (Reverse((e.0, e.1)), i))
+            .collect();
         let mut resident = st.resident;
         let mut victims = Vec::new();
-        for (score, tick, k, sz) in by_heat {
-            if resident + size <= self.budget {
+        while resident + size > self.budget {
+            let Some((Reverse((score, tick)), i)) = heap.pop() else {
                 break;
-            }
+            };
             if score > mine {
                 self.rejected.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
+            let (_, _, k, sz) = entries[i];
             resident -= sz;
             victims.push((tick, k, sz));
         }

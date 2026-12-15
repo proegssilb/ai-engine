@@ -11,6 +11,7 @@
 use aie_plan::candle::{PROFILE_VERSION, RoutingProfile};
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A profile of a big model is a few hundred KiB (layers x experts counts);
 /// a file far past that is not one.
@@ -34,7 +35,10 @@ pub fn save(path: &Path, profile: &RoutingProfile) -> Result<(), String> {
     let json = serde_json::to_vec(profile).map_err(|e| e.to_string())?;
     let dir = path.parent().ok_or("a profile needs a directory")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let tmp = path.with_extension(format!("json.tmp{}", std::process::id()));
+    // unique per save, so concurrent saves of one model never share a file
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp{}.{n}", std::process::id()));
     std::fs::write(&tmp, json).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -91,6 +95,31 @@ mod tests {
         p.steps = 99;
         save(&path, &p).unwrap();
         assert_eq!(load(&path).unwrap().steps, 99);
+        assert_eq!(std::fs::read_dir(d.join("profiles")).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn concurrent_saves_leave_a_valid_file() {
+        let d = dir("conc");
+        let path = d.join("profiles/abc.json");
+        let threads: Vec<_> = (0..8u64)
+            .map(|t| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for i in 0..25 {
+                        let mut p = sample();
+                        p.steps = t * 100 + i;
+                        save(&path, &p).unwrap();
+                        load(&path).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(load(&path).unwrap().counts, sample().counts);
         assert_eq!(std::fs::read_dir(d.join("profiles")).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }

@@ -85,6 +85,9 @@ pub struct Hints {
     /// A profile that matches the model (only [`Hints::from_profile`] makes
     /// one).
     profile: Option<RoutingProfile>,
+    /// The average count of the counted experts: what a layer with no counts
+    /// is ranked at, so it is neither hottest nor coldest.
+    neutral: f32,
 }
 
 impl Hints {
@@ -93,19 +96,30 @@ impl Hints {
     pub fn from_profile(profile: RoutingProfile, a: &Anatomy) -> Result<Hints, String> {
         let moe = a.moe.ok_or("the model has no routed experts")?;
         profile.validate(a.layers, moe.experts)?;
+        let (sum, n) = profile
+            .counts
+            .iter()
+            .flatten()
+            .fold((0.0f64, 0usize), |(s, n), c| (s + f64::from(*c), n + 1));
+        let neutral = if n == 0 { 0.0 } else { (sum / n as f64) as f32 };
         Ok(Hints {
             profile: Some(profile),
+            neutral,
         })
     }
 
-    /// How much expert `expert` of layer `layer` was used (0 when unknown).
+    /// How much expert `expert` of layer `layer` was used. A layer whose
+    /// usage was not counted (empty row) ranks at the average of the counted
+    /// ones, so it is not taken for the coldest; 0 without a profile.
     pub fn use_of(&self, layer: usize, expert: usize) -> f32 {
-        self.profile
-            .as_ref()
-            .and_then(|p| p.counts.get(layer))
-            .and_then(|r| r.get(expert))
-            .copied()
-            .unwrap_or(0.0)
+        let Some(p) = &self.profile else {
+            return 0.0;
+        };
+        match p.counts.get(layer) {
+            Some(r) if r.is_empty() => self.neutral,
+            Some(r) => r.get(expert).copied().unwrap_or(0.0),
+            None => 0.0,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -161,6 +175,21 @@ mod tests {
         // the model's shape is checked too
         assert!(profile(3, 4).validate(4, 4).is_err());
         assert!(profile(3, 4).validate(3, 5).is_err());
+    }
+
+    #[test]
+    fn an_uncounted_layer_ranks_at_the_average_not_the_coldest() {
+        let a = |counts| RoutingProfile {
+            counts,
+            ..profile(2, 2)
+        };
+        let p = a(vec![vec![], vec![1.0, 3.0]]);
+        let h = Hints {
+            neutral: 2.0,
+            profile: Some(p),
+        };
+        assert_eq!(h.use_of(0, 0), 2.0);
+        assert_eq!(h.use_of(1, 1), 3.0);
     }
 
     #[test]

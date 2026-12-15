@@ -680,6 +680,11 @@ impl Weights {
                 if devices.get(placement.experts_place(il))?.is_cuda() {
                     // The fused kernel reads the stacks as they are. All of
                     // them stay in memory, so loading counted them once.
+                    // The kernel routes on the GPU and tells the host
+                    // nothing, so this layer's usage is unknown, not zero.
+                    if let Some(u) = &usage {
+                        u.mark_uncounted(il);
+                    }
                     let (gate_experts, _) = l.experts(&name("ffn_gate_exps.weight"), gate_dims)?;
                     let (up_experts, _) = l.experts(&name("ffn_up_exps.weight"), gate_dims)?;
                     let (down_experts, _) = l.experts(&name("ffn_down_exps.weight"), down_dims)?;
