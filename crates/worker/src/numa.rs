@@ -347,6 +347,24 @@ fn get_policy() -> Option<(i32, Option<u32>)> {
 /// (e.g. started under `taskset` on another socket). Anything else is
 /// recorded in the result and reported, not fatal.
 pub fn apply(topo: &Topology, choice: &Choice) -> Result<Applied, String> {
+    apply_with(topo, choice, true, false)
+}
+
+/// The candle backend's pinning: CPU affinity only, no memory policy. Weights
+/// are first-touched by threads running on the node, so the kernel places
+/// them there. Call it before the engine loads anything or starts its pool
+/// (pool threads inherit the creator's affinity). On a single socket there is
+/// nothing to pin to, so nothing is changed.
+pub fn apply_affinity(topo: &Topology, choice: &Choice) -> Result<Applied, String> {
+    apply_with(topo, choice, false, !topo.multi())
+}
+
+fn apply_with(
+    topo: &Topology,
+    choice: &Choice,
+    with_policy: bool,
+    skip_affinity: bool,
+) -> Result<Applied, String> {
     let node = topo
         .node(choice.node)
         .ok_or_else(|| format!("socket {} doesn't exist", choice.node))?;
@@ -369,23 +387,27 @@ pub fn apply(topo: &Topology, choice: &Choice) -> Result<Applied, String> {
         ));
     }
     let mut affinity_error = None;
-    for tid in thread_ids() {
+    for tid in thread_ids().into_iter().filter(|_| !skip_affinity) {
         if let Err(e) = set_affinity(tid, &cpus) {
             affinity_error = Some(format!("sched_setaffinity failed (errno {e})"));
             break;
         }
     }
-    let (policy, policy_verified, policy_error) = match set_policy(node.id) {
-        Ok(()) => (
-            "preferred".to_string(),
-            get_policy() == Some((MPOL_PREFERRED, Some(node.id))),
-            None,
-        ),
-        Err(e) => (
-            "default".to_string(),
-            false,
-            Some(format!("set_mempolicy failed (errno {e})")),
-        ),
+    let (policy, policy_verified, policy_error) = if !with_policy {
+        ("default".to_string(), false, None)
+    } else {
+        match set_policy(node.id) {
+            Ok(()) => (
+                "preferred".to_string(),
+                get_policy() == Some((MPOL_PREFERRED, Some(node.id))),
+                None,
+            ),
+            Err(e) => (
+                "default".to_string(),
+                false,
+                Some(format!("set_mempolicy failed (errno {e})")),
+            ),
+        }
     };
     let applied = Applied {
         node: node.id,
@@ -1060,6 +1082,7 @@ mod tests {
     /// other tests' threads (affinity is set for all of them, so restore it).
     #[test]
     fn applies_and_measures_on_this_machine() {
+        let _g = PIN.lock().unwrap_or_else(|e| e.into_inner());
         let real = Topology::read(Path::new("/"));
         let before: Vec<(u32, Vec<u32>)> = thread_ids()
             .into_iter()
@@ -1086,6 +1109,107 @@ mod tests {
         for (t, cpus) in before {
             let _ = set_affinity(t, &cpus);
         }
+    }
+
+    /// A fake two-node machine over this process's allowed CPUs: node 0 gets
+    /// the first, node 1 the rest (or the same one on a one-CPU box).
+    fn fake_two_nodes(allowed: &[u32]) -> Topology {
+        let node = |id: u32, cpus: Vec<u32>, free: u64| Node {
+            id,
+            cpulist: list(&cpus),
+            cpus,
+            total: 1 << 40,
+            free,
+        };
+        let rest = if allowed.len() > 1 {
+            &allowed[1..]
+        } else {
+            allowed
+        };
+        Topology {
+            nodes: vec![node(0, vec![allowed[0]], 100), node(1, rest.to_vec(), 200)],
+        }
+    }
+
+    /// Tests that change affinity (of every thread) take turns.
+    static PIN: Mutex<()> = Mutex::new(());
+
+    fn restore(before: Vec<(u32, Vec<u32>)>) {
+        for (t, cpus) in before {
+            let _ = set_affinity(t, &cpus);
+        }
+    }
+
+    fn snapshot() -> Vec<(u32, Vec<u32>)> {
+        thread_ids()
+            .into_iter()
+            .map(|t| (t, affinity_of(t)))
+            .collect()
+    }
+
+    #[test]
+    fn candle_pin_chooses_and_applies_affinity_only() {
+        let _g = PIN.lock().unwrap_or_else(|e| e.into_inner());
+        let allowed = affinity_of(0);
+        let topo = fake_two_nodes(&allowed);
+        assert!(topo.multi());
+        // automatic: the socket with the most free memory; a request wins
+        let auto = choose(&topo, None, &[], &[]).unwrap();
+        assert_eq!(auto.node, 1);
+        let asked = choose(&topo, Some(0), &[], &[]).unwrap();
+        assert_eq!((asked.node, asked.auto), (0, false));
+
+        let before = snapshot();
+        let a = apply_affinity(&topo, &asked).unwrap();
+        let now = affinity_of(0);
+        let mem = get_policy();
+        restore(before);
+        assert_eq!(a.node, 0);
+        assert_eq!(a.cpus, vec![allowed[0]]);
+        assert_eq!(now, vec![allowed[0]], "read back through sched_getaffinity");
+        assert_eq!((a.policy.as_str(), a.policy_verified), ("default", false));
+        assert!(a.policy_error.is_none() && a.affinity_error.is_none());
+        // no set_mempolicy: the thread's policy is not preferred-by-us
+        assert_ne!(mem.map(|m| m.0), Some(MPOL_PREFERRED));
+    }
+
+    #[test]
+    fn candle_pin_reports_in_the_status_host_report() {
+        let _g = PIN.lock().unwrap_or_else(|e| e.into_inner());
+        let allowed = affinity_of(0);
+        let topo = fake_two_nodes(&allowed);
+        let choice = choose(&topo, Some(1), &[], &[]).unwrap();
+        let before = snapshot();
+        let a = apply_affinity(&topo, &choice).unwrap();
+        let r = report(&topo, &a, 1, &[], HostAlloc::default());
+        restore(before);
+        assert_eq!((r.node, r.sockets), (1, 2));
+        assert_eq!(r.policy.mode, "default");
+        assert!(r.policy.error.is_none());
+        assert!(serde_json::to_string(&r).unwrap().contains("\"node\":1"));
+    }
+
+    #[test]
+    fn candle_pin_is_a_noop_on_one_node() {
+        let _g = PIN.lock().unwrap_or_else(|e| e.into_inner());
+        let allowed = affinity_of(0);
+        let topo = Topology {
+            nodes: vec![Node {
+                id: 0,
+                cpus: allowed.clone(),
+                cpulist: list(&allowed),
+                total: 1,
+                free: 1,
+            }],
+        };
+        assert!(!topo.multi());
+        let choice = choose(&topo, None, &[], &[]).unwrap();
+        let before = snapshot();
+        let a = apply_affinity(&topo, &choice).unwrap();
+        let same = affinity_of(0) == allowed;
+        restore(before);
+        assert!(same, "nothing was changed");
+        assert_eq!((a.node, a.cpus), (0, allowed));
     }
 
     #[test]

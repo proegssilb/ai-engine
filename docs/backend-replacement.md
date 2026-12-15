@@ -306,7 +306,7 @@ change.
 - **2b-1 (done): choose the backend per model.** `"backend": "candle"` in an
   intent runs that model on `aie-candle`; absent means llama.cpp. CPU only,
   one GGUF file, everything placed in RAM (anything else is refused with a
-  reason). No NUMA binding yet, and the memory table has one Host row
+  reason). NUMA by affinity only (4g), and the memory table has one Host row
   (weights plus an f32 KV cache) instead of llama.cpp's measured one. The
   daemon sets `RAYON_NUM_THREADS` and `CANDLE_NUM_THREADS` when it starts a
   candle worker, because candle reads them once per process.

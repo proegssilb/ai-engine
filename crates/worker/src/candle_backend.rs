@@ -11,8 +11,11 @@
 //!   rows per token on the host); and the disk tier is accepted for the routed
 //!   experts only (phase 4a: the selected experts are read from the file at
 //!   each step; every other tensor on disk is refused);
-//! * no NUMA binding and no pinned RAM tier. What the engine loaded is what
-//!   the plan said, so nothing can be misplaced.
+//! * NUMA by CPU affinity only: the worker pins itself (and so the engine's
+//!   pool threads, which inherit it) to the chosen node's CPUs before loading,
+//!   and first touch puts the weights there. No memory policy, no pinned RAM
+//!   tier. What the engine loaded is what the plan said, so nothing can be
+//!   misplaced.
 //!
 //! Anything the engine can't do is refused with a message saying why, rather
 //! than being quietly ignored. Serving (`generate`, `tokenize`, `status`) is
@@ -39,6 +42,32 @@ struct Prepared {
     /// What the routing profile says about the model (empty: no profile, or
     /// one that does not fit it).
     hints: aie_plan::candle::Hints,
+    /// The socket the host side runs on.
+    choice: numa::Choice,
+}
+
+/// The NUMA node of each GPU (by index), where the machine says.
+fn gpu_nodes() -> Vec<u32> {
+    let root = Path::new("/");
+    aie_llama::devices()
+        .iter()
+        .filter(|d| d.is_gpu)
+        .map(|d| {
+            d.pci_bus_id
+                .as_deref()
+                .map_or(0, |p| numa::pci_node(root, p))
+        })
+        .collect()
+}
+
+/// The socket for the plan: the one asked for, else next to the GPU holding
+/// the most layers, else the freest.
+fn choose_node(
+    topo: &numa::Topology,
+    plan: &aie_plan::Plan,
+    gpu_nodes: &[u32],
+) -> Result<numa::Choice, String> {
+    numa::choose(topo, plan.host_node, gpu_nodes, &plan.layer_home)
 }
 
 /// The candle engine's place for a tier: RAM is the CPU, `Gpu(n)` is CUDA
@@ -206,11 +235,9 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
              on the host, so place them in RAM"
         ));
     }
-    if intent.host_node.is_some() {
-        warnings.push(
-            "the candle backend ignores host_node: it doesn't bind to a NUMA node yet".into(),
-        );
-    }
+    // Refuse a socket that doesn't exist before doing anything expensive.
+    let topo = numa::Topology::read(Path::new("/"));
+    let choice = choose_node(&topo, &plan, &gpu_nodes())?;
     if intent.allow_repack {
         warnings.push("the candle backend ignores allow_repack: it never repacks weights".into());
     }
@@ -221,6 +248,7 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
         model_cfg,
         warnings,
         hints,
+        choice,
     })
 }
 
@@ -373,6 +401,11 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
     for w in &p.warnings {
         eprintln!("warning: {w}");
     }
+    // Pin before the engine loads or starts its pool: first touch then puts
+    // the weights on the node, and pool threads inherit the affinity.
+    let topo = numa::Topology::read(Path::new("/"));
+    let host = numa::apply_affinity(&topo, &p.choice)?;
+    // after the pin, `available_parallelism` is the node's CPUs
     let threads = threads_for(cfg);
     let t0 = Instant::now();
     let model = aie_candle::Model::load(
@@ -456,17 +489,6 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
         plan_measured: true,
         ..Default::default()
     };
-    // No NUMA binding yet: say so, so the status page doesn't claim one.
-    let host = numa::Applied {
-        node: 0,
-        auto: true,
-        reason: "candle backend: no NUMA binding yet".into(),
-        cpus: Vec::new(),
-        affinity_error: None,
-        policy: "default".into(),
-        policy_verified: false,
-        policy_error: None,
-    };
     let meta = &p.shards.first().ok_or("the model has no files")?.gguf;
     Ok(Loaded {
         serving,
@@ -478,7 +500,7 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
         model_files: p.shards.iter().map(|s| s.path.clone()).collect(),
         stats: Default::default(),
         host,
-        topo: numa::Topology::read(Path::new("/")),
+        topo,
         threads: threads as i32,
         host_alloc: numa::HostAlloc {
             kv_cache: kv_on_host,
