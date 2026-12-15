@@ -318,8 +318,13 @@ impl Model {
                 (Engine::Own(w), n, alloc)
             }
             ModelCode::Upstream => {
-                if !placement.on_disk.is_empty() || !placement.cold_experts.is_empty() {
-                    return Err(at(&"experts on disk need the engine's own model code"));
+                if !placement.on_disk.is_empty()
+                    || !placement.cold_experts.is_empty()
+                    || !placement.gpu_experts.is_empty()
+                {
+                    return Err(at(
+                        &"experts on disk or on a GPU need the engine's own model code",
+                    ));
                 }
                 if !single {
                     return Err(at(&format!(

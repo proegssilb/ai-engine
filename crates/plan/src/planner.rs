@@ -119,7 +119,21 @@ pub fn plan_with_hints(
     {
         let whole = sub_tier.get_mut(&Subsystem::RoutedExperts);
         if let Some(whole) = whole {
-            expert_tiers = split_experts(a, shares, moe.experts as usize, whole, hints)?;
+            expert_tiers =
+                split_experts(a, shares, moe.experts as usize, whole, &layer_home, hints)?;
+            // A router goes where its layer's experts go (RAM for a layer
+            // split per expert, or whose experts are on disk).
+            if let (Some(experts), true) = (
+                sub_tier.get(&Subsystem::RoutedExperts).cloned(),
+                sub_tier.contains_key(&Subsystem::Router),
+            ) && let Some(router) = sub_tier.get_mut(&Subsystem::Router)
+            {
+                for (r, e) in router.iter_mut().zip(experts) {
+                    if let Some(t) = e {
+                        *r = Some(if t == Tier::Disk { Tier::Ram } else { t });
+                    }
+                }
+            }
         }
     }
 
@@ -328,7 +342,7 @@ fn assign(
     Ok(out)
 }
 
-/// Split the routed experts between RAM and disk one expert at a time, when
+/// Split the routed experts between GPUs, RAM and disk one expert at a time, when
 /// the whole-layer result of [`assign`] (`whole`, one tier per layer) is not
 /// exact: shares become counts of experts (`Fraction` of all the experts,
 /// `Bytes` over the average expert), laid out in layer order, RAM first, the
@@ -336,21 +350,26 @@ fn assign(
 /// RAM goes to the experts used most, over all layers: a layer whose experts
 /// are all hot ends up whole in RAM, one with none whole on disk, and ties go
 /// to the lower layer and expert number (so empty hints give the first
-/// rule). Returns the layers that come out mixed,
+/// rule). GPUs come before RAM in that order, so the hottest experts go to
+/// the GPUs (phase 4e: a GPU expert is copied into its GPU's compact stack,
+/// whatever the layer's home is). Returns the layers that come out mixed,
 /// and puts every other layer's tier into `whole`; a mixed layer's stacks
-/// are RAM in `whole` (the resident experts' tier).
+/// are RAM in `whole` (the resident experts' tier). A layer whose experts
+/// are all on one GPU stays whole only when that GPU is the layer's home
+/// (`home`); otherwise it is "mixed" with every expert on that GPU.
 ///
-/// Only RAM and disk shares are split. With a GPU share, or when the layers
-/// already hold the counts asked for, nothing changes.
+/// When the layers already hold the counts asked for (and a GPU layer is on
+/// its own GPU), nothing changes.
 fn split_experts(
     a: &Anatomy,
     shares: &[Share],
     n_experts: usize,
     whole: &mut [Option<Tier>],
+    home: &[Tier],
     hints: &Hints,
 ) -> Result<BTreeMap<u32, Vec<Tier>>, PlanError> {
     let what = Subsystem::RoutedExperts.label();
-    if n_experts == 0 || shares.iter().any(|s| matches!(s.tier, Tier::Gpu(_))) {
+    if n_experts == 0 {
         return Ok(BTreeMap::new());
     }
     let layers: Vec<usize> = (0..whole.len()).filter(|&l| whole[l].is_some()).collect();
@@ -365,9 +384,13 @@ fn split_experts(
         Amount::Bytes(b) => (b as f64 / avg).round() as usize,
         Amount::Rest => 0,
     };
-    // one count per tier, RAM before disk
-    let mut want: BTreeMap<u8, (Tier, usize)> = BTreeMap::new();
-    let rank = |t: Tier| u8::from(t == Tier::Disk);
+    // one count per tier: GPUs by index, then RAM, then disk
+    let mut want: BTreeMap<(u8, u32), (Tier, usize)> = BTreeMap::new();
+    let rank = |t: Tier| match t {
+        Tier::Gpu(i) => (0, i),
+        Tier::Ram => (1, 0),
+        Tier::Disk => (2, 0),
+    };
     let mut rest = None;
     for s in shares {
         let e = want.entry(rank(s.tier)).or_insert((s.tier, 0));
@@ -399,14 +422,15 @@ fn split_experts(
     }
     // does the whole-layer result already have these counts?
     let have = |t: Tier| whole.iter().flatten().filter(|x| **x == t).count() * n_experts;
-    if hints.is_empty()
-        && want
-            .values()
-            .all(|(t, c)| have(*t) == *c && (*t == Tier::Ram || *t == Tier::Disk))
-    {
+    // a GPU layer must be homed on its GPU to run as a whole
+    let gpu_at_home = whole
+        .iter()
+        .enumerate()
+        .all(|(l, t)| !matches!(t, Some(Tier::Gpu(_))) || *t == home.get(l).copied());
+    if hints.is_empty() && gpu_at_home && want.values().all(|(t, c)| have(*t) == *c) {
         return Ok(BTreeMap::new());
     }
-    // lay the experts out: RAM, then disk, through the layers in order
+    // lay the experts out: GPUs, RAM, then disk, through the layers in order
     let mut slots: Vec<Tier> = Vec::with_capacity(total);
     for (t, c) in want.values() {
         slots.extend(std::iter::repeat_n(*t, *c));
@@ -427,7 +451,8 @@ fn split_experts(
     for (k, &l) in layers.iter().enumerate() {
         let tiers = &by_expert[k * n_experts..(k + 1) * n_experts];
         let first = tiers[0];
-        if tiers.iter().all(|t| *t == first) {
+        let at_home = !matches!(first, Tier::Gpu(_)) || home.get(l) == Some(&first);
+        if at_home && tiers.iter().all(|t| *t == first) {
             whole[l] = Some(first);
         } else {
             whole[l] = Some(Tier::Ram);

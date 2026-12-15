@@ -5,13 +5,17 @@ use crate::accounting::{self, Allocated};
 use crate::cache::CacheStats;
 use crate::config::{Arch, Config};
 use crate::kv::{BLOCK_SIZE, BlockPool, SeqKv};
-use crate::moe::{ChunkedMat, DiskCache, Moe, StackSource, split_experts};
+use crate::moe::{
+    ChunkedMat, DiskCache, FUSED_MOE_PREFILL_ROWS, GpuStack, Moe, StackSource, split_experts,
+};
 use crate::ops;
 use crate::placement::{Devices, Place, Placement};
 use crate::reader::{AdvisedFile, ReaderPool, Threaded};
 use crate::usage::Usage;
 use aie_gguf::{Shard, TensorInfo};
-use candle_core::quantized::{QMatMul, QTensor, ggml_file::qtensor_from_ggml, gguf_file};
+use candle_core::quantized::{
+    GgmlDType, QMatMul, QTensor, ggml_file::qtensor_from_ggml, gguf_file,
+};
 use candle_core::{DType, Device, Error, Result, Tensor, bail};
 use candle_nn::{Linear, Module};
 use candle_transformers::fused_moe::FusedMoeGGUF;
@@ -176,16 +180,19 @@ impl<'a> Loader<'a> {
         Ok(self.streaming(stack, name))
     }
 
-    /// An experts stack with only the experts in `cold` left in the file:
+    /// An experts stack with only the experts in `cold` left in the file and
+    /// the ones in `gpu` kept for a GPU (see [`experts_gpu`](Self::experts_gpu)):
     /// the others are read now, into memory on the CPU. Counts each expert
-    /// where it lives (the sum is the stack's size). Returns the stack's
-    /// source, for reading the cold ones later, and the resident experts'
-    /// matrices (`None` for a cold expert).
+    /// where it lives, except the GPU ones (the sum with those is the
+    /// stack's size). Returns the stack's source, for reading the cold ones
+    /// later, and the resident experts' matrices (`None` for a cold or GPU
+    /// expert).
     fn experts_split(
         &mut self,
         name: &str,
         dims: [usize; 3],
         cold: &BTreeSet<usize>,
+        gpu: &BTreeMap<usize, Place>,
     ) -> Result<(StackSource, Vec<Option<ChunkedMat>>)> {
         let [n_expert, ..] = dims;
         if let Some(e) = cold.iter().find(|e| **e >= n_expert) {
@@ -196,7 +203,7 @@ impl<'a> Loader<'a> {
         let layer = layer_of(name);
         let resident = (0..n_expert)
             .map(|e| {
-                if cold.contains(&e) {
+                if cold.contains(&e) || gpu.contains_key(&e) {
                     return Ok(None);
                 }
                 // a plain read (the stack's source is the file itself), kept
@@ -205,10 +212,61 @@ impl<'a> Loader<'a> {
             .collect::<Result<Vec<_>>>()?;
         debug_assert_eq!(per_expert * n_expert as u64, stack_bytes as u64);
         let n_cold = cold.len() as u64;
+        let n_gpu = gpu.len() as u64;
         self.alloc
-            .add_weights(Place::Cpu, per_expert * (n_expert as u64 - n_cold));
+            .add_weights(Place::Cpu, per_expert * (n_expert as u64 - n_cold - n_gpu));
         self.alloc.add_cold(layer, per_expert, cold.len());
         Ok((self.streaming(stack, name), resident))
+    }
+
+    /// The experts in `gpu` of the stack `name`, copied into one compact
+    /// stack `(slots, rows, cols)` per device, in expert order: `(ids, stack)`
+    /// for each place. Counts their bytes on that place.
+    fn experts_gpu(
+        &mut self,
+        name: &str,
+        dims: [usize; 3],
+        gpu: &BTreeMap<usize, Place>,
+    ) -> Result<BTreeMap<Place, (Vec<usize>, QTensor)>> {
+        let [n_expert, rows, cols] = dims;
+        if let Some(e) = gpu.keys().find(|e| **e >= n_expert) {
+            bail!("{name:?} has {n_expert} experts, but expert {e} is placed on a GPU");
+        }
+        let (stack, _) = self.stack_source(name, dims)?;
+        let mut by_place: BTreeMap<Place, Vec<usize>> = BTreeMap::new();
+        for (&e, &p) in gpu {
+            by_place.entry(p).or_default().push(e);
+        }
+        let mut out = BTreeMap::new();
+        for (place, ids) in by_place {
+            let device = self.devices.get(place)?;
+            // the fused kernel reads these block types only
+            if device.is_cuda()
+                && !matches!(
+                    stack.dtype,
+                    GgmlDType::Q8_0
+                        | GgmlDType::Q2K
+                        | GgmlDType::Q3K
+                        | GgmlDType::Q4K
+                        | GgmlDType::Q5K
+                        | GgmlDType::Q6K
+                )
+            {
+                bail!(
+                    "{name:?} is {:?}: experts on a GPU need Q8_0 or a K-quant",
+                    stack.dtype
+                );
+            }
+            let mut bytes = Vec::with_capacity(ids.len() * stack.expert_bytes() as usize);
+            for &e in &ids {
+                bytes.extend(stack.read_expert_bytes(e).map_err(Error::msg)?);
+            }
+            let q = qtensor_from_ggml(stack.dtype, &bytes, vec![ids.len(), rows, cols], &device)?;
+            self.alloc
+                .add_weights(place, q.storage_size_in_bytes() as u64);
+            out.insert(place, (ids, q));
+        }
+        Ok(out)
     }
 
     /// Where the experts of the stack `name` are in its file, checked
@@ -428,10 +486,6 @@ struct Tables {
     /// The decoding sequences, when there are enough to batch.
     decode: Option<DecodeTables>,
 }
-
-/// From this many rows on, a fused-MoE layer uses the kernel made for
-/// prefill; below it, the per-row kernel (see `forward_batch`).
-const FUSED_MOE_PREFILL_ROWS: usize = 32;
 
 /// What a step spends its time on, for the `AIE_CANDLE_STEP_TIMING` log.
 #[derive(Clone, Copy)]
@@ -698,24 +752,52 @@ impl Weights {
                         // BF16); it rounds its input to this itself
                         dtype: DType::F16,
                     })
-                } else if let Some(cold) = placement.cold_experts_of(il) {
-                    // Some experts resident, the rest in the file (phase 4c).
+                } else if placement.cold_experts_of(il).is_some()
+                    || placement.gpu_experts_of(il).is_some()
+                {
+                    // Some experts resident, some in the file (phase 4c),
+                    // some on GPUs (phase 4e).
                     if moe != MoeMode::OneJob {
-                        bail!("experts on disk need the one-job MoE mode");
+                        bail!("experts on disk or on a GPU need the one-job MoE mode");
                     }
+                    let none = BTreeSet::new();
+                    let cold = placement.cold_experts_of(il).unwrap_or(&none);
+                    let none = BTreeMap::new();
+                    let on_gpu = placement.gpu_experts_of(il).unwrap_or(&none);
                     l.alloc
                         .add_weights(Place::Cpu, 4 * router.elem_count() as u64);
                     let (gate, g) =
-                        l.experts_split(&name("ffn_gate_exps.weight"), gate_dims, cold)?;
-                    let (up, u) = l.experts_split(&name("ffn_up_exps.weight"), gate_dims, cold)?;
+                        l.experts_split(&name("ffn_gate_exps.weight"), gate_dims, cold, on_gpu)?;
+                    let (up, u) =
+                        l.experts_split(&name("ffn_up_exps.weight"), gate_dims, cold, on_gpu)?;
                     let (down, d) =
-                        l.experts_split(&name("ffn_down_exps.weight"), down_dims, cold)?;
+                        l.experts_split(&name("ffn_down_exps.weight"), down_dims, cold, on_gpu)?;
                     let resident = g
                         .into_iter()
                         .zip(u)
                         .zip(d)
                         .map(|((g, u), d)| Some((g?, u?, d?)))
                         .collect();
+                    let mut gpu_g =
+                        l.experts_gpu(&name("ffn_gate_exps.weight"), gate_dims, on_gpu)?;
+                    let mut gpu_u =
+                        l.experts_gpu(&name("ffn_up_exps.weight"), gate_dims, on_gpu)?;
+                    let mut gpu_d =
+                        l.experts_gpu(&name("ffn_down_exps.weight"), down_dims, on_gpu)?;
+                    let mut stacks = Vec::new();
+                    for (place, (ids, g)) in std::mem::take(&mut gpu_g) {
+                        let (Some((_, u)), Some((_, d))) =
+                            (gpu_u.remove(&place), gpu_d.remove(&place))
+                        else {
+                            bail!("layer {il}: the GPU experts' stacks differ");
+                        };
+                        stacks.push(GpuStack::new(
+                            devices.get(place)?,
+                            c.n_expert,
+                            &ids,
+                            [g, u, d],
+                        )?);
+                    }
                     Ffn::Moe(counted(
                         Moe::new_split(
                             router,
@@ -724,7 +806,8 @@ impl Weights {
                             c.n_expert_used,
                             il,
                             expert_cache.clone(),
-                        )?,
+                        )?
+                        .with_gpu(stacks),
                         il,
                         &usage,
                     ))

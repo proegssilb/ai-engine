@@ -21,7 +21,9 @@
 //! [`Allocated::disk`], not in any place: the file holds them. A layer split
 //! per expert ([`Placement::cold_experts`]) counts each expert where it is:
 //! the cold ones as disk, the others in their place, and the two add up to
-//! the stack's size. Reading the
+//! the stack's size; the experts of a layer that are on a GPU
+//! ([`Placement::gpu_experts`]) count on their GPU's row (a compact stack
+//! holds just those experts' bytes). Reading the
 //! experts a step selects needs host memory, which is the estimate
 //! [`disk_scratch_bytes`].
 //!
@@ -179,6 +181,21 @@ fn cold_of<'a>(
     placement.cold_experts_of(layer_of(name))
 }
 
+/// The GPU experts of the layer of the experts stack `name`, with their
+/// places, if some are (and `name` is one of the layer's stacks).
+fn gpu_of<'a>(placement: &'a Placement, name: &str) -> Option<&'a BTreeMap<usize, Place>> {
+    if !name.contains("_exps.") {
+        return None;
+    }
+    placement.gpu_experts_of(layer_of(name))
+}
+
+/// Whether the experts stack `name` is split per expert (cold ones, GPU
+/// ones, or both).
+fn split_of(placement: &Placement, name: &str) -> bool {
+    cold_of(placement, name).is_some() || gpu_of(placement, name).is_some()
+}
+
 /// Count the experts stack `name` of `bytes` as on disk.
 pub(crate) fn add_disk_stack(a: &mut Allocated, cfg: &Config, name: &str, bytes: u64) {
     let layer = name
@@ -212,15 +229,25 @@ pub fn predict(cfg: &Config, shards: &[Shard], placement: &Placement) -> Allocat
             Role::Matrix if placement.is_disk(&t.name) => {
                 add_disk_stack(&mut a, cfg, &t.name, t.size);
             }
-            Role::Matrix if cold_of(placement, &t.name).is_some() => {
-                // some experts resident, some cold: the stack's bytes split
-                // per expert (see `Loader::experts_split`)
+            Role::Matrix if split_of(placement, &t.name) => {
+                // some experts resident, some cold, some on GPUs: the stack's
+                // bytes split per expert (see `Loader::experts_split` and
+                // `Loader::experts_gpu`)
                 let layer = layer_of(&t.name);
                 let n_cold = cold_of(placement, &t.name).map_or(0, |s| s.len());
                 let per_expert = t.size / cfg.n_expert.max(1) as u64;
+                let mut n_gpu = 0;
+                for (_, p) in gpu_of(placement, &t.name)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(e, _)| **e < cfg.n_expert)
+                {
+                    a.add_weights(*p, per_expert);
+                    n_gpu += 1;
+                }
                 a.add_weights(
                     place,
-                    per_expert * (cfg.n_expert - n_cold.min(cfg.n_expert)) as u64,
+                    per_expert * (cfg.n_expert - n_cold.min(cfg.n_expert) - n_gpu) as u64,
                 );
                 a.add_cold(layer, per_expert, n_cold.min(cfg.n_expert));
             }

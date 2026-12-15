@@ -21,7 +21,10 @@
 //!   elsewhere. The one exception is *hybrid* MoE (phase 2c-3): a layer homed
 //!   on a GPU may keep its router and its three expert stacks in RAM (like
 //!   llama.cpp's `-ot exps=CPU`). They must all be on the same tier, and
-//!   that tier must be RAM; experts on another GPU are refused.
+//!   that tier must be RAM; experts on another GPU are refused;
+//! - a layer's experts may be split one by one between GPUs, RAM and disk
+//!   ([`Plan::expert_tiers`], phase 4e). Its stacks are RAM; the experts on a
+//!   GPU are copied into a compact stack there, whatever the layer's home.
 
 mod hints;
 
@@ -47,9 +50,11 @@ pub struct Map {
     /// The output norm and projection. Defaults to the last layer's home,
     /// so the final hidden state does not have to travel.
     pub output: Tier,
-    /// The layers whose routed experts are split between RAM and disk, with
-    /// the tier of each expert (only RAM or disk, see [`compile`]). Such a
-    /// layer's `ffn_*_exps` entries in `tensors` are RAM.
+    /// The layers whose routed experts are split between GPUs, RAM and disk,
+    /// with the tier of each expert (see [`compile`]). Such a layer's
+    /// `ffn_*_exps` entries in `tensors` are RAM (where its resident
+    /// experts are; the GPU ones are copied into compact stacks on their
+    /// GPUs).
     pub expert_tiers: BTreeMap<u32, Vec<Tier>>,
 }
 
@@ -62,12 +67,29 @@ impl Map {
         })
     }
 
+    /// The experts of `layer` that live on a GPU, with the GPU's index, when
+    /// the layer is split per expert; empty otherwise.
+    pub fn gpu_experts(&self, layer: u32) -> BTreeMap<usize, u32> {
+        self.expert_tiers
+            .get(&layer)
+            .map_or_else(BTreeMap::new, |t| {
+                t.iter()
+                    .enumerate()
+                    .filter_map(|(e, t)| match t {
+                        Tier::Gpu(i) => Some((e, *i)),
+                        _ => None,
+                    })
+                    .collect()
+            })
+    }
+
     /// The GPUs this map uses, in index order, each once.
     pub fn gpus(&self) -> Vec<u32> {
         let mut v: Vec<u32> = self
             .tensors
             .values()
             .chain(&self.layer_home)
+            .chain(self.expert_tiers.values().flatten())
             .filter_map(|t| match t {
                 Tier::Gpu(i) => Some(*i),
                 _ => None,
@@ -312,11 +334,10 @@ pub fn compile(a: &Anatomy, plan: &Plan, gpus: u32) -> Result<Map, CompileError>
                 tiers.len()
             )));
         }
-        if let Some(t) = tiers.iter().find(|t| matches!(t, Tier::Gpu(_))) {
-            return Err(CompileError::ExpertTiers(format!(
-                "layer {l} puts an expert on {t}: the candle backend splits a layer's experts \
-                 between RAM and disk only (experts on a GPU are placed with their whole layer)"
-            )));
+        // an expert on a GPU is copied into that GPU's compact stack of the
+        // layer's hot experts (phase 4e), wherever the layer itself runs
+        for (e, t) in tiers.iter().enumerate() {
+            in_machine(*t, &|| format!("expert {e} of layer {l}"))?;
         }
         if let Some(name) = stacks.iter().find(|n| tensors[**n] != Tier::Ram) {
             return Err(CompileError::ExpertTiers(format!(
@@ -748,7 +769,8 @@ mod tests {
         let mut llama = split_intent(Amount::Fraction(0.6));
         llama.backend = crate::Backend::Llama;
         assert!(plan(&a, &llama, 0).unwrap().expert_tiers.is_empty());
-        // GPU shares are not split per expert (phase 4e)
+        // a GPU share that does not fit whole layers is split per expert
+        // (phase 4e), see `gpu_shares_split_experts_across_gpus_ram_and_disk`
         let mut gpu = split_intent(Amount::Fraction(0.6));
         gpu.subsystems.insert(
             Subsystem::RoutedExperts,
@@ -758,7 +780,9 @@ mod tests {
             ],
         );
         gpu.layers = vec![Share::all(Tier::Gpu(0))];
-        assert!(plan(&a, &gpu, 1).unwrap().expert_tiers.is_empty());
+        let p = plan(&a, &gpu, 1).unwrap();
+        assert!(!p.expert_tiers.is_empty());
+        assert!(compile(&a, &p, 1).is_ok());
         // a share by bytes
         let per_expert = a.bytes_per_expert(0).unwrap();
         let p = plan(&a, &split_intent(Amount::Bytes(5 * per_expert)), 0).unwrap();
@@ -804,6 +828,58 @@ mod tests {
         assert_eq!(by.values().sum::<u64>(), all);
     }
 
+    /// An intent with `gpu` of the experts on GPU 0, `ram` in RAM, the rest
+    /// on disk, the layers on RAM.
+    fn gpu_split_intent(gpu: Amount, ram: Amount) -> Intent {
+        let mut i = split_intent(ram);
+        i.subsystems.insert(
+            Subsystem::RoutedExperts,
+            vec![
+                Share::new(Tier::Gpu(0), gpu),
+                Share::new(Tier::Ram, ram),
+                Share::all(Tier::Disk),
+            ],
+        );
+        i
+    }
+
+    #[test]
+    fn gpu_shares_split_experts_across_gpus_ram_and_disk() {
+        let a = anatomy(3, true, false);
+        let per_expert = a.bytes_per_expert(0).unwrap();
+        // 12 experts: 5 on the GPU, 4 in RAM, 3 on disk, layers on RAM
+        let i = gpu_split_intent(Amount::Bytes(5 * per_expert), Amount::Bytes(4 * per_expert));
+        let p = plan(&a, &i, 1).unwrap();
+        let by = p.subsystem_by_tier(&a, Subsystem::RoutedExperts);
+        assert_eq!(by[&Tier::Gpu(0)], 5 * per_expert);
+        assert_eq!(by[&Tier::Ram], 4 * per_expert);
+        assert_eq!(by[&Tier::Disk], 3 * per_expert);
+        let m = compile(&a, &p, 1).unwrap();
+        let on_gpu: usize = (0..3).map(|l| m.gpu_experts(l).len()).sum();
+        let cold: usize = (0..3).map(|l| m.cold_experts(l).len()).sum();
+        assert_eq!((on_gpu, cold), (5, 3));
+        // layer 0 is all on the GPU although it runs in RAM: it stays a
+        // split layer whose stacks are RAM
+        assert_eq!(m.gpu_experts(0).len(), 4);
+        assert_eq!(m.tensors["blk.0.ffn_up_exps.weight"], Tier::Ram);
+        // the fit check counts them on the GPU's row
+        let bytes = p.bytes_by_tier(&a);
+        assert!(bytes[&Tier::Gpu(0)] >= 5 * per_expert);
+        // the machine needs that GPU
+        assert!(matches!(
+            compile(&a, &p, 0),
+            Err(CompileError::NoSuchGpu { .. })
+        ));
+        // a GPU layer on its own GPU stays whole (old plans do not change)
+        let mut whole = Intent::all_on(Tier::Gpu(0), 128);
+        whole.backend = crate::Backend::Candle;
+        whole.embeddings = Some(Tier::Ram);
+        whole.output = Some(Tier::Gpu(0));
+        let p = plan(&a, &whole, 1).unwrap();
+        assert!(p.expert_tiers.is_empty());
+        assert!(compile(&a, &p, 1).is_ok());
+    }
+
     #[test]
     fn invalid_per_expert_placements_are_refused_with_a_reason() {
         let a = anatomy(2, true, false);
@@ -813,14 +889,17 @@ mod tests {
             Err(CompileError::ExpertTiers(why)) => why,
             other => panic!("{other:?}"),
         };
-        // an expert on a GPU waits for phase 4e
+        // an expert on a GPU is fine when the machine has it
         let mut p = good.clone();
         p.expert_tiers.get_mut(&1).unwrap()[0] = Tier::Gpu(0);
-        let e = refused(&p, 1);
-        assert!(
-            e.contains("GPU 0") && e.contains("RAM and disk only"),
-            "{e}"
-        );
+        let m = compile(&a, &p, 1).unwrap();
+        assert_eq!(m.gpu_experts(1), BTreeMap::from([(0, 0)]));
+        assert_eq!(m.cold_experts(1), [1, 2, 3]);
+        assert_eq!(m.gpus(), [0]);
+        assert!(matches!(
+            compile(&a, &p, 0),
+            Err(CompileError::NoSuchGpu { index: 0, .. })
+        ));
         // the wrong number of experts
         let mut p = good.clone();
         p.expert_tiers.get_mut(&1).unwrap().pop();

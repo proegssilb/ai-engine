@@ -23,6 +23,7 @@ use aie_anatomy::Subsystem;
 use aie_candle::Place;
 use aie_plan::Tier;
 use aie_plan::candle::Map;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -64,6 +65,19 @@ fn to_placement(map: &Map) -> aie_candle::Placement {
             .expert_tiers
             .keys()
             .map(|l| (*l as usize, map.cold_experts(*l).into_iter().collect()))
+            .collect(),
+        gpu_experts: map
+            .expert_tiers
+            .keys()
+            .map(|l| {
+                let gpu = map
+                    .gpu_experts(*l)
+                    .into_iter()
+                    .map(|(e, i)| (e, Place::Cuda(i as usize)))
+                    .collect();
+                (*l as usize, gpu)
+            })
+            .filter(|(_, m): &(usize, BTreeMap<usize, Place>)| !m.is_empty())
             .collect(),
         on_disk: map
             .tensors
@@ -618,6 +632,37 @@ mod tests {
         assert_eq!(p.cold_experts_of(1).unwrap(), &[1, 2, 3].into());
         assert!(p.cold_experts_of(0).is_none());
         assert!(p.check(a.parts.iter().map(|t| t.name.as_str()), 2).is_ok());
+    }
+
+    /// Experts on a GPU (phase 4e): a share of the experts on GPU 0, some in
+    /// RAM, the rest on disk gives a placement that lists the GPU experts
+    /// with their places and passes the engine's own check.
+    #[test]
+    fn gpu_expert_shares_become_gpu_experts_in_the_placement() {
+        let a = moe_anatomy();
+        let mut intent = aie_plan::Intent::all_on(Tier::Ram, 128);
+        let share = |t, f| aie_plan::Share::new(t, aie_plan::Amount::Fraction(f));
+        intent.subsystems.insert(
+            Subsystem::RoutedExperts,
+            vec![
+                share(Tier::Gpu(0), 0.25),
+                share(Tier::Ram, 0.25),
+                aie_plan::Share::all(Tier::Disk),
+            ],
+        );
+        let plan = plan_for_candle(&a, &intent, 1, &Default::default()).unwrap();
+        let map = aie_plan::candle::compile(&a, &plan, 1).unwrap();
+        let p = to_placement(&map);
+        // 8 experts: 2 on the GPU (layer 0's first two), 2 in RAM, 4 on disk
+        assert_eq!(
+            p.gpu_experts_of(0).unwrap(),
+            &[(0, Place::Cuda(0)), (1, Place::Cuda(0))].into()
+        );
+        assert!(p.gpu_experts_of(1).is_none());
+        assert!(p.cold_experts_of(0).is_none());
+        assert!(p.check(a.parts.iter().map(|t| t.name.as_str()), 2).is_ok());
+        // the stacks stay in RAM, where the resident experts are
+        assert_eq!(p.of("blk.0.ffn_up_exps.weight"), Place::Cpu);
     }
 
     #[test]

@@ -78,6 +78,14 @@ pub struct Placement {
     /// experts run on the CPU, like streamed ones. An empty set is the same
     /// as no entry.
     pub cold_experts: BTreeMap<usize, BTreeSet<usize>>,
+    /// Per layer, the experts that live on a GPU (phase 4e) while the rest of
+    /// the layer's experts are in memory or cold: the place of each (a
+    /// [`Place::Cuda`]). The layer's router and the stacks' own places stay
+    /// on the CPU, where the MoE block runs; the GPU experts are copied into
+    /// a compact stack on their device when loading and computed there. A
+    /// layer may also list cold experts, which are not listed here too. An
+    /// empty map is the same as no entry.
+    pub gpu_experts: BTreeMap<usize, BTreeMap<usize, Place>>,
 }
 
 impl Placement {
@@ -89,7 +97,14 @@ impl Placement {
             layer_home: Vec::new(),
             on_disk: BTreeSet::new(),
             cold_experts: BTreeMap::new(),
+            gpu_experts: BTreeMap::new(),
         }
+    }
+
+    /// The experts of layer `il` that live on a GPU, with their places
+    /// (`None` when the layer has none).
+    pub fn gpu_experts_of(&self, il: usize) -> Option<&BTreeMap<usize, Place>> {
+        self.gpu_experts.get(&il).filter(|m| !m.is_empty())
     }
 
     /// The experts of layer `il` that stay in the file when only some do
@@ -202,6 +217,50 @@ impl Placement {
                     return Err(format!(
                         "layer {il} has cold experts but {stack:?} is placed on {}: experts \
                          split between memory and disk run on the CPU",
+                        self.of(&stack)
+                    ));
+                }
+            }
+        }
+        for (il, gpu) in self.gpu_experts.iter().filter(|(_, m)| !m.is_empty()) {
+            if *il >= n_layer {
+                return Err(format!(
+                    "experts of layer {il} are on a GPU but the model has {n_layer} layers"
+                ));
+            }
+            let first = format!("blk.{il}.ffn_gate_exps.weight");
+            if !names.contains(&first.as_str()) {
+                return Err(format!(
+                    "experts of layer {il} are on a GPU but the layer has no routed experts"
+                ));
+            }
+            if let Some((e, p)) = gpu.iter().find(|(_, p)| **p == Place::Cpu) {
+                return Err(format!(
+                    "expert {e} of layer {il} is a GPU expert placed on {p}"
+                ));
+            }
+            if let Some(e) = self
+                .cold_experts
+                .get(il)
+                .and_then(|cold| gpu.keys().find(|e| cold.contains(e)))
+            {
+                return Err(format!(
+                    "expert {e} of layer {il} is both on a GPU and cold (on disk)"
+                ));
+            }
+            for kind in ["gate", "up", "down"] {
+                let stack = format!("blk.{il}.ffn_{kind}_exps.weight");
+                if self.is_disk(&stack) {
+                    return Err(format!(
+                        "layer {il} has its experts on disk and {} of them on a GPU: a layer \
+                         is split per expert or on disk whole, not both",
+                        gpu.len()
+                    ));
+                }
+                if self.of(&stack) != Place::Cpu {
+                    return Err(format!(
+                        "layer {il} has GPU experts but {stack:?} is placed on {}: the experts \
+                         that are not on a GPU run on the CPU",
                         self.of(&stack)
                     ));
                 }
