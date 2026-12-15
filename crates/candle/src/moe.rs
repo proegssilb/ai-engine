@@ -28,10 +28,30 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-/// About how many weights one chunk holds. A work item is then a few
-/// microseconds of dot products: small enough to share out evenly over the
-/// threads, big enough that the pool's bookkeeping stays small.
-const CHUNK_WEIGHTS: usize = 131_072;
+/// About how many weights one chunk holds by default. A work item is the
+/// dot products of one chunk: small enough to share out evenly over the
+/// threads, big enough that the activation's quantization, which candle's
+/// matmul redoes for every chunk call, stays a small part of it.
+///
+/// Measured on Qwen3-30B-A3B shapes (128 experts, 2048 -> 768 -> 2048,
+/// Q4_K gate/up, Q6_K down): at 131072 weights the quantization of the
+/// activation was over half of each item; 524288 made a 64-token prefill
+/// layer 1.6x faster and decode 1.3x. `AIE_CANDLE_MOE_CHUNK_WEIGHTS=<n>`
+/// overrides it (read once; chunks are cut when the model loads).
+const DEFAULT_CHUNK_WEIGHTS: usize = 524_288;
+
+/// The chunk size in weights ([`DEFAULT_CHUNK_WEIGHTS`] unless the
+/// environment says otherwise).
+pub(crate) fn chunk_weights() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("AIE_CANDLE_MOE_CHUNK_WEIGHTS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_CHUNK_WEIGHTS)
+    })
+}
 
 /// llama.cpp keeps the sum of the chosen experts' probabilities at least this
 /// large before dividing by it (`ggml_clamp` in its `build_moe_ffn`).
@@ -192,9 +212,10 @@ fn active_experts(routed: Vec<(Vec<usize>, Vec<f32>)>, x: &[f32], n_embd: usize)
 /// then down over the same kind of items. Gathering the hidden rows between
 /// the jobs and the weighted sum after them are plain loops.
 ///
-/// TODO: each item quantizes its own copy of the activation row for the
-/// matmul. Quantizing once per token (or using Q4_K's repacked tiles, as
-/// candle's own `QMatMul` does) is a known follow-up.
+/// Candle's `matmul_t` quantizes the activation on every call and takes no
+/// pre-quantized one (the quantized block types have private fields, so
+/// safe code cannot build or pass them), so each item pays that again; the
+/// larger chunks ([`chunk_weights`]) are what keeps it small.
 ///
 /// `x` is `(n_tokens, n_embd)` row-major; the result has the same shape.
 fn run_chunked(
@@ -637,7 +658,7 @@ impl StackSource {
             &buf,
             self.rows,
             self.cols,
-            CHUNK_WEIGHTS,
+            chunk_weights(),
         ))
     }
 
@@ -950,7 +971,7 @@ pub fn split_experts(stack: QTensor, mode: MoeMode, device: &Device) -> Result<E
     match mode {
         MoeMode::OneJob => Ok(ExpertSet(Sets::Chunked(ChunkedMat::from_stack(
             stack,
-            CHUNK_WEIGHTS,
+            chunk_weights(),
         )?))),
         MoeMode::PerExpert => {
             let (n, rows, cols) = stack.shape().dims3()?;
@@ -975,6 +996,75 @@ mod tests {
     use candle_core::quantized::QMatMul;
     use candle_core::{DType, Device};
     use std::sync::Arc;
+
+    /// Timing of one Qwen3-30B-A3B-shaped layer (128 experts, 8 used,
+    /// 2048 -> 768 -> 2048), CPU only. Run with
+    /// `cargo test -p aie-candle --release -- --ignored --nocapture shape_bench`.
+    #[test]
+    #[ignore]
+    fn shape_bench() {
+        let (n_embd, inter, n_expert, n_used) = (2048, 768, 128, 8);
+        let down_dtype = match std::env::var("BENCH_DOWN").as_deref() {
+            Ok("q4k") => GgmlDType::Q4K,
+            _ => GgmlDType::Q6K,
+        };
+        let distinct = 8;
+        let chunk_w: usize = std::env::var("BENCH_CHUNK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(chunk_weights);
+        let g: Vec<QTensor> = (0..distinct)
+            .map(|i| matrix(GgmlDType::Q4K, inter, n_embd, i))
+            .collect();
+        let d: Vec<QTensor> = (0..distinct)
+            .map(|i| matrix(down_dtype, n_embd, inter, 100 + i))
+            .collect();
+        let experts: Vec<Expert> = (0..n_expert)
+            .map(|e| {
+                let i = e % distinct as usize;
+                let mk = |q: &QTensor, r, c| {
+                    ChunkedMat::new(q.dtype(), &q.data().unwrap(), r, c, chunk_w)
+                };
+                (
+                    mk(&g[i], inter, n_embd),
+                    mk(&g[(i + 1) % distinct as usize], inter, n_embd),
+                    mk(&d[i], n_embd, inter),
+                )
+            })
+            .collect();
+        for &n_tokens in &[1usize, 8, 64] {
+            let x = noise(n_tokens * n_embd, 5);
+            let mk_routed = || {
+                let mut routed: Vec<(Vec<usize>, Vec<f32>)> = vec![(vec![], vec![]); n_expert];
+                let mut s = 12345u32;
+                for t in 0..n_tokens {
+                    let mut chosen = vec![];
+                    while chosen.len() < n_used {
+                        s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let e = (s >> 8) as usize % n_expert;
+                        if !chosen.contains(&e) {
+                            chosen.push(e);
+                            routed[e].0.push(t);
+                            routed[e].1.push(1.0 / n_used as f32);
+                        }
+                    }
+                }
+                routed
+            };
+            let run = || run_chunked(&experts, mk_routed(), &x, n_embd, Activation::Silu);
+            run();
+            let reps = if n_tokens <= 8 { 20 } else { 4 };
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps {
+                std::hint::black_box(run());
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+            println!(
+                "shape_bench n_tokens={n_tokens}: {ms:.2} ms/layer, {:.1} tok/s MoE-only x48 layers",
+                n_tokens as f64 / (ms * 48.0 / 1e3)
+            );
+        }
+    }
 
     #[test]
     fn top_experts_best_first_and_normalized() {
