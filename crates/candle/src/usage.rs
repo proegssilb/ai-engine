@@ -15,7 +15,7 @@
 //! racing a halving may be lost or kept: the counts are statistics, nothing
 //! depends on them being exact.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// A count of one step is this many units, so halving keeps some
 /// resolution (a single use survives four halvings).
@@ -27,6 +27,8 @@ pub const DEFAULT_HALFLIFE: u64 = 2048;
 struct LayerUsage {
     counts: Vec<AtomicU32>,
     steps: AtomicU64,
+    /// Routing runs inside a GPU kernel that reports nothing to the host.
+    uncounted: AtomicBool,
 }
 
 /// Decaying per-expert usage counts for a whole model.
@@ -44,6 +46,7 @@ impl Usage {
                 .map(|_| LayerUsage {
                     counts: (0..n_expert).map(|_| AtomicU32::new(0)).collect(),
                     steps: AtomicU64::new(0),
+                    uncounted: AtomicBool::new(false),
                 })
                 .collect(),
             halflife,
@@ -62,6 +65,15 @@ impl Usage {
                 let units = (v.max(0.0) * UNIT as f32).round();
                 c.store(units.min(u32::MAX as f32) as u32, Ordering::Relaxed);
             }
+        }
+    }
+
+    /// Say that `layer`'s routing is not seen (the fused GPU kernel picks the
+    /// experts itself): its row is left out of [`Usage::snapshot`] (empty), so
+    /// it is not mistaken for a layer whose experts are never used.
+    pub fn mark_uncounted(&self, layer: usize) {
+        if let Some(l) = self.layers.get(layer) {
+            l.uncounted.store(true, Ordering::Relaxed);
         }
     }
 
@@ -93,11 +105,15 @@ impl Usage {
             .map_or(0, |c| c.load(Ordering::Relaxed))
     }
 
-    /// Every count, in steps: `[layer][expert]`.
+    /// Every count, in steps: `[layer][expert]`. An uncounted layer's row is
+    /// empty.
     pub fn snapshot(&self) -> Vec<Vec<f32>> {
         self.layers
             .iter()
             .map(|l| {
+                if l.uncounted.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
                 l.counts
                     .iter()
                     .map(|c| c.load(Ordering::Relaxed) as f32 / UNIT as f32)
@@ -123,6 +139,17 @@ impl Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_uncounted_layer_has_an_empty_row() {
+        let u = Usage::new(2, 3, 0);
+        u.record(0, [1]);
+        u.mark_uncounted(1);
+        let s = u.snapshot();
+        assert_eq!(s[0], vec![0.0, 1.0, 0.0]);
+        assert!(s[1].is_empty());
+        u.mark_uncounted(9); // no such layer: ignored
+    }
 
     #[test]
     fn a_step_counts_once_per_expert() {
