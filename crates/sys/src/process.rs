@@ -57,6 +57,20 @@ pub fn disk_space(path: &Path) -> io::Result<DiskSpace> {
     })
 }
 
+/// Tell the kernel the page-cache pages of `file` in `[offset, offset + len)`
+/// will not be needed again (`posix_fadvise(DONTNEED)`), so data we cache
+/// ourselves is not also held by the page cache. Only a hint, and it does not
+/// touch dirty pages; callers that can live without it ignore the error.
+pub fn drop_page_cache(file: &std::fs::File, offset: u64, len: u64) -> io::Result<()> {
+    // len 0 would mean "to the end of the file" to fadvise
+    if len == 0 {
+        return Ok(());
+    }
+    let len = std::num::NonZeroU64::new(len);
+    rustix::fs::fadvise(file, offset, len, rustix::fs::Advice::DontNeed)?;
+    Ok(())
+}
+
 /// Make SIGPIPE terminate the process (the default action), so writing to
 /// a closed pipe (`cmd | head`) ends the program quietly instead of
 /// returning EPIPE. Process-wide; call it early in `main`.
@@ -143,6 +157,37 @@ mod tests {
                 .raw_os_error(),
             Some(libc::ENOENT)
         );
+    }
+
+    #[test]
+    fn drop_page_cache_is_a_harmless_hint() {
+        use std::io::Write;
+        let mut f = tempfile_in_target();
+        f.write_all(&[7u8; 8192]).unwrap();
+        f.sync_all().unwrap();
+        drop_page_cache(&f, 0, 4096).unwrap();
+        drop_page_cache(&f, 0, 0).unwrap();
+        drop_page_cache(&f, 1 << 40, 10).unwrap();
+        // the data is still readable afterwards
+        let mut b = [0u8; 4];
+        std::os::unix::fs::FileExt::read_exact_at(&f, &mut b, 100).unwrap();
+        assert_eq!(b, [7; 4]);
+        // not a file: the error comes back (EBADF), not a panic
+        let ro = std::fs::File::open("/dev/null").unwrap();
+        let _ = drop_page_cache(&ro, 0, 10);
+    }
+
+    fn tempfile_in_target() -> std::fs::File {
+        let p = std::env::temp_dir().join(format!("aie-sys-fadvise-{}", std::process::id()));
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&p)
+            .unwrap();
+        std::fs::remove_file(&p).unwrap();
+        f
     }
 
     #[test]

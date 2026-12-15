@@ -55,12 +55,14 @@
 
 mod accounting;
 mod batch;
+mod cache;
 mod config;
 pub mod gpu;
 mod kv;
 mod moe;
 mod ops;
 mod placement;
+mod reader;
 mod sampler;
 mod upstream;
 mod weights;
@@ -72,8 +74,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-pub use accounting::{Allocated, disk_scratch_bytes, kv_per_token, predict, scratch_bytes};
+pub use accounting::{
+    Allocated, disk_scratch_bytes, expert_cache_bytes, kv_per_token, predict, scratch_bytes,
+};
 pub use batch::{BatchOptions, Batcher};
+pub use cache::CacheStats;
 pub use config::{Arch, Config};
 pub use placement::{Devices, Place, Placement};
 pub use sampler::Sampler;
@@ -164,6 +169,17 @@ pub struct LoadOptions {
     pub devices: Devices,
     /// How the experts of a Qwen 3 MoE run on the CPU (our own code only).
     pub moe: MoeMode,
+    /// RAM for the hot-expert cache: recently used experts that live on disk
+    /// stay in memory, up to this many bytes (0 = read every selected expert
+    /// every step). It is the intent's `expert_ram_cache_bytes`.
+    pub expert_ram_cache_bytes: u64,
+    /// Tell the kernel to drop the page-cache pages of each expert range read
+    /// from disk (`posix_fadvise(DONTNEED)`, best effort), so the hot cache
+    /// is not doubled by the page cache. On by default.
+    pub drop_page_cache: bool,
+    /// Threads that do the disk reads for streamed experts (at least 1), so
+    /// the pool's threads wait on a channel instead of in `pread`.
+    pub reader_threads: usize,
 }
 
 /// How a mixture-of-experts layer runs on the CPU. Chosen when loading,
@@ -187,6 +203,9 @@ impl Default for LoadOptions {
             placement: None,
             devices: Devices::new(),
             moe: MoeMode::default(),
+            expert_ram_cache_bytes: 0,
+            drop_page_cache: true,
+            reader_threads: 2,
         }
     }
 }
@@ -262,6 +281,11 @@ impl Model {
                     &placement,
                     &opts.devices,
                     opts.moe,
+                    weights::DiskOptions {
+                        ram_cache_bytes: opts.expert_ram_cache_bytes,
+                        drop_page_cache: opts.drop_page_cache,
+                        reader_threads: opts.reader_threads,
+                    },
                 )
                 .map_err(|e| at(&e))?;
                 let n = w.n_vocab();
@@ -336,6 +360,15 @@ impl Model {
     /// its own loading.
     pub fn allocated(&self) -> &Allocated {
         &self.alloc
+    }
+
+    /// What the hot-expert cache has done (all zero when no expert is on
+    /// disk, and for upstream's model code).
+    pub fn expert_cache_stats(&self) -> CacheStats {
+        match &self.engine {
+            Engine::Own(w) => w.expert_cache_stats(),
+            Engine::Upstream(_) => CacheStats::default(),
+        }
     }
 
     /// How many times a hidden state (or the logits) moved between places

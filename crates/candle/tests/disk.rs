@@ -24,8 +24,17 @@ fn make(split: Option<u32>) -> Option<Remove> {
 }
 
 fn load(path: &Path, placement: Option<Placement>) -> Result<Arc<Model>, String> {
+    load_cached(path, placement, 0)
+}
+
+fn load_cached(
+    path: &Path,
+    placement: Option<Placement>,
+    expert_ram_cache_bytes: u64,
+) -> Result<Arc<Model>, String> {
     let opts = LoadOptions {
         model_code: Some(ModelCode::Own),
+        expert_ram_cache_bytes,
         placement,
         devices: Devices::all_cpu(),
         ..LoadOptions::with_threads(2)
@@ -186,4 +195,85 @@ fn only_expert_stacks_can_be_on_disk() {
         ..LoadOptions::with_threads(2)
     };
     assert!(Model::load(&file.0, &opts).is_err());
+}
+
+#[test]
+fn the_expert_cache_never_changes_the_logits_and_serves_repeats() {
+    let _serial = serial();
+    let Some(file) = make(None) else { return };
+    let ram = load(&file.0, None).unwrap();
+    let cfg = ram.config().clone();
+    let (want, want_batched) = (logits(&ram), batched(&ram));
+    let p = with_disk(&cfg, |_| true);
+    let one_expert = load(&file.0, Some(p.clone()))
+        .unwrap()
+        .allocated()
+        .disk_expert_bytes();
+    let all = load(&file.0, Some(p.clone())).unwrap().allocated().disk;
+    // none, a few experts, all of them, more than all
+    for budget in [0, 3 * one_expert, all / 2, all, 4 * all] {
+        let model = load_cached(&file.0, Some(p.clone()), budget).unwrap();
+        assert_eq!(logits(&model), want, "budget {budget}: one session");
+        assert_eq!(batched(&model), want_batched, "budget {budget}: batched");
+        let s = model.expert_cache_stats();
+        assert_eq!(s.budget, budget);
+        assert!(s.resident_bytes <= budget, "budget {budget}: {s:?}");
+        assert!(s.misses > 0, "{s:?}");
+        if budget == 0 {
+            assert_eq!((s.hits, s.entries), (0, 0));
+        }
+    }
+    // the same prompt twice, a cache that holds everything: the second run
+    // reads nothing
+    let model = load_cached(&file.0, Some(p), 4 * all).unwrap();
+    assert_eq!(logits(&model), want);
+    let first = model.expert_cache_stats();
+    assert_eq!(logits(&model), want);
+    let second = model.expert_cache_stats();
+    assert_eq!(
+        second.bytes_read, first.bytes_read,
+        "nothing was read again"
+    );
+    assert_eq!(second.misses, first.misses);
+    assert!(second.hits > first.hits);
+    assert_eq!(second.evictions, 0);
+}
+
+/// Reads on the reader threads, with and without `fadvise`, with one thread
+/// or several: the logits do not change.
+#[test]
+fn reader_threads_and_fadvise_never_change_the_logits() {
+    let _serial = serial();
+    let Some(file) = make(None) else { return };
+    let ram = load(&file.0, None).unwrap();
+    let want = logits(&ram);
+    let p = with_disk(ram.config(), |_| true);
+    for (drop_page_cache, reader_threads, budget) in [
+        (true, 1, 0),
+        (false, 1, 0),
+        (true, 4, 1 << 30),
+        (false, 0, 1 << 30),
+    ] {
+        let opts = LoadOptions {
+            model_code: Some(ModelCode::Own),
+            expert_ram_cache_bytes: budget,
+            drop_page_cache,
+            reader_threads,
+            placement: Some(p.clone()),
+            devices: Devices::all_cpu(),
+            ..LoadOptions::with_threads(2)
+        };
+        let model = Model::load(&file.0, &opts).unwrap();
+        assert_eq!(
+            logits(&model),
+            want,
+            "fadvise {drop_page_cache}, {reader_threads} readers, budget {budget}"
+        );
+    }
+}
+
+#[test]
+fn fadvise_is_on_by_default() {
+    assert!(LoadOptions::default().drop_page_cache);
+    assert_eq!(LoadOptions::default().expert_ram_cache_bytes, 0);
 }

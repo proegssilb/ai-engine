@@ -64,6 +64,16 @@ pub async fn live_stats(w: &Worker) -> Value {
         "last_prefill_tps": st.last_prefill_tps,
         "last_decode_tps": st.last_decode_tps,
         "disk_tier_bytes": st.disk_tier_bytes,
+        // the candle engine's hot-expert cache (all 0 without experts on disk)
+        "expert_cache": {
+            "budget": st.expert_cache_budget,
+            "resident": st.expert_cache_resident,
+            "hits": st.expert_cache_hits,
+            "misses": st.expert_cache_misses,
+            "evictions": st.expert_cache_evictions,
+            "bytes_read": st.expert_cache_bytes_read,
+            "read_ns": st.expert_cache_read_ns,
+        },
         "disk_tier_resident": st.disk_tier_resident,
         "ram_tier": serde_json::from_str::<Value>(&st.ram_tier_json).unwrap_or(Value::Null),
         "host": serde_json::from_str::<Value>(&st.host_json).unwrap_or(Value::Null),
@@ -815,6 +825,7 @@ mod tests {
             .into(),
             n_ctx: 1,
             expert_cache_bytes: 0,
+            expert_ram_cache_bytes: 0,
             allow_repack: false,
             host_node: None,
         };
@@ -857,6 +868,7 @@ mod tests {
             .into(),
             n_ctx: 1,
             expert_cache_bytes: 0,
+            expert_ram_cache_bytes: 0,
             allow_repack: false,
             host_node: None,
         };

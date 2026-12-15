@@ -2,11 +2,13 @@
 
 use crate::MoeMode;
 use crate::accounting::{self, Allocated};
+use crate::cache::CacheStats;
 use crate::config::{Arch, Config};
 use crate::kv::{BLOCK_SIZE, BlockPool, SeqKv};
-use crate::moe::{Moe, StackSource, split_experts};
+use crate::moe::{DiskCache, Moe, StackSource, split_experts};
 use crate::ops;
 use crate::placement::{Devices, Place, Placement};
+use crate::reader::{AdvisedFile, ReaderPool, Threaded};
 use aie_gguf::{Shard, TensorInfo};
 use candle_core::quantized::{QMatMul, QTensor, ggml_file::qtensor_from_ggml, gguf_file};
 use candle_core::{DType, Device, Error, Result, Tensor, bail};
@@ -38,6 +40,25 @@ struct Loader<'a> {
     devices: &'a Devices,
     /// What has been loaded so far, by place.
     alloc: Allocated,
+    /// How streamed experts are read; `None` = plain reads on the caller.
+    disk: Option<DiskReads>,
+}
+
+/// How the experts on disk are read (see `reader.rs`).
+struct DiskReads {
+    pool: Arc<ReaderPool>,
+    drop_page_cache: bool,
+}
+
+/// The disk side of [`Weights::load`].
+#[derive(Clone, Copy, Debug)]
+pub struct DiskOptions {
+    /// RAM for the hot-expert cache, in bytes.
+    pub ram_cache_bytes: u64,
+    /// `posix_fadvise(DONTNEED)` on each range read.
+    pub drop_page_cache: bool,
+    /// Reader threads.
+    pub reader_threads: usize,
 }
 
 /// The bytes of one expert and of a whole stack `(experts, rows, cols)` of
@@ -95,6 +116,7 @@ impl<'a> Loader<'a> {
             placement,
             devices,
             alloc: Allocated::default(),
+            disk: None,
         })
     }
 
@@ -164,7 +186,16 @@ impl<'a> Loader<'a> {
             .unwrap_or(0);
         self.alloc.add_disk(layer, stack_bytes as u64, n_expert);
         Ok(StackSource {
-            source: f.file.clone(),
+            source: match &self.disk {
+                Some(d) => Arc::new(Threaded {
+                    inner: Arc::new(AdvisedFile {
+                        file: f.file.clone(),
+                        drop_cache: d.drop_page_cache,
+                    }),
+                    pool: d.pool.clone(),
+                }),
+                None => f.file.clone(),
+            },
             label: format!("{path}: {name}"),
             offset,
             dtype,
@@ -431,6 +462,8 @@ pub struct Weights {
     alloc: Allocated,
     /// How many times a tensor crossed from one place to another.
     transfers: AtomicUsize,
+    /// The hot-expert cache of the experts on disk.
+    expert_cache: Arc<DiskCache>,
 }
 
 impl Weights {
@@ -440,7 +473,9 @@ impl Weights {
         placement: &Placement,
         devices: &Devices,
         moe: MoeMode,
+        disk: DiskOptions,
     ) -> Result<Weights> {
+        let expert_cache = Arc::new(DiskCache::new(disk.ram_cache_bytes));
         // Things this engine would silently get wrong: refuse them.
         for t in shards.iter().flat_map(|s| &s.gguf.tensors) {
             if t.name.starts_with("rope_factors_") {
@@ -494,6 +529,12 @@ impl Weights {
         }
 
         let mut l = Loader::open(shards, placement, devices)?;
+        if !placement.on_disk.is_empty() {
+            l.disk = Some(DiskReads {
+                pool: ReaderPool::new(disk.reader_threads),
+                drop_page_cache: disk.drop_page_cache,
+            });
+        }
         let q_dim = c.n_head * c.head_dim;
         let kv_dim = c.n_head_kv * c.head_dim;
 
@@ -581,7 +622,15 @@ impl Weights {
                     let gate = l.experts_on_disk(&name("ffn_gate_exps.weight"), gate_dims)?;
                     let up = l.experts_on_disk(&name("ffn_up_exps.weight"), gate_dims)?;
                     let down = l.experts_on_disk(&name("ffn_down_exps.weight"), down_dims)?;
-                    Ffn::Moe(Moe::new_streamed(router, gate, up, down, c.n_expert_used)?)
+                    Ffn::Moe(Moe::new_streamed(
+                        router,
+                        gate,
+                        up,
+                        down,
+                        c.n_expert_used,
+                        il,
+                        expert_cache.clone(),
+                    )?)
                 } else {
                     // the router's host copy (see `Moe`)
                     l.alloc
@@ -649,7 +698,13 @@ impl Weights {
             layers,
             alloc,
             transfers: AtomicUsize::new(0),
+            expert_cache,
         })
+    }
+
+    /// What the hot-expert cache has done so far.
+    pub fn expert_cache_stats(&self) -> CacheStats {
+        self.expert_cache.stats()
     }
 
     /// What the model holds, per place, counted while loading.

@@ -77,6 +77,15 @@ message StatusReply {
   // and those free right now.
   uint64 kv_blocks_total = 28;
   uint64 kv_blocks_free = 29;
+  // The candle engine's hot-expert cache (experts streamed from disk):
+  // its RAM budget, what it holds, and what it has done. All 0 otherwise.
+  uint64 expert_cache_budget = 30;
+  uint64 expert_cache_resident = 31;
+  uint64 expert_cache_hits = 32;
+  uint64 expert_cache_misses = 33;
+  uint64 expert_cache_evictions = 34;
+  uint64 expert_cache_bytes_read = 35;
+  uint64 expert_cache_read_ns = 36;
 }
 
 message ChatMessage {

@@ -16,8 +16,10 @@
 //!   (attention, norms, KV cache, output head) except the routers and
 //!   experts, which stay in RAM and run on the CPU. Our own code only.
 //! - `--experts disk` leaves the routed experts in the GGUF file: the
-//!   experts each step selects are read with positioned reads and nothing is
-//!   cached (phase 4a). On the CPU it is the whole model with experts on
+//!   experts each step selects are read with positioned reads, and with
+//!   `--expert-cache-mb N` the most recently used ones stay in a cache of
+//!   N MiB of RAM (phase 4b; the default 0 is phase 4a: nothing cached).
+//!   On the CPU it is the whole model with experts on
 //!   disk; with `--device cuda:N` it is the hybrid placement (attention on the
 //!   GPU, routers in RAM, experts on disk). Our own code only. Bench it under
 //!   a memory limit (cgroup `memory.max`) smaller than the model to see what
@@ -61,6 +63,8 @@ struct Args {
     parity: usize,
     /// `--batch N`: how many sequences to decode together (0: the normal rounds).
     batch: usize,
+    /// `--expert-cache-mb N`: RAM for the hot-expert cache, in bytes.
+    expert_ram_cache_bytes: u64,
 }
 
 fn parse_moe(s: &str) -> Result<MoeMode, String> {
@@ -71,7 +75,7 @@ fn parse_moe(s: &str) -> Result<MoeMode, String> {
     }
 }
 
-const USAGE: &str = "usage: bench <gguf> [--prompt-tokens N] [--gen N] [--threads N] [--moe one-job|per-expert] [--rounds N] [--device cpu|cuda:N] [--experts cpu|disk] [--split-gpus] [--model-code own|upstream] [--parity N] [--batch N]";
+const USAGE: &str = "usage: bench <gguf> [--prompt-tokens N] [--gen N] [--threads N] [--moe one-job|per-expert] [--rounds N] [--device cpu|cuda:N] [--experts cpu|disk] [--split-gpus] [--model-code own|upstream] [--parity N] [--batch N] [--expert-cache-mb N]";
 
 fn parse_args() -> Result<Args, String> {
     let mut path = None;
@@ -89,6 +93,7 @@ fn parse_args() -> Result<Args, String> {
         code: None,
         parity: 0,
         batch: 0,
+        expert_ram_cache_bytes: 0,
     };
     if let Ok(v) = std::env::var("AIE_CANDLE_MOE") {
         a.moe = parse_moe(&v)?;
@@ -108,6 +113,7 @@ fn parse_args() -> Result<Args, String> {
                 std::process::exit(0);
             }
             "--batch" => a.batch = num(value(&arg)?)?,
+            "--expert-cache-mb" => a.expert_ram_cache_bytes = (num(value(&arg)?)? as u64) << 20,
             "--parity" => a.parity = num(value(&arg)?)?,
             "--split-gpus" => a.split_gpus = true,
             "--experts" => match value(&arg)?.as_str() {
@@ -299,6 +305,27 @@ fn disk_placement(path: &std::path::Path) -> Placement {
     p
 }
 
+/// The hot-expert cache's counters, when experts are on disk.
+fn report_cache(model: &Model) {
+    let c = model.expert_cache_stats();
+    if model.allocated().disk == 0 {
+        return;
+    }
+    let lookups = (c.hits + c.misses).max(1);
+    println!(
+        "expert cache: budget {} MiB, holds {} MiB in {} experts; {} hits, {} misses ({:.1}% hit), {} evictions; read {:.2} GiB in {:.1} s",
+        c.budget >> 20,
+        c.resident_bytes >> 20,
+        c.entries,
+        c.hits,
+        c.misses,
+        100.0 * c.hits as f64 / lookups as f64,
+        c.evictions,
+        c.bytes_read as f64 / (1u64 << 30) as f64,
+        c.read_ns as f64 / 1e9
+    );
+}
+
 fn main() {
     let a = parse_args().unwrap_or_else(|e| {
         eprintln!("{e}");
@@ -308,6 +335,7 @@ fn main() {
         threads: a.threads,
         moe: a.moe,
         model_code: a.code,
+        expert_ram_cache_bytes: a.expert_ram_cache_bytes,
         ..Default::default()
     };
     if a.split_gpus {
@@ -337,8 +365,9 @@ fn main() {
             "layers split over cuda:0 and cuda:1".to_string()
         } else if a.experts_disk {
             format!(
-                "{} with routed experts on disk (no cache)",
-                a.cuda.map_or("cpu".to_string(), |n| format!("cuda:{n}"))
+                "{} with routed experts on disk (cache {} MiB)",
+                a.cuda.map_or("cpu".to_string(), |n| format!("cuda:{n}")),
+                a.expert_ram_cache_bytes >> 20
             )
         } else if a.experts_cpu {
             format!(
@@ -373,6 +402,7 @@ fn main() {
             let d = batch_round(&model, &p, a.batch, a.gen_tokens);
             println!("{r:>5}  {:>9}  {d:>22.2}", a.batch);
         }
+        report_cache(&model);
         return;
     }
     round(&model, &p, a.gen_tokens.min(4)); // warm-up
@@ -386,6 +416,7 @@ fn main() {
     }
     let n = a.rounds.max(1) as f64;
     println!(" mean  {:>13.1}  {:>12.2}", sp / n, sd / n);
+    report_cache(&model);
 
     if a.parity > 0 {
         let got = greedy(&model, &p, a.parity);
