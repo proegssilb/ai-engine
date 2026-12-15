@@ -6,7 +6,7 @@ use crate::cache::CacheStats;
 use crate::config::{Arch, Config};
 use crate::kv::{BLOCK_SIZE, BlockPool, SeqKv};
 use crate::moe::{
-    ChunkedMat, DiskCache, FUSED_MOE_PREFILL_ROWS, GpuStack, Moe, StackSource, split_experts,
+    ChunkedMat, DiskCache, GpuStack, Moe, StackSource, fused_moe_prefill_rows, split_experts,
 };
 use crate::ops;
 use crate::placement::{Devices, Place, Placement};
@@ -350,6 +350,55 @@ impl<'a> Loader<'a> {
         Ok((t, place))
     }
 
+    /// The query, key and value matrices of layer `il`: stacked into one when
+    /// the three have the same type and place, and the switch allows it.
+    fn qkv(&mut self, il: usize, q_dim: usize, kv_dim: usize, n_embd: usize) -> Result<Qkv> {
+        let names = ["attn_q", "attn_k", "attn_v"].map(|s| format!("blk.{il}.{s}.weight"));
+        let place = self.placement.of(&names[0]);
+        let same_place = names.iter().all(|n| self.placement.of(n) == place);
+        let same_type = names
+            .iter()
+            .all(|n| self.info(n).map(|i| i.ty) == self.info(&names[0]).map(|i| i.ty));
+        if !(fused_qkv_enabled() && same_place && same_type) {
+            return Ok(Qkv::Split {
+                wq: self.matmul(&names[0], q_dim, n_embd)?,
+                wk: self.matmul(&names[1], kv_dim, n_embd)?,
+                wv: self.matmul(&names[2], kv_dim, n_embd)?,
+            });
+        }
+        // rows of a quantized matrix are whole blocks, so stacking the
+        // matrices is stacking their bytes
+        let mut bytes = Vec::new();
+        let mut dtype = None;
+        for (n, rows) in names.iter().zip([q_dim, kv_dim, kv_dim]) {
+            let t = self.checked_on(n, &[rows, n_embd], Place::Cpu)?;
+            dtype = Some(t.dtype());
+            bytes.extend_from_slice(&t.data()?);
+        }
+        let device = self.devices.get(place)?;
+        let dtype = dtype.expect("three matrices");
+        let all = qtensor_from_ggml(dtype, &bytes, vec![q_dim + 2 * kv_dim, n_embd], &device)?;
+        self.alloc
+            .add_weights(place, all.storage_size_in_bytes() as u64);
+        Ok(Qkv::Fused {
+            w: QMatMul::from_arc(Arc::new(all))?,
+            q_dim,
+            kv_dim,
+        })
+    }
+
+    /// Like [`checked`](Self::checked), read on `place`.
+    fn checked_on(&mut self, name: &str, dims: &[usize], place: Place) -> Result<QTensor> {
+        let t = self.read_at(name, place)?;
+        if t.shape().dims() != dims {
+            bail!(
+                "tensor {name:?} is {:?}, expected {dims:?}",
+                t.shape().dims()
+            );
+        }
+        Ok(t)
+    }
+
     /// A weight matrix, checked to be `(rows, cols)` = (outputs, inputs).
     fn matmul(&mut self, name: &str, rows: usize, cols: usize) -> Result<QMatMul> {
         let (t, place) = self.checked(name, &[rows, cols])?;
@@ -396,11 +445,51 @@ impl<'a> Loader<'a> {
     }
 }
 
+/// The query, key and value projections: three matrices, or one with their
+/// rows stacked (q, then k, then v) when they share a type and a place, which
+/// is one quantize-and-multiply instead of three. Each output row is the
+/// same product either way.
+enum Qkv {
+    Split {
+        wq: QMatMul,
+        wk: QMatMul,
+        wv: QMatMul,
+    },
+    Fused {
+        w: QMatMul,
+        q_dim: usize,
+        kv_dim: usize,
+    },
+}
+
+impl Qkv {
+    /// `(q, k, v)` for the rows `x`, each `(rows, dim)`.
+    fn forward(&self, x: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
+        match self {
+            Qkv::Split { wq, wk, wv } => Ok((wq.forward(x)?, wk.forward(x)?, wv.forward(x)?)),
+            Qkv::Fused { w, q_dim, kv_dim } => {
+                let y = w.forward(x)?;
+                // one row is a contiguous run, so its slices are views
+                Ok((
+                    y.narrow(1, 0, *q_dim)?,
+                    y.narrow(1, *q_dim, *kv_dim)?,
+                    y.narrow(1, q_dim + kv_dim, *kv_dim)?,
+                ))
+            }
+        }
+    }
+}
+
+/// Whether to stack q, k and v into one matrix (`AIE_CANDLE_FUSED_QKV=0`
+/// turns it off, to compare).
+fn fused_qkv_enabled() -> bool {
+    std::env::var("AIE_CANDLE_FUSED_QKV").is_ok_and(|v| v != "0")
+        || std::env::var_os("AIE_CANDLE_FUSED_QKV").is_none()
+}
+
 /// Attention weights of one layer.
 struct Attention {
-    wq: QMatMul,
-    wk: QMatMul,
-    wv: QMatMul,
+    qkv: Qkv,
     wo: QMatMul,
     /// Per-head RMS norms of the queries and keys (Qwen 3, Gemma 3).
     q_norm: Option<Tensor>,
@@ -711,9 +800,7 @@ impl Weights {
             let gemma = c.arch == Arch::Gemma3;
             let qk_norms = matches!(c.arch, Arch::Qwen3 | Arch::Qwen3Moe | Arch::Gemma3);
             let attn = Attention {
-                wq: l.matmul(&name("attn_q.weight"), q_dim, c.n_embd)?,
-                wk: l.matmul(&name("attn_k.weight"), kv_dim, c.n_embd)?,
-                wv: l.matmul(&name("attn_v.weight"), kv_dim, c.n_embd)?,
+                qkv: l.qkv(il, q_dim, kv_dim, c.n_embd)?,
                 wo: l.matmul(&name("attn_output.weight"), c.n_embd, q_dim)?,
                 q_norm: if qk_norms {
                     Some(l.f32(&name("attn_q_norm.weight"), &[c.head_dim])?)
@@ -1270,7 +1357,7 @@ impl Weights {
                 // costs far more than the per-row kernel for a handful of
                 // rows (a batch of decoding sequences).
                 Ffn::FusedMoe(m) => m
-                    .forward(&x.unsqueeze(0)?, x.dim(0)? > FUSED_MOE_PREFILL_ROWS)?
+                    .forward(&x.unsqueeze(0)?, x.dim(0)? > fused_moe_prefill_rows())?
                     .squeeze(0)?,
             };
             timing.lap(Phase::Ffn, self.device(layer.ffn_place));
@@ -1333,13 +1420,10 @@ impl Weights {
         let c = &self.cfg;
         let a = &layer.attn;
         let rows = x.dim(0)?;
-        let q = a.wq.forward(x)?.reshape((1, rows, c.n_head, c.head_dim))?;
-        let k =
-            a.wk.forward(x)?
-                .reshape((1, rows, c.n_head_kv, c.head_dim))?;
-        let v =
-            a.wv.forward(x)?
-                .reshape((1, rows, c.n_head_kv, c.head_dim))?;
+        let (q, k, v) = a.qkv.forward(x)?;
+        let q = q.reshape((1, rows, c.n_head, c.head_dim))?;
+        let k = k.reshape((1, rows, c.n_head_kv, c.head_dim))?;
+        let v = v.reshape((1, rows, c.n_head_kv, c.head_dim))?;
         // per-head norms act on the last axis, before the rotation
         let q = match &a.q_norm {
             Some(w) => ops::rms_norm(&q, w, c.rms_eps)?,
@@ -1442,6 +1526,51 @@ impl Weights {
 mod tests {
     use super::*;
     use aie_gguf::{GgmlType, write::Writer};
+
+    #[test]
+    fn stacked_qkv_gives_the_same_rows_as_three_matrices() {
+        let dev = Device::Cpu;
+        let (q_dim, kv_dim, n_embd) = (64, 32, 64);
+        let noise = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i * 37 + seed * 11) % 101) as f32 - 50.0) / 25.0)
+                .collect()
+        };
+        let mk = |rows: usize, seed: usize| {
+            let t = Tensor::from_vec(noise(rows * n_embd, seed), (rows, n_embd), &dev).unwrap();
+            QTensor::quantize(&t, GgmlDType::Q8_0).unwrap()
+        };
+        let (q, k, v) = (mk(q_dim, 1), mk(kv_dim, 2), mk(kv_dim, 3));
+        let mut bytes = Vec::new();
+        for t in [&q, &k, &v] {
+            bytes.extend_from_slice(&t.data().unwrap());
+        }
+        let all = qtensor_from_ggml(
+            GgmlDType::Q8_0,
+            &bytes,
+            vec![q_dim + 2 * kv_dim, n_embd],
+            &dev,
+        )
+        .unwrap();
+        let split = Qkv::Split {
+            wq: QMatMul::from_qtensor(q).unwrap(),
+            wk: QMatMul::from_qtensor(k).unwrap(),
+            wv: QMatMul::from_qtensor(v).unwrap(),
+        };
+        let fused = Qkv::Fused {
+            w: QMatMul::from_qtensor(all).unwrap(),
+            q_dim,
+            kv_dim,
+        };
+        for rows in [1, 5] {
+            let x = Tensor::from_vec(noise(rows * n_embd, 9), (rows, n_embd), &dev).unwrap();
+            let (a, b) = (split.forward(&x).unwrap(), fused.forward(&x).unwrap());
+            for (a, b) in [(a.0, b.0), (a.1, b.1), (a.2, b.2)] {
+                let flat = |t: Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                assert_eq!(flat(a), flat(b));
+            }
+        }
+    }
 
     #[test]
     fn the_same_tensor_in_two_files_is_refused() {
