@@ -68,6 +68,9 @@
   const colorOf = (name: string) => models.find((m) => m.name === name)?.color ?? 'var(--disk)'
   const letterOf = (name: string) => models.find((m) => m.name === name)?.letter ?? '?'
 
+  // candle models' hot-expert caches in this box: owned memory, so exact numbers
+  const cacheLines = $derived(models.flatMap((m) => (m.expertCache && exact[m.name]?.[node] ? [{ m, cache: m.expertCache }] : [])))
+
   const spread = (s: { latest: number; min: number; max: number }) =>
     s.max - s.min > 16 << 20 ? `${bytes(s.latest)} (${bytes(s.min)} to ${bytes(s.max)})` : bytes(s.latest)
 
@@ -104,6 +107,14 @@
       </div>
     {/if}
   </div>
+  {#each cacheLines as c (c.m.name)}
+    <div class="legend muted" data-testid="expert-cache-line">
+      <span style="color: {c.m.color}">{c.m.letter}</span>
+      <span title="The hot-expert cache of {c.m.title}: memory the engine owns, unlike the page cache below.">expert cache {size(c.cache.resident)}{#if c.cache.budget > 0}{" of "}{size(c.cache.budget)}{/if}</span>
+      <span>{c.cache.hitRate === null ? 'no lookups' : `${Math.round(100 * c.cache.hitRate)}% hits`}</span>
+      <span>{size(c.cache.bytes_read)} streamed</span>
+    </div>
+  {/each}
   {#if mem}
     <div class="legend muted">
       <span>free {size(mem.segments.free.latest)}</span>

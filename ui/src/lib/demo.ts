@@ -178,11 +178,36 @@ const placement = (model: string, arch: string, layers: number, bytes: number, s
   loaded: null,
 })
 
+/** A candle MoE as the daemon reports it: every layer splits its experts over GPU 1, RAM and disk (the later layers keep fewer resident). */
+function candleExperts(layers: number, experts: number): NonNullable<NonNullable<Placement['loaded']>['expert_tiers']> {
+  const total: Record<string, number> = {}
+  const rows = Array.from({ length: layers }, (_, layer) => {
+    const disk = Math.round(experts * (0.06 + (0.2 * layer) / layers))
+    const gpu = Math.round(experts * 0.45)
+    const by_tier = { gpu1: gpu, ram: experts - gpu - disk, disk }
+    for (const [k, n] of Object.entries(by_tier)) total[k] = (total[k] ?? 0) + n
+    return { layer, experts, by_tier }
+  })
+  return { layers: rows, total }
+}
+
 export const demoPlacements: Record<string, Placement> = {
   [A]: placement(A, 'demo', 48, 103, { 'core layers': 5, 'routed experts': 50, 'lookup table': 29, 'draft head': 6, 'vision encoder': 1 }, true),
   [B]: placement(B, 'demo', 64, 28.9, { 'transformer layers': 16, 'embeddings + output head': 1.5, 'vision encoder': 0.9, 'draft head': 0.5 }, false),
   [C]: placement(C, 'demo', 32, 3.1, { 'audio encoder': 1.3, 'text decoder': 1.8 }, false),
   [D]: placement(D, 'demo', 12, 0.4, { 'acoustic model': 0.3, vocoder: 0.1 }, false),
+}
+// A runs on candle: it has a saved intent that says so, with the RAM cache size
+demoPlacements[A].intent = {
+  n_ctx: 8192,
+  layers: [{ tier: { Gpu: 0 }, amount: 'Rest' }],
+  subsystems: { RoutedExperts: [{ tier: { Gpu: 1 }, amount: { Fraction: 0.45 } }, { tier: 'Ram', amount: { Fraction: 0.35 } }, { tier: 'Disk', amount: 'Rest' }] },
+  embeddings: null,
+  output: null,
+  expert_cache_bytes: 0,
+  expert_ram_cache_bytes: g(6),
+  allow_repack: false,
+  backend: 'candle',
 }
 // the demo is a picture: nothing to verify, so show the models as loaded without a report
 for (const m of demoMachine.models) {
@@ -250,6 +275,9 @@ const looseTier: RamTier = {
 }
 const L = (m: string) => demoPlacements[m].loaded!
 L(A).stats = stats(12, 450, 38.2, heldTier, g(35), g(3))
+L(A).stats!.expert_cache = { budget: g(6), resident: g(5.4), hits: 18420, misses: 2310, evictions: 1980, rejected: 140, bytes_read: g(21.5), read_ns: 9.2e9 }
+L(A).expert_tiers = candleExperts(48, 256)
+L(A).routing_profile = { enabled: true, saved: { steps: 4200, halflife: 512, n_layer: 48, n_expert: 256, modified: 1797300000 }, live_steps: 960 }
 L(B).stats = stats(4, 1210, 22.4, null)
 L(B).misplaced = 8
 L(B).misplaced_detail = [{ subsystem: 'transformer layers', planned: 'gpu3', actual: 'a CUDA_Host buffer', tensors: 8, bytes: g(8) }]

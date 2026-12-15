@@ -24,3 +24,18 @@ test('an intent without a backend stays without one (llama.cpp)', () => {
   const i = toIntent(custom(), ctx)
   assert.ok(i && !('backend' in i))
 })
+
+test('a saved RAM expert cache survives a UI save (round trip through the edit state)', () => {
+  const st = custom()
+  st.backend = 'candle'
+  st.ramCacheGiB = 6
+  const i = toIntent(st, ctx)
+  assert.equal(i?.expert_ram_cache_bytes, 6 * 2 ** 30)
+  assert.equal(i?.expert_cache_bytes, 0)
+})
+
+test('an edit state that never heard of the RAM cache saves it as 0, not undefined', () => {
+  const st = custom()
+  delete st.ramCacheGiB
+  assert.equal(toIntent(st, ctx)?.expert_ram_cache_bytes, 0)
+})

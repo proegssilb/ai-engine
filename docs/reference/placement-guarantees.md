@@ -145,3 +145,21 @@ nothing is ever reported as a problem.
   and PCI nodes, problem wording and memory per node from `numa_maps`.
 - **Not yet exercised:** real multi-socket hardware, and the PCI id lookup on
   real GPUs.
+
+## The candle disk tier is reads we make
+
+Models run by the candle backend (`"backend": "candle"`) treat the disk tier
+differently from llama.cpp's mapped file. Routed experts on disk are read by
+the engine itself, one range at a time, into a hot-expert cache whose size is
+`expert_ram_cache_bytes`. That cache is memory the engine owns: its budget,
+residency, hits, misses, evictions and bytes read are exact (placement API:
+`stats.expert_cache`), and the host RAM box counts it as ours. Which experts
+are resident (GPU or RAM) and which are cold is per expert, per layer
+(`loaded.expert_tiers`); the choice comes from the routing profile
+(`loaded.routing_profile`), else the lowest expert numbers.
+
+What stays fuzzy: the pages the kernel keeps under those reads. Each read is
+followed by a best-effort `posix_fadvise(DONTNEED)`, but the page cache is
+still the kernel's, may hold or drop file pages at any time, and is never
+counted as model memory. A cold expert read can be served from it or from the
+disk; the guarantee is only that our own cache never exceeds its budget.

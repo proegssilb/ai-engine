@@ -3,6 +3,7 @@
   // and its subsystems each with where it goes. A split subsystem (the expert
   // bank) opens into a bar with a segment per tier: this is where placement is
   // edited, by size or share per tier (D6).
+  import ExpertStrip from './ExpertStrip.svelte'
   import SplitBar from './SplitBar.svelte'
   import { dnd } from './dnd.svelte'
   import type { Role, Target } from './pending'
@@ -114,7 +115,9 @@
       </div>
       <div class="row">
         <label>Context <input type="number" min="512" step="512" bind:value={edit.nCtx} oninput={touched} /> tokens</label>
-        {#if mv.moe}
+        {#if mv.moe && edit.backend === 'candle'}
+          <label title="Host RAM the engine keeps recently used disk experts in. Cold experts are read from the model file when the router picks them.">Hot-expert cache <input type="number" min="0" step="0.5" bind:value={edit.ramCacheGiB} oninput={touched} /> GiB in RAM</label>
+        {:else if mv.moe}
           <label>Expert cache <input type="number" min="0" step="0.5" bind:value={edit.cacheGiB} oninput={touched} /> GiB</label>
         {/if}
       </div>
@@ -178,6 +181,9 @@
             {#each placeOptions as k (k)}<option value={k}>{view.name(k)}</option>{/each}
           </select>
         </label>
+      {/if}
+      {#if s.role === 'bulk' && mv.experts && (isSel || sel)}
+        <ExpertStrip {mv} experts={mv.experts} cache={mv.expertCache} profile={mv.routingProfile} />
       {/if}
       {#if sel && editable(s)}
         {#if s.role === 'core'}

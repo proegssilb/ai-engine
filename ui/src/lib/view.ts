@@ -3,7 +3,7 @@
 // GPUs and disks, and one chip per (model, subsystem) piece placed on a box.
 // Pure functions, so the real UI and the demo page share them.
 
-import { sockets, type Machine, type MachineModel, type ModelTag, type OtherPart, type Placement } from './api'
+import { sockets, type ExpertCache, type ExpertTiers, type RoutingProfileState, type Machine, type MachineModel, type ModelTag, type OtherPart, type Placement } from './api'
 import type { Role } from './pending'
 
 export const GiB = 1 << 30
@@ -113,7 +113,15 @@ export interface ModelView {
   fixes: string[]
   /** load warnings and host socket problems, only when there are any */
   warnings: string[]
+  /** candle models with routed experts: the experts of each layer by tier (as loaded, or as saved when not loaded) */
+  experts: ExpertTiers | null
+  /** candle: the hot-expert cache, live (only when it has a budget or has read anything) */
+  expertCache: (ExpertCache & { hitRate: number | null }) | null
+  routingProfile: RoutingProfileState | null
 }
+
+/** Hits over lookups, or null before the first lookup. */
+export const hitRate = (c: Pick<ExpertCache, 'hits' | 'misses'>): number | null => (c.hits + c.misses > 0 ? c.hits / (c.hits + c.misses) : null)
 
 export interface View {
   panels: Panel[]
@@ -475,6 +483,8 @@ export function buildView(input: ViewInput): View {
     const ld = p?.loaded ?? null
     const st = ld?.stats ?? null
     const rt = st?.ram_tier && st.ram_tier.bytes > 0 ? st.ram_tier : null
+    const candle = p?.intent?.backend === 'candle'
+    const ec = st?.expert_cache ?? null
     // weights verify found elsewhere than planned, by (subsystem id, box)
     const bad = new Map<string, string[]>()
     for (const m of ld?.misplaced_detail ?? []) {
@@ -588,6 +598,9 @@ export function buildView(input: ViewInput): View {
       statsLine: st ? `${st.requests} request${st.requests === 1 ? '' : 's'}${st.requests > 0 ? ` · prompt ${st.prefill_tps.toFixed(0)} tok/s · generation ${st.decode_tps.toFixed(1)} tok/s` : ''}` : null,
       fixes: rt && !rt.held_by_os ? rt.fixes : [],
       warnings: [...new Set([...(host?.problems ?? []), ...(ld?.warnings ?? [])])],
+      experts: moe && candle ? ((ld ? ld.expert_tiers : p?.intended_expert_tiers) ?? null) : null,
+      expertCache: candle && ec && (ec.budget > 0 || ec.bytes_read > 0) ? { ...ec, hitRate: hitRate(ec) } : null,
+      routingProfile: candle ? (ld?.routing_profile ?? null) : null,
     })
   })
 
