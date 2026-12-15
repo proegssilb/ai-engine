@@ -173,7 +173,11 @@ fn together(model: &Arc<Model>, prompts: &[Vec<Token>], delay: &[usize]) -> Vec<
 const LENGTHS: [usize; 3] = [5, 17, 40];
 
 fn check(model: &Arc<Model>, what: &str, delay: &[usize]) {
-    let prompts: Vec<Vec<Token>> = LENGTHS
+    check_lengths(model, what, &LENGTHS, delay);
+}
+
+fn check_lengths(model: &Arc<Model>, what: &str, lengths: &[usize], delay: &[usize]) {
+    let prompts: Vec<Vec<Token>> = lengths
         .iter()
         .enumerate()
         .map(|(i, &n)| prompt(model, n, i))
@@ -201,6 +205,24 @@ fn a_sequence_can_prefill_while_the_others_decode() {
         let Some(file) = make(kind, None) else { return };
         let model = load(&file.0, None);
         check(&model, &format!("{kind:?}"), &[0, 3, 7]);
+    }
+}
+
+/// Many decoding rows of different lengths are attended in one operation:
+/// the lengths sit just before, on and after the border of a 16-position
+/// block (15 and 16 cross it on the first generated tokens), and the late
+/// ones prefill (a chunk beside several decoding rows) while the others decode.
+#[test]
+fn decoding_rows_of_different_lengths_are_attended_together() {
+    let _serial = serial();
+    for kind in [Kind::Qwen3, Kind::Gemma3, Kind::Qwen3Moe] {
+        let Some(file) = make(kind, None) else { return };
+        let model = load(&file.0, None);
+        let what = format!("{kind:?}");
+        let lengths = [1, 5, 15, 16, 17, 31, 33, 40];
+        check_lengths(&model, &what, &lengths, &[0; 8]);
+        // 3 and 5 prefill while the rest decode
+        check_lengths(&model, &what, &lengths, &[0, 0, 0, 0, 4, 0, 6, 0]);
     }
 }
 
@@ -349,4 +371,61 @@ fn only_the_sequences_that_ask_get_logits_and_empty_ones_are_refused() {
     assert!(model.forward_batch_logits(&mut pool, &mut work).is_err());
     drop(work);
     assert_eq!((seqs[0].len(), seqs[1].len(), seqs[2].len()), (6, 1, 9));
+}
+
+/// One very long sequence beside short ones: they are attended in groups of
+/// similar length (the longest at most twice the shortest), and the outputs
+/// come back in the order of the sequences. The lengths cross that limit on
+/// the way as the short ones grow.
+#[test]
+fn one_long_sequence_beside_short_ones_gives_the_same() {
+    let _serial = serial();
+    for kind in [Kind::Qwen3, Kind::Gemma3] {
+        let Some(file) = make(kind, None) else { return };
+        let model = load(&file.0, None);
+        let what = format!("{kind:?}");
+        check_lengths(&model, &what, &[3, 150, 5, 6, 40, 7], &[0; 6]);
+        check_lengths(&model, &what, &[150, 3, 5, 6, 7], &[0, 0, 2, 0, 5]);
+    }
+}
+
+/// A sequence rolled back and then decoding with others in one batch.
+#[test]
+fn a_rolled_back_sequence_decodes_in_a_batch_as_it_does_alone() {
+    let _serial = serial();
+    for kind in [Kind::Qwen3, Kind::Gemma3] {
+        let Some(file) = make(kind, None) else { return };
+        let model = load(&file.0, None);
+        let prompts = [
+            prompt(&model, 12, 0),
+            prompt(&model, 20, 1),
+            prompt(&model, 30, 2),
+        ];
+        let mut pool = model.new_batch_pool(3 * 128).unwrap();
+        let mut seqs = [BatchSeq::new(), BatchSeq::new(), BatchSeq::new()];
+        let feed: Vec<_> = prompts.iter().cloned().map(Some).collect();
+        step(&model, &mut pool, &mut seqs, &feed);
+        // the second goes back to 10 positions (and into the blocks it keeps)
+        pool.truncate(&mut seqs[1], 10);
+        assert_eq!(seqs[1].len(), 10);
+        let next = |i: usize| (7 + 5 * i) as Token;
+        let feed: Vec<_> = (0..3).map(|i| Some(vec![next(i)])).collect();
+        let got = step(&model, &mut pool, &mut seqs, &feed);
+        let kept = [12, 10, 30];
+        for i in 0..3 {
+            let mut s = model.new_session(128);
+            model
+                .forward_logits(&mut s, &prompts[i][..kept[i]])
+                .unwrap();
+            let want = model.forward_logits(&mut s, &[next(i)]).unwrap();
+            let worst = got[i]
+                .as_ref()
+                .unwrap()
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            assert!(worst <= TOLERANCE, "{kind:?} sequence {i}: {worst}");
+        }
+    }
 }

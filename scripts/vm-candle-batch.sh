@@ -25,7 +25,15 @@
 # INTENT_JSON, set "embeddings": "Ram" (next to your GPU layer placement)
 # or every candle request fails.
 #
+# The temp dir (data dir, logs) is NOT under /tmp, which can be a RAM tmpfs.
+# `ai-engine add` hard-links the model into the store when the store is on
+# the model's disk (and only copies it otherwise), so the default WORK_DIR is
+# the directory of the model file: no copy of the model is made. If WORK_DIR
+# is on another disk, the script says so and how big the copy will be.
+#
 # Env knobs:
+#   WORK_DIR         where the temp dir is made (default: the model's
+#                    directory; keep it on the model's disk, off any tmpfs)
 #   PORT             daemon port (default 11446; 11435 and 11436, the production
 #                    service's listeners, are refused)
 #   CUDA_VISIBLE_DEVICES  default empty = CPU only. Set it for a GPU run, with
@@ -56,7 +64,13 @@ CANDLE_NS=${CANDLE_NS:-"1 2 4 8"}
 LLAMA_NS=${LLAMA_NS:-"1 4"}
 export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES-}
 
-WORK=$(mktemp -d /tmp/aie-batch-bench.XXXXXX)
+WORK_DIR=${WORK_DIR:-$(dirname "$MODEL")}
+mkdir -p "$WORK_DIR"
+WORK=$(mktemp -d "$WORK_DIR/.aie-batch-bench.XXXXXX")
+if [ "$(stat -c %d "$MODEL")" != "$(stat -c %d "$WORK")" ]; then
+  echo "warning: $WORK is not on the model's disk, so \`add\` will COPY the model" \
+    "($(du -h --apparent-size "$MODEL" | cut -f1)) into it; set WORK_DIR to a directory on the model's disk to hard-link instead" >&2
+fi
 export AIE_HOME="$WORK/home"
 export AIE_HOST="127.0.0.1:$PORT"
 export AIE_MAX_BATCH="$MAX_BATCH"
