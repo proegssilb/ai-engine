@@ -163,5 +163,12 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        // more (token, expert) pairs than one launch takes: 8192 * 8 > 65535
+        let big = Routing {
+            ids: Tensor::zeros((8192, 8), DType::U32, &gpu).unwrap(),
+            weights: Tensor::ones((8192, 8), DType::F32, &gpu).unwrap(),
+        };
+        let xs = Tensor::zeros((8192, 512), DType::F32, &gpu).unwrap();
+        assert!(moe_ffn(&xs, &big, &gate, &up, &down).unwrap().is_none());
     }
 }
