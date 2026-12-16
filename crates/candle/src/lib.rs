@@ -25,7 +25,7 @@
 //! | `qwen3` | our own | block KV cache with rollback; `quantized_qwen3` stays selectable |
 //! | `llama` | our own | block KV cache with rollback; `quantized_llama` stays selectable, but it ignores `rope_freqs.weight` (Llama 3.1 and later) |
 //! | `gemma3` | our own | upstream's `quantized_gemma3` uses SiLU in the feed-forward block where Gemma 3 uses GELU; still unfixed on candle main as of 2026-12-13 |
-//! | `qwen3moe` | our own on the CPU (one-job expert chunks, `moe.rs`), upstream (`quantized_qwen3_moe`) on one CUDA device | upstream's fused expert kernel exists on CUDA only; forcing upstream on the CPU is an error. Our own code on a CUDA layer runs the same fused kernel (`FusedMoeGGUF`) |
+//! | `qwen3moe` | our own on the CPU (one-job expert chunks, `moe.rs`), upstream (`quantized_qwen3_moe`) on one CUDA device | upstream's fused expert kernel exists on CUDA only; forcing upstream on the CPU is an error. Our own code on a CUDA layer runs the same fused expert kernel (`moe_gemm_gguf`, via `fused.rs`, with `aie-kernels` routing) |
 //!
 //! Upstream models can only use **one device and one file**. A model in
 //! several GGUF files, or with its layers placed on several devices, always
@@ -57,6 +57,7 @@ mod accounting;
 mod batch;
 mod cache;
 mod config;
+mod fused;
 pub mod gpu;
 mod kv;
 mod moe;

@@ -1,0 +1,172 @@
+//! Our own CUDA kernels (`aie-kernels`) against their candle-op references,
+//! on a real model on the first GPU. Needs the `cuda` feature, a GPU, and
+//! `AIE_CANDLE_TEST_MODELS` (see `real_models.rs`); otherwise it does nothing.
+//!
+//! The model generates 64 tokens greedily with the kernels; then it is fed
+//! the prompt and those tokens one at a time three ways: with the kernels,
+//! with the reference, and with the reference on router logits nudged by a
+//! rounding-sized amount (`set_reference_nudge`). The kernels sum in a
+//! different order, so their routing differs from the reference's by
+//! rounding, and a near tie between two experts in any of 48 layers can
+//! route a token differently. The nudged run measures how far such
+//! rounding-sized changes move the final logits on this model: the kernel
+//! must stay within a small multiple of that, agree on the top token at
+//! least 62 of 64 steps, and miss only on near ties (gap under 0.5).
+
+#![cfg(feature = "cuda")]
+
+mod common;
+
+use aie_backend::Model as _;
+use aie_candle::{LoadOptions, Model, Place, Placement};
+use common::{candle_greedy, serial};
+use std::path::Path;
+use std::sync::Arc;
+
+const PROMPTS: &[&str] = &[
+    "Write a short story about a lighthouse keeper who finds a message in a bottle.",
+    "Explain why the square root of 2 is irrational.",
+];
+const STEPS: usize = 64;
+
+fn load(path: &Path) -> Arc<Model> {
+    let mut placement = Placement::single(Place::Cuda(0));
+    // the candle GPU path keeps the embeddings in RAM
+    placement
+        .by_tensor
+        .insert("token_embd.weight".into(), Place::Cpu);
+    let opts = LoadOptions {
+        placement: Some(placement),
+        ..LoadOptions::default()
+    };
+    Model::load(path, &opts).expect("the model loads on GPU 0")
+}
+
+/// Logits after the prompt and after each of `tokens`, fed one at a time.
+fn forced(
+    model: &Arc<Model>,
+    prompt: &[aie_backend::Token],
+    tokens: &[aie_backend::Token],
+) -> Vec<Vec<f32>> {
+    let mut s = model.new_session(1024);
+    let mut out = vec![model.forward_logits(&mut s, prompt).unwrap()];
+    for t in &tokens[..tokens.len() - 1] {
+        out.push(model.forward_logits(&mut s, &[*t]).unwrap());
+    }
+    out
+}
+
+struct Diff {
+    agree: usize,
+    steps: usize,
+    worst_gap: f32,
+    median: f32,
+    max: f32,
+}
+
+impl std::fmt::Display for Diff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "top token agrees {}/{}, worst miss gap {:.3}, largest logit difference median {:.4} max {:.4}",
+            self.agree, self.steps, self.worst_gap, self.median, self.max
+        )
+    }
+}
+
+/// Step by step: does `a` pick `b`'s top token, how far below `b`'s top is
+/// a miss, and the largest difference over the vocabulary.
+fn compare(a: &[Vec<f32>], b: &[Vec<f32>]) -> Diff {
+    let mut agree = 0;
+    let mut worst_gap = 0.0f32;
+    let mut diffs = Vec::new();
+    for (x, y) in a.iter().zip(b) {
+        diffs.push(
+            x.iter()
+                .zip(y)
+                .map(|(p, q)| (p - q).abs())
+                .fold(0.0f32, f32::max),
+        );
+        let (tx, ty) = (argmax(x), argmax(y));
+        if tx == ty {
+            agree += 1;
+        } else {
+            worst_gap = worst_gap.max(y[ty] - y[tx]);
+        }
+    }
+    diffs.sort_by(f32::total_cmp);
+    Diff {
+        agree,
+        steps: a.len(),
+        worst_gap,
+        median: diffs[diffs.len() / 2],
+        max: *diffs.last().unwrap(),
+    }
+}
+
+fn argmax(v: &[f32]) -> usize {
+    v.iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i)
+        .unwrap()
+}
+
+#[test]
+fn kernels_match_the_reference_on_real_models() {
+    let _g = serial();
+    let Some(list) = std::env::var_os("AIE_CANDLE_TEST_MODELS") else {
+        eprintln!("AIE_CANDLE_TEST_MODELS isn't set: no real models tried");
+        return;
+    };
+    if candle_core::Device::new_cuda(0).is_err() {
+        eprintln!("no CUDA device: skipped");
+        return;
+    }
+    for path in std::env::split_paths(&list) {
+        let model = load(&path);
+        for text in PROMPTS {
+            let prompt = model.tokenize(text, true).unwrap();
+            aie_kernels::set_enabled(true);
+            let run = candle_greedy(&model, &prompt, STEPS);
+            let tokens = run.tokens;
+            if tokens.len() < 2 {
+                continue;
+            }
+            let with = forced(&model, &prompt, &tokens);
+            aie_kernels::set_enabled(false);
+            let without = forced(&model, &prompt, &tokens);
+            aie_kernels::set_reference_nudge(true);
+            let nudged = forced(&model, &prompt, &tokens);
+            aie_kernels::set_reference_nudge(false);
+            aie_kernels::set_enabled(true);
+
+            let kernel = compare(&with, &without);
+            let noise = compare(&nudged, &without);
+            eprintln!(
+                "{} {text:?}\n  kernel vs reference: {kernel}\n  nudged reference vs reference: {noise}",
+                path.display()
+            );
+            let n = with.len();
+            assert!(
+                kernel.agree + 2 >= n,
+                "only {} of {n} steps agree",
+                kernel.agree
+            );
+            assert!(
+                kernel.worst_gap < 0.5,
+                "a miss {} logits below the top is not a near tie",
+                kernel.worst_gap
+            );
+            // rounding noise, with room for the kernel's different (not
+            // worse) order of summing
+            let bar = (3.0 * noise.median).max(0.05);
+            assert!(
+                kernel.median <= bar,
+                "typical logit difference {} is more than rounding ({} for a nudge)",
+                kernel.median,
+                noise.median
+            );
+        }
+    }
+}

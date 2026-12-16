@@ -4,6 +4,7 @@ use crate::MoeMode;
 use crate::accounting::{self, Allocated};
 use crate::cache::CacheStats;
 use crate::config::{Arch, Config};
+use crate::fused::FusedMoe;
 use crate::kv::{BLOCK_SIZE, BlockPool, SeqKv};
 use crate::moe::{
     ChunkedMat, DiskCache, GpuStack, Moe, StackSource, fused_moe_prefill_rows, split_experts,
@@ -18,7 +19,6 @@ use candle_core::quantized::{
 };
 use candle_core::{DType, Device, Error, Result, Tensor, bail};
 use candle_nn::{Linear, Module};
-use candle_transformers::fused_moe::FusedMoeGGUF;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::sync::Arc;
@@ -507,7 +507,7 @@ enum Ffn {
     Moe(Moe),
     /// Experts on a CUDA device, run by candle's fused kernel. It takes the
     /// stacked expert tensors as they are, so nothing is cut or copied.
-    FusedMoe(FusedMoeGGUF),
+    FusedMoe(FusedMoe),
 }
 
 struct Layer {
@@ -829,7 +829,7 @@ impl Weights {
                     let (gate_experts, _) = l.experts(&name("ffn_gate_exps.weight"), gate_dims)?;
                     let (up_experts, _) = l.experts(&name("ffn_up_exps.weight"), gate_dims)?;
                     let (down_experts, _) = l.experts(&name("ffn_down_exps.weight"), down_dims)?;
-                    Ffn::FusedMoe(FusedMoeGGUF {
+                    Ffn::FusedMoe(FusedMoe {
                         gate: Linear::new(router, None),
                         gate_experts: Arc::new(gate_experts),
                         up_experts: Arc::new(up_experts),
@@ -1350,15 +1350,12 @@ impl Weights {
                     down.forward(&hidden)?
                 }
                 Ffn::Moe(m) => m.forward(&x, c.act)?,
-                // candle's kernel takes (batch, tokens, width); a run of
-                // several rows is its "prefill" path
+                // A run of several rows is the kernel's "prefill" path.
                 // Only a long run of rows is a prefill: that kernel
                 // dequantizes whole experts and tiles by experts, which
                 // costs far more than the per-row kernel for a handful of
                 // rows (a batch of decoding sequences).
-                Ffn::FusedMoe(m) => m
-                    .forward(&x.unsqueeze(0)?, x.dim(0)? > fused_moe_prefill_rows())?
-                    .squeeze(0)?,
+                Ffn::FusedMoe(m) => m.forward(&x, x.dim(0)? > fused_moe_prefill_rows())?,
             };
             timing.lap(Phase::Ffn, self.device(layer.ffn_place));
             // ... and bring the result back to the layer's home

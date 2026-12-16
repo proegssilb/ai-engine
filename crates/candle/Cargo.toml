@@ -9,11 +9,12 @@ publish.workspace = true
 [features]
 # candle on CUDA (needs nvcc and a CUDA toolkit; set CUDA_COMPUTE_CAP=70 for a
 # V100, which candle's kernel build reads). Builds with `--features cuda`.
-cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
+cuda = ["aie-kernels/cuda", "candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
 
 [dependencies]
 aie-backend = { path = "../backend" }
 aie-gguf = { path = "../gguf" }
+aie-kernels = { path = "../kernels" }
 aie-sys = { path = "../sys" }
 aie-tokenizer = { path = "../tokenizer" }
 candle-core = "0.11"

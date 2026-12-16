@@ -1,0 +1,22 @@
+[package]
+name = "aie-kernels"
+description = "Our own fused GPU kernels for the candle backend. The only crate besides aie-sys and aie-llama that may use unsafe: kernel launches, behind safe functions."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# Builds the CUDA kernels in cuda/ to PTX (needs nvcc, like candle's own
+# `cuda` feature; CUDA_COMPUTE_CAP=70 for a V100). Without it every function
+# runs its reference version, made of ordinary candle ops.
+cuda = ["candle-core/cuda", "dep:cudaforge"]
+
+[dependencies]
+candle-core = "0.11"
+
+[build-dependencies]
+cudaforge = { version = "0.1", optional = true }
+
+[lints]
+workspace = true
