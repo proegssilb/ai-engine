@@ -6,9 +6,10 @@
 //      [s * CHUNK, (s + 1) * CHUNK) of sequence b. For each of the `group`
 //      query heads that share kv head g it computes the scores of those
 //      positions, their max m and sum l of exp(score - m), and the
-//      unnormalised sum of exp(score - m) * v. One warp per position for the
-//      scores (lane i holds elements i, i + 32, ... of the head), then one
-//      thread per (head, element) for the values.
+//      unnormalised sum of exp(score - m) * v. The chunk's pool rows go to
+//      shared memory first; then one warp per position for the scores (lane
+//      i holds elements i, i + 32, ... of the head), and one thread per
+//      element for the values, all the group's heads at once.
 //   2. combine: block (seq b, query head h), one thread per element, merges
 //      the splits: out = sum_s e^(m_s - M) acc_s / sum_s e^(m_s - M) l_s.
 //
@@ -36,7 +37,8 @@
 #define CHUNK 64
 #define MAX_GROUP 16
 #define MAX_PER_LANE 8 // dim / 32
-#define THREADS 128
+#define THREADS 256
+#define DEAD 0xffffffffu
 #define FULL_MASK 0xffffffffu
 
 extern "C" __global__ void aie_decode_attn_split(
@@ -60,6 +62,8 @@ extern "C" __global__ void aie_decode_attn_split(
     __shared__ float sc[MAX_GROUP * CHUNK];
     __shared__ float mx[MAX_GROUP];
     __shared__ float sm[MAX_GROUP];
+    // the chunk's pool rows, DEAD for a masked or out-of-range position
+    __shared__ uint32_t rw[CHUNK];
 
     const int g = blockIdx.x % n_kv;
     const size_t b = blockIdx.x / n_kv;
@@ -76,25 +80,30 @@ extern "C" __global__ void aie_decode_attn_split(
     const int first = s * CHUNK;
     const int last = min(first + CHUNK, len); // exclusive
 
-    // this group's queries, scaled
+    // this group's queries, scaled, and the chunk's rows
     for (int i = tid; i < group * dim; i += THREADS) {
         const int j = i / dim;
         qs[i] = q[(b * n_head + (size_t)g * group + j) * dim + i % dim] * scale;
+    }
+    for (int c = tid; c < CHUNK; c += THREADS) {
+        const int p = first + c;
+        uint32_t row = DEAD;
+        if (p < last && (window <= 0 || (len - 1) - p < window)) {
+            row = rows[b * (size_t)max_len + p];
+            if (row >= slots) {
+                row = DEAD;
+            }
+        }
+        rw[c] = row;
     }
     __syncthreads();
 
     // scores: one warp per position
     const int per_lane = dim / 32;
     for (int c = warp; c < CHUNK; c += THREADS / 32) {
-        const int p = first + c;
-        bool live = p < last && (window <= 0 || (len - 1) - p < window);
-        uint32_t row = 0;
-        if (live) {
-            row = rows[b * (size_t)max_len + p];
-            live = row < slots;
-        }
-        if (!live) {
-            // whole warp: p and row are the same in every lane
+        const uint32_t row = rw[c];
+        if (row == DEAD) {
+            // the same for the whole warp
             for (int j = lane; j < group; j += 32) {
                 sc[j * CHUNK + c] = -INFINITY;
             }
@@ -153,21 +162,35 @@ extern "C" __global__ void aie_decode_attn_split(
     }
     __syncthreads();
 
-    // values: thread per (head, element)
+    // values: one thread per element, all heads of the group at once (each
+    // value is loaded once; the rows come from shared memory)
     const size_t part = ((b * n_kv + g) * (size_t)splits + s) * group;
-    for (int i = tid; i < group * dim; i += THREADS) {
-        const int j = i / dim;
-        const int e = i % dim;
-        float a = 0.0f;
-        for (int c = 0; c < last - first; c++) {
-            const float w = sc[j * CHUNK + c];
-            if (w != 0.0f) {
-                // w != 0 only for a live position, whose row was checked
-                const uint32_t row = rows[b * (size_t)max_len + first + c];
-                a += w * v[((size_t)row * n_kv + g) * dim + e];
+    const int n = last > first ? last - first : 0;
+    for (int e = tid; e < dim; e += THREADS) {
+        float a[MAX_GROUP];
+#pragma unroll
+        for (int j = 0; j < MAX_GROUP; j++) {
+            a[j] = 0.0f;
+        }
+        for (int c = 0; c < n; c++) {
+            const uint32_t row = rw[c];
+            if (row == DEAD) {
+                continue;
+            }
+            const float x = v[((size_t)row * n_kv + g) * dim + e];
+#pragma unroll
+            for (int j = 0; j < MAX_GROUP; j++) {
+                if (j < group) {
+                    a[j] += sc[j * CHUNK + c] * x;
+                }
             }
         }
-        acc[(part + j) * dim + e] = a;
+#pragma unroll
+        for (int j = 0; j < MAX_GROUP; j++) {
+            if (j < group) {
+                acc[(part + j) * dim + e] = a[j];
+            }
+        }
     }
     for (int j = tid; j < group; j += THREADS) {
         ml[(part + j) * 2] = mx[j];

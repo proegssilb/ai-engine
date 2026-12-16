@@ -507,7 +507,8 @@ pub(crate) fn decode_attention(
     // Reads: q[(b * n_head + g * group + j) * dim + e] < seqs * n_head * dim
     // (the q slice); rows[b * max_len + p] for p < len <= max_len (the kernel
     // clamps len), inside seqs * max_len; lens[b], b < seqs; k and v rows
-    // only for row < slots (checked in the kernel), element
+    // only for row < slots (checked in the kernel, which keeps the chunk's
+    // rows in a CHUNK-entry shared array), element
     // (row * n_kv + g) * dim + e < slots * n_kv * dim (the k/v slices). The
     // shared arrays hold MAX_GROUP * 256 queries and MAX_GROUP * CHUNK scores:
     // group <= 16 and dim <= 256 were checked above, and dim % 32 == 0 makes
@@ -516,7 +517,7 @@ pub(crate) fn decode_attention(
     unsafe {
         b.launch(LaunchConfig {
             grid_dim: (split_blocks, splits_u, 1),
-            block_dim: (128, 1, 1),
+            block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         })
     }
