@@ -1153,7 +1153,13 @@ impl Weights {
         let long = decoding
             .iter()
             .any(|&i| spans[i].start + 1 >= attn_kernel_min_len());
-        let min_batch = if device.is_cuda() && aie_kernels::enabled() && long {
+        // the shapes the kernel takes (it declines others, and a single
+        // sequence is cheaper on the gather path then)
+        let fits = c.head_dim % 32 == 0
+            && c.head_dim <= 256
+            && c.n_head_kv > 0
+            && c.n_head / c.n_head_kv <= 16;
+        let min_batch = if device.is_cuda() && aie_kernels::enabled() && long && fits {
             1
         } else {
             2
