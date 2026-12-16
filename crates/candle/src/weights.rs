@@ -1155,7 +1155,7 @@ impl Weights {
             .any(|&i| spans[i].start + 1 >= attn_kernel_min_len());
         // the shapes the kernel takes (it declines others, and a single
         // sequence is cheaper on the gather path then)
-        let fits = c.head_dim % 32 == 0
+        let fits = c.head_dim.is_multiple_of(32)
             && c.head_dim <= 256
             && c.n_head_kv > 0
             && c.n_head / c.n_head_kv <= 16;
