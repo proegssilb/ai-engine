@@ -24,8 +24,10 @@
 
 #[cfg(feature = "cuda")]
 mod cuda;
+mod moe;
 mod routing;
 
+pub use moe::moe_ffn;
 pub use routing::{Routing, set_reference_nudge, topk_softmax};
 
 use std::sync::atomic::{AtomicU8, Ordering};

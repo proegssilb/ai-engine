@@ -1,0 +1,167 @@
+//! The MoE feed-forward (SiLU-gated experts) for a few tokens at a time.
+
+use crate::Routing;
+use candle_core::quantized::QTensor;
+use candle_core::{Result, Tensor};
+
+/// `out[t] = sum_j w[t,j] * down_e (silu(gate_e x_t) * up_e x_t)` over the
+/// experts `e = ids[t,j]` that `routing` picked for each token: the whole
+/// MoE layer after routing, for `xs` `[tokens, width]` in F32.
+///
+/// `gate` and `up` are `[experts, ff, width]` stacks of one type, `down` is
+/// `[experts, width, ff]`; Q8_0, Q4_K, Q5_K and Q6_K are taken. Four kernel
+/// launches; the activations are rounded to 8 bits per value on the way in,
+/// as in candle's own `moe_gemm_gguf` decode path.
+///
+/// `Ok(None)` when the kernels are off, the crate was built without `cuda`,
+/// or the inputs are not ones the kernels take (another device, type or
+/// shape); the caller then does it another way. Meant for decoding: it reads
+/// every picked expert's rows once per token, where a prefill kernel tiles
+/// tokens to reuse them.
+pub fn moe_ffn(
+    xs: &Tensor,
+    routing: &Routing,
+    gate: &QTensor,
+    up: &QTensor,
+    down: &QTensor,
+) -> Result<Option<Tensor>> {
+    #[cfg(feature = "cuda")]
+    if crate::enabled()
+        && crate::cuda::moe_ffn_supported(xs, &routing.ids, gate, up, down).is_some()
+    {
+        return crate::cuda::moe_ffn(xs, &routing.ids, &routing.weights, gate, up, down).map(Some);
+    }
+    let _ = (xs, routing, gate, up, down);
+    Ok(None)
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::*;
+    use candle_core::quantized::GgmlDType;
+    use candle_core::{DType, Device};
+
+    /// Deterministic values in [-1, 1).
+    fn values(n: usize, salt: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i * 2_654_435_761 + salt * 97) % 2001) as f32 / 1000.0) - 1.0)
+            .collect()
+    }
+
+    fn stack(
+        dims: (usize, usize, usize),
+        dtype: GgmlDType,
+        salt: usize,
+        gpu: &Device,
+    ) -> (QTensor, Vec<f32>) {
+        let v = values(dims.0 * dims.1 * dims.2, salt);
+        let t = Tensor::from_vec(v, dims, gpu).unwrap();
+        let q = QTensor::quantize(&t, dtype).unwrap();
+        // the reference uses the quantized weights too
+        let back = q
+            .dequantize(&Device::Cpu)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1()
+            .unwrap();
+        (q, back)
+    }
+
+    fn dot(a: &[f32], b: &[f32]) -> f32 {
+        a.iter().zip(b).map(|(x, y)| x * y).sum()
+    }
+
+    #[test]
+    fn the_kernels_match_plain_rust() {
+        let Ok(gpu) = Device::new_cuda(0) else {
+            eprintln!("no CUDA device: skipped");
+            return;
+        };
+        let (n_exp, ff, width) = (6, 256, 512);
+        for (gtype, dtype, tokens, k) in [
+            (GgmlDType::Q4K, GgmlDType::Q6K, 1, 2),
+            (GgmlDType::Q4K, GgmlDType::Q4K, 3, 4),
+            (GgmlDType::Q5K, GgmlDType::Q8_0, 2, 1),
+            (GgmlDType::Q8_0, GgmlDType::Q6K, 5, 6),
+        ] {
+            let (gate, g) = stack((n_exp, ff, width), gtype, 1, &gpu);
+            let (up, u) = stack((n_exp, ff, width), gtype, 2, &gpu);
+            let (down, d) = stack((n_exp, width, ff), dtype, 3, &gpu);
+            let x = values(tokens * width, 4);
+            let xs = Tensor::from_vec(x.clone(), (tokens, width), &gpu).unwrap();
+            // expert (t + j) % n_exp, weight 1 / (j + 1)
+            let ids: Vec<u32> = (0..tokens * k)
+                .map(|p| ((p / k + p % k) % n_exp) as u32)
+                .collect();
+            let w: Vec<f32> = (0..tokens * k).map(|p| 1.0 / (p % k + 1) as f32).collect();
+            let routing = Routing {
+                ids: Tensor::from_vec(ids.clone(), (tokens, k), &gpu).unwrap(),
+                weights: Tensor::from_vec(w.clone(), (tokens, k), &gpu).unwrap(),
+            };
+            let got = moe_ffn(&xs, &routing, &gate, &up, &down)
+                .unwrap()
+                .expect("the kernels take these");
+            assert_eq!(got.dims(), &[tokens, width]);
+            assert_eq!(got.dtype(), DType::F32);
+            let got: Vec<Vec<f32>> = got.to_vec2().unwrap();
+
+            for t in 0..tokens {
+                let xt = &x[t * width..(t + 1) * width];
+                let mut want = vec![0.0f32; width];
+                for j in 0..k {
+                    let e = ids[t * k + j] as usize;
+                    let act: Vec<f32> = (0..ff)
+                        .map(|r| {
+                            let at = (e * ff + r) * width;
+                            let a = dot(&g[at..at + width], xt);
+                            let b = dot(&u[at..at + width], xt);
+                            a / (1.0 + (-a).exp()) * b
+                        })
+                        .collect();
+                    for (r, o) in want.iter_mut().enumerate() {
+                        let at = (e * width + r) * ff;
+                        *o += w[t * k + j] * dot(&d[at..at + ff], &act);
+                    }
+                }
+                let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                let err = got[t]
+                    .iter()
+                    .zip(&want)
+                    .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                // the activations go through 8-bit rounding twice
+                assert!(
+                    err <= 0.03 * scale,
+                    "{gtype:?}/{dtype:?} token {t}: error {err} vs scale {scale}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn other_inputs_are_declined() {
+        let Ok(gpu) = Device::new_cuda(0) else {
+            return;
+        };
+        let (gate, _) = stack((2, 256, 512), GgmlDType::Q4K, 1, &gpu);
+        let (up, _) = stack((2, 256, 512), GgmlDType::Q4K, 2, &gpu);
+        let (down, _) = stack((2, 512, 256), GgmlDType::Q6K, 3, &gpu);
+        let routing = Routing {
+            ids: Tensor::zeros((1, 1), DType::U32, &gpu).unwrap(),
+            weights: Tensor::ones((1, 1), DType::F32, &gpu).unwrap(),
+        };
+        // on the CPU, or the wrong width
+        let cpu = Tensor::zeros((1, 512), DType::F32, &Device::Cpu).unwrap();
+        assert!(
+            moe_ffn(&cpu, &routing, &gate, &up, &down)
+                .unwrap()
+                .is_none()
+        );
+        let wrong = Tensor::zeros((1, 256), DType::F32, &gpu).unwrap();
+        assert!(
+            moe_ffn(&wrong, &routing, &gate, &up, &down)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
