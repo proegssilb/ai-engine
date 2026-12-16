@@ -556,6 +556,22 @@ struct DecodeGroup {
     mask_swa: Option<Tensor>,
 }
 
+/// The context length from which decoding rows attend with
+/// `aie_kernels::decode_attention` instead of gathering their cache. The
+/// kernel's cost hardly grows with the context, the gather's does: on a
+/// V100 with Qwen3-30B-A3B one sequence decoded 6% slower with the kernel at
+/// 570 positions, 23% faster at 2040 and 29% at 4140 (break-even about
+/// 900). `AIE_CANDLE_ATTN_KERNEL_MIN_LEN=<n>` overrides it (read once).
+fn attn_kernel_min_len() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("AIE_CANDLE_ATTN_KERNEL_MIN_LEN")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1024)
+    })
+}
+
 /// The sequences that add one token each (decoding), in groups whose longest
 /// cache is at most twice the shortest, so that padding to the longest costs
 /// less than twice the real work. Built once per step.
@@ -1132,9 +1148,12 @@ impl Weights {
         };
         // two or more sequences adding one token each are attended together;
         // on a GPU with our attention kernel, which reads the pool in place,
-        // a single one is too
+        // a single one with a long enough context is too
         let decoding: Vec<usize> = (0..spans.len()).filter(|&i| spans[i].n == 1).collect();
-        let min_batch = if device.is_cuda() && aie_kernels::enabled() {
+        let long = decoding
+            .iter()
+            .any(|&i| spans[i].start + 1 >= attn_kernel_min_len());
+        let min_batch = if device.is_cuda() && aie_kernels::enabled() && long {
             1
         } else {
             2
@@ -1510,18 +1529,21 @@ impl Weights {
                 let end = spans[i].start + 1;
                 pool.mark_written(work[i].kv, end);
             }
-            // our kernel reads the pool in place; otherwise gather and attend
+            // our kernel reads the pool in place (worth it past a short
+            // context); otherwise gather and attend
             let (k_pool, v_pool) = pool.layer(il);
-            if let Some(o) = aie_kernels::decode_attention(
-                &qd.squeeze(2)?,
-                k_pool,
-                v_pool,
-                &d.gather,
-                &d.lens,
-                d.max_len,
-                score_scale as f32,
-                if sliding { c.sliding_window } else { None },
-            )? {
+            if d.max_len >= attn_kernel_min_len()
+                && let Some(o) = aie_kernels::decode_attention(
+                    &qd.squeeze(2)?,
+                    k_pool,
+                    v_pool,
+                    &d.gather,
+                    &d.lens,
+                    d.max_len,
+                    score_scale as f32,
+                    if sliding { c.sliding_window } else { None },
+                )?
+            {
                 outs.push(o);
                 continue;
             }

@@ -1,6 +1,8 @@
 //! Our own CUDA kernels (`aie-kernels`) against their candle-op references,
 //! on a real model on the first GPU. Needs the `cuda` feature, a GPU, and
 //! `AIE_CANDLE_TEST_MODELS` (see `real_models.rs`); otherwise it does nothing.
+//! The prompts are short, so set `AIE_CANDLE_ATTN_KERNEL_MIN_LEN=1` to
+//! include the decode-attention kernel (it is used from 1024 positions).
 //!
 //! The model generates 64 tokens greedily with the kernels; then it is fed
 //! the prompt and those tokens one at a time three ways: with the kernels,
