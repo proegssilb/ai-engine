@@ -10,8 +10,12 @@
 //! rounding, and a near tie between two experts in any of 48 layers can
 //! route a token differently. The nudged run measures how far such
 //! rounding-sized changes move the final logits on this model: the kernel
-//! must stay within a small multiple of that, agree on the top token at
-//! least 62 of 64 steps, and miss only on near ties (gap under 0.5).
+//! must stay within a small multiple of that (typical logit difference at
+//! most 3x the nudge's), miss the top token only on near ties (gap under
+//! 0.5), and, over all prompts together, miss it on at most 3x the nudge's
+//! misses plus 4, and never on more than 1 step in 32. A
+//! per-prompt count is too small to tell: on 8 prompts the kernels missed 8
+//! of 512 steps, the nudge 4.
 
 #![cfg(feature = "cuda")]
 
@@ -26,6 +30,8 @@ use std::sync::Arc;
 const PROMPTS: &[&str] = &[
     "Write a short story about a lighthouse keeper who finds a message in a bottle.",
     "Explain why the square root of 2 is irrational.",
+    "Write a Rust function that merges two sorted vectors into one sorted vector.",
+    "Compare TCP and UDP, and say when you would use each.",
 ];
 const STEPS: usize = 64;
 
@@ -125,6 +131,7 @@ fn kernels_match_the_reference_on_real_models() {
     }
     for path in std::env::split_paths(&list) {
         let model = load(&path);
+        let (mut steps, mut kernel_misses, mut nudge_misses) = (0, 0, 0);
         for text in PROMPTS {
             let prompt = model.tokenize(text, true).unwrap();
             aie_kernels::set_enabled(true);
@@ -147,12 +154,9 @@ fn kernels_match_the_reference_on_real_models() {
                 "{} {text:?}\n  kernel vs reference: {kernel}\n  nudged reference vs reference: {noise}",
                 path.display()
             );
-            let n = with.len();
-            assert!(
-                kernel.agree + 2 >= n,
-                "only {} of {n} steps agree",
-                kernel.agree
-            );
+            steps += kernel.steps;
+            kernel_misses += kernel.steps - kernel.agree;
+            nudge_misses += noise.steps - noise.agree;
             assert!(
                 kernel.worst_gap < 0.5,
                 "a miss {} logits below the top is not a near tie",
@@ -168,5 +172,15 @@ fn kernels_match_the_reference_on_real_models() {
                 noise.median
             );
         }
+        eprintln!(
+            "{}: top token missed on {kernel_misses} of {steps} steps (nudge: {nudge_misses})",
+            path.display()
+        );
+        let allowed = (3 * nudge_misses + 4).min(steps / 32);
+        assert!(
+            kernel_misses <= allowed,
+            "the kernels missed the top token on {kernel_misses} of {steps} steps \
+             (allowed {allowed}; a rounding-sized nudge missed {nudge_misses})"
+        );
     }
 }

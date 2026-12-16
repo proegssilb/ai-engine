@@ -1,7 +1,7 @@
 //! The whole-GPU MoE layer: candle-transformers' `FusedMoeGGUF`, with the
 //! routing (softmax, top k, weights) done by one `aie-kernels` launch instead
-//! of seven candle ops. The expert matmuls are still candle's
-//! `moe_gemm_gguf`.
+//! of seven candle ops. For a few tokens (decode) the experts run in
+//! `aie_kernels::moe_ffn` too; a prefill uses candle's `moe_gemm_gguf`.
 
 use candle_core::quantized::QTensor;
 use candle_core::{D, DType, Result, Tensor};
@@ -32,6 +32,20 @@ impl FusedMoe {
         let logits = self.gate.forward(&xs)?;
         let routing =
             aie_kernels::topk_softmax(&logits, self.num_experts_per_tok, self.norm_topk_prob)?;
+        // A few tokens: the whole layer in four launches of our own (the
+        // kernels are SiLU-gated); otherwise candle's moe_gemm_gguf below.
+        if !is_prefill
+            && matches!(self.act, Activation::Silu)
+            && let Some(ys) = aie_kernels::moe_ffn(
+                &xs,
+                &routing,
+                &self.gate_experts,
+                &self.up_experts,
+                &self.down_experts,
+            )?
+        {
+            return ys.to_dtype(original_dtype);
+        }
         // (expert, slot) pairs ordered by expert, as moe_gemm_gguf wants them
         let (expert_ids, sorted_token_ids) = routing.ids.flatten_all()?.sort_last_dim(true)?;
         let gemm = |input: &Tensor, experts: &QTensor, weights: &Option<Tensor>| {
