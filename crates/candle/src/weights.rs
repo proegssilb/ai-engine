@@ -548,6 +548,10 @@ struct DecodeGroup {
     write: Tensor,
     /// Pool rows to read, padded (see `BlockPool::gather_index`).
     gather: Tensor,
+    /// Each sequence's length, the new position included (U32), and the
+    /// longest: what `aie_kernels::decode_attention` reads `gather` with.
+    lens: Tensor,
+    max_len: usize,
     mask_full: Option<Tensor>,
     mask_swa: Option<Tensor>,
 }
@@ -1126,9 +1130,16 @@ impl Weights {
         } else {
             None
         };
-        // two or more sequences adding one token each are attended together
+        // two or more sequences adding one token each are attended together;
+        // on a GPU with our attention kernel, which reads the pool in place,
+        // a single one is too
         let decoding: Vec<usize> = (0..spans.len()).filter(|&i| spans[i].n == 1).collect();
-        let decode = if decoding.len() >= 2 {
+        let min_batch = if device.is_cuda() && aie_kernels::enabled() {
+            1
+        } else {
+            2
+        };
+        let decode = if decoding.len() >= min_batch {
             Some(self.decode_tables(device, spans, work, pool, &decoding)?)
         } else {
             None
@@ -1204,11 +1215,14 @@ impl Weights {
             } else {
                 Some(Tensor::from_slice(&r, r.len(), device)?)
             };
+            let lens_t: Vec<u32> = lens.iter().map(|&l| l as u32).collect();
             groups.push(DecodeGroup {
                 spans: g.clone(),
                 rows,
                 write,
                 gather,
+                lens: Tensor::from_vec(lens_t, lens.len(), device)?,
+                max_len,
                 mask_full,
                 mask_swa,
             });
@@ -1495,6 +1509,21 @@ impl Weights {
             for &i in &d.spans {
                 let end = spans[i].start + 1;
                 pool.mark_written(work[i].kv, end);
+            }
+            // our kernel reads the pool in place; otherwise gather and attend
+            let (k_pool, v_pool) = pool.layer(il);
+            if let Some(o) = aie_kernels::decode_attention(
+                &qd.squeeze(2)?,
+                k_pool,
+                v_pool,
+                &d.gather,
+                &d.lens,
+                d.max_len,
+                score_scale as f32,
+                if sliding { c.sliding_window } else { None },
+            )? {
+                outs.push(o);
+                continue;
             }
             let (k_all, v_all) = pool.gather_rows(il, &d.gather, n)?;
             let mask = if sliding { &d.mask_swa } else { &d.mask_full };

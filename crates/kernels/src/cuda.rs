@@ -367,3 +367,188 @@ pub(crate) fn moe_ffn(
         false,
     ))
 }
+
+/// Positions per split of `cuda/decode_attention.cu`.
+const ATTN_CHUNK: usize = 64;
+/// Its limits: query heads per kv head, and head size.
+pub(crate) const ATTN_MAX_GROUP: usize = 16;
+pub(crate) const ATTN_MAX_DIM: usize = 256;
+
+/// `cuda/decode_attention.cu`. The caller ([`crate::decode_attention`]) has
+/// checked shapes and types; the limits the kernels rely on are checked
+/// again here.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    rows: &Tensor,
+    lens: &Tensor,
+    max_len: usize,
+    scale: f32,
+    window: Option<usize>,
+) -> Result<Tensor> {
+    let (seqs, n_head, dim) = q.dims3()?;
+    let (slots, n_kv, dim_k) = k.dims3()?;
+    let group = n_head.checked_div(n_kv).unwrap_or(0);
+    if dim_k != dim
+        || v.dims3()? != (slots, n_kv, dim)
+        || group == 0
+        || group * n_kv != n_head
+        || group > ATTN_MAX_GROUP
+        || dim == 0
+        || dim % 32 != 0
+        || dim > ATTN_MAX_DIM
+        || max_len == 0
+        || rows.dims1()? != seqs * max_len
+        || lens.dims1()? != seqs
+        || [q, k, v].iter().any(|t| t.dtype() != DType::F32)
+        || [rows, lens].iter().any(|t| t.dtype() != DType::U32)
+        || !k.is_contiguous()
+        || !v.is_contiguous()
+    {
+        bail!("decode_attention kernel: unsupported inputs");
+    }
+    if seqs == 0 {
+        return Tensor::zeros((0, n_head * dim), DType::F32, q.device());
+    }
+    let splits = max_len.div_ceil(ATTN_CHUNK);
+    let msg = |w: &str| candle_core::Error::msg(format!("decode_attention: {w} too large"));
+    let (n_kv_i, group_i, dim_i) = (n_kv as i32, group as i32, dim as i32);
+    let max_len_i = i32::try_from(max_len).map_err(|_| msg("max_len"))?;
+    let splits_i = i32::try_from(splits).map_err(|_| msg("splits"))?;
+    let slots_u = u32::try_from(slots).map_err(|_| msg("pool"))?;
+    let window_i = match window {
+        Some(w) => i32::try_from(w).unwrap_or(i32::MAX).max(1),
+        None => 0,
+    };
+    let split_blocks = u32::try_from(seqs * n_kv).map_err(|_| msg("seqs"))?;
+    let combine_blocks = u32::try_from(seqs * n_head).map_err(|_| msg("seqs"))?;
+    let splits_u = u32::try_from(splits)
+        .ok()
+        .filter(|s| *s <= 65_535)
+        .ok_or_else(|| msg("max_len"))?;
+    let part_rows = seqs
+        .checked_mul(n_head)
+        .and_then(|n| n.checked_mul(splits))
+        .ok_or_else(|| msg("scratch"))?;
+    let acc_len = part_rows.checked_mul(dim).ok_or_else(|| msg("scratch"))?;
+    let out_len = seqs * n_head * dim;
+
+    let q = q.contiguous()?;
+    let rows = rows.contiguous()?;
+    let lens = lens.contiguous()?;
+    let (q_s, q_l) = q.storage_and_layout();
+    let (k_s, k_l) = k.storage_and_layout();
+    let (v_s, v_l) = v.storage_and_layout();
+    let (r_s, r_l) = rows.storage_and_layout();
+    let (n_s, n_l) = lens.storage_and_layout();
+    let (
+        Storage::Cuda(qc),
+        Storage::Cuda(kc),
+        Storage::Cuda(vc),
+        Storage::Cuda(rc),
+        Storage::Cuda(nc),
+    ) = (&*q_s, &*k_s, &*v_s, &*r_s, &*n_s)
+    else {
+        bail!("decode_attention kernel: inputs are not on a CUDA device");
+    };
+    let dev: CudaDevice = qc.device().clone();
+    let span = |l: &candle_core::Layout, n: usize| l.start_offset()..l.start_offset() + n;
+    let qv = qc.as_cuda_slice::<f32>()?.slice(span(q_l, out_len));
+    let kv = kc
+        .as_cuda_slice::<f32>()?
+        .slice(span(k_l, slots * n_kv * dim));
+    let vv = vc
+        .as_cuda_slice::<f32>()?
+        .slice(span(v_l, slots * n_kv * dim));
+    let rv = rc.as_cuda_slice::<u32>()?.slice(span(r_l, seqs * max_len));
+    let nv = nc.as_cuda_slice::<u32>()?.slice(span(n_l, seqs));
+
+    let load = |name: &str| {
+        dev.get_or_load_custom_func(name, "aie_decode_attention", ptx::DECODE_ATTENTION)
+    };
+    let split_k = load("aie_decode_attn_split")?;
+    let combine_k = load("aie_decode_attn_combine")?;
+
+    // SAFETY: allocation only. The split launch writes acc and ml for every
+    // (seq, kv head, split, head of the group[, element]): block (b, g, s)
+    // writes all group * dim acc values and all group (m, l) pairs of its
+    // part, and the grid covers every b < seqs, g < n_kv, s < splits. The
+    // combine launch writes out[(b * n_head + h) * dim + e] for every b, h
+    // (one block each) and e < dim (one thread each). Nothing is read before
+    // it is written.
+    let mut acc = unsafe { dev.alloc::<f32>(acc_len)? };
+    // SAFETY: as for `acc`.
+    let mut ml = unsafe { dev.alloc::<f32>(part_rows * 2)? };
+    // SAFETY: as for `acc`.
+    let mut out = unsafe { dev.alloc::<f32>(out_len)? };
+
+    let mut b = split_k.builder();
+    b.arg(&qv);
+    b.arg(&kv);
+    b.arg(&vv);
+    b.arg(&rv);
+    b.arg(&nv);
+    b.arg(&mut acc);
+    b.arg(&mut ml);
+    b.arg(&n_kv_i);
+    b.arg(&group_i);
+    b.arg(&dim_i);
+    b.arg(&max_len_i);
+    b.arg(&splits_i);
+    b.arg(&slots_u);
+    b.arg(&scale);
+    b.arg(&window_i);
+    // SAFETY: arguments match `aie_decode_attn_split(const float* q, const
+    // float* k, const float* v, const uint32_t* rows, const uint32_t* lens,
+    // float* acc, float* ml, int n_kv, int group, int dim, int max_len, int
+    // splits, unsigned slots, float scale, int window)` in order and type.
+    // Reads: q[(b * n_head + g * group + j) * dim + e] < seqs * n_head * dim
+    // (the q slice); rows[b * max_len + p] for p < len <= max_len (the kernel
+    // clamps len), inside seqs * max_len; lens[b], b < seqs; k and v rows
+    // only for row < slots (checked in the kernel), element
+    // (row * n_kv + g) * dim + e < slots * n_kv * dim (the k/v slices). The
+    // shared arrays hold MAX_GROUP * 256 queries and MAX_GROUP * CHUNK scores:
+    // group <= 16 and dim <= 256 were checked above, and dim % 32 == 0 makes
+    // the per-lane share dim / 32 <= 8 = MAX_PER_LANE. Writes stay inside
+    // acc (part_rows * dim) and ml (part_rows * 2), as for the allocation.
+    unsafe {
+        b.launch(LaunchConfig {
+            grid_dim: (split_blocks, splits_u, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        })
+    }
+    .w()?;
+
+    let mut b = combine_k.builder();
+    b.arg(&acc);
+    b.arg(&ml);
+    b.arg(&mut out);
+    b.arg(&n_kv_i);
+    b.arg(&group_i);
+    b.arg(&dim_i);
+    b.arg(&splits_i);
+    // SAFETY: arguments match `aie_decode_attn_combine(const float* acc,
+    // const float* ml, float* out, int n_kv, int group, int dim, int splits)`.
+    // Block b * n_head + h (grid seqs * n_head) reads the splits of its head
+    // inside acc/ml as written above, and thread e < dim (block of dim
+    // threads; the kernel returns for e >= dim) writes one element of out.
+    unsafe {
+        b.launch(LaunchConfig {
+            grid_dim: (combine_blocks, 1, 1),
+            block_dim: (dim as u32, 1, 1),
+            shared_mem_bytes: 0,
+        })
+    }
+    .w()?;
+
+    drop((q_s, k_s, v_s, r_s, n_s));
+    Ok(Tensor::from_storage(
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev)),
+        (seqs, n_head * dim),
+        BackpropOp::none(),
+        false,
+    ))
+}
