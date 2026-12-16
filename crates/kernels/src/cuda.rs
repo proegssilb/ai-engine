@@ -145,9 +145,15 @@ pub(crate) fn moe_ffn_supported(
         && [gate.device(), up.device(), down.device()]
             .iter()
             .all(|d| d.same_device(xs.device()));
+    // one launch's grid takes at most 65535 (token, expert) pairs
+    let (tokens, k) = ids.dims2().ok()?;
+    let x_tokens = xs.dims2().ok()?.0;
+    let pairs_fit =
+        k > 0 && tokens == x_tokens && tokens.checked_mul(k).is_some_and(|p| p <= 65_535);
     let (_, gq) = moe_suffix(gate.dtype())?;
     let (_, dq) = moe_suffix(down.dtype())?;
-    (ok && n_exp > 0 && width > 0 && ff > 0 && width % gq == 0 && ff % dq == 0).then_some(())
+    (ok && pairs_fit && n_exp > 0 && width > 0 && ff > 0 && width % gq == 0 && ff % dq == 0)
+        .then_some(())
 }
 
 /// The device pointer of a weight stack `[n_exp, rows, cols]`, after checking
@@ -260,13 +266,13 @@ pub(crate) fn moe_ffn(
     // since width and ff are multiples of a block size >= 32); gate_up writes
     // act[p * ff + row] for every p < pairs, row < ff; down writes
     // out[t * width + row] for every t < tokens, row < width.
-    let xq = unsafe { dev.alloc::<u8>(xq_bytes)? };
+    let mut xq = unsafe { dev.alloc::<u8>(xq_bytes)? };
     // SAFETY: as for `xq`.
-    let act = unsafe { dev.alloc::<f32>(act_elems)? };
+    let mut act = unsafe { dev.alloc::<f32>(act_elems)? };
     // SAFETY: as for `xq`.
-    let actq = unsafe { dev.alloc::<u8>(actq_bytes)? };
+    let mut actq = unsafe { dev.alloc::<u8>(actq_bytes)? };
     // SAFETY: as for `xq`.
-    let out = unsafe { dev.alloc::<f32>(x_elems)? };
+    let mut out = unsafe { dev.alloc::<f32>(x_elems)? };
 
     let rows4 = |rows: usize| {
         u32::try_from(rows.div_ceil(4))
@@ -295,7 +301,7 @@ pub(crate) fn moe_ffn(
     // 1: x -> xq
     let mut b = quantize.builder();
     b.arg(&x);
-    b.arg(&xq);
+    b.arg(&mut xq);
     b.arg(&width_i);
     // SAFETY: `aie_quantize_q8_1(const float* x, block_q8_1* y, int cols)`.
     // The grid covers rows < tokens (y) and ix < cols (threads past cols
@@ -310,7 +316,7 @@ pub(crate) fn moe_ffn(
     b.arg(&up_p);
     b.arg(&xq);
     b.arg(&id);
-    b.arg(&act);
+    b.arg(&mut act);
     b.arg(&k_i);
     b.arg(&n_exp_i);
     b.arg(&ff_i);
@@ -328,7 +334,7 @@ pub(crate) fn moe_ffn(
     // 3: act -> actq
     let mut b = quantize.builder();
     b.arg(&act);
-    b.arg(&actq);
+    b.arg(&mut actq);
     b.arg(&ff_i);
     // SAFETY: as step 1, with pairs rows of ff (ff % 32 == 0).
     unsafe { b.launch(quant_cfg(pairs_u, ff)?) }.w()?;
@@ -339,7 +345,7 @@ pub(crate) fn moe_ffn(
     b.arg(&actq);
     b.arg(&id);
     b.arg(&wt);
-    b.arg(&out);
+    b.arg(&mut out);
     b.arg(&k_i);
     b.arg(&n_exp_i);
     b.arg(&width_i);
