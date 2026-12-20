@@ -1,10 +1,14 @@
-//! Launching the kernels in `cuda/`. All of this crate's `unsafe` is here.
+//! Launching the kernels in `cuda/`. The launching itself is in
+//! [`crate::launch`]; what is here is each kernel's description (an
+//! `unsafe impl` of [`Kernel`], the only `unsafe` in this file) and the safe
+//! functions that check shapes, collect buffers and call [`launch`].
 
 #![allow(unsafe_code)]
 
+use crate::launch::{Arg, Kernel, Ty, block, grid, int, launch, product, take};
 use candle_core::backend::BackendStorage;
-use candle_core::cuda::cudarc::driver::{CudaStream, LaunchConfig, PushKernelArg};
-use candle_core::cuda::{CudaDevice, WrapErr};
+use candle_core::cuda::CudaDevice;
+use candle_core::cuda::cudarc::driver::LaunchConfig;
 use candle_core::op::BackpropOp;
 use candle_core::quantized::{GgmlDType, QTensor};
 use candle_core::{CudaStorage, DType, Result, Storage, Tensor, bail};
@@ -13,14 +17,78 @@ mod ptx {
     include!(concat!(env!("OUT_DIR"), "/ptx.rs"));
 }
 
+/// Error unless `ok`; the message names the kernel and what was wrong.
+fn require(ok: bool, what: &str) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        bail!("kernel launch: {what}")
+    }
+}
+
+// ---- routing -------------------------------------------------------------
+
 /// `cuda/routing.cu` keeps up to 8 experts per lane of a 32-lane warp.
 pub(crate) const ROUTING_MAX_EXPERTS: usize = 256;
 /// ... and lane j keeps the j-th pick.
 pub(crate) const ROUTING_MAX_K: usize = 32;
 
+/// `topk_softmax_f32(logits, ids, weights, n_tok, n_exp, k, normalize)`.
+struct TopkSoftmax;
+
+// SAFETY: `cuda/routing.cu`, `topk_softmax_f32`. One warp per token (warp =
+// global thread index / 32, taken from `threadIdx.x` and `blockIdx.x`
+// only, hence the 1-D grid and block below) and warps >= n_tok return
+// before touching anything, so it reads row `warp` of `logits` only for
+// warp < n_tok and e < n_exp (n_tok * n_exp elements), and lane j < k
+// writes element warp * k + j of `ids` and `weights` (n_tok * k elements).
+// The per-lane arrays hold 8 experts per lane, which is why n_exp <= 256
+// and k <= 32 are checked; with a grid of at least n_tok warps, every
+// warp < n_tok writes all of its k elements, i.e. every element of the
+// outputs. Whole warps take part in the shuffles because the block size is
+// a multiple of 32.
+unsafe impl Kernel for TopkSoftmax {
+    const MODULE: &'static str = "aie_routing";
+    const PTX: &'static str = ptx::ROUTING;
+    const PARAMS: &'static [Ty] = &[
+        Ty::F32In,
+        Ty::U32Out,
+        Ty::F32Out,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+    ];
+
+    fn entry(&self) -> String {
+        "topk_softmax_f32".into()
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (n_tok, n_exp, k) = (int(args, 3)?, int(args, 4)?, int(args, 5)?);
+        let [gx, gy, gz] = grid(cfg);
+        let [bx, by, bz] = block(cfg);
+        require(
+            (1..=ROUTING_MAX_EXPERTS).contains(&n_exp)
+                && (1..=ROUTING_MAX_K.min(n_exp)).contains(&k),
+            "topk_softmax: n_exp or k out of range",
+        )?;
+        require(
+            bx % 32 == 0 && bx > 0 && by == 1 && bz == 1 && gy == 1 && gz == 1,
+            "topk_softmax: needs a 1-D grid of 1-D blocks of whole warps",
+        )?;
+        require(
+            product(&[gx, bx])? / 32 >= n_tok,
+            "topk_softmax: grid has fewer warps than tokens",
+        )?;
+        let out = product(&[n_tok, k])?;
+        Ok(vec![product(&[n_tok, n_exp])?, out, out])
+    }
+}
+
 /// `topk_softmax_f32`: see `cuda/routing.cu`. The caller has checked the
-/// dtype, the device and the limits above; they are checked again here
-/// because the launch's soundness rests on them.
+/// dtype, the device and the limits above; they are checked again by
+/// `TopkSoftmax::extents`.
 pub(crate) fn topk_softmax(logits: &Tensor, k: usize, normalize: bool) -> Result<(Tensor, Tensor)> {
     let (n_tok, n_exp) = logits.dims2()?;
     if logits.dtype() != DType::F32
@@ -60,67 +128,230 @@ pub(crate) fn topk_softmax(logits: &Tensor, k: usize, normalize: bool) -> Result
     let dev: CudaDevice = cuda.device().clone();
     let src = cuda.as_cuda_slice::<f32>()?;
     let src = src.slice(layout.start_offset()..layout.start_offset() + n_tok * n_exp);
-    let func = dev.get_or_load_custom_func("topk_softmax_f32", "aie_routing", ptx::ROUTING)?;
 
-    // SAFETY: allocation only; the memory is uninitialised until the launch
-    // below, which writes every one of the n_tok * k elements of both (lane
-    // j < k of the warp for token t writes element t * k + j), and neither
-    // is read before that.
-    let ids = unsafe { dev.alloc::<u32>(out_len)? };
-    // SAFETY: as for `ids`.
-    let weights = unsafe { dev.alloc::<f32>(out_len)? };
-
-    let (n_exp_i, k_i, norm_i) = (n_exp as i32, k as i32, i32::from(normalize));
-    let mut b = func.builder();
-    b.arg(&src);
-    b.arg(&ids);
-    b.arg(&weights);
-    b.arg(&n_tok_i);
-    b.arg(&n_exp_i);
-    b.arg(&k_i);
-    b.arg(&norm_i);
     let cfg = LaunchConfig {
         grid_dim: (blocks, 1, 1),
         block_dim: (128, 1, 1),
         shared_mem_bytes: 0,
     };
-    // SAFETY: the seven arguments match `topk_softmax_f32`'s signature in
-    // order and type (const float*, uint32_t*, float*, then four ints).
-    // `src` holds exactly n_tok * n_exp floats (sliced above) and the kernel
-    // reads row t only for t < n_tok and only experts e < n_exp; it writes
-    // ids/weights at t * k + j for t < n_tok, j < k, inside the n_tok * k
-    // elements allocated. n_exp <= 256 and k <= 32 were checked above, the
-    // limits the kernel's per-lane arrays rely on. The kernel clamps every
-    // logit to a finite value, so each pick is an expert < n_exp even for
-    // NaN or infinite input (candle's expert kernels index by these ids). The launch is queued on
-    // the device's stream, after the work that produced `logits`; the
-    // buffers outlive it because candle's stream orders their reuse.
-    unsafe { b.launch(cfg) }.w()?;
+    let args = [
+        Arg::InF32(src),
+        Arg::OutU32(out_len),
+        Arg::OutF32(out_len),
+        Arg::I32(n_tok_i),
+        Arg::I32(n_exp as i32),
+        Arg::I32(k as i32),
+        Arg::I32(i32::from(normalize)),
+    ];
+    let [ids, weights] = take(launch(&dev, &TopkSoftmax, &args, cfg)?)?;
     drop(storage);
 
     let wrap = |s: CudaStorage| {
         Tensor::from_storage(Storage::Cuda(s), (n_tok, k), BackpropOp::none(), false)
     };
     Ok((
-        wrap(CudaStorage::wrap_cuda_slice(ids, dev.clone())),
-        wrap(CudaStorage::wrap_cuda_slice(weights, dev)),
+        wrap(CudaStorage::wrap_cuda_slice(ids.into_u32()?, dev.clone())),
+        wrap(CudaStorage::wrap_cuda_slice(weights.into_f32()?, dev)),
     ))
 }
 
-/// Bytes of one q8_1 block (`half2` scale and sum, 32 `int8`).
+// ---- moe_ffn -------------------------------------------------------------
+
+/// Bytes of one q8_1 block (`half2` scale and sum, 32 `int8`; `gguf.cuh`
+/// asserts the size).
 const Q8_1_BLOCK_BYTES: usize = 36;
 /// Elements per q8_1 block.
 const Q8_1_BLOCK: usize = 32;
 
-/// The kernel family for a weight type in `cuda/moe_ffn.cu`, with its block
-/// size in elements.
-fn moe_suffix(dtype: GgmlDType) -> Option<(&'static str, usize)> {
-    match dtype {
-        GgmlDType::Q8_0 => Some(("q8_0", 32)),
-        GgmlDType::Q4K => Some(("q4k", 256)),
-        GgmlDType::Q5K => Some(("q5k", 256)),
-        GgmlDType::Q6K => Some(("q6k", 256)),
-        _ => None,
+/// A weight type `cuda/moe_ffn.cu` has kernels for.
+#[derive(Clone, Copy)]
+struct MoeQuant {
+    /// The suffix of the kernels' names.
+    suffix: &'static str,
+    /// Elements per block.
+    block: usize,
+    /// Bytes per block (`gguf.cuh` asserts the sizes of its structs).
+    bytes: usize,
+}
+
+fn moe_quant(dtype: GgmlDType) -> Option<MoeQuant> {
+    let (suffix, block, bytes) = match dtype {
+        GgmlDType::Q8_0 => ("q8_0", 32, 34),
+        GgmlDType::Q4K => ("q4k", 256, 144),
+        GgmlDType::Q5K => ("q5k", 256, 176),
+        GgmlDType::Q6K => ("q6k", 256, 210),
+        _ => return None,
+    };
+    // the layout candle's tensors are in must be the one the kernels read
+    (dtype.block_size() == block && dtype.type_size() == bytes).then_some(MoeQuant {
+        suffix,
+        block,
+        bytes,
+    })
+}
+
+/// `aie_quantize_q8_1(x, y, cols)`: rows of f32 to rows of q8_1 blocks.
+struct Quantize;
+
+// SAFETY: `cuda/moe_ffn.cu`, `aie_quantize_q8_1`. The grid is
+// (ceil(cols / 256), rows) of 256-thread blocks (1-D, checked below).
+// Thread ix < cols of row `blockIdx.y` reads x[row * cols + ix], inside
+// rows * cols floats (threads past cols return). It writes q8_1 block
+// row * (cols / 32) + ix / 32, inside rows * (cols / 32) blocks of 36
+// bytes, and cols is a multiple of 32 (checked), so whole warps return
+// together and the warp reductions are sound. The grid covers every ix <
+// cols (checked), so every block is written: all 32 `qs` bytes by its 32
+// threads and the scale and sum by thread ix % 32 == 0.
+unsafe impl Kernel for Quantize {
+    const MODULE: &'static str = "aie_moe_ffn";
+    const PTX: &'static str = ptx::MOE_FFN;
+    const PARAMS: &'static [Ty] = &[Ty::F32In, Ty::BytesOut, Ty::I32];
+
+    fn entry(&self) -> String {
+        "aie_quantize_q8_1".into()
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let cols = int(args, 2)?;
+        let [gx, rows, gz] = grid(cfg);
+        require(
+            block(cfg) == [256, 1, 1] && gz == 1,
+            "quantize: needs 256-thread blocks",
+        )?;
+        require(
+            cols % Q8_1_BLOCK == 0 && gx == cols.div_ceil(256),
+            "quantize: cols must be a multiple of 32 and the grid exactly ceil(cols / 256) wide",
+        )?;
+        // the kernel computes blockIdx.x * blockDim.x in 32-bit int
+        require(
+            product(&[gx, 256])? <= i32::MAX as usize,
+            "quantize: the grid is too wide",
+        )?;
+        Ok(vec![
+            product(&[rows, cols])?,
+            product(&[rows, cols / Q8_1_BLOCK, Q8_1_BLOCK_BYTES])?,
+        ])
+    }
+}
+
+/// `aie_moe_gate_up_*(gate, up, xq, ids, act, k, n_exp, ff, width)`.
+struct GateUp(MoeQuant);
+
+// SAFETY: `cuda/moe_ffn.cu`, `gate_up` (`aie_moe_gate_up_*`). The grid is
+// (ceil(ff / 4), pairs) of (32, 4) blocks (checked): block y is the pair p,
+// and warp (threadIdx.y) of block x takes output row blockIdx.x * 4 +
+// threadIdx.y, returning if row >= ff (a whole warp at once). Reads: ids[p],
+// p < pairs; for an id e < n_exp (the kernel skips others and writes 0) the
+// row's width / block blocks of expert e of gate and up, inside the
+// n_exp * ff * (width / block) blocks of the weight type's size (the first
+// two extents, as the CUDA structs have the sizes given in `moe_quant`);
+// and the q8_1 row of token p / k, token <= (pairs - 1) / k, inside the
+// third extent (width % block == 0 and block is a multiple of 32, so
+// width / 32 whole q8_1 blocks). It writes act[p * ff + row] for every row
+// < ff (every row exists since the grid covers ff; the skipped-expert path
+// writes 0), for every p < pairs: all of `act`.
+unsafe impl Kernel for GateUp {
+    const MODULE: &'static str = "aie_moe_ffn";
+    const PTX: &'static str = ptx::MOE_FFN;
+    const PARAMS: &'static [Ty] = &[
+        Ty::BytesIn,
+        Ty::BytesIn,
+        Ty::BytesIn,
+        Ty::U32In,
+        Ty::F32Out,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+    ];
+
+    fn entry(&self) -> String {
+        format!("aie_moe_gate_up_{}", self.0.suffix)
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (k, n_exp, ff, width) = (int(args, 5)?, int(args, 6)?, int(args, 7)?, int(args, 8)?);
+        let [gx, pairs, gz] = grid(cfg);
+        require(
+            block(cfg) == [32, 4, 1] && gz == 1,
+            "gate_up: needs (32, 4) blocks",
+        )?;
+        require(
+            k > 0 && width % self.0.block == 0 && gx == ff.div_ceil(4),
+            "gate_up: k, width or the grid is wrong",
+        )?;
+        // the kernel computes blockIdx.x * blockDim.y in 32-bit int
+        require(
+            product(&[gx, 4])? <= i32::MAX as usize,
+            "gate_up: the grid is too wide",
+        )?;
+        let weights = product(&[n_exp, ff, width / self.0.block, self.0.bytes])?;
+        let tokens = if pairs == 0 { 0 } else { (pairs - 1) / k + 1 };
+        Ok(vec![
+            weights,
+            weights,
+            product(&[tokens, width / Q8_1_BLOCK, Q8_1_BLOCK_BYTES])?,
+            pairs,
+            product(&[pairs, ff])?,
+        ])
+    }
+}
+
+/// `aie_moe_down_*(down, actq, ids, weights, out, k, n_exp, width, ff)`.
+struct Down(MoeQuant);
+
+// SAFETY: `cuda/moe_ffn.cu`, `down_sum` (`aie_moe_down_*`). The grid is
+// (ceil(width / 4), tokens) of (32, 4) blocks (checked): block y is the
+// token t, and each warp takes output row blockIdx.x * 4 + threadIdx.y,
+// returning if row >= width (a whole warp at once). With pairs = tokens * k
+// it reads ids[p] and weights[p] for p = t * k + j < pairs; actq row p, the
+// ff / 32 q8_1 blocks inside the second extent; and for an id e < n_exp
+// (others are skipped) the row's ff / block blocks of expert e of `down`,
+// inside the first extent. It writes out[t * width + row] for every t <
+// tokens and row < width (the grid covers width, checked): all of `out`.
+unsafe impl Kernel for Down {
+    const MODULE: &'static str = "aie_moe_ffn";
+    const PTX: &'static str = ptx::MOE_FFN;
+    const PARAMS: &'static [Ty] = &[
+        Ty::BytesIn,
+        Ty::BytesIn,
+        Ty::U32In,
+        Ty::F32In,
+        Ty::F32Out,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+    ];
+
+    fn entry(&self) -> String {
+        format!("aie_moe_down_{}", self.0.suffix)
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (k, n_exp, width, ff) = (int(args, 5)?, int(args, 6)?, int(args, 7)?, int(args, 8)?);
+        let [gx, tokens, gz] = grid(cfg);
+        require(
+            block(cfg) == [32, 4, 1] && gz == 1,
+            "down: needs (32, 4) blocks",
+        )?;
+        require(
+            ff % self.0.block == 0 && gx == width.div_ceil(4),
+            "down: ff or the grid is wrong",
+        )?;
+        // the kernel computes blockIdx.x * blockDim.y in 32-bit int
+        require(
+            product(&[gx, 4])? <= i32::MAX as usize,
+            "down: the grid is too wide",
+        )?;
+        let pairs = product(&[tokens, k])?;
+        Ok(vec![
+            product(&[n_exp, width, ff / self.0.block, self.0.bytes])?,
+            product(&[pairs, ff / Q8_1_BLOCK, Q8_1_BLOCK_BYTES])?,
+            pairs,
+            pairs,
+            product(&[tokens, width])?,
+        ])
     }
 }
 
@@ -138,6 +369,7 @@ pub(crate) fn moe_ffn_supported(
     let ok = xs.device().is_cuda()
         && xs.dtype() == DType::F32
         && ids.dtype() == DType::U32
+        && ids.device().same_device(xs.device())
         && gate.dtype() == up.dtype()
         && gate.shape() == up.shape()
         && down.shape().dims3().ok()? == (n_exp, width, ff)
@@ -150,36 +382,13 @@ pub(crate) fn moe_ffn_supported(
     let x_tokens = xs.dims2().ok()?.0;
     let pairs_fit =
         k > 0 && tokens == x_tokens && tokens.checked_mul(k).is_some_and(|p| p <= 65_535);
-    let (_, gq) = moe_suffix(gate.dtype())?;
-    let (_, dq) = moe_suffix(down.dtype())?;
+    let gq = moe_quant(gate.dtype())?.block;
+    let dq = moe_quant(down.dtype())?.block;
     (ok && pairs_fit && n_exp > 0 && width > 0 && ff > 0 && width % gq == 0 && ff % dq == 0)
         .then_some(())
 }
 
-/// The device pointer of a weight stack `[n_exp, rows, cols]`, after checking
-/// that its buffer holds every block the kernels may read.
-fn weight_ptr<'a>(
-    w: &'a QTensor,
-    stream: &'a CudaStream,
-) -> Result<(u64, candle_core::cuda::cudarc::driver::SyncOnDrop<'a>)> {
-    let (n_exp, rows, cols) = w.shape().dims3()?;
-    let dtype = w.dtype();
-    let need = n_exp
-        .checked_mul(rows)
-        .and_then(|n| n.checked_mul(cols / dtype.block_size()))
-        .and_then(|n| n.checked_mul(dtype.type_size()))
-        .ok_or_else(|| candle_core::Error::msg("moe_ffn: expert stack size overflows"))?;
-    if w.storage_size_in_bytes() < need {
-        bail!(
-            "moe_ffn: a {dtype:?} stack [{n_exp}, {rows}, {cols}] needs {need} bytes, its buffer has {}",
-            w.storage_size_in_bytes()
-        );
-    }
-    let (ptr, guard) = w.device_ptr_with_guard(stream)?;
-    Ok((ptr as u64, guard))
-}
-
-fn int(n: usize, what: &str) -> Result<i32> {
+fn int32(n: usize, what: &str) -> Result<i32> {
     i32::try_from(n)
         .map_err(|_| candle_core::Error::msg(format!("moe_ffn: {what} = {n} is too large")))
 }
@@ -199,22 +408,27 @@ pub(crate) fn moe_ffn(
     let (tokens, width) = xs.dims2()?;
     let (n_exp, ff, _) = gate.shape().dims3()?;
     let (t2, k) = ids.dims2()?;
-    if t2 != tokens || weights.dims2()? != (tokens, k) || weights.dtype() != DType::F32 || k == 0 {
-        bail!("moe_ffn kernel: ids/weights must be [{tokens}, k] u32/f32");
+    if t2 != tokens
+        || weights.dims2()? != (tokens, k)
+        || weights.dtype() != DType::F32
+        || !weights.device().same_device(xs.device())
+        || k == 0
+    {
+        bail!("moe_ffn kernel: ids/weights must be [{tokens}, k] u32/f32 on the same device");
     }
     if tokens == 0 {
         return Tensor::zeros((0, width), DType::F32, xs.device());
     }
-    let (gsuf, _) = moe_suffix(gate.dtype()).expect("checked above");
-    let (dsuf, _) = moe_suffix(down.dtype()).expect("checked above");
+    let gate_q = moe_quant(gate.dtype()).expect("checked above");
+    let down_q = moe_quant(down.dtype()).expect("checked above");
     let pairs = tokens
         .checked_mul(k)
         .ok_or_else(|| candle_core::Error::msg("moe_ffn: pairs overflow"))?;
     let (k_i, n_exp_i, ff_i, width_i) = (
-        int(k, "k")?,
-        int(n_exp, "experts")?,
-        int(ff, "ff")?,
-        int(width, "width")?,
+        int32(k, "k")?,
+        int32(n_exp, "experts")?,
+        int32(ff, "ff")?,
+        int32(width, "width")?,
     );
     let (tokens_u, pairs_u) = (
         u32::try_from(tokens).map_err(|_| candle_core::Error::msg("moe_ffn: too many tokens"))?,
@@ -245,34 +459,10 @@ pub(crate) fn moe_ffn(
     let dev: CudaDevice = xs_c.device().clone();
     let x = xs_c.as_cuda_slice::<f32>()?;
     let x = x.slice(xs_l.start_offset()..xs_l.start_offset() + x_elems);
-    let id = ids_c.as_cuda_slice::<u32>()?;
-    let id = id.slice(ids_l.start_offset()..ids_l.start_offset() + pairs);
+    let id_buf = ids_c.as_cuda_slice::<u32>()?;
+    let id = || id_buf.slice(ids_l.start_offset()..ids_l.start_offset() + pairs);
     let wt = w_c.as_cuda_slice::<f32>()?;
     let wt = wt.slice(w_l.start_offset()..w_l.start_offset() + pairs);
-
-    let stream = dev.cuda_stream();
-    let (gate_p, _g1) = weight_ptr(gate, &stream)?;
-    let (up_p, _g2) = weight_ptr(up, &stream)?;
-    let (down_p, _g3) = weight_ptr(down, &stream)?;
-
-    let load = |name: String| dev.get_or_load_custom_func(&name, "aie_moe_ffn", ptx::MOE_FFN);
-    let quantize = load("aie_quantize_q8_1".into())?;
-    let gate_up = load(format!("aie_moe_gate_up_{gsuf}"))?;
-    let down_k = load(format!("aie_moe_down_{dsuf}"))?;
-
-    // SAFETY: allocation only. Each buffer is written in full by the launch
-    // that follows it before any launch reads it: the quantize kernel writes
-    // every block of its rows (one warp per 32-element block, cols % 32 == 0
-    // since width and ff are multiples of a block size >= 32); gate_up writes
-    // act[p * ff + row] for every p < pairs, row < ff; down writes
-    // out[t * width + row] for every t < tokens, row < width.
-    let mut xq = unsafe { dev.alloc::<u8>(xq_bytes)? };
-    // SAFETY: as for `xq`.
-    let mut act = unsafe { dev.alloc::<f32>(act_elems)? };
-    // SAFETY: as for `xq`.
-    let mut actq = unsafe { dev.alloc::<u8>(actq_bytes)? };
-    // SAFETY: as for `xq`.
-    let mut out = unsafe { dev.alloc::<f32>(x_elems)? };
 
     let rows4 = |rows: usize| {
         u32::try_from(rows.div_ceil(4))
@@ -299,80 +489,212 @@ pub(crate) fn moe_ffn(
     };
 
     // 1: x -> xq
-    let mut b = quantize.builder();
-    b.arg(&x);
-    b.arg(&mut xq);
-    b.arg(&width_i);
-    // SAFETY: `aie_quantize_q8_1(const float* x, block_q8_1* y, int cols)`.
-    // The grid covers rows < tokens (y) and ix < cols (threads past cols
-    // return); it reads x[row * width + ix] inside the tokens * width floats
-    // of `x` and writes block row * width/32 + ix/32, inside the
-    // tokens * width / 32 blocks of `xq` (36 bytes each, as allocated).
-    unsafe { b.launch(quant_cfg(tokens_u, width)?) }.w()?;
-
+    let [xq] = take(launch(
+        &dev,
+        &Quantize,
+        &[Arg::InF32(x), Arg::OutBytes(xq_bytes), Arg::I32(width_i)],
+        quant_cfg(tokens_u, width)?,
+    )?)?;
     // 2: gate, up -> act
-    let mut b = gate_up.builder();
-    b.arg(&gate_p);
-    b.arg(&up_p);
-    b.arg(&xq);
-    b.arg(&id);
-    b.arg(&mut act);
-    b.arg(&k_i);
-    b.arg(&n_exp_i);
-    b.arg(&ff_i);
-    b.arg(&width_i);
-    // SAFETY: `aie_moe_gate_up_*(const void* gate, const void* up, const
-    // block_q8_1* xq, const uint32_t* ids, float* act, int k, int n_exp, int
-    // ff, int width)`, arguments in that order. Pair p < pairs reads ids[p]
-    // (pairs ids), token p / k < tokens of `xq`, and for an id e < n_exp
-    // (checked in the kernel) the row's width / qk blocks of expert e, inside
-    // the n_exp * ff * width / qk blocks `weight_ptr` checked each stack's
-    // buffer holds; gate and up have the same shape and type (checked). It
-    // writes act[p * ff + row], row < ff, inside the pairs * ff floats.
-    unsafe { b.launch(warp_rows(ff, pairs_u)?) }.w()?;
-
+    let [act] = take(launch(
+        &dev,
+        &GateUp(gate_q),
+        &[
+            Arg::InWeights(gate),
+            Arg::InWeights(up),
+            xq.as_arg(),
+            Arg::InU32(id()),
+            Arg::OutF32(act_elems),
+            Arg::I32(k_i),
+            Arg::I32(n_exp_i),
+            Arg::I32(ff_i),
+            Arg::I32(width_i),
+        ],
+        warp_rows(ff, pairs_u)?,
+    )?)?;
     // 3: act -> actq
-    let mut b = quantize.builder();
-    b.arg(&act);
-    b.arg(&mut actq);
-    b.arg(&ff_i);
-    // SAFETY: as step 1, with pairs rows of ff (ff % 32 == 0).
-    unsafe { b.launch(quant_cfg(pairs_u, ff)?) }.w()?;
-
+    let [actq] = take(launch(
+        &dev,
+        &Quantize,
+        &[act.as_arg(), Arg::OutBytes(actq_bytes), Arg::I32(ff_i)],
+        quant_cfg(pairs_u, ff)?,
+    )?)?;
     // 4: down, weighted sum -> out
-    let mut b = down_k.builder();
-    b.arg(&down_p);
-    b.arg(&actq);
-    b.arg(&id);
-    b.arg(&wt);
-    b.arg(&mut out);
-    b.arg(&k_i);
-    b.arg(&n_exp_i);
-    b.arg(&width_i);
-    b.arg(&ff_i);
-    // SAFETY: `aie_moe_down_*(const void* down, const block_q8_1* actq, const
-    // uint32_t* ids, const float* weights, float* out, int k, int n_exp, int
-    // width, int ff)`, arguments in that order. Token t < tokens reads ids
-    // and weights at t * k + j < pairs, actq row p < pairs, and for e < n_exp
-    // the row's ff / qk blocks of expert e of the down stack, whose shape
-    // [n_exp, width, ff] and buffer size were checked. It writes
-    // out[t * width + row], row < width, inside tokens * width floats.
-    unsafe { b.launch(warp_rows(width, tokens_u)?) }.w()?;
+    let [out] = take(launch(
+        &dev,
+        &Down(down_q),
+        &[
+            Arg::InWeights(down),
+            actq.as_arg(),
+            Arg::InU32(id()),
+            Arg::InF32(wt),
+            Arg::OutF32(x_elems),
+            Arg::I32(k_i),
+            Arg::I32(n_exp_i),
+            Arg::I32(width_i),
+            Arg::I32(ff_i),
+        ],
+        warp_rows(width, tokens_u)?,
+    )?)?;
 
     drop((xs_s, ids_s, w_s));
     Ok(Tensor::from_storage(
-        Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev)),
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(out.into_f32()?, dev)),
         (tokens, width),
         BackpropOp::none(),
         false,
     ))
 }
 
+// ---- decode attention ------------------------------------------------------
+
 /// Positions per split of `cuda/decode_attention.cu`.
 const ATTN_CHUNK: usize = 64;
 /// Its limits: query heads per kv head, and head size.
 pub(crate) const ATTN_MAX_GROUP: usize = 16;
 pub(crate) const ATTN_MAX_DIM: usize = 256;
+
+/// `aie_decode_attn_split(q, k, v, rows, lens, acc, ml, n_kv, group, dim,
+/// max_len, splits, slots, scale, window)`.
+struct DecodeSplit;
+
+// SAFETY: `cuda/decode_attention.cu`, `aie_decode_attn_split`. The grid is
+// (seqs * n_kv, splits) of 256-thread blocks with `splits` the argument
+// (all checked): block x is (seq b = x / n_kv, kv head g = x % n_kv), block y
+// is the split s < splits. With n_head = n_kv * group it reads
+// q[(b * n_head + g * group + j) * dim + e], inside seqs * n_head * dim;
+// lens[b], b < seqs; rows[b * max_len + p] only for p < len <= max_len (the
+// kernel clamps len to max_len and ignores a negative one), inside
+// seqs * max_len; and k and v at (row * n_kv + g) * dim + e only for
+// row < slots (the kernel drops other rows as masked), inside slots * n_kv *
+// dim. Its shared arrays hold 16 queries of up to 256 elements and 16 * 64
+// scores, which is why group <= 16 and dim <= 256 are checked, and dim % 32
+// == 0 gives the at most 8 elements per lane it assumes. It writes
+// acc[(part + j) * dim + e] and ml[(part + j) * 2 + {0, 1}] with part =
+// ((b * n_kv + g) * splits + s) * group, j < group, e < dim, so inside the
+// extents below, and since every block of the grid does so for all j and e,
+// every element of both is written.
+unsafe impl Kernel for DecodeSplit {
+    const MODULE: &'static str = "aie_decode_attention";
+    const PTX: &'static str = ptx::DECODE_ATTENTION;
+    const PARAMS: &'static [Ty] = &[
+        Ty::F32In,
+        Ty::F32In,
+        Ty::F32In,
+        Ty::U32In,
+        Ty::U32In,
+        Ty::F32Out,
+        Ty::F32Out,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::U32,
+        Ty::F32,
+        Ty::I32,
+    ];
+
+    fn entry(&self) -> String {
+        "aie_decode_attn_split".into()
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (n_kv, group, dim) = (int(args, 7)?, int(args, 8)?, int(args, 9)?);
+        let (max_len, splits, slots) = (int(args, 10)?, int(args, 11)?, int(args, 12)?);
+        let [gx, gy, gz] = grid(cfg);
+        require(
+            block(cfg) == [256, 1, 1] && gz == 1,
+            "attn split: needs 256-thread blocks",
+        )?;
+        require(
+            (1..=ATTN_MAX_GROUP).contains(&group)
+                && (1..=ATTN_MAX_DIM).contains(&dim)
+                && dim % 32 == 0
+                && n_kv > 0
+                && splits > 0
+                && splits == gy
+                && gx % n_kv == 0,
+            "attn split: group, dim, n_kv or the grid is out of range",
+        )?;
+        // 32-bit int in the kernel: n_head = n_kv * group, first = s * CHUNK
+        require(
+            product(&[n_kv, group])? <= i32::MAX as usize
+                && product(&[splits, ATTN_CHUNK])? <= i32::MAX as usize,
+            "attn split: n_head or the chunk range overflows 32 bits",
+        )?;
+        let seqs = gx / n_kv;
+        let n_head = product(&[n_kv, group])?;
+        let part_rows = product(&[seqs, n_head, splits])?;
+        let kv = product(&[slots, n_kv, dim])?;
+        Ok(vec![
+            product(&[seqs, n_head, dim])?,
+            kv,
+            kv,
+            product(&[seqs, max_len])?,
+            seqs,
+            product(&[part_rows, dim])?,
+            product(&[part_rows, 2])?,
+        ])
+    }
+}
+
+/// `aie_decode_attn_combine(acc, ml, out, n_kv, group, dim, splits)`.
+struct DecodeCombine;
+
+// SAFETY: `cuda/decode_attention.cu`, `aie_decode_attn_combine`. The grid is
+// (seqs * n_head) blocks of at least `dim` threads (checked), block x being
+// (seq b = x / n_head, query head h = x % n_head); thread e >= dim returns.
+// It reads, for s < splits, ml[at * 2 + {0, 1}] and acc[at * dim + e] with
+// at = ((b * n_kv + g) * splits + s) * group + j, g = h / group, j = h %
+// group: inside seqs * n_kv * splits * group (times 2, times dim) = the
+// extents below. It writes out[(b * n_head + h) * dim + e], e < dim, for
+// every block and every such e, which is every element of `out`.
+unsafe impl Kernel for DecodeCombine {
+    const MODULE: &'static str = "aie_decode_attention";
+    const PTX: &'static str = ptx::DECODE_ATTENTION;
+    const PARAMS: &'static [Ty] = &[
+        Ty::F32In,
+        Ty::F32In,
+        Ty::F32Out,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+    ];
+
+    fn entry(&self) -> String {
+        "aie_decode_attn_combine".into()
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (n_kv, group, dim, splits) =
+            (int(args, 3)?, int(args, 4)?, int(args, 5)?, int(args, 6)?);
+        let [gx, gy, gz] = grid(cfg);
+        let [bx, by, bz] = block(cfg);
+        let n_head = product(&[n_kv, group])?;
+        // `int n_head = n_kv * group` in the kernel
+        require(
+            n_head <= i32::MAX as usize,
+            "attn combine: n_head overflows 32 bits",
+        )?;
+        require(
+            n_head > 0 && dim > 0 && gx % n_head == 0 && gy == 1 && gz == 1,
+            "attn combine: n_kv, group, dim or the grid is out of range",
+        )?;
+        require(
+            bx >= dim && by == 1 && bz == 1,
+            "attn combine: needs a block of at least dim threads",
+        )?;
+        let seqs = gx / n_head;
+        let parts = product(&[seqs, n_head, splits])?;
+        Ok(vec![
+            product(&[parts, dim])?,
+            product(&[parts, 2])?,
+            product(&[seqs, n_head, dim])?,
+        ])
+    }
+}
 
 /// `cuda/decode_attention.cu`. The caller ([`crate::decode_attention`]) has
 /// checked shapes and types; the limits the kernels rely on are checked
@@ -414,7 +736,8 @@ pub(crate) fn decode_attention(
     }
     let splits = max_len.div_ceil(ATTN_CHUNK);
     let msg = |w: &str| candle_core::Error::msg(format!("decode_attention: {w} too large"));
-    let (n_kv_i, group_i, dim_i) = (n_kv as i32, group as i32, dim as i32);
+    let n_kv_i = i32::try_from(n_kv).map_err(|_| msg("n_kv"))?;
+    let (group_i, dim_i) = (group as i32, dim as i32); // group <= 16, dim <= 256
     let max_len_i = i32::try_from(max_len).map_err(|_| msg("max_len"))?;
     let splits_i = i32::try_from(splits).map_err(|_| msg("splits"))?;
     let slots_u = u32::try_from(slots).map_err(|_| msg("pool"))?;
@@ -465,91 +788,149 @@ pub(crate) fn decode_attention(
     let rv = rc.as_cuda_slice::<u32>()?.slice(span(r_l, seqs * max_len));
     let nv = nc.as_cuda_slice::<u32>()?.slice(span(n_l, seqs));
 
-    let load = |name: &str| {
-        dev.get_or_load_custom_func(name, "aie_decode_attention", ptx::DECODE_ATTENTION)
+    let split_cfg = LaunchConfig {
+        grid_dim: (split_blocks, splits_u, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
     };
-    let split_k = load("aie_decode_attn_split")?;
-    let combine_k = load("aie_decode_attn_combine")?;
-
-    // SAFETY: allocation only. The split launch writes acc and ml for every
-    // (seq, kv head, split, head of the group[, element]): block (b, g, s)
-    // writes all group * dim acc values and all group (m, l) pairs of its
-    // part, and the grid covers every b < seqs, g < n_kv, s < splits. The
-    // combine launch writes out[(b * n_head + h) * dim + e] for every b, h
-    // (one block each) and e < dim (one thread each). Nothing is read before
-    // it is written.
-    let mut acc = unsafe { dev.alloc::<f32>(acc_len)? };
-    // SAFETY: as for `acc`.
-    let mut ml = unsafe { dev.alloc::<f32>(part_rows * 2)? };
-    // SAFETY: as for `acc`.
-    let mut out = unsafe { dev.alloc::<f32>(out_len)? };
-
-    let mut b = split_k.builder();
-    b.arg(&qv);
-    b.arg(&kv);
-    b.arg(&vv);
-    b.arg(&rv);
-    b.arg(&nv);
-    b.arg(&mut acc);
-    b.arg(&mut ml);
-    b.arg(&n_kv_i);
-    b.arg(&group_i);
-    b.arg(&dim_i);
-    b.arg(&max_len_i);
-    b.arg(&splits_i);
-    b.arg(&slots_u);
-    b.arg(&scale);
-    b.arg(&window_i);
-    // SAFETY: arguments match `aie_decode_attn_split(const float* q, const
-    // float* k, const float* v, const uint32_t* rows, const uint32_t* lens,
-    // float* acc, float* ml, int n_kv, int group, int dim, int max_len, int
-    // splits, unsigned slots, float scale, int window)` in order and type.
-    // Reads: q[(b * n_head + g * group + j) * dim + e] < seqs * n_head * dim
-    // (the q slice); rows[b * max_len + p] for p < len <= max_len (the kernel
-    // clamps len), inside seqs * max_len; lens[b], b < seqs; k and v rows
-    // only for row < slots (checked in the kernel, which keeps the chunk's
-    // rows in a CHUNK-entry shared array), element
-    // (row * n_kv + g) * dim + e < slots * n_kv * dim (the k/v slices). The
-    // shared arrays hold MAX_GROUP * 256 queries and MAX_GROUP * CHUNK scores:
-    // group <= 16 and dim <= 256 were checked above, and dim % 32 == 0 makes
-    // the per-lane share dim / 32 <= 8 = MAX_PER_LANE. Writes stay inside
-    // acc (part_rows * dim) and ml (part_rows * 2), as for the allocation.
-    unsafe {
-        b.launch(LaunchConfig {
-            grid_dim: (split_blocks, splits_u, 1),
-            block_dim: (256, 1, 1),
-            shared_mem_bytes: 0,
-        })
-    }
-    .w()?;
-
-    let mut b = combine_k.builder();
-    b.arg(&acc);
-    b.arg(&ml);
-    b.arg(&mut out);
-    b.arg(&n_kv_i);
-    b.arg(&group_i);
-    b.arg(&dim_i);
-    b.arg(&splits_i);
-    // SAFETY: arguments match `aie_decode_attn_combine(const float* acc,
-    // const float* ml, float* out, int n_kv, int group, int dim, int splits)`.
-    // Block b * n_head + h (grid seqs * n_head) reads the splits of its head
-    // inside acc/ml as written above, and thread e < dim (block of dim
-    // threads; the kernel returns for e >= dim) writes one element of out.
-    unsafe {
-        b.launch(LaunchConfig {
-            grid_dim: (combine_blocks, 1, 1),
-            block_dim: (dim as u32, 1, 1),
-            shared_mem_bytes: 0,
-        })
-    }
-    .w()?;
+    let [acc, ml] = take(launch(
+        &dev,
+        &DecodeSplit,
+        &[
+            Arg::InF32(qv),
+            Arg::InF32(kv),
+            Arg::InF32(vv),
+            Arg::InU32(rv),
+            Arg::InU32(nv),
+            Arg::OutF32(acc_len),
+            Arg::OutF32(part_rows * 2),
+            Arg::I32(n_kv_i),
+            Arg::I32(group_i),
+            Arg::I32(dim_i),
+            Arg::I32(max_len_i),
+            Arg::I32(splits_i),
+            Arg::U32(slots_u),
+            Arg::F32(scale),
+            Arg::I32(window_i),
+        ],
+        split_cfg,
+    )?)?;
+    let combine_cfg = LaunchConfig {
+        grid_dim: (combine_blocks, 1, 1),
+        block_dim: (dim as u32, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let [out] = take(launch(
+        &dev,
+        &DecodeCombine,
+        &[
+            acc.as_arg(),
+            ml.as_arg(),
+            Arg::OutF32(out_len),
+            Arg::I32(n_kv_i),
+            Arg::I32(group_i),
+            Arg::I32(dim_i),
+            Arg::I32(splits_i),
+        ],
+        combine_cfg,
+    )?)?;
 
     drop((q_s, k_s, v_s, r_s, n_s));
     Ok(Tensor::from_storage(
-        Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev)),
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(out.into_f32()?, dev)),
         (seqs, n_head * dim),
         BackpropOp::none(),
         false,
     ))
+}
+
+/// `launch` must refuse, without launching, arguments the kernel's extents
+/// do not accept (skipped without a GPU).
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+
+    fn cfg(grid: (u32, u32, u32)) -> LaunchConfig {
+        LaunchConfig {
+            grid_dim: grid,
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn launch_refuses_bad_sizes_and_grids() {
+        let Ok(Device::Cuda(dev)) = Device::new_cuda(0) else {
+            eprintln!("no CUDA device: skipped");
+            return;
+        };
+        let (rows, cols) = (2usize, 64usize);
+        let x = dev.alloc_zeros::<f32>(rows * cols).unwrap();
+        let short = dev.alloc_zeros::<f32>(rows * cols - 1).unwrap();
+        let bytes = rows * cols / Q8_1_BLOCK * Q8_1_BLOCK_BYTES;
+        let good_grid = (1, rows as u32, 1);
+        let run = |x: &candle_core::cuda::cudarc::driver::CudaSlice<f32>,
+                   out: usize,
+                   grid: (u32, u32, u32)| {
+            launch(
+                &dev,
+                &Quantize,
+                &[
+                    Arg::InF32(x.as_view()),
+                    Arg::OutBytes(out),
+                    Arg::I32(cols as i32),
+                ],
+                cfg(grid),
+            )
+        };
+        // the control: a right launch goes through
+        assert_eq!(run(&x, bytes, good_grid).unwrap().len(), 1);
+        // wrong-size output (the kernel writes every byte, so exact)
+        assert!(run(&x, bytes - 1, good_grid).is_err());
+        assert!(run(&x, bytes + 1, good_grid).is_err());
+        // too-short input
+        assert!(run(&short, bytes, good_grid).is_err());
+        // wrong grid: too wide, too narrow
+        assert!(run(&x, bytes, (2, rows as u32, 1)).is_err());
+        assert!(run(&x, bytes, (0, rows as u32, 1)).is_err());
+    }
+
+    #[test]
+    fn launch_refuses_misaligned_byte_inputs() {
+        let Ok(Device::Cuda(dev)) = Device::new_cuda(0) else {
+            eprintln!("no CUDA device: skipped");
+            return;
+        };
+        // Down takes byte inputs: down, actq (shapes are irrelevant, the
+        // alignment is refused before any launch)
+        let big = dev.alloc_zeros::<u8>(4096).unwrap();
+        let ids = dev.alloc_zeros::<u32>(1).unwrap();
+        let w = dev.alloc_zeros::<f32>(1).unwrap();
+        let quant = moe_quant(GgmlDType::Q8_0).unwrap();
+        let try_with = |off: usize| {
+            launch(
+                &dev,
+                &Down(quant),
+                &[
+                    Arg::InBytes(big.slice(off..off + 2048)),
+                    Arg::InBytes(big.slice(2048..4096)),
+                    Arg::InU32(ids.as_view()),
+                    Arg::InF32(w.as_view()),
+                    Arg::OutF32(32),
+                    Arg::I32(1),
+                    Arg::I32(1),
+                    Arg::I32(32),
+                    Arg::I32(32),
+                ],
+                LaunchConfig {
+                    grid_dim: (8, 1, 1),
+                    block_dim: (32, 4, 1),
+                    shared_mem_bytes: 0,
+                },
+            )
+        };
+        let err = try_with(1).err().expect("a misaligned input is refused");
+        assert!(err.to_string().contains("aligned"), "{err}");
+    }
 }

@@ -1,0 +1,356 @@
+//! The one place a CUDA kernel is launched and the one place GPU memory is
+//! allocated without zeroing it. Every other piece of this crate's CUDA
+//! code is safe Rust, apart from a short `unsafe impl` per kernel (in
+//! `cuda.rs`) that says what its CUDA code promises.
+//!
+//! A caller describes a launch as a list of [`Arg`]s. [`launch`] checks them
+//! against the kernel's parameter list, asks the kernel how much of each
+//! buffer this launch may touch ([`Kernel::extents`]), refuses to go on if a
+//! buffer is shorter, and only then allocates the outputs and launches.
+
+#![allow(unsafe_code)]
+
+use candle_core::cuda::cudarc::driver::{
+    CudaSlice, CudaView, DevicePtr, DeviceSlice, LaunchConfig, PushKernelArg, SyncOnDrop,
+};
+use candle_core::cuda::{CudaDevice, WrapErr};
+use candle_core::quantized::QTensor;
+use candle_core::{Device, Result, bail};
+
+/// The alignment `launch` requires of byte inputs (block structs are loaded
+/// through wide types).
+const BYTES_ALIGN: u64 = 16;
+
+/// The type of one parameter of a CUDA kernel. `...In` pointers are read
+/// only; `...Out` pointers are written (and the kernel writes every element).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ty {
+    /// `const float*`
+    F32In,
+    /// `const uint32_t*`
+    U32In,
+    /// `const void*` or a pointer to a block struct: counted in bytes
+    BytesIn,
+    /// `float*`
+    F32Out,
+    /// `uint32_t*`
+    U32Out,
+    /// `void*` or a pointer to a block struct: counted in bytes
+    BytesOut,
+    /// `int`
+    I32,
+    /// `unsigned int`
+    U32,
+    /// `float`
+    F32,
+}
+
+/// One argument of a launch, in the order of the kernel's parameters.
+pub(crate) enum Arg<'a> {
+    /// An input buffer (`Ty::F32In`).
+    InF32(CudaView<'a, f32>),
+    /// An input buffer (`Ty::U32In`).
+    InU32(CudaView<'a, u32>),
+    /// An input buffer (`Ty::BytesIn`).
+    InBytes(CudaView<'a, u8>),
+    /// A quantized weight tensor on the GPU (`Ty::BytesIn`); its whole
+    /// buffer counts as the length.
+    InWeights(&'a QTensor),
+    /// A new output buffer of this many elements, allocated by [`launch`]
+    /// (`Ty::F32Out`).
+    OutF32(usize),
+    /// ... (`Ty::U32Out`)
+    OutU32(usize),
+    /// ... of this many bytes (`Ty::BytesOut`)
+    OutBytes(usize),
+    /// `Ty::I32`
+    I32(i32),
+    /// `Ty::U32`
+    U32(u32),
+    /// `Ty::F32`
+    F32(f32),
+}
+
+impl Arg<'_> {
+    fn matches(&self, ty: Ty) -> bool {
+        matches!(
+            (self, ty),
+            (Arg::InF32(_), Ty::F32In)
+                | (Arg::InU32(_), Ty::U32In)
+                | (Arg::InBytes(_) | Arg::InWeights(_), Ty::BytesIn)
+                | (Arg::OutF32(_), Ty::F32Out)
+                | (Arg::OutU32(_), Ty::U32Out)
+                | (Arg::OutBytes(_), Ty::BytesOut)
+                | (Arg::I32(_), Ty::I32)
+                | (Arg::U32(_), Ty::U32)
+                | (Arg::F32(_), Ty::F32)
+        )
+    }
+
+    /// Whether an input view lives on the device with this ordinal (other
+    /// arguments are not tied to a device here).
+    fn on_device(&self, ordinal: usize) -> bool {
+        let of = |s: &std::sync::Arc<candle_core::cuda::cudarc::driver::CudaStream>| {
+            s.context().ordinal() == ordinal
+        };
+        match self {
+            Arg::InF32(v) => of(v.stream()),
+            Arg::InU32(v) => of(v.stream()),
+            Arg::InBytes(v) => of(v.stream()),
+            _ => true,
+        }
+    }
+
+    /// How many elements (bytes for byte buffers) a pointer argument holds.
+    fn len(&self) -> Option<usize> {
+        match self {
+            Arg::InF32(v) => Some(v.len()),
+            Arg::InU32(v) => Some(v.len()),
+            Arg::InBytes(v) => Some(v.len()),
+            Arg::InWeights(w) => Some(w.storage_size_in_bytes()),
+            Arg::OutF32(n) | Arg::OutU32(n) | Arg::OutBytes(n) => Some(*n),
+            Arg::I32(_) | Arg::U32(_) | Arg::F32(_) => None,
+        }
+    }
+}
+
+/// An output buffer made by [`launch`].
+pub(crate) enum Buf {
+    F32(CudaSlice<f32>),
+    U32(CudaSlice<u32>),
+    Bytes(CudaSlice<u8>),
+}
+
+impl Buf {
+    /// This buffer as an input to a later launch.
+    pub(crate) fn as_arg(&self) -> Arg<'_> {
+        match self {
+            Buf::F32(s) => Arg::InF32(s.as_view()),
+            Buf::U32(s) => Arg::InU32(s.as_view()),
+            Buf::Bytes(s) => Arg::InBytes(s.as_view()),
+        }
+    }
+
+    pub(crate) fn into_f32(self) -> Result<CudaSlice<f32>> {
+        match self {
+            Buf::F32(s) => Ok(s),
+            _ => bail!("launch: expected an f32 buffer"),
+        }
+    }
+
+    pub(crate) fn into_u32(self) -> Result<CudaSlice<u32>> {
+        match self {
+            Buf::U32(s) => Ok(s),
+            _ => bail!("launch: expected a u32 buffer"),
+        }
+    }
+}
+
+/// A CUDA kernel: its code, its parameters, and how much of each buffer a
+/// launch may touch.
+///
+/// # Safety
+///
+/// For the implementing type, all of these must hold:
+///
+/// - the PTX entry point named by [`entry`](Kernel::entry) in
+///   [`PTX`](Kernel::PTX) takes exactly the parameters [`PARAMS`](Kernel::PARAMS),
+///   in that order and of those types;
+/// - for any args and launch configuration for which [`extents`](Kernel::extents)
+///   returns `Ok(e)`, and any buffers whose lengths are at least `e` (one
+///   entry per pointer parameter, in order, counted in elements, or bytes for
+///   byte buffers), the kernel reads only below `e[i]` of an `...In` buffer
+///   and reads or writes only below `e[i]` of an `...Out` buffer, whatever
+///   the buffers contain;
+/// - alignment: the kernel needs no more than 16-byte alignment of a byte
+///   buffer (`launch` refuses a byte input or weight tensor whose address is
+///   not a multiple of 16, and buffers it allocates are at least that
+///   aligned). It needs only the natural alignment of an `f32` or `u32`
+///   input, which `launch` does not check: a view is a whole allocation or
+///   starts at an element offset of one;
+/// - it writes nothing through an `...In` pointer;
+/// - for those launches it writes every element of every `...Out` buffer
+///   (so an uninitialised one is fully initialised afterwards). `launch`
+///   allocates each `...Out` buffer with exactly the length the caller gave.
+pub(crate) unsafe trait Kernel {
+    /// The name the PTX is loaded under on the device.
+    const MODULE: &'static str;
+    /// The PTX text containing the entry point.
+    const PTX: &'static str;
+    /// The entry point's parameters.
+    const PARAMS: &'static [Ty];
+
+    /// The entry point's name (it may depend on the kernel's configuration).
+    fn entry(&self) -> String;
+
+    /// For each pointer parameter in order, the length the launch may touch,
+    /// or an error when the arguments or `cfg` are not ones the kernel
+    /// supports. The arguments have already been matched to `PARAMS`, so
+    /// the scalar arguments can be read with [`int`].
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>>;
+}
+
+/// The scalar argument `i` of a launch as a count. Errors for a negative
+/// one or when argument `i` is not an `I32`/`U32`.
+pub(crate) fn int(args: &[Arg], i: usize) -> Result<usize> {
+    let n = match args.get(i) {
+        Some(Arg::I32(n)) => usize::try_from(*n).ok(),
+        Some(Arg::U32(n)) => usize::try_from(*n).ok(),
+        _ => None,
+    };
+    n.ok_or_else(|| candle_core::Error::msg(format!("launch: argument {i} is not a count")))
+}
+
+/// The product of counts; an error on overflow.
+pub(crate) fn product(factors: &[usize]) -> Result<usize> {
+    factors
+        .iter()
+        .try_fold(1usize, |a, f| a.checked_mul(*f))
+        .ok_or_else(|| candle_core::Error::msg("launch: a buffer size overflows"))
+}
+
+/// The grid of a launch as three counts.
+pub(crate) fn grid(cfg: &LaunchConfig) -> [usize; 3] {
+    [cfg.grid_dim.0, cfg.grid_dim.1, cfg.grid_dim.2].map(|n| n as usize)
+}
+
+/// The block of a launch as three counts.
+pub(crate) fn block(cfg: &LaunchConfig) -> [usize; 3] {
+    [cfg.block_dim.0, cfg.block_dim.1, cfg.block_dim.2].map(|n| n as usize)
+}
+
+/// Launch `kernel` on `dev`'s stream and return its output buffers, in the
+/// order of its `Out` arguments. Nothing is launched unless every pointer
+/// input is at least as long, and every output exactly as long, as the
+/// kernel's [`extents`](Kernel::extents) for this launch say. The inputs must be on `dev`.
+pub(crate) fn launch<K: Kernel>(
+    dev: &CudaDevice,
+    kernel: &K,
+    args: &[Arg],
+    cfg: LaunchConfig,
+) -> Result<Vec<Buf>> {
+    let entry = kernel.entry();
+    if args.len() != K::PARAMS.len() || !args.iter().zip(K::PARAMS).all(|(a, t)| a.matches(*t)) {
+        bail!("{entry}: the arguments do not match the kernel's parameters");
+    }
+    if !args
+        .iter()
+        .all(|a| a.on_device(dev.cuda_stream().context().ordinal()))
+    {
+        bail!("{entry}: an input buffer is on another device");
+    }
+    let stream = dev.cuda_stream();
+    for arg in args {
+        if let Arg::InBytes(v) = arg {
+            // reading the address only; the guard is dropped at once
+            let (ptr, _guard) = v.device_ptr(&stream);
+            if !ptr.is_multiple_of(BYTES_ALIGN) {
+                bail!("{entry}: a byte input buffer is not {BYTES_ALIGN}-byte aligned");
+            }
+        }
+    }
+    let lens: Vec<usize> = args.iter().filter_map(Arg::len).collect();
+    let is_out: Vec<bool> = args
+        .iter()
+        .filter(|a| a.len().is_some())
+        .map(|a| matches!(a, Arg::OutF32(_) | Arg::OutU32(_) | Arg::OutBytes(_)))
+        .collect();
+    let extents = kernel.extents(args, &cfg)?;
+    // Inputs may be longer than the launch needs. Outputs must be exactly
+    // as long, because the kernel only writes up to its extent and anything
+    // past it would stay uninitialised.
+    if extents.len() != lens.len()
+        || extents
+            .iter()
+            .zip(&lens)
+            .zip(&is_out)
+            .any(|((need, have), out)| if *out { have != need } else { have < need })
+    {
+        bail!(
+            "{entry}: a buffer is shorter than this launch needs (has {lens:?}, needs {extents:?})"
+        );
+    }
+    let func = dev.get_or_load_custom_func(&entry, K::MODULE, K::PTX)?;
+
+    // Weight tensors: their device pointers, valid while the guards live
+    // (until the launch below is queued).
+    let here = Device::Cuda(dev.clone());
+    let mut weight_ptrs: Vec<u64> = Vec::new();
+    let mut guards: Vec<SyncOnDrop<'_>> = Vec::new();
+    for arg in args {
+        if let Arg::InWeights(w) = arg {
+            if !w.device().same_device(&here) {
+                bail!("{entry}: a weight tensor is not on the launch's device");
+            }
+            let (ptr, guard) = w.device_ptr_with_guard(&stream)?;
+            if !(ptr as u64).is_multiple_of(BYTES_ALIGN) {
+                bail!("{entry}: a weight tensor is not {BYTES_ALIGN}-byte aligned");
+            }
+            weight_ptrs.push(ptr as u64);
+            guards.push(guard);
+        }
+    }
+
+    let alloc = |arg: &Arg| -> Result<Option<Buf>> {
+        // SAFETY: allocation only. The memory is uninitialised until the
+        // launch below, which writes every element of every `Out` buffer
+        // (the `Kernel` contract; the kernel is only launched when `extents`
+        // accepted these arguments), and nothing reads a buffer before that:
+        // none is handed out or used as an input until the launch is queued.
+        unsafe {
+            Ok(match arg {
+                Arg::OutF32(n) => Some(Buf::F32(dev.alloc::<f32>(*n)?)),
+                Arg::OutU32(n) => Some(Buf::U32(dev.alloc::<u32>(*n)?)),
+                Arg::OutBytes(n) => Some(Buf::Bytes(dev.alloc::<u8>(*n)?)),
+                _ => None,
+            })
+        }
+    };
+    let mut outs: Vec<Buf> = Vec::new();
+    for arg in args {
+        outs.extend(alloc(arg)?);
+    }
+
+    let mut builder = stream.launch_builder(&func);
+    let mut next_out = outs.iter_mut();
+    let mut next_weight = weight_ptrs.iter();
+    for arg in args {
+        match arg {
+            Arg::InF32(v) => builder.arg(v),
+            Arg::InU32(v) => builder.arg(v),
+            Arg::InBytes(v) => builder.arg(v),
+            Arg::InWeights(_) => match next_weight.next() {
+                Some(p) => builder.arg(p),
+                None => bail!("{entry}: internal error: weight pointer missing"),
+            },
+            Arg::OutF32(_) | Arg::OutU32(_) | Arg::OutBytes(_) => match next_out.next() {
+                Some(Buf::F32(s)) => builder.arg(s),
+                Some(Buf::U32(s)) => builder.arg(s),
+                Some(Buf::Bytes(s)) => builder.arg(s),
+                None => bail!("{entry}: internal error: output buffer missing"),
+            },
+            Arg::I32(x) => builder.arg(x),
+            Arg::U32(x) => builder.arg(x),
+            Arg::F32(x) => builder.arg(x),
+        };
+    }
+    // SAFETY: the arguments were pushed in order and match `K::PARAMS` (the
+    // `Kernel` contract says that is the entry point's signature), each
+    // pointer argument is at least as long as the extent `K::extents`
+    // returned for these arguments and this `cfg`, and so by the contract
+    // the kernel stays inside the buffers and fully writes the outputs. The
+    // views and output slices are borrowed by the builder, and the weight
+    // pointers' guards are alive, until this call returns; the launch is
+    // queued on the device's stream, which orders it against the other uses
+    // of these buffers.
+    unsafe { builder.launch(cfg) }.w()?;
+    drop(guards);
+    Ok(outs)
+}
+
+/// The `N` outputs of a launch, or an error when there are not `N`.
+pub(crate) fn take<const N: usize>(outs: Vec<Buf>) -> Result<[Buf; N]> {
+    <[Buf; N]>::try_from(outs).map_err(|v| {
+        candle_core::Error::msg(format!("launch: expected {N} outputs, got {}", v.len()))
+    })
+}

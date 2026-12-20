@@ -8,13 +8,17 @@
 //!
 //! # Where the `unsafe` is
 //!
-//! Only in the private `cuda` module, and only of two kinds, each with a
-//! `SAFETY:` comment (enforced by the lints below):
+//! In two places only, both private and both with `SAFETY:` comments
+//! (enforced by the lints below):
 //!
-//! - allocating GPU memory without zeroing it, for outputs the kernel then
-//!   writes in full;
-//! - launching a kernel, whose arguments must match its CUDA signature and
-//!   whose reads and writes must stay inside the buffers it is given.
+//! - `launch.rs` holds the one generic launch helper: its two `unsafe`
+//!   blocks are the uninitialised allocation of output buffers and the
+//!   launch itself. The helper checks every buffer against the number of
+//!   elements the kernel says this launch may touch before it does either.
+//! - `cuda.rs` has one short `unsafe impl Kernel` per kernel, saying in plain
+//!   words why its CUDA code stays inside those numbers and writes every
+//!   output element. These are the claims to review when a `.cu` file
+//!   changes.
 //!
 //! The kernels themselves are CUDA C in `cuda/`, compiled to PTX at build
 //! time. Each one's header comment states the limits the launch checks.
@@ -25,6 +29,8 @@
 mod attention;
 #[cfg(feature = "cuda")]
 mod cuda;
+#[cfg(feature = "cuda")]
+mod launch;
 mod moe;
 mod routing;
 
