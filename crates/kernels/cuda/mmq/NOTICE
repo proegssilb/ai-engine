@@ -1,0 +1,6 @@
+mmq_common.cuh, mmq_gguf.cuh, mmq_mma.cuh and mmq_vecdotq.cuh are copied
+unchanged from candle-kernels 0.11.1 (src/mmq_gguf/), which is licensed
+MIT OR Apache-2.0 and vendors them from llama.cpp (ggml-cuda/mmq.cuh,
+mmvq/vecdotq.cuh, mma.cuh, common.cuh), licensed MIT, Copyright (c) 2023-2024
+The ggml authors. Used here under the MIT terms. They are used by
+../moe_mmq.cu.

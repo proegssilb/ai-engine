@@ -15,13 +15,15 @@
 //!   blocks are the uninitialised allocation of output buffers and the
 //!   launch itself. The helper checks every buffer against the number of
 //!   elements the kernel says this launch may touch before it does either.
+//!   (It also raises a function's dynamic shared memory limit, and can zero
+//!   an output buffer, both through safe calls.)
 //! - `cuda.rs` has one short `unsafe impl Kernel` per kernel, saying in plain
 //!   words why its CUDA code stays inside those numbers and writes every
 //!   output element. These are the claims to review when a `.cu` file
 //!   changes.
 //!
 //! The kernels themselves are CUDA C in `cuda/`, compiled to PTX at build
-//! time. Each one's header comment states the limits the launch checks.
+//! time (`cuda/mmq/` holds llama.cpp's MMQ tile code, vendored unchanged). Each one's header comment states the limits the launch checks.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]
@@ -35,7 +37,7 @@ mod moe;
 mod routing;
 
 pub use attention::decode_attention;
-pub use moe::{moe_ffn, moe_prefill};
+pub use moe::{moe_ffn, moe_prefill, moe_prefill_mmq};
 pub use routing::{Routing, set_reference_nudge, topk_softmax};
 
 use std::sync::atomic::{AtomicU8, Ordering};
