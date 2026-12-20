@@ -1148,25 +1148,54 @@ impl MoeScratch {
 pub struct Graph(CudaGraph);
 
 // SAFETY: a CUDA graph has no thread affinity; what the driver forbids is
-// using one graph object from two threads at the same time. `Graph` has no
-// interior mutability and every method takes `&self` only to queue a
-// launch, so a `Graph` that is moved to another thread is used by one
-// thread at a time as long as it is not shared: it is `Send`, and
-// deliberately not `Sync` (the executor keeps it behind a `Mutex`). Each
-// cudarc call binds the context to the calling thread first.
+// using one graph object from two threads at the same time. `Graph` is a
+// `CudaGraph`, which holds `Arc`s to its stream and context (they outlive
+// it, and are themselves `Send + Sync`), and has no interior mutability.
+// The executor keeps every graph behind its state `Mutex` (and the model's
+// device gate, held exclusive), so one is used by one thread at a time and
+// never shared: it is `Send`, and deliberately not `Sync`. `launch` binds
+// the context to the calling thread first (cudarc does that in each call).
+// cudarc's `Drop` does not bind a context: it calls `cuGraphExecDestroy`
+// and `cuGraphDestroy`, which take no context, from whichever thread drops.
 unsafe impl Send for Graph {}
+
+/// Ends a stream capture that is still open when dropped (a panic in the
+/// closure being recorded), discarding what was recorded: a stream left in
+/// capture mode rejects every other call on it.
+struct EndCapture<'a> {
+    stream: &'a std::sync::Arc<candle_core::cuda::cudarc::driver::CudaStream>,
+    armed: bool,
+}
+
+impl Drop for EndCapture<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            drop(self.stream.end_capture(CUgraphInstantiate_flags(0)));
+        }
+    }
+}
 
 /// Record what `f` launches on `dev`'s stream into a graph. The launches
 /// are not run. `f` must only queue work on the stream (kernel launches of
 /// this module); no allocation, no copy to or from pageable host memory, no
-/// synchronization. On an error the capture is ended and nothing is kept.
+/// synchronization. On an error, or a panic, the capture is ended and
+/// nothing is kept.
+///
+/// Capture is thread-local, but it records everything that is queued on the
+/// stream, from any thread, while it is open: the caller must keep every
+/// other user of the stream out for the duration.
 pub fn capture(dev: &CudaDevice, f: impl FnOnce() -> Result<()>) -> Result<Graph> {
     let stream = dev.cuda_stream();
     stream
         .begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
         .w()?;
+    let mut guard = EndCapture {
+        stream: &stream,
+        armed: true,
+    };
     let ran = f();
     // always end it, or the stream stays in capture mode
+    guard.armed = false;
     let graph = stream.end_capture(CUgraphInstantiate_flags(0)).w();
     ran?;
     match graph? {

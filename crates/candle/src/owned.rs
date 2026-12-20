@@ -28,12 +28,14 @@
 
 use super::{Arch, Device, Ffn, Layer, Place, QMatMul, Qkv, Weights};
 use crate::kv::{BlockPool, SeqKv};
+use crate::owned_util::{Lru, Switch, check_slots};
 use aie_kernels::owned::{self, AttnPlan, AttnScratch, Graph, MoeScratch};
-use candle_core::cuda::CudaDevice;
 use candle_core::cuda::cudarc::driver::CudaSlice;
+use candle_core::cuda::{CudaDevice, WrapErr};
 use candle_core::quantized::QTensor;
 use candle_core::{Result, Tensor, bail};
-use std::collections::BTreeMap;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Keys per bucket (the attention kernels' padding).
@@ -41,11 +43,14 @@ const BUCKET: usize = 256;
 /// The longest context the buffers are made for unless `AIE_OWNED_MAX_CTX`
 /// says otherwise; longer sequences run on candle's path.
 const DEFAULT_MAX_CTX: usize = 32 * 1024;
-/// Graphs kept (one per bucket); the lowest bucket goes first.
-const MAX_GRAPHS: usize = 64;
+/// The most graphs kept (one per pool and bucket); the least recently used
+/// goes first. The cap is the context's buckets, up to this.
+const MAX_GRAPHS: usize = 128;
+/// Failed captures tolerated before graphs are given up for good.
+const MAX_CAPTURE_FAILURES: u8 = 3;
 
-/// 0: follow `AIE_OWNED_DECODE`, 1: off, 2: on (see [`set_owned_decode`]).
-static OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// `AIE_OWNED_DECODE=1` (read once), or what [`set_owned_decode`] says.
+static ASKED: Switch = Switch::new();
 
 /// Decode steps run on the owned path so far, in this process.
 static STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -59,22 +64,13 @@ pub fn owned_decode_steps() -> u64 {
 /// Turn the owned decode path on or off for the whole process (`None`: back
 /// to the environment). For tests that compare the two paths on one model.
 pub fn set_owned_decode(on: Option<bool>) {
-    let v = match on {
-        None => 0,
-        Some(false) => 1,
-        Some(true) => 2,
-    };
-    OVERRIDE.store(v, std::sync::atomic::Ordering::Relaxed);
+    ASKED.set(on);
 }
 
-/// Whether the owned path is asked for: `AIE_OWNED_DECODE=1` (read each
-/// time) unless [`set_owned_decode`] says otherwise.
+/// Whether the owned path is asked for: `AIE_OWNED_DECODE=1` (read once)
+/// unless [`set_owned_decode`] says otherwise.
 fn asked() -> bool {
-    match OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => std::env::var("AIE_OWNED_DECODE").is_ok_and(|v| v.trim() == "1"),
-    }
+    ASKED.get(|| std::env::var("AIE_OWNED_DECODE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Where the owned path stands for one model: not looked at yet, off (and
@@ -85,38 +81,50 @@ enum State {
     On(Box<Exec>),
 }
 
+/// `Owned::status`: not looked at yet.
+const UNTRIED: u8 = 0;
+/// `Owned::status`: the owned path cannot run (the reason was printed).
+const OFF: u8 = 1;
+/// `Owned::status`: ready.
+const ON: u8 = 2;
+
 pub(super) struct Owned {
+    /// Mirrors `state` so that a model that cannot use the owned path never
+    /// takes a lock for it.
+    status: AtomicU8,
     state: Mutex<State>,
 }
 
 impl Owned {
     pub(super) fn new() -> Owned {
         Owned {
+            status: AtomicU8::new(UNTRIED),
             state: Mutex::new(State::Untried),
         }
     }
 
     /// Decide once whether the owned path may be used for this model, and
-    /// say so (when it was asked for). Called at the first step.
-    fn resolve(&self, w: &Weights) {
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
+    /// say so (when it was asked for). Called at the first step, with the
+    /// state locked.
+    fn resolve(&self, state: &mut State, w: &Weights) {
         if !matches!(*state, State::Untried) {
             return;
         }
-        match Plan::check(w) {
-            Ok(plan) => {
+        match Plan::check(w).and_then(|plan| Exec::new(w, plan)) {
+            Ok(exec) => {
                 eprintln!(
-                    "aie-candle: owned decode is on (GPU {}, {} layers, graphs per {BUCKET}-key bucket)",
-                    plan.ordinal, w.cfg.n_layer
+                    "aie-candle: owned decode is on (GPU {}, {} layers, graphs per {BUCKET}-key bucket, up to {} keys)",
+                    exec.plan.ordinal,
+                    w.cfg.n_layer,
+                    exec.max_pad()
                 );
-                // the buffers are made at the first step (they depend on the pool)
-                *state = State::On(Box::new(Exec::pending(plan)));
+                *state = State::On(Box::new(exec));
+                self.status.store(ON, Ordering::Release);
             }
             Err(why) => {
                 eprintln!("aie-candle: owned decode is off: {why}");
                 *state = State::Off;
+                self.status.store(OFF, Ordering::Release);
             }
         }
     }
@@ -124,6 +132,10 @@ impl Owned {
     /// Run one decoding token on the owned path when it applies:
     /// `Ok(Some(logits))`, or `Ok(None)` when the step is for candle's path
     /// (nothing has been changed then). The caller has reserved the blocks.
+    ///
+    /// The step holds the model's device gate exclusive (see `Weights::gate`),
+    /// then the state: with the gate, nothing else uses the stream, and the
+    /// state's lock is never contended.
     pub(super) fn try_step(
         &self,
         w: &Weights,
@@ -132,39 +144,24 @@ impl Owned {
         token: u32,
         want_logits: bool,
     ) -> Result<Option<Option<Vec<f32>>>> {
-        if !asked() {
+        if !asked() || self.status.load(Ordering::Acquire) == OFF {
             return Ok(None);
         }
-        self.resolve(w);
-        let Ok(mut state) = self.state.try_lock() else {
-            // another thread is decoding on this model: candle's path is
-            // stateless
-            return Ok(None);
-        };
+        // declared first, so dropped last
+        let _gate = w.gate.write().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.resolve(&mut state, w);
         let State::On(exec) = &mut *state else {
             return Ok(None);
         };
         let start = kv.len();
-        if exec.arena.is_none() {
-            match Arena::new(w, &exec.plan, pool) {
-                Ok(a) => exec.arena = Some(a),
-                Err(e) => {
-                    eprintln!("aie-candle: owned decode is off: {e}");
-                    *state = State::Off;
-                    return Ok(None);
-                }
-            }
-        }
-        let Some(arena) = exec.arena.as_mut() else {
-            return Ok(None);
-        };
-        if start + 1 > arena.max_pad || !arena.fits(pool) {
+        if !exec.accepts(w, pool, start) {
             return Ok(None);
         }
-        let logits = exec.run(w, pool, kv, token)?;
+        let logits = exec.run(w, pool, kv, token, want_logits)?;
         pool.mark_written(kv, start + 1);
-        STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(Some(want_logits.then_some(logits)))
+        STEPS.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(logits))
     }
 }
 
@@ -293,35 +290,22 @@ struct Arena {
     attn_scratch: AttnScratch,
     moe: MoeScratch,
     max_pad: usize,
-    /// The pool it was made for (layer tensors' device and size).
-    pool_capacity: usize,
 }
 
 impl Arena {
-    fn new(w: &Weights, plan: &Plan, pool: &BlockPool) -> std::result::Result<Arena, String> {
+    fn new(w: &Weights, plan: &Plan) -> std::result::Result<Arena, String> {
         let e = |e: candle_core::Error| e.to_string();
         let c = &w.cfg;
         let dev = &plan.dev;
+        // sized by the longest context asked for, not by any pool: what a
+        // pool's size changes (the rows' extent) is an argument of the
+        // launches, which graphs are recorded per pool for
         let max_ctx = std::env::var("AIE_OWNED_MAX_CTX")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(DEFAULT_MAX_CTX)
-            .min(pool.capacity())
             .max(1);
         let max_pad = max_ctx.next_multiple_of(BUCKET);
-        // the pool's layers must be f16 tensors on this GPU
-        for il in 0..c.n_layer {
-            let (k, v) = pool.layer(il);
-            let ok = |t: &Tensor| {
-                t.dtype() == candle_core::DType::F16
-                    && t.is_contiguous()
-                    && t.device().same_device(w.device(Place::Cuda(plan.ordinal)))
-                    && t.dims() == [pool.capacity(), c.n_head_kv, c.head_dim]
-            };
-            if !ok(k) || !ok(v) {
-                return Err("the KV pool is not f16 on the GPU".into());
-            }
-        }
         let (q_dim, kv_dim) = (c.n_head * c.head_dim, c.n_head_kv * c.head_dim);
         let rows = w.output_rows();
         let f = |n: usize| dev.alloc_zeros::<f32>(n).map_err(e);
@@ -350,59 +334,105 @@ impl Arena {
             moe: MoeScratch::new(dev, c.n_embd, c.n_ff_exp, c.n_expert, c.n_expert_used)
                 .map_err(e)?,
             max_pad,
-            pool_capacity: pool.capacity(),
         })
-    }
-
-    /// Whether `pool` is shaped like the one the buffers were made for.
-    fn fits(&self, pool: &BlockPool) -> bool {
-        pool.capacity() == self.pool_capacity
     }
 }
 
-/// The executor: the arena, and the graphs recorded against one pool.
+/// The executor: the arena, and the graphs recorded per pool and bucket.
 struct Exec {
     plan: Plan,
-    arena: Option<Arena>,
-    /// A graph per bucket, with the plan it was recorded with.
-    graphs: BTreeMap<usize, (Graph, AttnPlan)>,
-    /// The pool the graphs point into.
-    pool_id: u64,
+    arena: Arena,
+    /// A graph per (pool, bucket), with the plan it was recorded with. A
+    /// graph points into one pool's tensors and bakes in its extent.
+    graphs: Lru<(u64, usize), (Graph, AttnPlan)>,
     /// Whether any step has run yet (the first runs eagerly, loading every
     /// module, before anything is captured).
     warm: bool,
-    /// Capturing failed once: run launches eagerly from then on.
-    graphs_ok: bool,
+    /// How many captures failed. After [`MAX_CAPTURE_FAILURES`], launches
+    /// run directly from then on.
+    capture_failures: u8,
+    /// Pools found usable, and pools and reasons already reported.
+    pools_ok: HashSet<u64>,
+    noted: HashSet<(u64, &'static str)>,
     rows_host: Vec<u32>,
 }
 
 impl Exec {
-    fn pending(plan: Plan) -> Exec {
-        Exec {
+    fn new(w: &Weights, plan: Plan) -> std::result::Result<Exec, String> {
+        let arena = Arena::new(w, &plan)?;
+        let cap = (arena.max_pad / BUCKET).clamp(1, MAX_GRAPHS);
+        Ok(Exec {
             plan,
-            arena: None,
-            graphs: BTreeMap::new(),
-            pool_id: 0,
+            arena,
+            graphs: Lru::new(cap),
             warm: false,
-            graphs_ok: true,
+            capture_failures: 0,
+            pools_ok: HashSet::new(),
+            noted: HashSet::new(),
             rows_host: Vec::new(),
+        })
+    }
+
+    fn max_pad(&self) -> usize {
+        self.arena.max_pad
+    }
+
+    /// Say `msg` once per `key`.
+    fn note(&mut self, key: (u64, &'static str), msg: impl FnOnce() -> String) {
+        if self.noted.insert(key) {
+            eprintln!(
+                "aie-candle: owned decode: {}; those steps use candle's path",
+                msg()
+            );
         }
     }
 
-    /// One token: upload what changes, run (replay) the step, read the logits.
-    fn run(&mut self, w: &Weights, pool: &BlockPool, kv: &SeqKv, token: u32) -> Result<Vec<f32>> {
+    /// Whether this step (the token at position `start` of a sequence in
+    /// `pool`) can run on the owned path; says why once when it cannot.
+    fn accepts(&mut self, w: &Weights, pool: &BlockPool, start: usize) -> bool {
+        if start + 1 > self.arena.max_pad {
+            let max = self.arena.max_pad;
+            self.note((0, "context"), || {
+                format!("the context passed {max} keys (AIE_OWNED_MAX_CTX)")
+            });
+            return false;
+        }
+        let id = pool.id();
+        if self.pools_ok.contains(&id) {
+            return true;
+        }
+        if self.noted.contains(&(id, "pool")) {
+            return false;
+        }
+        match check_pool(w, &self.plan, pool) {
+            Ok(()) => {
+                self.pools_ok.insert(id);
+                true
+            }
+            Err(why) => {
+                self.note((id, "pool"), || why);
+                false
+            }
+        }
+    }
+
+    /// One token: upload what changes, run (replay) the step, read the
+    /// logits when `want_logits`.
+    fn run(
+        &mut self,
+        w: &Weights,
+        pool: &BlockPool,
+        kv: &SeqKv,
+        token: u32,
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
         let c = &w.cfg;
         let dev = self.plan.dev.clone();
-        let Some(arena) = self.arena.as_mut() else {
-            bail!("owned decode: no arena");
-        };
+        let arena = &mut self.arena;
         let start = kv.len();
         let keys = start + 1;
         let total_pad = keys.next_multiple_of(BUCKET);
-        if pool.id() != self.pool_id {
-            self.graphs.clear();
-            self.pool_id = pool.id();
-        }
+        let key = (pool.id(), total_pad);
 
         // inputs: [embedding | cos | sin] and [slot, len, rows...]
         let mut f_host = w.embed(&[token])?.flatten_all()?.to_vec1::<f32>()?;
@@ -414,29 +444,42 @@ impl Exec {
         self.rows_host.push(keys as u32);
         self.rows_host
             .extend(pool.gather_slots(kv, keys, total_pad));
+        // the kernels skip a row outside the pool without a word
+        check_slots(
+            self.rows_host
+                .iter()
+                .skip(2)
+                .copied()
+                .chain(self.rows_host.first().copied()),
+            pool.capacity(),
+        )
+        .map_err(candle_core::Error::msg)?;
         dev.memcpy_htod(&f_host, &mut arena.f_in)?;
         dev.memcpy_htod(&self.rows_host, &mut arena.u_in.slice_mut(0..2 + total_pad))?;
 
-        if self.graphs_ok && self.warm {
-            if !self.graphs.contains_key(&total_pad) {
+        if self.capture_failures < MAX_CAPTURE_FAILURES && self.warm {
+            if !self.graphs.contains(&key) {
                 let plan = arena.attn_scratch.plan(&dev, keys)?;
                 let recorded = owned::capture(&dev, || record(w, pool, arena, &dev, &plan));
                 match recorded {
                     Ok(g) => {
-                        if self.graphs.len() >= MAX_GRAPHS {
-                            self.graphs.pop_first();
-                        }
-                        self.graphs.insert(total_pad, (g, plan));
+                        self.graphs.insert(key, (g, plan));
                     }
                     Err(e) => {
+                        self.capture_failures += 1;
+                        let n = self.capture_failures;
+                        let then = if n >= MAX_CAPTURE_FAILURES {
+                            "giving up on graphs"
+                        } else {
+                            "trying again later"
+                        };
                         eprintln!(
-                            "aie-candle: owned decode: capturing a graph failed ({e}); running its launches directly"
+                            "aie-candle: owned decode: capturing a graph failed ({e}; failure {n} of {MAX_CAPTURE_FAILURES}); running its launches directly, {then}"
                         );
-                        self.graphs_ok = false;
                     }
                 }
             }
-            if let Some((g, _)) = self.graphs.get(&total_pad) {
+            if let Some((g, _)) = self.graphs.get(&key) {
                 g.launch()?;
             } else {
                 let plan = arena.attn_scratch.plan(&dev, keys)?;
@@ -447,8 +490,33 @@ impl Exec {
             record(w, pool, arena, &dev, &plan)?;
             self.warm = true;
         }
-        dev.clone_dtoh(&arena.logits)
+        if want_logits {
+            Ok(Some(dev.clone_dtoh(&arena.logits)?))
+        } else {
+            // the host buffers above are reused by the next step
+            dev.cuda_stream().synchronize().w()?;
+            Ok(None)
+        }
     }
+}
+
+/// Whether `pool`'s layers are f16 tensors on this GPU of the shape the
+/// kernels read.
+fn check_pool(w: &Weights, plan: &Plan, pool: &BlockPool) -> std::result::Result<(), String> {
+    let c = &w.cfg;
+    for il in 0..c.n_layer {
+        let (k, v) = pool.layer(il);
+        let ok = |t: &Tensor| {
+            t.dtype() == candle_core::DType::F16
+                && t.is_contiguous()
+                && t.device().same_device(w.device(Place::Cuda(plan.ordinal)))
+                && t.dims() == [pool.capacity(), c.n_head_kv, c.head_dim]
+        };
+        if !ok(k) || !ok(v) {
+            return Err("this KV pool is not f16 on the GPU".into());
+        }
+    }
+    Ok(())
 }
 
 /// The whole step as launches into the arena. Allocates nothing, copies
