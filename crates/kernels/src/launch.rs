@@ -542,8 +542,9 @@ pub(crate) fn launch<K: Kernel>(
     // SAFETY: the arguments were pushed in order and match `K::PARAMS` (the
     // `Kernel` contract says that is the entry point's signature), each
     // pointer argument is at least as long as the extent `K::extents`
-    // returned for these arguments and this `cfg`, and so by the contract
-    // the kernel stays inside the buffers and fully writes the outputs. The
+    // returned for these arguments and this `cfg` (an `Into...` output
+    // exactly as long, like an allocated one), and so by the contract the
+    // kernel stays inside the buffers and fully writes the outputs. The
     // views and output slices are borrowed by the builder, and the weight
     // pointers' guards are alive, until this call returns; the launch is
     // queued on the device's stream, which orders it against the other uses
