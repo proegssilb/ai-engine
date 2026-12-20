@@ -47,6 +47,15 @@ const MAX_GRAPHS: usize = 64;
 /// 0: follow `AIE_OWNED_DECODE`, 1: off, 2: on (see [`set_owned_decode`]).
 static OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// Decode steps run on the owned path so far, in this process.
+static STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many decode steps have run on the owned path in this process (for
+/// tests that must know the owned path really ran).
+pub fn owned_decode_steps() -> u64 {
+    STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Turn the owned decode path on or off for the whole process (`None`: back
 /// to the environment). For tests that compare the two paths on one model.
 pub fn set_owned_decode(on: Option<bool>) {
@@ -154,6 +163,7 @@ impl Owned {
         }
         let logits = exec.run(w, pool, kv, token)?;
         pool.mark_written(kv, start + 1);
+        STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Some(want_logits.then_some(logits)))
     }
 }
@@ -214,10 +224,15 @@ impl Plan {
             if w.layers[il].ffn_place != Place::Cuda(ordinal) {
                 return Err(format!("layer {il}'s experts are not on the GPU"));
             }
-            let Qkv::Fused { w: qkv, .. } = &l.attn.qkv else {
-                return Err(format!("layer {il}: q, k and v are not stacked"));
+            let qkv_ok = match &l.attn.qkv {
+                Qkv::Fused { w: qkv, .. } => quant(qkv, q_dim + 2 * kv_dim, c.n_embd),
+                Qkv::Split { wq, wk, wv } => {
+                    quant(wq, q_dim, c.n_embd)
+                        && quant(wk, kv_dim, c.n_embd)
+                        && quant(wv, kv_dim, c.n_embd)
+                }
             };
-            if !quant(qkv, q_dim + 2 * kv_dim, c.n_embd) || !quant(&l.attn.wo, c.n_embd, q_dim) {
+            if !qkv_ok || !quant(&l.attn.wo, c.n_embd, q_dim) {
                 return Err(format!(
                     "layer {il}: attention weights are not a supported quantized type"
                 ));
@@ -454,7 +469,7 @@ fn record(
     let mut in_f_in = true;
     let mut cur_is_a = true;
     for (il, layer) in w.layers.iter().enumerate() {
-        let (qkv_w, wo) = layer_attention(layer)?;
+        let (qkv_parts, n_parts, wo) = layer_attention(layer, q_dim, kv_dim)?;
         let Ffn::FusedMoe(m) = &layer.ffn else {
             bail!("owned decode: layer {il} is not a fused MoE layer");
         };
@@ -488,14 +503,18 @@ fn record(
             a.xq.slice_mut(0..owned::q8_1_bytes(n_embd)),
             n_embd,
         )?;
-        owned::matvec_q8_1(
-            dev,
-            qkv_w,
-            a.xq.slice(0..owned::q8_1_bytes(n_embd)),
-            a.qkv.as_view_mut(),
-            q_dim + 2 * kv_dim,
-            n_embd,
-        )?;
+        // one matvec for stacked q/k/v, three for separate ones, each
+        // writing its rows of `qkv` (the activations are quantized once)
+        for &(wt, at, rows) in &qkv_parts[..n_parts] {
+            owned::matvec_q8_1(
+                dev,
+                wt,
+                a.xq.slice(0..owned::q8_1_bytes(n_embd)),
+                a.qkv.slice_mut(at..at + rows),
+                rows,
+                n_embd,
+            )?;
+        }
         let (Some(qn_w), Some(kn_w)) = (&layer.attn.q_norm, &layer.attn.k_norm) else {
             bail!("owned decode: layer {il} has no q/k norms");
         };
@@ -649,17 +668,40 @@ fn record(
     )
 }
 
-/// A layer's fused q/k/v matrix and output matrix.
-fn layer_attention(layer: &Layer) -> Result<(&Arc<QTensor>, &Arc<QTensor>)> {
-    let (
+/// One matrix that writes rows `at..at + rows` of the q/k/v buffer.
+type QkvPart<'a> = (&'a Arc<QTensor>, usize, usize);
+
+/// A layer's q/k/v matrices (one stacked matrix, or q, k and v apart: the
+/// first `n` entries are used) and its output matrix.
+fn layer_attention(
+    layer: &Layer,
+    q_dim: usize,
+    kv_dim: usize,
+) -> Result<([QkvPart<'_>; 3], usize, &Arc<QTensor>)> {
+    let QMatMul::QTensor(wo) = &layer.attn.wo else {
+        bail!("owned decode: the attention output matrix is not quantized");
+    };
+    match &layer.attn.qkv {
         Qkv::Fused {
             w: QMatMul::QTensor(qkv),
             ..
-        },
-        QMatMul::QTensor(wo),
-    ) = (&layer.attn.qkv, &layer.attn.wo)
-    else {
-        bail!("owned decode: attention weights are not quantized");
-    };
-    Ok((qkv, wo))
+        } => {
+            let all = (qkv, 0, q_dim + 2 * kv_dim);
+            Ok(([all, all, all], 1, wo))
+        }
+        Qkv::Split {
+            wq: QMatMul::QTensor(wq),
+            wk: QMatMul::QTensor(wk),
+            wv: QMatMul::QTensor(wv),
+        } => Ok((
+            [
+                (wq, 0, q_dim),
+                (wk, q_dim, kv_dim),
+                (wv, q_dim + kv_dim, kv_dim),
+            ],
+            3,
+            wo,
+        )),
+        _ => bail!("owned decode: the q/k/v matrices are not quantized"),
+    }
 }

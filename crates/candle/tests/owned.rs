@@ -20,7 +20,7 @@
 mod common;
 
 use aie_backend::Model as _;
-use aie_candle::{LoadOptions, Model, Place, Placement, set_owned_decode};
+use aie_candle::{LoadOptions, Model, Place, Placement, owned_decode_steps, set_owned_decode};
 use common::{candle_greedy, compare, serial};
 use std::path::Path;
 use std::sync::Arc;
@@ -91,8 +91,14 @@ fn owned_decode_matches_candle_on_real_models() {
             let nudged = forced(&model, &prompt, &tokens);
             aie_kernels::set_reference_nudge(false);
             set_owned_decode(Some(true));
+            let ran_before = owned_decode_steps();
             let owned = forced(&model, &prompt, &tokens);
             set_owned_decode(None);
+            assert!(
+                owned_decode_steps() > ran_before,
+                "{}: the owned path did not run (see the 'owned decode is off' line above)",
+                path.display()
+            );
 
             let diff = compare(&owned, &reference);
             let noise = compare(&nudged, &reference);

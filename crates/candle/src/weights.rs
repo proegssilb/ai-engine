@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[path = "owned.rs"]
 mod owned;
 #[cfg(feature = "cuda")]
-pub use owned::set_owned_decode;
+pub use owned::{owned_decode_steps, set_owned_decode};
 
 /// One file of the model, opened for reading tensors.
 struct OpenShard {
