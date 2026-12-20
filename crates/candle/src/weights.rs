@@ -556,22 +556,6 @@ struct DecodeGroup {
     mask_swa: Option<Tensor>,
 }
 
-/// The context length from which decoding rows attend with
-/// `aie_kernels::decode_attention` instead of gathering their cache. The
-/// kernel's cost hardly grows with the context, the gather's does: on a
-/// V100 with Qwen3-30B-A3B one sequence decoded 6% slower with the kernel at
-/// 570 positions, 23% faster at 2040 and 29% at 4140 (break-even about
-/// 900). `AIE_CANDLE_ATTN_KERNEL_MIN_LEN=<n>` overrides it (read once).
-fn attn_kernel_min_len() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("AIE_CANDLE_ATTN_KERNEL_MIN_LEN")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(1024)
-    })
-}
-
 /// The fewest new tokens of one sequence for which prefill attention goes to
 /// llama.cpp's flash-attention kernel (`aie_kernels::prefill_attention`)
 /// instead of candle's matmul, mask and softmax. `AIE_CANDLE_PREFILL_ATTN=candle`
@@ -1160,23 +1144,15 @@ impl Weights {
             None
         };
         // two or more sequences adding one token each are attended together;
-        // on a GPU with our attention kernel, which reads the pool in place,
-        // a single one with a long enough context is too
+        // on a GPU with our attention kernel (llama.cpp's flash attention,
+        // for the shapes it takes), a single one is too
         let decoding: Vec<usize> = (0..spans.len()).filter(|&i| spans[i].n == 1).collect();
-        let long = decoding
-            .iter()
-            .any(|&i| spans[i].start + 1 >= attn_kernel_min_len());
-        // the shapes the kernel takes (it declines others, and a single
-        // sequence is cheaper on the gather path then)
-        let fits = c.head_dim.is_multiple_of(32)
-            && c.head_dim <= 256
-            && c.n_head_kv > 0
-            && c.n_head / c.n_head_kv <= 16;
-        let min_batch = if device.is_cuda() && aie_kernels::enabled() && long && fits {
-            1
-        } else {
-            2
-        };
+        let min_batch =
+            if aie_kernels::decode_attention_supported(device, c.n_head, c.n_head_kv, c.head_dim) {
+                1
+            } else {
+                2
+            };
         let decode = if decoding.len() >= min_batch {
             Some(self.decode_tables(device, spans, work, pool, &decoding)?)
         } else {
@@ -1561,21 +1537,19 @@ impl Weights {
                 let end = spans[i].start + 1;
                 pool.mark_written(work[i].kv, end);
             }
-            // our kernel reads the pool in place (worth it past a short
-            // context); otherwise gather and attend
+            // our kernel gathers from the pool itself; otherwise gather and
+            // attend
             let (k_pool, v_pool) = pool.layer(il);
-            if d.max_len >= attn_kernel_min_len()
-                && let Some(o) = aie_kernels::decode_attention(
-                    &qd.squeeze(2)?,
-                    k_pool,
-                    v_pool,
-                    &d.gather,
-                    &d.lens,
-                    d.max_len,
-                    score_scale as f32,
-                    if sliding { c.sliding_window } else { None },
-                )?
-            {
+            if let Some(o) = aie_kernels::decode_attention(
+                &qd.squeeze(2)?,
+                k_pool,
+                v_pool,
+                &d.gather,
+                &d.lens,
+                d.max_len,
+                score_scale as f32,
+                if sliding { c.sliding_window } else { None },
+            )? {
                 outs.push(o);
                 continue;
             }

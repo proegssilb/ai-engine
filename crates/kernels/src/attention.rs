@@ -1,9 +1,14 @@
-//! Attention for decoding rows, read straight from a paged KV pool.
+//! Attention for decoding rows, from a paged KV pool, on llama.cpp's flash
+//! attention.
 
 use candle_core::{Result, Tensor};
 
 /// Attention of one new query per sequence over that sequence's cached keys
-/// and values, read in place from a paged pool.
+/// and values, read from a paged pool, on llama.cpp's flash attention
+/// (`flash_attn_tile` and `flash_attn_combine_results`, what llama.cpp
+/// itself picks on Volta for one query token). A kernel gathers each
+/// sequence's rows of the pool into F16 first (the engine's cache holds F16
+/// values; the kernel rounds the queries to F16 too).
 ///
 /// - `q`: `[seqs, n_head, dim]` F32, the new rows' queries (already rotated).
 /// - `k`, `v`: `[slots, n_kv, dim]` F32, one layer's pool, contiguous.
@@ -17,8 +22,8 @@ use candle_core::{Result, Tensor};
 /// Returns `[seqs, n_head * dim]`, query head `h` using kv head
 /// `h / (n_head / n_kv)`. `Ok(None)` when the kernels are off, the crate
 /// was built without `cuda`, or the inputs are not ones the kernel takes
-/// (`dim` a multiple of 32 up to 256, at most 16 query heads per kv head);
-/// the caller then gathers and attends another way.
+/// (see [`decode_attention_supported`]); the caller then gathers and attends
+/// another way.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_attention(
     q: &Tensor,
@@ -37,6 +42,24 @@ pub fn decode_attention(
     }
     let _ = (q, k, v, rows, lens, max_len, scale, window);
     Ok(None)
+}
+
+/// Whether [`decode_attention`] takes a model of this shape on this device
+/// (kernels on, a Volta GPU, `dim` 64 or 128, a multiple of 8 query heads
+/// per kv head).
+pub fn decode_attention_supported(
+    device: &candle_core::Device,
+    n_head: usize,
+    n_kv: usize,
+    dim: usize,
+) -> bool {
+    #[cfg(feature = "cuda")]
+    if crate::enabled() {
+        return crate::cuda::fattn_device_ok(device)
+            && crate::cuda::fattn_supported(n_head, n_kv, dim);
+    }
+    let _ = (device, n_head, n_kv, dim);
+    false
 }
 
 /// Attention of `n` queries over a causal prefix, on llama.cpp's
@@ -107,16 +130,11 @@ fn supported(
     let (Ok((seqs, n_head, dim)), Ok((slots, n_kv, dk))) = (q.dims3(), k.dims3()) else {
         return false;
     };
-    n_kv > 0
-        && n_head % n_kv == 0
-        && n_head / n_kv <= crate::cuda::ATTN_MAX_GROUP
-        && dim > 0
-        && dim % 32 == 0
-        && dim <= crate::cuda::ATTN_MAX_DIM
+    crate::cuda::fattn_supported(n_head, n_kv, dim)
+        && crate::cuda::fattn_device_ok(q.device())
         && dk == dim
         && v.dims3().ok() == Some((slots, n_kv, dim))
         && max_len > 0
-        && max_len.div_ceil(64) <= 65_535
         && rows.dims1().ok() == Some(seqs * max_len)
         && lens.dims1().ok() == Some(seqs)
         && [q, k, v].iter().all(|t| t.dtype() == DType::F32)
@@ -191,13 +209,22 @@ mod tests {
             eprintln!("no CUDA device: skipped");
             return;
         };
+        if !crate::cuda::fattn_device_ok(&gpu) {
+            eprintln!("not a Volta device: skipped");
+            return;
+        }
         // (lens, n_head, n_kv, dim, window)
         for (lens, n_head, n_kv, dim, window) in [
             (vec![1u32], 32, 4, 128, None),
-            (vec![7, 300], 32, 4, 128, None),
+            (vec![63], 32, 4, 128, None),
+            (vec![570], 32, 4, 128, None),
+            (vec![4140], 32, 4, 128, None),
+            // several sequences of different lengths in one launch
+            (vec![7, 300, 570, 1, 4140, 256, 257], 32, 4, 128, None),
             (vec![65, 64, 129], 16, 2, 64, None),
-            (vec![500, 3], 8, 8, 256, Some(100)),
-            (vec![1000], 16, 1, 32, Some(64)),
+            (vec![500, 3], 16, 2, 128, Some(100)),
+            (vec![1000], 8, 1, 64, Some(64)),
+            (vec![300, 17], 64, 4, 128, None),
         ] {
             let seqs = lens.len();
             let max_len = *lens.iter().max().unwrap() as usize;
@@ -206,9 +233,9 @@ mod tests {
             let rows: Vec<u32> = (0..seqs * max_len)
                 .map(|i| ((i * 7 + 3) % slots) as u32)
                 .collect();
-            let q = values(seqs * n_head * dim, 1);
-            let k = values(slots * n_kv * dim, 2);
-            let v = values(slots * n_kv * dim, 3);
+            let q = f16_values(seqs * n_head * dim, 1);
+            let k = f16_values(slots * n_kv * dim, 2);
+            let v = f16_values(slots * n_kv * dim, 3);
             let scale = 1.0 / (dim as f32).sqrt();
             let t = |x: &[f32], s: (usize, usize, usize)| Tensor::from_slice(x, s, &gpu).unwrap();
             let got = decode_attention(
@@ -240,8 +267,34 @@ mod tests {
                 .zip(&want)
                 .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
             assert!(
-                err < 1e-4,
+                err < 5e-3,
                 "lens {lens:?} heads {n_head}/{n_kv} dim {dim}: error {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_decode_kernel_declines_what_it_does_not_take() {
+        let Ok(gpu) = Device::new_cuda(0) else {
+            return;
+        };
+        let z = |s: (usize, usize, usize)| Tensor::zeros(s, candle_core::DType::F32, &gpu).unwrap();
+        let rows = Tensor::from_slice(&[0u32], 1, &gpu).unwrap();
+        // 4 query heads per kv head, and a head size of 96
+        for (n_head, n_kv, dim) in [(8, 2, 128), (8, 1, 96)] {
+            assert!(
+                decode_attention(
+                    &z((1, n_head, dim)),
+                    &z((4, n_kv, dim)),
+                    &z((4, n_kv, dim)),
+                    &rows,
+                    &rows,
+                    1,
+                    1.0,
+                    None
+                )
+                .unwrap()
+                .is_none()
             );
         }
     }
@@ -427,7 +480,10 @@ mod tests {
         let Ok(gpu) = Device::new_cuda(0) else {
             return;
         };
-        let (n_head, n_kv, dim, slots) = (4, 2, 32, 10);
+        if !crate::cuda::fattn_device_ok(&gpu) {
+            return;
+        }
+        let (n_head, n_kv, dim, slots) = (16, 2, 64, 10);
         let q = Tensor::ones((1, n_head, dim), candle_core::DType::F32, &gpu).unwrap();
         let k = Tensor::ones((slots, n_kv, dim), candle_core::DType::F32, &gpu).unwrap();
         let v = Tensor::ones((slots, n_kv, dim), candle_core::DType::F32, &gpu).unwrap();
@@ -438,6 +494,6 @@ mod tests {
             .unwrap()
             .unwrap();
         let out: Vec<f32> = out.flatten_all().unwrap().to_vec1().unwrap();
-        assert!(out.iter().all(|x| (x - 1.0).abs() < 1e-6), "{out:?}");
+        assert!(out.iter().all(|x| (x - 1.0).abs() < 1e-3), "{out:?}");
     }
 }

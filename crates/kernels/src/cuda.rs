@@ -5,7 +5,10 @@
 
 #![allow(unsafe_code)]
 
-use crate::launch::{Arg, Kernel, Ty, block, divisor, grid, int, launch, product, take};
+use crate::launch::{
+    Arg, Kernel, Ty, block, divisor, grid, int, launch, max_blocks_per_sm, multiprocessor_count,
+    product, take,
+};
 use candle_core::backend::BackendStorage;
 use candle_core::cuda::CudaDevice;
 use candle_core::cuda::cudarc::driver::LaunchConfig;
@@ -1693,154 +1696,387 @@ fn moe_prefill_mmq_chunk(
     ))
 }
 
-// ---- decode attention ------------------------------------------------------
+// ---- decode attention (llama.cpp's flash attention) -------------------------
 
-/// Positions per split of `cuda/decode_attention.cu`.
-const ATTN_CHUNK: usize = 64;
-/// Its limits: query heads per kv head, and head size.
-pub(crate) const ATTN_MAX_GROUP: usize = 16;
-pub(crate) const ATTN_MAX_DIM: usize = 256;
+/// Warps of a block of llama.cpp's `flash_attn_tile` for 8 columns (the
+/// configuration `decode_attention.cu` static_asserts).
+const DECODE_WARPS: usize = 8;
 
-/// `aie_decode_attn_split(q, k, v, rows, lens, acc, ml, n_kv, group, dim,
-/// max_len, splits, slots, scale, window)`.
-struct DecodeSplit;
+/// `nbatch_fa` of that configuration: keys per tile iteration.
+fn decode_nbatch_fa(dim: usize) -> Option<usize> {
+    match dim {
+        64 => Some(128),
+        128 => Some(64),
+        _ => None,
+    }
+}
 
-// SAFETY: `cuda/decode_attention.cu`, `aie_decode_attn_split`. The grid is
-// (seqs * n_kv, splits) of 256-thread blocks with `splits` the argument
-// (all checked): block x is (seq b = x / n_kv, kv head g = x % n_kv), block y
-// is the split s < splits. With n_head = n_kv * group it reads
-// q[(b * n_head + g * group + j) * dim + e], inside seqs * n_head * dim;
-// lens[b], b < seqs; rows[b * max_len + p] only for p < len <= max_len (the
-// kernel clamps len to max_len and ignores a negative one), inside
-// seqs * max_len; and k and v at (row * n_kv + g) * dim + e only for
-// row < slots (the kernel drops other rows as masked), inside slots * n_kv *
-// dim. Its shared arrays hold 16 queries of up to 256 elements and 16 * 64
-// scores, which is why group <= 16 and dim <= 256 are checked, and dim % 32
-// == 0 gives the at most 8 elements per lane it assumes. It writes
-// acc[(part + j) * dim + e] and ml[(part + j) * 2 + {0, 1}] with part =
-// ((b * n_kv + g) * splits + s) * group, j < group, e < dim, so inside the
-// extents below, and since every block of the grid does so for all j and e,
-// every element of both is written.
-unsafe impl Kernel for DecodeSplit {
+/// `aie_fattn_gather_f16(k, v, rows, lens, k_out, v_out, mask, n_kv, d,
+/// max_len, total_pad, slots, window)`.
+struct DecodeGather;
+
+// SAFETY: `cuda/decode_attention.cu`, `aie_fattn_gather_f16`. The grid is
+// (total_pad, seqs, 1) (checked, `seqs` being its y) and the block 1-D
+// (checked). Block (p, b) reads lens[b], b < seqs, and, when p < min(lens[b],
+// max_len), rows[b * max_len + p] (below seqs * max_len); with row < slots
+// (checked in the kernel, else the position is dropped as masked) it reads
+// k and v at (row * n_kv + g) * d + e for g < n_kv, e < d, below slots * n_kv
+// * d. It writes mask[b * total_pad + p] and, for every g < n_kv and e < d,
+// k_out and v_out at ((b * n_kv + g) * total_pad + p) * d + e: over the grid
+// that is every element of the three outputs and none past them. All index
+// arithmetic is 64-bit apart from n_kv * d and total_pad, which are checked
+// to fit an int.
+unsafe impl Kernel for DecodeGather {
     const MODULE: &'static str = "aie_decode_attention";
     const PTX: &'static str = ptx::DECODE_ATTENTION;
     const PARAMS: &'static [Ty] = &[
         Ty::F32In,
         Ty::F32In,
-        Ty::F32In,
         Ty::U32In,
         Ty::U32In,
-        Ty::F32Out,
-        Ty::F32Out,
-        Ty::I32,
+        Ty::BytesOut,
+        Ty::BytesOut,
+        Ty::BytesOut,
         Ty::I32,
         Ty::I32,
         Ty::I32,
         Ty::I32,
         Ty::U32,
-        Ty::F32,
         Ty::I32,
     ];
 
     fn entry(&self) -> String {
-        "aie_decode_attn_split".into()
+        "aie_fattn_gather_f16".into()
     }
 
     fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
-        let (n_kv, group, dim) = (int(args, 7)?, int(args, 8)?, int(args, 9)?);
-        let (max_len, splits, slots) = (int(args, 10)?, int(args, 11)?, int(args, 12)?);
-        let [gx, gy, gz] = grid(cfg);
+        let (n_kv, d, max_len, total_pad, slots) = (
+            int(args, 7)?,
+            int(args, 8)?,
+            int(args, 9)?,
+            int(args, 10)?,
+            int(args, 11)?,
+        );
+        let [gx, seqs, gz] = grid(cfg);
+        let [bx, by, bz] = block(cfg);
         require(
-            block(cfg) == [256, 1, 1] && gz == 1,
-            "attn split: needs 256-thread blocks",
+            gx == total_pad && seqs > 0 && gz == 1 && bx > 0 && by == 1 && bz == 1,
+            "decode gather: the grid must be (total_pad, seqs, 1) of 1-D blocks",
         )?;
         require(
-            (1..=ATTN_MAX_GROUP).contains(&group)
-                && (1..=ATTN_MAX_DIM).contains(&dim)
-                && dim % 32 == 0
-                && n_kv > 0
-                && splits > 0
-                && splits == gy
-                && gx % n_kv == 0,
-            "attn split: group, dim, n_kv or the grid is out of range",
+            n_kv > 0 && d > 0 && max_len > 0,
+            "decode gather: counts out of range",
         )?;
-        // 32-bit int in the kernel: n_head = n_kv * group, first = s * CHUNK
         require(
-            product(&[n_kv, group])? <= i32::MAX as usize
-                && product(&[splits, ATTN_CHUNK])? <= i32::MAX as usize,
-            "attn split: n_head or the chunk range overflows 32 bits",
+            product(&[n_kv, d])? <= i32::MAX as usize && max_len <= i32::MAX as usize,
+            "decode gather: n_kv * d overflows 32 bits",
         )?;
-        let seqs = gx / n_kv;
-        let n_head = product(&[n_kv, group])?;
-        let part_rows = product(&[seqs, n_head, splits])?;
-        let kv = product(&[slots, n_kv, dim])?;
+        let kv_out = product(&[seqs, n_kv, total_pad, d, 2])?;
+        let pool = product(&[slots, n_kv, d])?;
         Ok(vec![
-            product(&[seqs, n_head, dim])?,
-            kv,
-            kv,
+            pool,
+            pool,
             product(&[seqs, max_len])?,
             seqs,
-            product(&[part_rows, dim])?,
-            product(&[part_rows, 2])?,
+            kv_out,
+            kv_out,
+            product(&[seqs, total_pad, 2])?,
         ])
     }
 }
 
-/// `aie_decode_attn_combine(acc, ml, out, n_kv, group, dim, splits)`.
-struct DecodeCombine;
+/// llama.cpp's `flash_attn_mask_to_KV_max<1>(mask, kv_max, ne30, s31, s33)`.
+struct DecodeKvMax;
 
-// SAFETY: `cuda/decode_attention.cu`, `aie_decode_attn_combine`. The grid is
-// (seqs * n_head) blocks of at least `dim` threads (checked), block x being
-// (seq b = x / n_head, query head h = x % n_head); thread e >= dim returns.
-// It reads, for s < splits, ml[at * 2 + {0, 1}] and acc[at * dim + e] with
-// at = ((b * n_kv + g) * splits + s) * group + j, g = h / group, j = h %
-// group: inside seqs * n_kv * splits * group (times 2, times dim) = the
-// extents below. It writes out[(b * n_head + h) * dim + e], e < dim, for
-// every block and every such e, which is every element of `out`.
-unsafe impl Kernel for DecodeCombine {
+// SAFETY: `cuda/fattn/fattn-common.cuh`, `flash_attn_mask_to_KV_max<1>`,
+// launched with grid (1, seqs, 1) and block (128, 1, 1) (both checked; the
+// kernel's `jt` is blockIdx.x = 0 and its `sequence` is blockIdx.y). It
+// reads half2 mask[b * s33 + kv0 / 2 + tid] for tid < 128 and kv0 = 256 * m,
+// m < ne30, so below (seqs - 1) * s33 + 128 * ne30 half2, which the extent
+// below covers because s31 >= 128 * ne30 (checked). It writes kv_max[b] from
+// thread 0 of each block: every one of the `seqs` elements, and nothing
+// else. The values are multiples of 256 up to 256 * ne30.
+unsafe impl Kernel for DecodeKvMax {
     const MODULE: &'static str = "aie_decode_attention";
     const PTX: &'static str = ptx::DECODE_ATTENTION;
-    const PARAMS: &'static [Ty] = &[
-        Ty::F32In,
-        Ty::F32In,
-        Ty::F32Out,
-        Ty::I32,
-        Ty::I32,
-        Ty::I32,
-        Ty::I32,
-    ];
+    const PARAMS: &'static [Ty] = &[Ty::BytesIn, Ty::U32Out, Ty::I32, Ty::I64, Ty::I64];
 
     fn entry(&self) -> String {
-        "aie_decode_attn_combine".into()
+        ptx_entry(Self::PTX, "flash_attn_mask_to_KV_maxILi1E")
     }
 
     fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
-        let (n_kv, group, dim, splits) =
-            (int(args, 3)?, int(args, 4)?, int(args, 5)?, int(args, 6)?);
-        let [gx, gy, gz] = grid(cfg);
-        let [bx, by, bz] = block(cfg);
-        let n_head = product(&[n_kv, group])?;
-        // `int n_head = n_kv * group` in the kernel
+        let (ne30, s31, s33) = (int(args, 2)?, int(args, 3)?, int(args, 4)?);
+        let [gx, seqs, gz] = grid(cfg);
         require(
-            n_head <= i32::MAX as usize,
-            "attn combine: n_head overflows 32 bits",
+            block(cfg) == [128, 1, 1] && gx == 1 && gz == 1 && seqs > 0,
+            "decode kv_max: needs grid (1, seqs, 1) and 128-thread blocks",
         )?;
         require(
-            n_head > 0 && dim > 0 && gx % n_head == 0 && gy == 1 && gz == 1,
-            "attn combine: n_kv, group, dim or the grid is out of range",
+            ne30 > 0 && s31 >= product(&[ne30, 128])?,
+            "decode kv_max: a mask row is shorter than the columns scanned",
+        )?;
+        // half2 units to bytes
+        let half2s = product(&[seqs - 1, s33])?
+            .checked_add(s31)
+            .ok_or_else(|| candle_core::Error::msg("decode kv_max: mask extent overflows"))?;
+        Ok(vec![product(&[half2s, 4])?, seqs])
+    }
+}
+
+/// llama.cpp's `flash_attn_tile<dim, dim, 1, 8, false, false, F16, F16, false>`.
+struct DecodeTile {
+    dim: usize,
+}
+
+// SAFETY: `cuda/fattn/fattn-tile.cuh`, `flash_attn_tile` for head size D =
+// `dim` (64 or 128), 1 query x 8 heads per tile, `seqs` sequences, no sinks,
+// no KV rows, no bias, no soft cap, not sparse. Parameter names are
+// llama.cpp's. `extents` checks: ne00 = ne10 = D; ne01 = 1 (the `Fastdiv`
+// divisor, so the query column is always 0); ne02 = n_head heads, ne12 = n_kv
+// kv heads with n_head a multiple of 8 * n_kv; ne03 = ne13 = ne33 = seqs;
+// Q f32 `(seqs, n_head, D)` contiguous (s02 = D / 2, s03 = n_head * D / 2
+// float2, s01 = s03 and unused as the column is 0); ne11 = total_pad a
+// multiple of 256 (so of the kernel's 64 or 128 keys per iteration); K and V
+// `(seqs, n_kv, total_pad, D)` halves (s11 = s21 = D / 2, s12 = s22 =
+// total_pad * D / 2, s13 = s23 = n_kv * s12 half2); mask `(seqs, total_pad)`
+// halves (ne31 = ne32 = 1, s31 = s33 = total_pad, s32 = 0); grid (1,
+// parallel_blocks >= 2, (n_head / 8) * seqs), block (32, 8, 1) and no dynamic
+// shared memory (the kernel's is static); every product below fits the
+// kernel's 32-bit ints. Then, in the kernel: block z is (sequence = z /
+// (n_head / 8), head0 = 8 * (z % (n_head / 8))), the 8 heads head0 .. head0
+// + 8 sharing kv head head0 / (n_head / n_kv). It reads Q float2 at
+// sequence * s03 + (head0 + c) * s02 + k, c < 8, k < D / 2: below seqs *
+// n_head * D / 2 (the Q extent, in floats twice that). K and V half2 at
+// sequence * s13 + (head0 / gqa) * s12 + r * s11 + k, r < k_VKQ_max rounded
+// up to a whole iteration, k < D / 2, where k_VKQ_max = KV_max[sequence]
+// (sequence < seqs, the extent of that input) is a multiple of 256 up to
+// total_pad because that buffer is written by `flash_attn_mask_to_KV_max`
+// for ne30 = total_pad / 256 (the caller passes no other), so r < total_pad:
+// below seqs * n_kv * total_pad * D halves. The mask at sequence * s33 + k,
+// k < the same bound: below seqs * total_pad halves. It writes dst at
+// (((sequence * n_head) + head0 + c) * parallel_blocks + blockIdx.y) * D + e,
+// c < 8, e < D, and dst_meta (a float2) at the same index / D, from every
+// block, parallel_blocks being >= 2: every element of both outputs and
+// nothing else.
+unsafe impl Kernel for DecodeTile {
+    const MODULE: &'static str = "aie_decode_attention";
+    const PTX: &'static str = ptx::DECODE_ATTENTION;
+    const PARAMS: &'static [Ty] = &[
+        Ty::F32In2,   // 0 Q
+        Ty::BytesIn,  // 1 K
+        Ty::BytesIn,  // 2 V
+        Ty::BytesIn,  // 3 mask
+        Ty::Null,     // 4 sinks
+        Ty::U32In,    // 5 KV_max
+        Ty::Null,     // 6 KV rows
+        Ty::F32Out,   // 7 dst (the parts)
+        Ty::F32Out,   // 8 dst_meta (float2)
+        Ty::F32,      // 9 scale
+        Ty::F32,      // 10 max_bias
+        Ty::F32,      // 11 m0
+        Ty::F32,      // 12 m1
+        Ty::U32,      // 13 n_head_log2
+        Ty::F32,      // 14 logit_softcap
+        Ty::I32,      // 15 ne00
+        Ty::Fastdiv,  // 16 ne01
+        Ty::I32,      // 17 ne02
+        Ty::I32,      // 18 ne03
+        Ty::I32,      // 19 s01
+        Ty::I32,      // 20 s02
+        Ty::I32,      // 21 s03
+        Ty::I32,      // 22 ne10
+        Ty::I32,      // 23 ne11
+        Ty::I32,      // 24 ne12
+        Ty::I32,      // 25 ne13
+        Ty::I32,      // 26 s11
+        Ty::I32,      // 27 s12
+        Ty::I64,      // 28 s13
+        Ty::I32,      // 29 s21
+        Ty::I32,      // 30 s22
+        Ty::I64,      // 31 s23
+        Ty::I32,      // 32 ne31
+        Ty::I32,      // 33 ne32
+        Ty::I32,      // 34 ne33
+        Ty::I32,      // 35 s31
+        Ty::I64,      // 36 s32
+        Ty::I64,      // 37 s33
+        Ty::NullBias, // 38 bias
+    ];
+
+    fn entry(&self) -> String {
+        ptx_entry(
+            Self::PTX,
+            &format!("flash_attn_tileILi{0}ELi{0}ELi1ELi8ELb0ELb0E", self.dim),
+        )
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let d = self.dim;
+        require(
+            decode_nbatch_fa(d).is_some(),
+            "decode tile: unsupported head size",
+        )?;
+        let half_d = d / 2;
+        let (ne00, ne01, n_head, seqs) = (
+            int(args, 15)?,
+            divisor(args, 16)?,
+            int(args, 17)?,
+            int(args, 18)?,
+        );
+        let (s01, s02, s03) = (int(args, 19)?, int(args, 20)?, int(args, 21)?);
+        let (ne10, total_pad, n_kv, ne13) = (
+            int(args, 22)?,
+            int(args, 23)?,
+            int(args, 24)?,
+            int(args, 25)?,
+        );
+        let (s11, s12, s13) = (int(args, 26)?, int(args, 27)?, int(args, 28)?);
+        let (s21, s22, s23) = (int(args, 29)?, int(args, 30)?, int(args, 31)?);
+        let (ne31, ne32, ne33) = (int(args, 32)?, int(args, 33)?, int(args, 34)?);
+        let (s31, s32, s33) = (int(args, 35)?, int(args, 36)?, int(args, 37)?);
+        require(
+            ne00 == d && ne10 == d && ne01 == 1 && ne13 == seqs && ne33 == seqs,
+            "decode tile: head size or batch counts are not the kernel's",
         )?;
         require(
-            bx >= dim && by == 1 && bz == 1,
-            "attn combine: needs a block of at least dim threads",
+            seqs > 0
+                && n_kv > 0
+                && n_head % (FATTN_COLS2 * n_kv) == 0
+                && total_pad > 0
+                && total_pad % FATTN_KV_PAD == 0
+                && ne31 == 1
+                && ne32 == 1,
+            "decode tile: heads or lengths out of range",
         )?;
-        let seqs = gx / n_head;
-        let parts = product(&[seqs, n_head, splits])?;
+        let kv_head = product(&[total_pad, half_d])?;
+        require(
+            s02 == half_d
+                && s03 == product(&[n_head, half_d])?
+                && s01 == s03
+                && s11 == half_d
+                && s21 == half_d
+                && s12 == kv_head
+                && s22 == kv_head
+                && s13 == product(&[n_kv, kv_head])?
+                && s23 == s13
+                && s31 == total_pad
+                && s32 == 0
+                && s33 == total_pad,
+            "decode tile: Q, K, V or mask strides are not the kernel's",
+        )?;
+        let [gx, parallel_blocks, gz] = grid(cfg);
+        require(
+            gx == 1
+                && parallel_blocks >= 2
+                && gz == product(&[n_head / FATTN_COLS2, seqs])?
+                && block(cfg) == [32, DECODE_WARPS, 1]
+                && cfg.shared_mem_bytes == 0,
+            "decode tile: the grid must be (1, parallel_blocks >= 2, (n_head / 8) * seqs)",
+        )?;
+        let parts = product(&[seqs, n_head, parallel_blocks, d])?;
+        // the kernel's index arithmetic is 32-bit
+        require(
+            [
+                parts,
+                product(&[n_kv, total_pad, d])?,
+                product(&[seqs, total_pad])?,
+            ]
+            .iter()
+            .all(|x| *x < i32::MAX as usize / 2),
+            "decode tile: sizes overflow the kernel's 32-bit indices",
+        )?;
+        let kv_halves = product(&[seqs, n_kv, total_pad, d])?;
         Ok(vec![
-            product(&[parts, dim])?,
-            product(&[parts, 2])?,
-            product(&[seqs, n_head, dim])?,
+            product(&[seqs, n_head, d])?,
+            product(&[kv_halves, 2])?,
+            product(&[kv_halves, 2])?,
+            product(&[seqs, total_pad, 2])?,
+            seqs,
+            parts,
+            product(&[seqs, n_head, parallel_blocks, 2])?,
         ])
     }
+}
+
+/// llama.cpp's `flash_attn_combine_results<dim>(parts, meta, dst,
+/// parallel_blocks)`.
+struct DecodeCombine {
+    dim: usize,
+}
+
+// SAFETY: `cuda/fattn/fattn-common.cuh`, `flash_attn_combine_results<D>`
+// for D = `dim`, launched with grid (1, n_head, seqs), block (D, 1, 1) and
+// `parallel_blocks * 8` bytes of dynamic shared memory (all checked). Block
+// (0, h, b) has j = b * n_head + h < seqs * n_head and reads parts[(j *
+// parallel_blocks + l) * D + tid] and meta (a float2) at j * parallel_blocks
+// + l for l < parallel_blocks, tid < D, and writes dst[j * D + tid]: over the
+// grid every element of the three buffers (of the extents below), and
+// nothing past them. The shared array `meta` holds parallel_blocks float2.
+unsafe impl Kernel for DecodeCombine {
+    const MODULE: &'static str = "aie_decode_attention";
+    const PTX: &'static str = ptx::DECODE_ATTENTION;
+    const PARAMS: &'static [Ty] = &[Ty::F32In, Ty::F32In2, Ty::F32Out, Ty::I32];
+
+    fn entry(&self) -> String {
+        ptx_entry(
+            Self::PTX,
+            &format!("flash_attn_combine_resultsILi{}E", self.dim),
+        )
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let d = self.dim;
+        let parallel_blocks = int(args, 3)?;
+        let [gx, n_head, seqs] = grid(cfg);
+        require(
+            decode_nbatch_fa(d).is_some()
+                && parallel_blocks > 0
+                && gx == 1
+                && n_head > 0
+                && seqs > 0
+                && block(cfg) == [d, 1, 1]
+                && cfg.shared_mem_bytes as usize >= product(&[parallel_blocks, 8])?,
+            "decode combine: needs grid (1, n_head, seqs), block (D, 1, 1) and parallel_blocks * 8 bytes of shared memory",
+        )?;
+        let parts = product(&[seqs, n_head, parallel_blocks, d])?;
+        require(
+            parts <= i32::MAX as usize,
+            "decode combine: sizes overflow the kernel's 32-bit indices",
+        )?;
+        Ok(vec![
+            parts,
+            product(&[seqs, n_head, parallel_blocks, 2])?,
+            product(&[seqs, n_head, d])?,
+        ])
+    }
+}
+
+/// llama.cpp's choice of how many blocks share one output tile's keys (`launch_fattn`,
+/// without stream-k): the occupancy limit, capped by the number of key
+/// tiles, then raised while that fills the waves of blocks better. At least
+/// 2, because the combine step is always run.
+fn decode_parallel_blocks(
+    max_blocks_per_sm: usize,
+    n_sm: usize,
+    n_tiles: usize,
+    key_tiles: usize,
+) -> usize {
+    let per_wave = n_sm * max_blocks_per_sm;
+    let first = max_blocks_per_sm.min(key_tiles);
+    let (mut best, mut waves_best, mut efficiency_best) = (first, 0, 0);
+    for test in first..=key_tiles {
+        let total = n_tiles * test;
+        let waves = total.div_ceil(per_wave);
+        let efficiency = 100 * total / (waves * per_wave);
+        if efficiency_best >= 95 && waves > waves_best {
+            break;
+        }
+        if efficiency > efficiency_best {
+            (waves_best, efficiency_best, best) = (waves, efficiency, test);
+        }
+    }
+    best.clamp(2, key_tiles.max(2))
 }
 
 /// `cuda/decode_attention.cu`. The caller ([`crate::decode_attention`]) has
@@ -1859,15 +2095,10 @@ pub(crate) fn decode_attention(
 ) -> Result<Tensor> {
     let (seqs, n_head, dim) = q.dims3()?;
     let (slots, n_kv, dim_k) = k.dims3()?;
-    let group = n_head.checked_div(n_kv).unwrap_or(0);
     if dim_k != dim
         || v.dims3()? != (slots, n_kv, dim)
-        || group == 0
-        || group * n_kv != n_head
-        || group > ATTN_MAX_GROUP
-        || dim == 0
-        || dim % 32 != 0
-        || dim > ATTN_MAX_DIM
+        || !fattn_supported(n_head, n_kv, dim)
+        || !fattn_device_ok(q.device())
         || max_len == 0
         || rows.dims1()? != seqs * max_len
         || lens.dims1()? != seqs
@@ -1881,28 +2112,20 @@ pub(crate) fn decode_attention(
     if seqs == 0 {
         return Tensor::zeros((0, n_head * dim), DType::F32, q.device());
     }
-    let splits = max_len.div_ceil(ATTN_CHUNK);
     let msg = |w: &str| candle_core::Error::msg(format!("decode_attention: {w} too large"));
-    let n_kv_i = i32::try_from(n_kv).map_err(|_| msg("n_kv"))?;
-    let (group_i, dim_i) = (group as i32, dim as i32); // group <= 16, dim <= 256
-    let max_len_i = i32::try_from(max_len).map_err(|_| msg("max_len"))?;
-    let splits_i = i32::try_from(splits).map_err(|_| msg("splits"))?;
+    let to_i32 = |x: usize, w: &str| i32::try_from(x).map_err(|_| msg(w));
+    let total_pad = max_len.next_multiple_of(FATTN_KV_PAD);
     let slots_u = u32::try_from(slots).map_err(|_| msg("pool"))?;
     let window_i = match window {
-        Some(w) => i32::try_from(w).unwrap_or(i32::MAX).max(1),
+        Some(w) => to_i32(w.max(1), "window").unwrap_or(i32::MAX),
         None => 0,
     };
-    let split_blocks = u32::try_from(seqs * n_kv).map_err(|_| msg("seqs"))?;
-    let combine_blocks = u32::try_from(seqs * n_head).map_err(|_| msg("seqs"))?;
-    let splits_u = u32::try_from(splits)
-        .ok()
-        .filter(|s| *s <= 65_535)
-        .ok_or_else(|| msg("max_len"))?;
-    let part_rows = seqs
-        .checked_mul(n_head)
-        .and_then(|n| n.checked_mul(splits))
-        .ok_or_else(|| msg("scratch"))?;
-    let acc_len = part_rows.checked_mul(dim).ok_or_else(|| msg("scratch"))?;
+    let nbatch_fa = decode_nbatch_fa(dim).ok_or_else(|| msg("head size"))?;
+    let kv_out = seqs
+        .checked_mul(n_kv)
+        .and_then(|n| n.checked_mul(total_pad))
+        .and_then(|n| n.checked_mul(dim))
+        .ok_or_else(|| msg("context"))?;
     let out_len = seqs * n_head * dim;
 
     let q = q.contiguous()?;
@@ -1935,51 +2158,145 @@ pub(crate) fn decode_attention(
     let rv = rc.as_cuda_slice::<u32>()?.slice(span(r_l, seqs * max_len));
     let nv = nc.as_cuda_slice::<u32>()?.slice(span(n_l, seqs));
 
-    let split_cfg = LaunchConfig {
-        grid_dim: (split_blocks, splits_u, 1),
-        block_dim: (256, 1, 1),
-        shared_mem_bytes: 0,
-    };
-    let [acc, ml] = take(launch(
+    let seqs_u = u32::try_from(seqs).map_err(|_| msg("seqs"))?;
+    let [k16, v16, mask] = take(launch(
         &dev,
-        &DecodeSplit,
+        &DecodeGather,
         &[
-            Arg::InF32(qv),
             Arg::InF32(kv),
             Arg::InF32(vv),
             Arg::InU32(rv),
             Arg::InU32(nv),
-            Arg::OutF32(acc_len),
-            Arg::OutF32(part_rows * 2),
-            Arg::I32(n_kv_i),
-            Arg::I32(group_i),
-            Arg::I32(dim_i),
-            Arg::I32(max_len_i),
-            Arg::I32(splits_i),
+            Arg::OutBytes(kv_out * 2),
+            Arg::OutBytes(kv_out * 2),
+            Arg::OutBytes(seqs * total_pad * 2),
+            Arg::I32(to_i32(n_kv, "n_kv")?),
+            Arg::I32(to_i32(dim, "dim")?),
+            Arg::I32(to_i32(max_len, "max_len")?),
+            Arg::I32(to_i32(total_pad, "max_len")?),
             Arg::U32(slots_u),
-            Arg::F32(scale),
             Arg::I32(window_i),
         ],
-        split_cfg,
+        LaunchConfig {
+            grid_dim: (
+                u32::try_from(total_pad).map_err(|_| msg("max_len"))?,
+                seqs_u,
+                1,
+            ),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        },
     )?)?;
-    let combine_cfg = LaunchConfig {
-        grid_dim: (combine_blocks, 1, 1),
-        block_dim: (dim as u32, 1, 1),
-        shared_mem_bytes: 0,
-    };
+
+    let [kv_max] = take(launch(
+        &dev,
+        &DecodeKvMax,
+        &[
+            mask.as_arg(),
+            Arg::OutU32(seqs),
+            Arg::I32(to_i32(total_pad / FATTN_KV_PAD, "max_len")?),
+            Arg::I64(i64::try_from(total_pad / 2).map_err(|_| msg("max_len"))?),
+            Arg::I64(i64::try_from(total_pad / 2).map_err(|_| msg("max_len"))?),
+        ],
+        LaunchConfig {
+            grid_dim: (1, seqs_u, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        },
+    )?)?;
+
+    // llama.cpp's launch_fattn: how many blocks share the keys of a tile
+    let tile = DecodeTile { dim };
+    let threads = 32 * DECODE_WARPS;
+    let max_blocks = max_blocks_per_sm(&dev, &tile, threads)?;
+    let n_sm = multiprocessor_count(&dev)?;
+    let tiles_z = (n_head / FATTN_COLS2) * seqs;
+    let parallel_blocks = decode_parallel_blocks(
+        max_blocks.max(1),
+        n_sm.max(1),
+        tiles_z,
+        total_pad / nbatch_fa,
+    );
+    let parallel_u = u32::try_from(parallel_blocks)
+        .ok()
+        .filter(|p| *p <= 65_535)
+        .ok_or_else(|| msg("max_len"))?;
+    let tiles_z_u = u32::try_from(tiles_z)
+        .ok()
+        .filter(|z| *z <= 65_535)
+        .ok_or_else(|| msg("seqs"))?;
+
+    let half_d = to_i32(dim / 2, "dim")?;
+    let kv_head = to_i32(total_pad * (dim / 2), "max_len")?;
+    let kv_seq = i64::try_from(n_kv * total_pad * (dim / 2)).map_err(|_| msg("context"))?;
+    let q_row = to_i32(n_head * (dim / 2), "q")?;
+    let total_i = to_i32(total_pad, "max_len")?;
+    let seqs_i = to_i32(seqs, "seqs")?;
+    let [parts, meta] = take(launch(
+        &dev,
+        &tile,
+        &[
+            Arg::InF32(qv),
+            k16.as_arg(),
+            v16.as_arg(),
+            mask.as_arg(),
+            Arg::Null,
+            kv_max.as_arg(),
+            Arg::Null,
+            Arg::OutF32(seqs * n_head * parallel_blocks * dim),
+            Arg::OutF32(seqs * n_head * parallel_blocks * 2),
+            Arg::F32(scale),
+            Arg::F32(0.0),
+            Arg::F32(0.0),
+            Arg::F32(0.0),
+            Arg::U32(0),
+            Arg::F32(0.0),
+            Arg::I32(to_i32(dim, "dim")?),
+            Arg::Fastdiv(1),
+            Arg::I32(to_i32(n_head, "n_head")?),
+            Arg::I32(seqs_i),
+            Arg::I32(q_row),
+            Arg::I32(half_d),
+            Arg::I32(q_row),
+            Arg::I32(to_i32(dim, "dim")?),
+            Arg::I32(total_i),
+            Arg::I32(to_i32(n_kv, "n_kv")?),
+            Arg::I32(seqs_i),
+            Arg::I32(half_d),
+            Arg::I32(kv_head),
+            Arg::I64(kv_seq),
+            Arg::I32(half_d),
+            Arg::I32(kv_head),
+            Arg::I64(kv_seq),
+            Arg::I32(1),
+            Arg::I32(1),
+            Arg::I32(seqs_i),
+            Arg::I32(total_i),
+            Arg::I64(0),
+            Arg::I64(i64::from(total_i)),
+            Arg::NullBias,
+        ],
+        LaunchConfig {
+            grid_dim: (1, parallel_u, tiles_z_u),
+            block_dim: (32, DECODE_WARPS as u32, 1),
+            shared_mem_bytes: 0,
+        },
+    )?)?;
+
     let [out] = take(launch(
         &dev,
-        &DecodeCombine,
+        &DecodeCombine { dim },
         &[
-            acc.as_arg(),
-            ml.as_arg(),
+            parts.as_arg(),
+            meta.as_arg(),
             Arg::OutF32(out_len),
-            Arg::I32(n_kv_i),
-            Arg::I32(group_i),
-            Arg::I32(dim_i),
-            Arg::I32(splits_i),
+            Arg::I32(to_i32(parallel_blocks, "max_len")?),
         ],
-        combine_cfg,
+        LaunchConfig {
+            grid_dim: (1, u32::try_from(n_head).map_err(|_| msg("n_head"))?, seqs_u),
+            block_dim: (dim as u32, 1, 1),
+            shared_mem_bytes: u32::try_from(parallel_blocks * 8).map_err(|_| msg("max_len"))?,
+        },
     )?)?;
 
     drop((q_s, k_s, v_s, r_s, n_s));
@@ -2567,8 +2884,8 @@ mod tests {
         check(&SumPairs);
         check(&MmqRowScale);
         check(&MmqSum);
-        check(&DecodeSplit);
-        check(&DecodeCombine);
+        check(&DecodeGather);
+        check(&DecodeKvMax);
         check(&FattnToF16);
         check(&FattnMask);
         check(&FattnKvMax);
@@ -2595,6 +2912,8 @@ mod tests {
         }
         for dim in [64, 128] {
             check(&FattnMma { dim });
+            check(&DecodeTile { dim });
+            check(&DecodeCombine { dim });
         }
     }
 
@@ -2606,6 +2925,20 @@ mod tests {
         assert_eq!(fattn_shared_bytes(128), Some(34_816));
         assert_eq!(fattn_shared_bytes(64), Some(18_432));
         assert_eq!(fattn_shared_bytes(96), None);
+    }
+
+    /// The block counts of llama.cpp's `launch_fattn` for the shapes of one
+    /// decoding sequence (Qwen3-30B-A3B: 32 heads, 4 kv heads) on 80 SMs.
+    #[test]
+    fn parallel_blocks_follow_llama_cpp() {
+        // 4 tiles, 2 blocks per SM: 160 blocks per wave. 4 * 40 fills it
+        // exactly, but only 65 key tiles exist
+        assert_eq!(decode_parallel_blocks(2, 80, 4, 65), 40);
+        assert_eq!(decode_parallel_blocks(2, 80, 4, 4), 4);
+        // never fewer than two (the combine step always runs)
+        assert_eq!(decode_parallel_blocks(1, 80, 4, 2), 2);
+        // many tiles already fill the waves: no more blocks than the occupancy
+        assert_eq!(decode_parallel_blocks(2, 80, 4096, 4), 2);
     }
 
     #[test]

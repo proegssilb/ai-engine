@@ -10,7 +10,7 @@
 
 #![allow(unsafe_code)]
 
-use candle_core::cuda::cudarc::driver::sys::CUfunction_attribute;
+use candle_core::cuda::cudarc::driver::sys::{CUdevice_attribute, CUfunction_attribute};
 use candle_core::cuda::cudarc::driver::{
     CudaSlice, CudaView, DevicePtr, DeviceRepr, DeviceSlice, LaunchConfig, PushKernelArg,
     SyncOnDrop,
@@ -486,6 +486,33 @@ pub(crate) fn launch<K: Kernel>(
     unsafe { builder.launch(cfg) }.w()?;
     drop(guards);
     Ok(outs)
+}
+
+/// How many blocks of `threads` threads (and no dynamic shared memory) of
+/// `kernel` the device runs at once on one multiprocessor: what llama.cpp's
+/// `launch_fattn` asks `cudaOccupancyMaxActiveBlocksPerMultiprocessor`.
+pub(crate) fn max_blocks_per_sm<K: Kernel>(
+    dev: &CudaDevice,
+    kernel: &K,
+    threads: usize,
+) -> Result<usize> {
+    let func = dev.get_or_load_custom_func(&kernel.entry(), K::MODULE, K::PTX)?;
+    let threads = u32::try_from(threads)
+        .map_err(|_| candle_core::Error::msg("occupancy: too many threads"))?;
+    let blocks = func
+        .occupancy_max_active_blocks_per_multiprocessor(threads, 0, None)
+        .w()?;
+    Ok(blocks as usize)
+}
+
+/// The number of multiprocessors of the device.
+pub(crate) fn multiprocessor_count(dev: &CudaDevice) -> Result<usize> {
+    let n = dev
+        .cuda_stream()
+        .context()
+        .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+        .w()?;
+    Ok(usize::try_from(n).unwrap_or(0))
 }
 
 /// The `N` outputs of a launch, or an error when there are not `N`.
