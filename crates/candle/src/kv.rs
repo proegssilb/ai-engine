@@ -330,6 +330,13 @@ impl BlockPool {
         seq.len = seq.len.max(end);
     }
 
+    /// One layer's keys and values as stored: `(slots, n_kv_head,
+    /// head_dim)` each, for kernels that read the pool in place.
+    pub fn layer(&self, layer: usize) -> (&Tensor, &Tensor) {
+        let pool = &self.layers[layer];
+        (&pool.k, &pool.v)
+    }
+
     /// The positions that `index` ([`gather_index`](Self::gather_index))
     /// names, as `(keys, values)`, each `(seqs, n_kv_head, max_len,
     /// head_dim)` and contiguous.

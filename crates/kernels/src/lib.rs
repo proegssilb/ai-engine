@@ -22,11 +22,13 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+mod attention;
 #[cfg(feature = "cuda")]
 mod cuda;
 mod moe;
 mod routing;
 
+pub use attention::decode_attention;
 pub use moe::moe_ffn;
 pub use routing::{Routing, set_reference_nudge, topk_softmax};
 
