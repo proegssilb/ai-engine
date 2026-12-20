@@ -3,7 +3,7 @@ unchanged from llama.cpp (https://github.com/ggml-org/llama.cpp), commit
 74e7f44650e264c311e777cd894e24f9847dc050, licensed MIT, Copyright (c) 2023-2026
 The ggml authors:
 
-  fattn-mma-f16.cuh, fattn-common.cuh, common.cuh, mma.cuh, cp-async.cuh,
+  fattn-mma-f16.cuh, fattn-tile.cuh, fattn-common.cuh, common.cuh, mma.cuh, cp-async.cuh,
   convert.cuh, vecdotq.cuh   (ggml/src/ggml-cuda/)
   ggml.h                     (ggml/include/)
   ggml-common.h              (ggml/src/)
@@ -13,7 +13,8 @@ backend API (the flash-attention device code does not use either):
 
   vendors/cuda.h, ggml-impl.h, ggml-cuda.h
 
-The entry points that use this code are in ../prefill_attention.cu.
+The entry points that use this code are in ../prefill_attention.cu (the
+tensor-core kernel) and ../decode_attention.cu (the tile kernel).
 
 llama.cpp license text:
 
