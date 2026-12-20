@@ -10,6 +10,7 @@
 
 #![allow(unsafe_code)]
 
+use candle_core::cuda::cudarc::driver::sys::CUfunction_attribute;
 use candle_core::cuda::cudarc::driver::{
     CudaSlice, CudaView, DevicePtr, DeviceSlice, LaunchConfig, PushKernelArg, SyncOnDrop,
 };
@@ -21,8 +22,14 @@ use candle_core::{Device, Result, bail};
 /// through wide types).
 const BYTES_ALIGN: u64 = 16;
 
+/// Dynamic shared memory a launch may ask for without raising the kernel's
+/// limit (CUDA's default).
+const DEFAULT_SHARED_BYTES: u32 = 48 * 1024;
+
 /// The type of one parameter of a CUDA kernel. `...In` pointers are read
-/// only; `...Out` pointers are written (and the kernel writes every element).
+/// only; `...Out` pointers are written (and the kernel writes every element);
+/// `...OutZeroed` pointers are written in places (any subset) and start as
+/// zeros.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ty {
     /// `const float*`
@@ -33,6 +40,8 @@ pub(crate) enum Ty {
     BytesIn,
     /// `float*`
     F32Out,
+    /// `float*`, zero-filled before the launch
+    F32OutZeroed,
     /// `uint32_t*`
     U32Out,
     /// `void*` or a pointer to a block struct: counted in bytes
@@ -59,6 +68,9 @@ pub(crate) enum Arg<'a> {
     /// A new output buffer of this many elements, allocated by [`launch`]
     /// (`Ty::F32Out`).
     OutF32(usize),
+    /// A new output buffer of this many elements, zero-filled by [`launch`]
+    /// (`Ty::F32OutZeroed`); the kernel need not write all of it.
+    OutF32Zeroed(usize),
     /// ... (`Ty::U32Out`)
     OutU32(usize),
     /// ... of this many bytes (`Ty::BytesOut`)
@@ -79,6 +91,7 @@ impl Arg<'_> {
                 | (Arg::InU32(_), Ty::U32In)
                 | (Arg::InBytes(_) | Arg::InWeights(_), Ty::BytesIn)
                 | (Arg::OutF32(_), Ty::F32Out)
+                | (Arg::OutF32Zeroed(_), Ty::F32OutZeroed)
                 | (Arg::OutU32(_), Ty::U32Out)
                 | (Arg::OutBytes(_), Ty::BytesOut)
                 | (Arg::I32(_), Ty::I32)
@@ -108,7 +121,7 @@ impl Arg<'_> {
             Arg::InU32(v) => Some(v.len()),
             Arg::InBytes(v) => Some(v.len()),
             Arg::InWeights(w) => Some(w.storage_size_in_bytes()),
-            Arg::OutF32(n) | Arg::OutU32(n) | Arg::OutBytes(n) => Some(*n),
+            Arg::OutF32(n) | Arg::OutF32Zeroed(n) | Arg::OutU32(n) | Arg::OutBytes(n) => Some(*n),
             Arg::I32(_) | Arg::U32(_) | Arg::F32(_) => None,
         }
     }
@@ -172,6 +185,13 @@ impl Buf {
 /// - for those launches it writes every element of every `...Out` buffer
 ///   (so an uninitialised one is fully initialised afterwards). `launch`
 ///   allocates each `...Out` buffer with exactly the length the caller gave.
+///   An `...OutZeroed` buffer is zero-filled by `launch` and the kernel may
+///   write any subset of it (the bounds above still hold);
+/// - dynamic shared memory: `extents` returns `Ok` only if
+///   `cfg.shared_mem_bytes` is at least what the kernel uses for this launch.
+///   `launch` raises the function's limit to `cfg.shared_mem_bytes` when that
+///   is above CUDA's default of 48 KiB (the driver refuses a value the
+///   device cannot give).
 pub(crate) unsafe trait Kernel {
     /// The name the PTX is loaded under on the device.
     const MODULE: &'static str;
@@ -253,7 +273,12 @@ pub(crate) fn launch<K: Kernel>(
     let is_out: Vec<bool> = args
         .iter()
         .filter(|a| a.len().is_some())
-        .map(|a| matches!(a, Arg::OutF32(_) | Arg::OutU32(_) | Arg::OutBytes(_)))
+        .map(|a| {
+            matches!(
+                a,
+                Arg::OutF32(_) | Arg::OutF32Zeroed(_) | Arg::OutU32(_) | Arg::OutBytes(_)
+            )
+        })
         .collect();
     let extents = kernel.extents(args, &cfg)?;
     // Inputs may be longer than the launch needs. Outputs must be exactly
@@ -271,6 +296,15 @@ pub(crate) fn launch<K: Kernel>(
         );
     }
     let func = dev.get_or_load_custom_func(&entry, K::MODULE, K::PTX)?;
+    if cfg.shared_mem_bytes > DEFAULT_SHARED_BYTES {
+        let bytes = i32::try_from(cfg.shared_mem_bytes)
+            .map_err(|_| candle_core::Error::msg(format!("{entry}: too much shared memory")))?;
+        func.set_attribute(
+            CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            bytes,
+        )
+        .w()?;
+    }
 
     // Weight tensors: their device pointers, valid while the guards live
     // (until the launch below is queued).
@@ -292,6 +326,9 @@ pub(crate) fn launch<K: Kernel>(
     }
 
     let alloc = |arg: &Arg| -> Result<Option<Buf>> {
+        if let Arg::OutF32Zeroed(n) = arg {
+            return Ok(Some(Buf::F32(dev.alloc_zeros::<f32>(*n)?)));
+        }
         // SAFETY: allocation only. The memory is uninitialised until the
         // launch below, which writes every element of every `Out` buffer
         // (the `Kernel` contract; the kernel is only launched when `extents`
@@ -323,12 +360,14 @@ pub(crate) fn launch<K: Kernel>(
                 Some(p) => builder.arg(p),
                 None => bail!("{entry}: internal error: weight pointer missing"),
             },
-            Arg::OutF32(_) | Arg::OutU32(_) | Arg::OutBytes(_) => match next_out.next() {
-                Some(Buf::F32(s)) => builder.arg(s),
-                Some(Buf::U32(s)) => builder.arg(s),
-                Some(Buf::Bytes(s)) => builder.arg(s),
-                None => bail!("{entry}: internal error: output buffer missing"),
-            },
+            Arg::OutF32(_) | Arg::OutF32Zeroed(_) | Arg::OutU32(_) | Arg::OutBytes(_) => {
+                match next_out.next() {
+                    Some(Buf::F32(s)) => builder.arg(s),
+                    Some(Buf::U32(s)) => builder.arg(s),
+                    Some(Buf::Bytes(s)) => builder.arg(s),
+                    None => bail!("{entry}: internal error: output buffer missing"),
+                }
+            }
             Arg::I32(x) => builder.arg(x),
             Arg::U32(x) => builder.arg(x),
             Arg::F32(x) => builder.arg(x),

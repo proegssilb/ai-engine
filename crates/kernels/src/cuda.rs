@@ -11,7 +11,7 @@ use candle_core::cuda::CudaDevice;
 use candle_core::cuda::cudarc::driver::LaunchConfig;
 use candle_core::op::BackpropOp;
 use candle_core::quantized::{GgmlDType, QTensor};
-use candle_core::{CudaStorage, DType, Result, Storage, Tensor, bail};
+use candle_core::{CudaStorage, DType, Device, Result, Storage, Tensor, bail};
 
 mod ptx {
     include!(concat!(env!("OUT_DIR"), "/ptx.rs"));
@@ -1025,6 +1025,609 @@ fn moe_prefill_chunk(
     ))
 }
 
+// ---- prefill on llama.cpp's MMQ tiles ---------------------------------------
+
+/// Rows of the weights one tile covers (`get_mmq_y_device()` on Volta).
+const MMQ_Y: usize = 128;
+/// Bytes of one `block_q8_1_mmq` (128 quantized values and their scales;
+/// `static_assert`ed in the vendored header).
+const MMQ_BLOCK_BYTES: usize = 144;
+/// Values of one row in one `block_q8_1_mmq`.
+const MMQ_COLS: usize = 128;
+/// Rows of padding after the last row of every column block of a quantized
+/// activation matrix: a tile reads up to `mmq_x` rows from its first row on,
+/// and `mmq_x` is at most this.
+const MMQ_PAD_ROWS: usize = 128;
+/// The tile widths with entry points.
+const MMQ_XS: [usize; 2] = [64, 128];
+/// Tokens per set of launches.
+const MMQ_CHUNK_TOKENS: usize = 2048;
+/// Threads of a tile kernel's block: 32 lanes by 8 warps.
+const MMQ_BLOCK: [usize; 3] = [32, 8, 1];
+
+/// How `quantize_mmq_q8_1` lays out the scales for a weight type
+/// (`mmq_get_q8_1_ds_layout`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MmqLayout {
+    /// scale and sum, half precision (Q4_K, Q5_K)
+    Ds4,
+    /// scale only (Q6_K, Q8_0)
+    D4,
+}
+
+/// A weight type `cuda/moe_mmq.cu` has tile kernels for.
+#[derive(Clone, Copy)]
+struct MmqType {
+    quant: MoeQuant,
+    layout: MmqLayout,
+    /// `mmq_get_dp4a_tile_x_sizes(type, 128)`: ints of quants, half2s of
+    /// scales and ints of sub-scales in the shared tile of weights.
+    tile: (usize, usize, usize),
+}
+
+fn mmq_type(dtype: GgmlDType) -> Option<MmqType> {
+    let (layout, tile) = match dtype {
+        GgmlDType::Q4K => (MmqLayout::Ds4, (4224, 128, 528)),
+        GgmlDType::Q5K => (MmqLayout::Ds4, (8320, 132, 528)),
+        GgmlDType::Q6K => (MmqLayout::D4, (8320, 132, 528)),
+        GgmlDType::Q8_0 => (MmqLayout::D4, (8320, 1056, 0)),
+        _ => return None,
+    };
+    Some(MmqType {
+        quant: moe_quant(dtype)?,
+        layout,
+        tile,
+    })
+}
+
+/// The dynamic shared memory of a tile kernel, as `mmq_get_nbytes_shared`
+/// computes it for the dp4a layout (ids, weights tile, activations tile
+/// rounded up to 256 threads' worth of ints).
+fn mmq_shared_bytes(t: &MmqType, mmq_x: usize) -> usize {
+    let (qs, dm, sc) = t.tile;
+    4 * mmq_x + 4 * qs + 4 * dm + 4 * sc + (MMQ_BLOCK_BYTES * mmq_x).next_multiple_of(1024)
+}
+
+fn layout_suffix(l: MmqLayout) -> &'static str {
+    match l {
+        MmqLayout::Ds4 => "ds4",
+        MmqLayout::D4 => "d4",
+    }
+}
+
+/// The bytes of a quantized activation matrix of `cols` columns and `rows`
+/// rows (`rows` includes the padding).
+fn mmq_y_bytes(cols: usize, rows: usize) -> Result<usize> {
+    product(&[cols / MMQ_COLS, rows, MMQ_BLOCK_BYTES])
+}
+
+/// `aie_mmq_quantize_x_*(x, rows_src, y, ne0, k, n_tokens, n_rows)`.
+struct MmqQuantizeX(MmqLayout);
+
+// SAFETY: `cuda/moe_mmq.cu`, `aie_mmq_quantize_x_*`. The grid is (ne1,
+// ceil(ne0 / 512)) of 128-thread blocks (checked), ne0 a multiple of 128
+// (checked): thread tx of block (r, by) works on columns i0 .. i0 + 3, i0 =
+// (128 by + tx) * 4, and returns if i0 >= ne0, whole warps at once (32
+// threads cover 128 columns), so the warp shuffles are sound. It reads
+// rows_src[r] only for r < n_rows (2nd extent) and, only if t = rows_src[r]
+// / k < n_tokens (k > 0 checked), x[t * ne0 + i0 .. + 3], inside n_tokens *
+// ne0 floats (1st extent; i0 + 3 < ne0). It writes block (i0 / 128) * ne1 + r
+// of `y`, inside ne0 / 128 * ne1 blocks of 144 bytes (3rd extent): its four
+// `qs` bytes at i0 % 128, and, for i0 % 32 == 0, scale (and sum) number
+// i0 % 128 / 32. Over the grid that is every byte of every block: each
+// block's 128 `qs` bytes by its 32 threads, each of its four scales by one.
+unsafe impl Kernel for MmqQuantizeX {
+    const MODULE: &'static str = "aie_moe_mmq";
+    const PTX: &'static str = ptx::MOE_MMQ;
+    const PARAMS: &'static [Ty] = &[
+        Ty::F32In,
+        Ty::U32In,
+        Ty::BytesOut,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+    ];
+
+    fn entry(&self) -> String {
+        format!("aie_mmq_quantize_x_{}", layout_suffix(self.0))
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (ne0, k, n_tokens, n_rows) =
+            (int(args, 3)?, int(args, 4)?, int(args, 5)?, int(args, 6)?);
+        let [ne1, gy, gz] = grid(cfg);
+        require(
+            block(cfg) == [128, 1, 1] && gz == 1 && cfg.shared_mem_bytes == 0,
+            "mmq quantize: needs 128-thread blocks",
+        )?;
+        require(
+            ne0 > 0 && ne0 % MMQ_COLS == 0 && k > 0 && gy == ne0.div_ceil(512) && n_rows <= ne1,
+            "mmq quantize: ne0, k or the grid is wrong",
+        )?;
+        Ok(vec![
+            product(&[n_tokens, ne0])?,
+            n_rows,
+            mmq_y_bytes(ne0, ne1)?,
+        ])
+    }
+}
+
+/// `aie_mmq_silu_quantize_*(gate, up, rows_src, y, ne0, n_pairs, n_rows)`.
+struct MmqSiluQuantize(MmqLayout);
+
+// SAFETY: `cuda/moe_mmq.cu`, `aie_mmq_silu_quantize_*`: the same grid, the
+// same checks and the same writes to `y` as `MmqQuantizeX` (see there; the
+// 4th extent is `y`). It reads rows_src[r] for r < n_rows (3rd extent) and,
+// only if p = rows_src[r] < n_pairs, gate and up at p * ne0 + i0 .. + 3,
+// inside n_pairs * ne0 floats (1st and 2nd extents; i0 + 3 < ne0).
+unsafe impl Kernel for MmqSiluQuantize {
+    const MODULE: &'static str = "aie_moe_mmq";
+    const PTX: &'static str = ptx::MOE_MMQ;
+    const PARAMS: &'static [Ty] = &[
+        Ty::F32In,
+        Ty::F32In,
+        Ty::U32In,
+        Ty::BytesOut,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+    ];
+
+    fn entry(&self) -> String {
+        format!("aie_mmq_silu_quantize_{}", layout_suffix(self.0))
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (ne0, n_pairs, n_rows) = (int(args, 4)?, int(args, 5)?, int(args, 6)?);
+        let [ne1, gy, gz] = grid(cfg);
+        require(
+            block(cfg) == [128, 1, 1] && gz == 1 && cfg.shared_mem_bytes == 0,
+            "mmq silu quantize: needs 128-thread blocks",
+        )?;
+        require(
+            ne0 > 0 && ne0 % MMQ_COLS == 0 && gy == ne0.div_ceil(512) && n_rows <= ne1,
+            "mmq silu quantize: ne0 or the grid is wrong",
+        )?;
+        let acts = product(&[n_pairs, ne0])?;
+        Ok(vec![acts, acts, n_rows, mmq_y_bytes(ne0, ne1)?])
+    }
+}
+
+/// `aie_moe_mmq_<type>_<mmq_x>(x, y, ids_dst, expert_bounds, dst, ncols_x,
+/// nrows_x, ncols_y, n_pairs, n_exp)`.
+struct MmqTile {
+    ty: MmqType,
+    mmq_x: usize,
+}
+
+// SAFETY: `cuda/moe_mmq.cu`, `aie_moe_mmq_*`, on sm_70/sm_72 (on any other
+// architecture the entry points are empty). The grid is (nty, ntx, n_exp)
+// with nty = ceil(nrows_x / 128), the block (32, 8) and the dynamic shared
+// memory exactly `mmq_shared_bytes` (all checked); a block is tile (it, jt) of
+// expert zt. It reads expert_bounds[zt], [zt + 1] (4th extent, n_exp + 1),
+// clamps them into [0, n_pairs] and returns if jt * mmq_x is not below
+// their difference, before any barrier and for the whole block. Otherwise
+// it reads ids_dst[low + c] for c < min(mmq_x, difference - jt * mmq_x), so
+// below high <= n_pairs (3rd extent), and replaces a value >= n_pairs by
+// 0, whatever the arrays hold. The tile's weights: rows it * 128 + i with i
+// clamped to nrows_x - it * 128 - 1 (`need_check`, so below nrows_x; it <
+// nty), blocks 0 .. ncols_x / qk of expert zt < n_exp: inside n_exp *
+// nrows_x * (ncols_x / qk) blocks (1st extent; ncols_x is a multiple of 256,
+// so of qk, checked, and the loads of Q8_0 take 8 blocks at a time). The
+// tile's activations: block columns c < ncols_x / 128, rows low + jt *
+// mmq_x + j for j < mmq_x, a row < n_pairs + mmq_x - 1 <= ncols_y (checked)
+// as low + jt * mmq_x < high <= n_pairs: inside ncols_x / 128 * ncols_y
+// blocks of 144 bytes (2nd extent). It writes dst[r * nrows_x + it * 128 +
+// i] for r one of the clamped ids (< n_pairs) and it * 128 + i < nrows_x
+// (`need_check`): inside n_pairs * nrows_x (5th extent). It may write any
+// subset of dst (so `dst` is zero-filled by `launch`, and the result is
+// well defined for any contents of the id arrays). All the 32-bit index
+// products the kernel forms are bounded by the checked 32-bit limits below.
+unsafe impl Kernel for MmqTile {
+    const MODULE: &'static str = "aie_moe_mmq";
+    const PTX: &'static str = ptx::MOE_MMQ;
+    const PARAMS: &'static [Ty] = &[
+        Ty::BytesIn,
+        Ty::BytesIn,
+        Ty::U32In,
+        Ty::U32In,
+        Ty::F32OutZeroed,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+    ];
+
+    fn entry(&self) -> String {
+        format!("aie_moe_mmq_{}_{}", self.ty.quant.suffix, self.mmq_x)
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (ncols_x, nrows_x, ncols_y) = (int(args, 5)?, int(args, 6)?, int(args, 7)?);
+        let (n_pairs, n_exp) = (int(args, 8)?, int(args, 9)?);
+        let [nty, ntx, gz] = grid(cfg);
+        require(
+            MMQ_XS.contains(&self.mmq_x)
+                && block(cfg) == MMQ_BLOCK
+                && cfg.shared_mem_bytes as usize == mmq_shared_bytes(&self.ty, self.mmq_x),
+            "mmq tile: needs 32 x 8 threads and its shared memory",
+        )?;
+        require(
+            ncols_x > 0
+                && ncols_x % 256 == 0
+                && nrows_x > 0
+                && n_exp > 0
+                && nty == nrows_x.div_ceil(MMQ_Y)
+                && (1..=65_535).contains(&ntx)
+                && gz == n_exp
+                && n_exp <= 65_535
+                && ncols_y >= n_pairs + self.mmq_x,
+            "mmq tile: sizes or the grid are wrong",
+        )?;
+        let w_blocks = product(&[n_exp, nrows_x, ncols_x / self.ty.quant.block])?;
+        let y_blocks = product(&[ncols_x / MMQ_COLS, ncols_y])?;
+        let dst = product(&[n_pairs, nrows_x])?;
+        // the kernel indexes weight blocks, activation ints and rows of dst
+        // in 32-bit int
+        let limit = i32::MAX as usize;
+        require(
+            w_blocks <= limit
+                && product(&[y_blocks, MMQ_BLOCK_BYTES / 4])? <= limit
+                && dst <= limit,
+            "mmq tile: the matrices are too large for 32-bit indices",
+        )?;
+        Ok(vec![
+            product(&[w_blocks, self.ty.quant.bytes])?,
+            product(&[y_blocks, MMQ_BLOCK_BYTES])?,
+            n_pairs,
+            n_exp + 1,
+            dst,
+        ])
+    }
+}
+
+/// `aie_moe_mmq_sum(rows, wt, out, k, width)`.
+struct MmqSum;
+
+// SAFETY: `cuda/moe_mmq.cu`, `aie_moe_mmq_sum`. The grid is (ceil(width /
+// 256), tokens) of 256-thread blocks (checked): thread ix = blockIdx.x * 256
+// + threadIdx.x (32-bit, checked not to overflow) of row t = blockIdx.y
+// returns if ix >= width, else reads wt[t * k + j] and rows[(t * k + j) *
+// width + ix] for j < k, inside tokens * k and tokens * k * width (1st and
+// 2nd extents), and writes out[t * width + ix]: over the grid every element
+// of `out`.
+unsafe impl Kernel for MmqSum {
+    const MODULE: &'static str = "aie_moe_mmq";
+    const PTX: &'static str = ptx::MOE_MMQ;
+    const PARAMS: &'static [Ty] = &[Ty::F32In, Ty::F32In, Ty::F32Out, Ty::I32, Ty::I32];
+
+    fn entry(&self) -> String {
+        "aie_moe_mmq_sum".into()
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (k, width) = (int(args, 3)?, int(args, 4)?);
+        let [gx, tokens, gz] = grid(cfg);
+        require(
+            block(cfg) == [256, 1, 1] && gz == 1 && cfg.shared_mem_bytes == 0,
+            "mmq sum: needs 256-thread blocks",
+        )?;
+        require(
+            gx == width.div_ceil(256) && product(&[gx, 256])? <= i32::MAX as usize,
+            "mmq sum: the grid is wrong",
+        )?;
+        let rows = product(&[tokens, k])?;
+        Ok(vec![
+            product(&[rows, width])?,
+            rows,
+            product(&[tokens, width])?,
+        ])
+    }
+}
+
+/// Whether [`moe_prefill_mmq`] takes these; `None` when it doesn't. Any
+/// number of tokens (they are done in chunks).
+pub(crate) fn moe_prefill_mmq_supported(
+    xs: &Tensor,
+    ids: &Tensor,
+    gate: &QTensor,
+    up: &QTensor,
+    down: &QTensor,
+) -> Option<()> {
+    moe_shapes_supported(xs, ids, gate, up, down)?;
+    let (tokens, k) = ids.dims2().ok()?;
+    let (n_exp, ff, width) = gate.shape().dims3().ok()?;
+    let (g, d) = (mmq_type(gate.dtype())?, mmq_type(down.dtype())?);
+    // the tile kernels are for Volta's dp4a layout
+    let Device::Cuda(dev) = xs.device() else {
+        return None;
+    };
+    let cc = dev.cuda_stream().context().compute_capability().ok()?;
+    if cc.0 != 7 || cc.1 >= 5 {
+        return None;
+    }
+    // the limits `MmqTile::extents` checks, for a full chunk
+    let pairs = MMQ_CHUNK_TOKENS.min(tokens).checked_mul(k)?;
+    let ne1 = pairs.checked_add(MMQ_PAD_ROWS)?;
+    let limit = i32::MAX as usize;
+    let fits = |rows: usize, cols: usize, t: &MmqType| -> Option<bool> {
+        Some(
+            n_exp.checked_mul(rows)?.checked_mul(cols / t.quant.block)? <= limit
+                && (cols / MMQ_COLS).checked_mul(ne1)?.checked_mul(36)? <= limit
+                && pairs.checked_mul(rows)? <= limit,
+        )
+    };
+    (width % 256 == 0
+        && ff % 256 == 0
+        && n_exp <= 65_535
+        && fits(ff, width, &g)?
+        && fits(width, ff, &d)?)
+    .then_some(())
+}
+
+/// The tile width for experts with these row counts: the one that minimises
+/// the rows computed, counting a fixed cost per tile (loading its weights)
+/// of `TILE_COST` rows. Not tuned.
+fn mmq_pick_x(counts: &[usize]) -> usize {
+    const TILE_COST: usize = 48;
+    *MMQ_XS
+        .iter()
+        .min_by_key(|&&x| {
+            counts
+                .iter()
+                .filter(|&&c| c > 0)
+                .map(|&c| c.div_ceil(x) * (x + TILE_COST))
+                .sum::<usize>()
+        })
+        .expect("MMQ_XS is not empty")
+}
+
+/// The prefill MoE layer on MMQ tiles: see [`crate::moe_prefill_mmq`].
+/// `moe_prefill_mmq_supported` has said yes. `mmq_x` forces a tile width
+/// (tests); `None` picks one per chunk.
+pub(crate) fn moe_prefill_mmq(
+    xs: &Tensor,
+    ids: &Tensor,
+    weights: &Tensor,
+    gate: &QTensor,
+    up: &QTensor,
+    down: &QTensor,
+    mmq_x: Option<usize>,
+) -> Result<Tensor> {
+    if moe_prefill_mmq_supported(xs, ids, gate, up, down).is_none() {
+        bail!("moe_prefill_mmq kernel: unsupported inputs");
+    }
+    if mmq_x.is_some_and(|x| !MMQ_XS.contains(&x)) {
+        bail!("moe_prefill_mmq kernel: no tile kernel of that width");
+    }
+    let (tokens, width) = xs.dims2()?;
+    let (_, k) = ids.dims2()?;
+    if weights.dims2()? != (tokens, k)
+        || weights.dtype() != DType::F32
+        || !weights.device().same_device(xs.device())
+    {
+        bail!(
+            "moe_prefill_mmq kernel: ids/weights must be [{tokens}, k] u32/f32 on the same device"
+        );
+    }
+    if tokens == 0 {
+        return Tensor::zeros((0, width), DType::F32, xs.device());
+    }
+    let mut parts = Vec::new();
+    let mut start = 0;
+    while start < tokens {
+        let n = MMQ_CHUNK_TOKENS.min(tokens - start);
+        parts.push(moe_prefill_mmq_chunk(
+            &xs.narrow(0, start, n)?,
+            &ids.narrow(0, start, n)?,
+            &weights.narrow(0, start, n)?,
+            gate,
+            up,
+            down,
+            mmq_x,
+        )?);
+        start += n;
+    }
+    if parts.len() == 1 {
+        Ok(parts.remove(0))
+    } else {
+        Tensor::cat(&parts, 0)
+    }
+}
+
+/// One chunk of [`moe_prefill_mmq`].
+fn moe_prefill_mmq_chunk(
+    xs: &Tensor,
+    ids: &Tensor,
+    weights: &Tensor,
+    gate: &QTensor,
+    up: &QTensor,
+    down: &QTensor,
+    mmq_x: Option<usize>,
+) -> Result<Tensor> {
+    let (tokens, width) = xs.dims2()?;
+    let (n_exp, ff, _) = gate.shape().dims3()?;
+    let (_, k) = ids.dims2()?;
+    let pairs = product(&[tokens, k])?;
+    let gate_t = mmq_type(gate.dtype()).expect("checked above");
+    let down_t = mmq_type(down.dtype()).expect("checked above");
+
+    // Host side: the pairs sorted by expert (then by pair), the offsets of
+    // each expert's rows. The kernels' only trust in these is bounded (they
+    // clamp them), but they are right by construction: a permutation of
+    // 0..pairs and a partition of 0..pairs.
+    let id_host: Vec<u32> = ids.flatten_all()?.to_vec1()?;
+    let mut counts = vec![0usize; n_exp];
+    for &e in &id_host {
+        match counts.get_mut(e as usize) {
+            Some(c) => *c += 1,
+            None => bail!("moe_prefill_mmq: expert {e} is not below {n_exp}"),
+        }
+    }
+    let mut bounds: Vec<u32> = Vec::with_capacity(n_exp + 1);
+    let mut next: Vec<usize> = Vec::with_capacity(n_exp);
+    let mut total = 0usize;
+    for &c in &counts {
+        bounds.push(total as u32);
+        next.push(total);
+        total += c;
+    }
+    bounds.push(total as u32);
+    let mut sorted_pair = vec![0u32; pairs];
+    for (p, &e) in id_host.iter().enumerate() {
+        let at = &mut next[e as usize];
+        sorted_pair[*at] = p as u32;
+        *at += 1;
+    }
+    let mmq_x = mmq_x.unwrap_or_else(|| mmq_pick_x(&counts));
+    let max_rows = counts.iter().copied().max().unwrap_or(0);
+    let ntx = max_rows.div_ceil(mmq_x).max(1);
+
+    let device = xs.device();
+    let sorted_t = Tensor::from_vec(sorted_pair, pairs, device)?;
+    let bounds_t = Tensor::from_vec(bounds, n_exp + 1, device)?;
+
+    let int32 = |n: usize, what: &str| -> Result<i32> {
+        i32::try_from(n).map_err(|_| {
+            candle_core::Error::msg(format!("moe_prefill_mmq: {what} = {n} is too large"))
+        })
+    };
+    let ne1 = pairs + MMQ_PAD_ROWS;
+    let (k_i, pairs_i, n_exp_i, ff_i, width_i, ne1_i, tokens_i) = (
+        int32(k, "k")?,
+        int32(pairs, "pairs")?,
+        int32(n_exp, "experts")?,
+        int32(ff, "ff")?,
+        int32(width, "width")?,
+        int32(ne1, "rows")?,
+        int32(tokens, "tokens")?,
+    );
+    let dim = |n: usize| -> Result<u32> {
+        u32::try_from(n).map_err(|_| candle_core::Error::msg("moe_prefill_mmq: grid too large"))
+    };
+    let quantize_cfg = |cols: usize| -> Result<LaunchConfig> {
+        Ok(LaunchConfig {
+            grid_dim: (dim(ne1)?, dim(cols.div_ceil(512))?, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        })
+    };
+    let tile_cfg = |t: &MmqType, rows: usize| -> Result<LaunchConfig> {
+        Ok(LaunchConfig {
+            grid_dim: (dim(rows.div_ceil(MMQ_Y))?, dim(ntx)?, dim(n_exp)?),
+            block_dim: (32, 8, 1),
+            shared_mem_bytes: dim(mmq_shared_bytes(t, mmq_x))?,
+        })
+    };
+
+    let xs = xs.contiguous()?;
+    let weights = weights.contiguous()?;
+    let (xs_g, so_g, bo_g, w_g);
+    let (dev, x, x_at) = cuda_buf!(xs, f32, xs_g);
+    let (_, sorted_b, _) = cuda_buf!(sorted_t, u32, so_g);
+    let (_, bounds_b, _) = cuda_buf!(bounds_t, u32, bo_g);
+    let (_, wt, wt_at) = cuda_buf!(weights, f32, w_g);
+    let dev: CudaDevice = dev;
+
+    // 1: x, rows gathered in expert order -> q8_1 tiles
+    let [xq] = take(launch(
+        &dev,
+        &MmqQuantizeX(gate_t.layout),
+        &[
+            Arg::InF32(x.slice(x_at..x_at + tokens * width)),
+            Arg::InU32(sorted_b.as_view()),
+            Arg::OutBytes(mmq_y_bytes(width, ne1)?),
+            Arg::I32(width_i),
+            Arg::I32(k_i),
+            Arg::I32(tokens_i),
+            Arg::I32(pairs_i),
+        ],
+        quantize_cfg(width)?,
+    )?)?;
+    // 2: gate and up, one row per pair
+    let mut gu = Vec::with_capacity(2);
+    for w in [gate, up] {
+        let [o] = take(launch(
+            &dev,
+            &MmqTile { ty: gate_t, mmq_x },
+            &[
+                Arg::InWeights(w),
+                xq.as_arg(),
+                Arg::InU32(sorted_b.as_view()),
+                Arg::InU32(bounds_b.as_view()),
+                Arg::OutF32Zeroed(product(&[pairs, ff])?),
+                Arg::I32(width_i),
+                Arg::I32(ff_i),
+                Arg::I32(ne1_i),
+                Arg::I32(pairs_i),
+                Arg::I32(n_exp_i),
+            ],
+            tile_cfg(&gate_t, ff)?,
+        )?)?;
+        gu.push(o);
+    }
+    // 3: silu(gate) * up, in expert order, -> q8_1 tiles
+    let [actq] = take(launch(
+        &dev,
+        &MmqSiluQuantize(down_t.layout),
+        &[
+            gu[0].as_arg(),
+            gu[1].as_arg(),
+            Arg::InU32(sorted_b.as_view()),
+            Arg::OutBytes(mmq_y_bytes(ff, ne1)?),
+            Arg::I32(ff_i),
+            Arg::I32(pairs_i),
+            Arg::I32(pairs_i),
+        ],
+        quantize_cfg(ff)?,
+    )?)?;
+    // 4: down, one row per pair
+    let [rows] = take(launch(
+        &dev,
+        &MmqTile { ty: down_t, mmq_x },
+        &[
+            Arg::InWeights(down),
+            actq.as_arg(),
+            Arg::InU32(sorted_b.as_view()),
+            Arg::InU32(bounds_b.as_view()),
+            Arg::OutF32Zeroed(product(&[pairs, width])?),
+            Arg::I32(ff_i),
+            Arg::I32(width_i),
+            Arg::I32(ne1_i),
+            Arg::I32(pairs_i),
+            Arg::I32(n_exp_i),
+        ],
+        tile_cfg(&down_t, width)?,
+    )?)?;
+    // 5: each token's k rows, scaled by the routing weights and added
+    let [out] = take(launch(
+        &dev,
+        &MmqSum,
+        &[
+            rows.as_arg(),
+            Arg::InF32(wt.slice(wt_at..wt_at + pairs)),
+            Arg::OutF32(product(&[tokens, width])?),
+            Arg::I32(k_i),
+            Arg::I32(width_i),
+        ],
+        LaunchConfig {
+            grid_dim: (dim(width.div_ceil(256))?, dim(tokens)?, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        },
+    )?)?;
+
+    drop((xs_g, so_g, bo_g, w_g));
+    Ok(Tensor::from_storage(
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(out.into_f32()?, dev)),
+        (tokens, width),
+        BackpropOp::none(),
+        false,
+    ))
+}
+
 // ---- decode attention ------------------------------------------------------
 
 /// Positions per split of `cuda/decode_attention.cu`.
@@ -1328,6 +1931,24 @@ pub(crate) fn decode_attention(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shared memory sizes of `mmq_get_nbytes_shared` (dp4a layout,
+    /// mmq_y 128), worked out from the vendored header's tile sizes, which
+    /// `nvcc` static_asserted when they were copied into `mmq_type`.
+    #[test]
+    fn mmq_shared_memory_sizes() {
+        let q4k = mmq_type(GgmlDType::Q4K).unwrap();
+        assert_eq!(mmq_shared_bytes(&q4k, 64), 28_992);
+        assert_eq!(mmq_shared_bytes(&q4k, 128), 38_464);
+        // every type fits sm_70's 96 KiB, and the larger ones need the
+        // raised limit (above 48 KiB)
+        for t in [GgmlDType::Q5K, GgmlDType::Q6K, GgmlDType::Q8_0] {
+            let t = mmq_type(t).unwrap();
+            assert!(mmq_shared_bytes(&t, 128) <= 96 * 1024);
+        }
+        let q8 = mmq_type(GgmlDType::Q8_0).unwrap();
+        assert!(mmq_shared_bytes(&q8, 128) > 48 * 1024);
+    }
     use candle_core::Device;
 
     fn cfg(grid: (u32, u32, u32)) -> LaunchConfig {

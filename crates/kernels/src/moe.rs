@@ -62,6 +62,42 @@ pub fn moe_prefill(
     Ok(None)
 }
 
+/// The same layer as [`moe_prefill`], on llama.cpp's MMQ tiles (vendored in
+/// `cuda/mmq/`): the pairs are sorted by expert as there, but each expert's
+/// rows are one matrix product, in tiles of 64 or 128 rows (picked per chunk
+/// from the rows per expert), against the 8-bit quantized activations. Five
+/// launches per chunk of 2048 tokens. The activations are rounded to 8 bits
+/// per value on the way in and between the layers, as in [`moe_prefill`].
+///
+/// Taken only on a Volta GPU (compute capability 7.0 or 7.2), for Q4_K, Q5_K,
+/// Q6_K or Q8_0 weights with `width` and `ff` multiples of 256, plus the
+/// shapes and `Ok(None)` rules of [`moe_ffn`]; `Ok(None)` otherwise.
+pub fn moe_prefill_mmq(
+    xs: &Tensor,
+    routing: &Routing,
+    gate: &QTensor,
+    up: &QTensor,
+    down: &QTensor,
+) -> Result<Option<Tensor>> {
+    #[cfg(feature = "cuda")]
+    if crate::enabled()
+        && crate::cuda::moe_prefill_mmq_supported(xs, &routing.ids, gate, up, down).is_some()
+    {
+        return crate::cuda::moe_prefill_mmq(
+            xs,
+            &routing.ids,
+            &routing.weights,
+            gate,
+            up,
+            down,
+            None,
+        )
+        .map(Some);
+    }
+    let _ = (xs, routing, gate, up, down);
+    Ok(None)
+}
+
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
     use super::*;
@@ -277,6 +313,112 @@ mod tests {
                         err <= 0.03 * scale,
                         "{gtype:?}/{dtype:?} {tokens} tokens, token {t}: error {err} vs scale {scale}"
                     );
+                }
+            }
+        }
+    }
+
+    /// The MMQ path against plain Rust, for both tile widths, tokens that
+    /// fill part of a tile or several, and skewed experts.
+    #[test]
+    fn the_mmq_kernels_match_plain_rust() {
+        let Ok(gpu) = Device::new_cuda(0) else {
+            eprintln!("no CUDA device: skipped");
+            return;
+        };
+        let (n_exp, ff, width, k) = (7, 256, 512, 3);
+        for (gtype, dtype) in [
+            (GgmlDType::Q4K, GgmlDType::Q6K),
+            (GgmlDType::Q4K, GgmlDType::Q4K),
+            (GgmlDType::Q5K, GgmlDType::Q8_0),
+            (GgmlDType::Q8_0, GgmlDType::Q5K),
+        ] {
+            let (gate, g) = stack((n_exp, ff, width), gtype, 1, &gpu);
+            let (up, u) = stack((n_exp, ff, width), gtype, 2, &gpu);
+            let (down, d) = stack((n_exp, width, ff), dtype, 3, &gpu);
+            for tokens in [33usize, 200, 600] {
+                let x = values(tokens * width, 4 + tokens);
+                let xs = Tensor::from_vec(x.clone(), (tokens, width), &gpu).unwrap();
+                // skewed: slot 0 is expert 0 for three tokens in four and 2
+                // for the rest, slot 1 spreads over 1..=3 and slot 2 is
+                // expert 5; experts 4 and 6 are never picked
+                let ids: Vec<u32> = (0..tokens * k)
+                    .map(|p| {
+                        let t = p / k;
+                        match p % k {
+                            0 => {
+                                if t % 4 == 3 {
+                                    2
+                                } else {
+                                    0
+                                }
+                            }
+                            1 => 1 + (t * 5 % 3) as u32,
+                            _ => 5,
+                        }
+                    })
+                    .collect();
+                let w: Vec<f32> = (0..tokens * k)
+                    .map(|p| 1.0 / (p % k + 1) as f32 + (p % 5) as f32 * 0.01)
+                    .collect();
+                let routing = Routing {
+                    ids: Tensor::from_vec(ids.clone(), (tokens, k), &gpu).unwrap(),
+                    weights: Tensor::from_vec(w.clone(), (tokens, k), &gpu).unwrap(),
+                };
+                let on_volta =
+                    crate::cuda::moe_prefill_mmq_supported(&xs, &routing.ids, &gate, &up, &down)
+                        .is_some();
+                if !on_volta {
+                    eprintln!("not a Volta GPU: the MMQ path declines, skipped");
+                    assert!(
+                        moe_prefill_mmq(&xs, &routing, &gate, &up, &down)
+                            .unwrap()
+                            .is_none()
+                    );
+                    return;
+                }
+                for mmq_x in [Some(64), Some(128), None] {
+                    let got = crate::cuda::moe_prefill_mmq(
+                        &xs,
+                        &routing.ids,
+                        &routing.weights,
+                        &gate,
+                        &up,
+                        &down,
+                        mmq_x,
+                    )
+                    .unwrap();
+                    assert_eq!(got.dims(), &[tokens, width]);
+                    assert_eq!(got.dtype(), DType::F32);
+                    let got: Vec<Vec<f32>> = got.to_vec2().unwrap();
+                    for t in 0..tokens {
+                        let xt = &x[t * width..(t + 1) * width];
+                        let mut want = vec![0.0f32; width];
+                        for j in 0..k {
+                            let e = ids[t * k + j] as usize;
+                            let act: Vec<f32> = (0..ff)
+                                .map(|r| {
+                                    let at = (e * ff + r) * width;
+                                    let a = dot(&g[at..at + width], xt);
+                                    let b = dot(&u[at..at + width], xt);
+                                    a / (1.0 + (-a).exp()) * b
+                                })
+                                .collect();
+                            for (r, o) in want.iter_mut().enumerate() {
+                                let at = (e * width + r) * ff;
+                                *o += w[t * k + j] * dot(&d[at..at + ff], &act);
+                            }
+                        }
+                        let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                        let err = got[t]
+                            .iter()
+                            .zip(&want)
+                            .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                        assert!(
+                            err <= 0.03 * scale,
+                            "{gtype:?}/{dtype:?} {tokens} tokens, tile {mmq_x:?}, token {t}: error {err} vs scale {scale}"
+                        );
+                    }
                 }
             }
         }

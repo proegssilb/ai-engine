@@ -9,6 +9,15 @@ use candle_core::{D, DType, Result, Tensor};
 use candle_nn::{Activation, Linear, Module};
 use std::sync::Arc;
 
+/// Whether a prefill's experts run on MMQ tiles (`aie_kernels::moe_prefill_mmq`):
+/// `AIE_CANDLE_MOE_PREFILL=mmq`; `tiled` (the default) is the 8-pair tiles.
+fn use_mmq_prefill() -> bool {
+    static MMQ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MMQ.get_or_init(|| {
+        std::env::var("AIE_CANDLE_MOE_PREFILL").is_ok_and(|v| v.trim().eq_ignore_ascii_case("mmq"))
+    })
+}
+
 pub(crate) struct FusedMoe {
     /// The router, `[experts, width]` in F32.
     pub gate: Linear,
@@ -39,7 +48,17 @@ impl FusedMoe {
         if matches!(self.act, Activation::Silu) {
             let (g, u, d) = (&self.gate_experts, &self.up_experts, &self.down_experts);
             let ys = if is_prefill {
-                aie_kernels::moe_prefill(&xs, &routing, g, u, d)?
+                // MMQ tiles on request (Volta, Q4_K/Q5_K/Q6_K/Q8_0), else
+                // or when they decline, the 8-pair tiles
+                let mmq = if use_mmq_prefill() {
+                    aie_kernels::moe_prefill_mmq(&xs, &routing, g, u, d)?
+                } else {
+                    None
+                };
+                match mmq {
+                    Some(ys) => Some(ys),
+                    None => aie_kernels::moe_prefill(&xs, &routing, g, u, d)?,
+                }
             } else {
                 aie_kernels::moe_ffn(&xs, &routing, g, u, d)?
             };
