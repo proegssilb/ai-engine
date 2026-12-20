@@ -1153,18 +1153,54 @@ unsafe impl Kernel for MmqQuantizeX {
     }
 }
 
-/// `aie_mmq_silu_quantize_*(gate, up, rows_src, y, ne0, n_pairs, n_rows)`.
+/// `aie_mmq_row_scale(gate, up, scale, ne0, n_pairs)`.
+struct MmqRowScale;
+
+// SAFETY: `cuda/moe_mmq.cu`, `aie_mmq_row_scale`. The grid is (n_pairs) of
+// 256-thread blocks (checked): block p reads gate and up at p * ne0 + i for
+// i < ne0 (1st and 2nd extents, n_pairs * ne0 floats), and its thread 0
+// writes scale[p] (3rd extent, n_pairs floats): over the grid every element
+// of `scale`. All 256 threads reach both the shuffles and the barrier.
+unsafe impl Kernel for MmqRowScale {
+    const MODULE: &'static str = "aie_moe_mmq";
+    const PTX: &'static str = ptx::MOE_MMQ;
+    const PARAMS: &'static [Ty] = &[Ty::F32In, Ty::F32In, Ty::F32Out, Ty::I32, Ty::I32];
+
+    fn entry(&self) -> String {
+        "aie_mmq_row_scale".into()
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (ne0, n_pairs) = (int(args, 3)?, int(args, 4)?);
+        let [gx, gy, gz] = grid(cfg);
+        require(
+            block(cfg) == [256, 1, 1] && cfg.shared_mem_bytes == 0 && gy == 1 && gz == 1,
+            "mmq row scale: needs 256-thread blocks",
+        )?;
+        require(
+            ne0 > 0 && gx == n_pairs && product(&[n_pairs, ne0])? <= i32::MAX as usize,
+            "mmq row scale: ne0 or the grid is wrong",
+        )?;
+        let acts = product(&[n_pairs, ne0])?;
+        Ok(vec![acts, acts, n_pairs])
+    }
+}
+
+/// `aie_mmq_silu_quantize_*(gate, up, scale, rows_src, y, ne0, n_pairs,
+/// n_rows)`.
 struct MmqSiluQuantize(MmqLayout);
 
 // SAFETY: `cuda/moe_mmq.cu`, `aie_mmq_silu_quantize_*`: the same grid, the
 // same checks and the same writes to `y` as `MmqQuantizeX` (see there; the
-// 4th extent is `y`). It reads rows_src[r] for r < n_rows (3rd extent) and,
+// 5th extent is `y`). It reads rows_src[r] for r < n_rows (4th extent) and,
 // only if p = rows_src[r] < n_pairs, gate and up at p * ne0 + i0 .. + 3,
-// inside n_pairs * ne0 floats (1st and 2nd extents; i0 + 3 < ne0).
+// inside n_pairs * ne0 floats (1st and 2nd extents; i0 + 3 < ne0), and
+// scale[p] (3rd extent, n_pairs floats).
 unsafe impl Kernel for MmqSiluQuantize {
     const MODULE: &'static str = "aie_moe_mmq";
     const PTX: &'static str = ptx::MOE_MMQ;
     const PARAMS: &'static [Ty] = &[
+        Ty::F32In,
         Ty::F32In,
         Ty::F32In,
         Ty::U32In,
@@ -1179,7 +1215,7 @@ unsafe impl Kernel for MmqSiluQuantize {
     }
 
     fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
-        let (ne0, n_pairs, n_rows) = (int(args, 4)?, int(args, 5)?, int(args, 6)?);
+        let (ne0, n_pairs, n_rows) = (int(args, 5)?, int(args, 6)?, int(args, 7)?);
         let [ne1, gy, gz] = grid(cfg);
         require(
             block(cfg) == [128, 1, 1] && gz == 1 && cfg.shared_mem_bytes == 0,
@@ -1190,7 +1226,7 @@ unsafe impl Kernel for MmqSiluQuantize {
             "mmq silu quantize: ne0 or the grid is wrong",
         )?;
         let acts = product(&[n_pairs, ne0])?;
-        Ok(vec![acts, acts, n_rows, mmq_y_bytes(ne0, ne1)?])
+        Ok(vec![acts, acts, n_pairs, n_rows, mmq_y_bytes(ne0, ne1)?])
     }
 }
 
@@ -1288,27 +1324,34 @@ unsafe impl Kernel for MmqTile {
     }
 }
 
-/// `aie_moe_mmq_sum(rows, wt, out, k, width)`.
+/// `aie_moe_mmq_sum(rows, wt, scale, out, k, width)`.
 struct MmqSum;
 
 // SAFETY: `cuda/moe_mmq.cu`, `aie_moe_mmq_sum`. The grid is (ceil(width /
 // 256), tokens) of 256-thread blocks (checked): thread ix = blockIdx.x * 256
 // + threadIdx.x (32-bit, checked not to overflow) of row t = blockIdx.y
-// returns if ix >= width, else reads wt[t * k + j] and rows[(t * k + j) *
-// width + ix] for j < k, inside tokens * k and tokens * k * width (1st and
-// 2nd extents), and writes out[t * width + ix]: over the grid every element
-// of `out`.
+// returns if ix >= width, else reads wt[t * k + j], scale[t * k + j] and
+// rows[(t * k + j) * width + ix] for j < k, inside tokens * k and tokens * k
+// * width (extents 1, 3 and 2), and writes out[t * width + ix]: over the grid
+// every element of `out`.
 unsafe impl Kernel for MmqSum {
     const MODULE: &'static str = "aie_moe_mmq";
     const PTX: &'static str = ptx::MOE_MMQ;
-    const PARAMS: &'static [Ty] = &[Ty::F32In, Ty::F32In, Ty::F32Out, Ty::I32, Ty::I32];
+    const PARAMS: &'static [Ty] = &[
+        Ty::F32In,
+        Ty::F32In,
+        Ty::F32In,
+        Ty::F32Out,
+        Ty::I32,
+        Ty::I32,
+    ];
 
     fn entry(&self) -> String {
         "aie_moe_mmq_sum".into()
     }
 
     fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
-        let (k, width) = (int(args, 3)?, int(args, 4)?);
+        let (k, width) = (int(args, 4)?, int(args, 5)?);
         let [gx, tokens, gz] = grid(cfg);
         require(
             block(cfg) == [256, 1, 1] && gz == 1 && cfg.shared_mem_bytes == 0,
@@ -1321,6 +1364,7 @@ unsafe impl Kernel for MmqSum {
         let rows = product(&[tokens, k])?;
         Ok(vec![
             product(&[rows, width])?,
+            rows,
             rows,
             product(&[tokens, width])?,
         ])
@@ -1568,13 +1612,31 @@ fn moe_prefill_mmq_chunk(
         )?)?;
         gu.push(o);
     }
-    // 3: silu(gate) * up, in expert order, -> q8_1 tiles
+    // 3: silu(gate) * up, in expert order, -> q8_1 tiles; each pair's row
+    // scaled down first if its sums would overflow the half of the DS4 layout
+    let [row_scale] = take(launch(
+        &dev,
+        &MmqRowScale,
+        &[
+            gu[0].as_arg(),
+            gu[1].as_arg(),
+            Arg::OutF32(pairs),
+            Arg::I32(ff_i),
+            Arg::I32(pairs_i),
+        ],
+        LaunchConfig {
+            grid_dim: (dim(pairs)?, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        },
+    )?)?;
     let [actq] = take(launch(
         &dev,
         &MmqSiluQuantize(down_t.layout),
         &[
             gu[0].as_arg(),
             gu[1].as_arg(),
+            row_scale.as_arg(),
             Arg::InU32(sorted_b.as_view()),
             Arg::OutBytes(mmq_y_bytes(ff, ne1)?),
             Arg::I32(ff_i),
@@ -1608,6 +1670,7 @@ fn moe_prefill_mmq_chunk(
         &[
             rows.as_arg(),
             Arg::InF32(wt.slice(wt_at..wt_at + pairs)),
+            row_scale.as_arg(),
             Arg::OutF32(product(&[tokens, width])?),
             Arg::I32(k_i),
             Arg::I32(width_i),

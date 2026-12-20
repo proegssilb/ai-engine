@@ -38,7 +38,7 @@ pub fn moe_ffn(
 /// The same layer as [`moe_ffn`] for many tokens (a prefill): the (token,
 /// expert) pairs are sorted by expert on the host (one device-to-host copy of
 /// `routing.ids`) and cut into tiles of up to 8 pairs of one expert, and each
-/// weight row is read once per tile instead of once per pair. Five launches
+/// weight row is read once per tile instead of once per pair. Six launches
 /// per chunk of tokens; a long prompt is done in chunks so a launch has at
 /// most 65535 tile slots.
 ///

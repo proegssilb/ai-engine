@@ -112,12 +112,55 @@ extern "C" __global__ void NAME(                                                
         (block_q8_1_mmq *) vy, ib, iqs);                                         \
 }
 
-// silu_quantize_{ds4,d4}(gate, up, rows_src, y, ne0, n_pairs, n_rows): row r
-// of y is silu(gate[p]) * up[p] for p = rows_src[r], rows of ne0 floats in
-// [n_pairs, ne0] buffers; zeros for r >= n_rows or p >= n_pairs.
+// row_scale(gate, up, scale, ne0, n_pairs): scale[p] for the activations
+// a = silu(gate[p]) * up[p] of pair p (rows of ne0 floats in [n_pairs, ne0]
+// buffers): 1 unless 32 * max|a| > 32768, else the power of two that brings
+// it to at most 32768. The DS4 layout keeps the sum of each 32 activations in
+// a half (llama.cpp's activations are small enough for that), so a sum over
+// 65504 would be inf and spoil every dot product of the row; the quantizer
+// multiplies the row by scale[p] and the weighted sum divides it out again
+// (exact, a power of two). grid (n_pairs), block (256).
+extern "C" __global__ void aie_mmq_row_scale(
+        const float * __restrict__ gate, const float * __restrict__ up,
+        float * __restrict__ scale, const int ne0, const int n_pairs) {
+    __shared__ float warp_max[8];
+    const int64_t p = blockIdx.x;
+    float amax = 0.0f;
+    if (p < n_pairs) {
+        for (int i = threadIdx.x; i < ne0; i += blockDim.x) {
+            const float g = gate[p*ne0 + i];
+            amax = fmaxf(amax, fabsf(g / (1.0f + expf(-g)) * up[p*ne0 + i]));
+        }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+    }
+    if (threadIdx.x % 32 == 0) {
+        warp_max[threadIdx.x / 32] = amax;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0 && p < n_pairs) {
+        float m = 0.0f;
+        for (int w = 0; w < 8; ++w) {
+            m = fmaxf(m, warp_max[w]);
+        }
+        m *= 32.0f;
+        float s = 1.0f;
+        if (m > 32768.0f && m < 3.0e38f) {
+            s = exp2f(-ceilf(log2f(m / 32768.0f)));
+        }
+        scale[p] = s;
+    }
+}
+
+// silu_quantize_{ds4,d4}(gate, up, scale, rows_src, y, ne0, n_pairs, n_rows):
+// row r of y is silu(gate[p]) * up[p] * scale[p] for p = rows_src[r], rows of
+// ne0 floats in [n_pairs, ne0] buffers; zeros for r >= n_rows or p >= n_pairs.
 #define AIE_MMQ_SILU_QUANTIZE(NAME, LAYOUT)                                      \
 extern "C" __global__ void NAME(                                                 \
         const float * __restrict__ gate, const float * __restrict__ up,          \
+        const float * __restrict__ scale,                                        \
         const unsigned * __restrict__ rows_src, void * __restrict__ vy,          \
         const int ne0, const int n_pairs, const int n_rows) {                    \
     AIE_MMQ_QUANT_PREAMBLE(ne0)                                                  \
@@ -126,10 +169,11 @@ extern "C" __global__ void NAME(                                                
         const unsigned p = rows_src[r];                                          \
         if (p < (unsigned) n_pairs) {                                            \
             const int64_t at = (int64_t) p * ne0 + i0;                           \
+            const float s = scale[p];                                            \
             _Pragma("unroll")                                                    \
             for (int c = 0; c < 4; ++c) {                                        \
                 const float g = gate[at + c];                                    \
-                v[c] = g / (1.0f + expf(-g)) * up[at + c];                       \
+                v[c] = g / (1.0f + expf(-g)) * up[at + c] * s;                \
             }                                                                    \
         }                                                                        \
     }                                                                            \
@@ -234,10 +278,12 @@ AIE_MMQ_KERNEL(aie_moe_mmq_q8_0_128, GGML_TYPE_Q8_0, 128)
 
 // ---- the weighted sum over each token's k rows -----------------------------
 
-// aie_moe_mmq_sum(rows, wt, out, k, width): out[t] = sum_j wt[t*k+j] *
-// rows[t*k+j]. grid (ceil(width / 256), tokens), block (256).
+// aie_moe_mmq_sum(rows, wt, scale, out, k, width): out[t] = sum_j wt[t*k+j] *
+// rows[t*k+j] / scale[t*k+j] (the row scale of the activations of the down
+// matrix, see aie_mmq_row_scale). grid (ceil(width / 256), tokens), block (256).
 extern "C" __global__ void aie_moe_mmq_sum(
         const float * __restrict__ rows, const float * __restrict__ wt,
+        const float * __restrict__ scale,
         float * __restrict__ out, const int k, const int width) {
     const int ix = blockIdx.x * blockDim.x + threadIdx.x;
     if (ix >= width) {
@@ -246,7 +292,7 @@ extern "C" __global__ void aie_moe_mmq_sum(
     const int64_t t = blockIdx.y;
     float acc = 0.0f;
     for (int j = 0; j < k; ++j) {
-        acc += wt[t*k + j] * rows[(t*k + j) * (int64_t) width + ix];
+        acc += wt[t*k + j] / scale[t*k + j] * rows[(t*k + j) * (int64_t) width + ix];
     }
     out[t*(int64_t) width + ix] = acc;
 }
