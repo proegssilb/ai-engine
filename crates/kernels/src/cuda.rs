@@ -219,8 +219,13 @@ unsafe impl Kernel for Quantize {
             "quantize: needs 256-thread blocks",
         )?;
         require(
-            cols % Q8_1_BLOCK == 0 && product(&[gx, 256])? >= cols,
-            "quantize: cols must be a multiple of 32 and covered by the grid",
+            cols % Q8_1_BLOCK == 0 && gx == cols.div_ceil(256),
+            "quantize: cols must be a multiple of 32 and the grid exactly ceil(cols / 256) wide",
+        )?;
+        // the kernel computes blockIdx.x * blockDim.x in 32-bit int
+        require(
+            product(&[gx, 256])? <= i32::MAX as usize,
+            "quantize: the grid is too wide",
         )?;
         Ok(vec![
             product(&[rows, cols])?,
@@ -272,8 +277,13 @@ unsafe impl Kernel for GateUp {
             "gate_up: needs (32, 4) blocks",
         )?;
         require(
-            k > 0 && width % self.0.block == 0 && product(&[gx, 4])? >= ff,
+            k > 0 && width % self.0.block == 0 && gx == ff.div_ceil(4),
             "gate_up: k, width or the grid is wrong",
+        )?;
+        // the kernel computes blockIdx.x * blockDim.y in 32-bit int
+        require(
+            product(&[gx, 4])? <= i32::MAX as usize,
+            "gate_up: the grid is too wide",
         )?;
         let weights = product(&[n_exp, ff, width / self.0.block, self.0.bytes])?;
         let tokens = if pairs == 0 { 0 } else { (pairs - 1) / k + 1 };
@@ -326,8 +336,13 @@ unsafe impl Kernel for Down {
             "down: needs (32, 4) blocks",
         )?;
         require(
-            ff % self.0.block == 0 && product(&[gx, 4])? >= width,
+            ff % self.0.block == 0 && gx == width.div_ceil(4),
             "down: ff or the grid is wrong",
+        )?;
+        // the kernel computes blockIdx.x * blockDim.y in 32-bit int
+        require(
+            product(&[gx, 4])? <= i32::MAX as usize,
+            "down: the grid is too wide",
         )?;
         let pairs = product(&[tokens, k])?;
         Ok(vec![
@@ -602,6 +617,12 @@ unsafe impl Kernel for DecodeSplit {
                 && gx % n_kv == 0,
             "attn split: group, dim, n_kv or the grid is out of range",
         )?;
+        // 32-bit int in the kernel: n_head = n_kv * group, first = s * CHUNK
+        require(
+            product(&[n_kv, group])? <= i32::MAX as usize
+                && product(&[splits, ATTN_CHUNK])? <= i32::MAX as usize,
+            "attn split: n_head or the chunk range overflows 32 bits",
+        )?;
         let seqs = gx / n_kv;
         let n_head = product(&[n_kv, group])?;
         let part_rows = product(&[seqs, n_head, splits])?;
@@ -652,6 +673,11 @@ unsafe impl Kernel for DecodeCombine {
         let [gx, gy, gz] = grid(cfg);
         let [bx, by, bz] = block(cfg);
         let n_head = product(&[n_kv, group])?;
+        // `int n_head = n_kv * group` in the kernel
+        require(
+            n_head <= i32::MAX as usize,
+            "attn combine: n_head overflows 32 bits",
+        )?;
         require(
             n_head > 0 && dim > 0 && gx % n_head == 0 && gy == 1 && gz == 1,
             "attn combine: n_kv, group, dim or the grid is out of range",
@@ -816,4 +842,95 @@ pub(crate) fn decode_attention(
         BackpropOp::none(),
         false,
     ))
+}
+
+/// `launch` must refuse, without launching, arguments the kernel's extents
+/// do not accept (skipped without a GPU).
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+
+    fn cfg(grid: (u32, u32, u32)) -> LaunchConfig {
+        LaunchConfig {
+            grid_dim: grid,
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn launch_refuses_bad_sizes_and_grids() {
+        let Ok(Device::Cuda(dev)) = Device::new_cuda(0) else {
+            eprintln!("no CUDA device: skipped");
+            return;
+        };
+        let (rows, cols) = (2usize, 64usize);
+        let x = dev.alloc_zeros::<f32>(rows * cols).unwrap();
+        let short = dev.alloc_zeros::<f32>(rows * cols - 1).unwrap();
+        let bytes = rows * cols / Q8_1_BLOCK * Q8_1_BLOCK_BYTES;
+        let good_grid = (1, rows as u32, 1);
+        let run = |x: &candle_core::cuda::cudarc::driver::CudaSlice<f32>,
+                   out: usize,
+                   grid: (u32, u32, u32)| {
+            launch(
+                &dev,
+                &Quantize,
+                &[
+                    Arg::InF32(x.as_view()),
+                    Arg::OutBytes(out),
+                    Arg::I32(cols as i32),
+                ],
+                cfg(grid),
+            )
+        };
+        // the control: a right launch goes through
+        assert_eq!(run(&x, bytes, good_grid).unwrap().len(), 1);
+        // wrong-size output (the kernel writes every byte, so exact)
+        assert!(run(&x, bytes - 1, good_grid).is_err());
+        assert!(run(&x, bytes + 1, good_grid).is_err());
+        // too-short input
+        assert!(run(&short, bytes, good_grid).is_err());
+        // wrong grid: too wide, too narrow
+        assert!(run(&x, bytes, (2, rows as u32, 1)).is_err());
+        assert!(run(&x, bytes, (0, rows as u32, 1)).is_err());
+    }
+
+    #[test]
+    fn launch_refuses_misaligned_byte_inputs() {
+        let Ok(Device::Cuda(dev)) = Device::new_cuda(0) else {
+            eprintln!("no CUDA device: skipped");
+            return;
+        };
+        // Down takes byte inputs: down, actq (shapes are irrelevant, the
+        // alignment is refused before any launch)
+        let big = dev.alloc_zeros::<u8>(4096).unwrap();
+        let ids = dev.alloc_zeros::<u32>(1).unwrap();
+        let w = dev.alloc_zeros::<f32>(1).unwrap();
+        let quant = moe_quant(GgmlDType::Q8_0).unwrap();
+        let try_with = |off: usize| {
+            launch(
+                &dev,
+                &Down(quant),
+                &[
+                    Arg::InBytes(big.slice(off..off + 2048)),
+                    Arg::InBytes(big.slice(2048..4096)),
+                    Arg::InU32(ids.as_view()),
+                    Arg::InF32(w.as_view()),
+                    Arg::OutF32(32),
+                    Arg::I32(1),
+                    Arg::I32(1),
+                    Arg::I32(32),
+                    Arg::I32(32),
+                ],
+                LaunchConfig {
+                    grid_dim: (8, 1, 1),
+                    block_dim: (32, 4, 1),
+                    shared_mem_bytes: 0,
+                },
+            )
+        };
+        let err = try_with(1).err().expect("a misaligned input is refused");
+        assert!(err.to_string().contains("aligned"), "{err}");
+    }
 }

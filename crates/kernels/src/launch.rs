@@ -11,11 +11,15 @@
 #![allow(unsafe_code)]
 
 use candle_core::cuda::cudarc::driver::{
-    CudaSlice, CudaView, DeviceSlice, LaunchConfig, PushKernelArg, SyncOnDrop,
+    CudaSlice, CudaView, DevicePtr, DeviceSlice, LaunchConfig, PushKernelArg, SyncOnDrop,
 };
 use candle_core::cuda::{CudaDevice, WrapErr};
 use candle_core::quantized::QTensor;
 use candle_core::{Device, Result, bail};
+
+/// The alignment `launch` requires of byte inputs (block structs are loaded
+/// through wide types).
+const BYTES_ALIGN: u64 = 16;
 
 /// The type of one parameter of a CUDA kernel. `...In` pointers are read
 /// only; `...Out` pointers are written (and the kernel writes every element).
@@ -158,6 +162,12 @@ impl Buf {
 ///   byte buffers), the kernel reads only below `e[i]` of an `...In` buffer
 ///   and reads or writes only below `e[i]` of an `...Out` buffer, whatever
 ///   the buffers contain;
+/// - alignment: the kernel needs no more than 16-byte alignment of a byte
+///   buffer (`launch` refuses a byte input or weight tensor whose address is
+///   not a multiple of 16, and buffers it allocates are at least that
+///   aligned). It needs only the natural alignment of an `f32` or `u32`
+///   input, which `launch` does not check: a view is a whole allocation or
+///   starts at an element offset of one;
 /// - it writes nothing through an `...In` pointer;
 /// - for those launches it writes every element of every `...Out` buffer
 ///   (so an uninitialised one is fully initialised afterwards). `launch`
@@ -229,6 +239,16 @@ pub(crate) fn launch<K: Kernel>(
     {
         bail!("{entry}: an input buffer is on another device");
     }
+    let stream = dev.cuda_stream();
+    for arg in args {
+        if let Arg::InBytes(v) = arg {
+            // reading the address only; the guard is dropped at once
+            let (ptr, _guard) = v.device_ptr(&stream);
+            if !ptr.is_multiple_of(BYTES_ALIGN) {
+                bail!("{entry}: a byte input buffer is not {BYTES_ALIGN}-byte aligned");
+            }
+        }
+    }
     let lens: Vec<usize> = args.iter().filter_map(Arg::len).collect();
     let is_out: Vec<bool> = args
         .iter()
@@ -254,7 +274,6 @@ pub(crate) fn launch<K: Kernel>(
 
     // Weight tensors: their device pointers, valid while the guards live
     // (until the launch below is queued).
-    let stream = dev.cuda_stream();
     let here = Device::Cuda(dev.clone());
     let mut weight_ptrs: Vec<u64> = Vec::new();
     let mut guards: Vec<SyncOnDrop<'_>> = Vec::new();
@@ -264,6 +283,9 @@ pub(crate) fn launch<K: Kernel>(
                 bail!("{entry}: a weight tensor is not on the launch's device");
             }
             let (ptr, guard) = w.device_ptr_with_guard(&stream)?;
+            if !(ptr as u64).is_multiple_of(BYTES_ALIGN) {
+                bail!("{entry}: a weight tensor is not {BYTES_ALIGN}-byte aligned");
+            }
             weight_ptrs.push(ptr as u64);
             guards.push(guard);
         }
