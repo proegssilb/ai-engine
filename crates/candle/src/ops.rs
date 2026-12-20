@@ -109,7 +109,7 @@ pub fn mask(
 /// head_dim)` (`b` is 1 for one sequence, or the number of sequences of a
 /// batch of decoding rows, all padded to `total`). `mask` is added to the
 /// scores: `(n, total)`, or `(b, 1, 1, 1, total)` for a batch. `scale`
-/// multiplies the scores (pass 1.0 when the queries were scaled already).
+/// multiplies the scores, which is done on `q` (pass 1.0 when the queries were scaled already).
 /// The result is `(b * n, n_head * head_dim)`.
 ///
 /// The `n_head / n_kv_head` query heads that share a key/value head are
@@ -128,10 +128,11 @@ pub fn attention(
     // (1, n_head, n, d) -> (1, n_kv_head, group * n, d): the heads of a group
     // are neighbours, so this is a plain reshape
     let q = q.reshape((b, n_kv_head, group * n, head_dim))?;
+    // scale the queries (`head_dim` values a row) rather than the scores
+    // (`total` values a row): the same product up to f32 rounding, with a
+    // much smaller pass over memory
+    let q = if scale == 1.0 { q } else { (q * scale)? };
     let mut scores = q.matmul(&k.transpose(2, 3)?)?; // (b, n_kv_head, group * n, total)
-    if scale != 1.0 {
-        scores = (scores * scale)?;
-    }
     if let Some(m) = mask {
         scores = scores
             .reshape((b, n_kv_head, group, n, total))?
