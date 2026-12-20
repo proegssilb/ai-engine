@@ -24,6 +24,12 @@ use std::fs::File;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(feature = "cuda")]
+#[path = "owned.rs"]
+mod owned;
+#[cfg(feature = "cuda")]
+pub use owned::set_owned_decode;
+
 /// One file of the model, opened for reading tensors.
 struct OpenShard {
     file: Arc<File>,
@@ -699,6 +705,9 @@ pub struct Weights {
     expert_cache: Arc<DiskCache>,
     /// Which experts the router picked, for the cache and the profile.
     usage: Option<Arc<Usage>>,
+    /// The owned GPU decode path (`AIE_OWNED_DECODE=1`).
+    #[cfg(feature = "cuda")]
+    owned: owned::Owned,
 }
 
 impl Weights {
@@ -1016,6 +1025,8 @@ impl Weights {
             transfers: AtomicUsize::new(0),
             expert_cache,
             usage,
+            #[cfg(feature = "cuda")]
+            owned: owned::Owned::new(),
         })
     }
 
@@ -1067,6 +1078,15 @@ impl Weights {
             return t.to_device(&Device::Cpu)?.to_device(self.device(to));
         }
         t.to_device(self.device(to))
+    }
+
+    /// The rows of the output matrix (the logits it makes).
+    #[cfg(feature = "cuda")]
+    fn output_rows(&self) -> usize {
+        match &self.output {
+            QMatMul::QTensor(q) => q.shape().dims().first().copied().unwrap_or(0),
+            _ => 0,
+        }
     }
 
     /// How many tokens the vocabulary of the weights has.
@@ -1337,6 +1357,17 @@ impl Weights {
                 }
                 return Err(e.into());
             }
+        }
+        // one sequence adding one token, on a GPU that holds the whole model:
+        // the owned decode path, when it is on
+        #[cfg(feature = "cuda")]
+        if let [one] = work
+            && let [token] = one.tokens
+            && let Some(out) = self
+                .owned
+                .try_step(self, pool, one.kv, *token, one.want_logits)?
+        {
+            return Ok(vec![out]);
         }
         let mut timing = StepTiming::new();
         let tokens: Vec<u32> = work.iter().flat_map(|w| w.tokens.iter().copied()).collect();

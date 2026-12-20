@@ -497,7 +497,7 @@ pub fn rms_norm(
     eps: f32,
 ) -> Result<()> {
     // candle's choice (candle-nn `RmsNorm::cuda_fwd`)
-    let block_size = if cols < 1024 { 32 } else { 1024 };
+    let block_size: usize = if cols < 1024 { 32 } else { 1024 };
     let cfg = LaunchConfig {
         grid_dim: (to_u32(rows, "rows")?, 1, 1),
         block_dim: (block_size as u32, 1, 1),
@@ -968,6 +968,7 @@ impl MoeScratch {
     }
 
     /// Whether the kernels take these experts for this layer.
+    #[allow(clippy::too_many_arguments)]
     pub fn supported(
         width: usize,
         ff: usize,
@@ -988,10 +989,10 @@ impl MoeScratch {
             && gate.shape().dims() == [n_exp, ff, width]
             && up.shape().dims() == [n_exp, ff, width]
             && down.shape().dims() == [n_exp, width, ff]
-            && width % g.block == 0
-            && ff % d.block == 0
-            && width % Q8_1_BLOCK == 0
-            && ff % Q8_1_BLOCK == 0
+            && width.is_multiple_of(g.block)
+            && ff.is_multiple_of(d.block)
+            && width.is_multiple_of(Q8_1_BLOCK)
+            && ff.is_multiple_of(Q8_1_BLOCK)
             && (1..=super::ROUTING_MAX_K.min(n_exp)).contains(&k)
             && n_exp <= super::ROUTING_MAX_EXPERTS
     }
@@ -1145,6 +1146,15 @@ impl MoeScratch {
 
 /// A recorded sequence of launches that replays with one call.
 pub struct Graph(CudaGraph);
+
+// SAFETY: a CUDA graph has no thread affinity; what the driver forbids is
+// using one graph object from two threads at the same time. `Graph` has no
+// interior mutability and every method takes `&self` only to queue a
+// launch, so a `Graph` that is moved to another thread is used by one
+// thread at a time as long as it is not shared: it is `Send`, and
+// deliberately not `Sync` (the executor keeps it behind a `Mutex`). Each
+// cudarc call binds the context to the calling thread first.
+unsafe impl Send for Graph {}
 
 /// Record what `f` launches on `dev`'s stream into a graph. The launches
 /// are not run. `f` must only queue work on the stream (kernel launches of
