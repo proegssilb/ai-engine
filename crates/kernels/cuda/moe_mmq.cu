@@ -47,15 +47,6 @@ static __device__ __forceinline__ void aie_mmq_quantize_store(
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
     }
 
-    float sum = 0.0f;
-    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-        sum = xi_x + xi_y + xi_z + xi_w;
-#pragma unroll
-        for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
-            sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
-        }
-    }
-
     // an all-zero group quantizes to zeros with scale 0 (llama.cpp divides by 0)
     const float d_inv = amax > 0.0f ? 127.0f / amax : 0.0f;
     char4 q;
@@ -63,6 +54,22 @@ static __device__ __forceinline__ void aie_mmq_quantize_store(
     q.y = roundf(xi_y*d_inv);
     q.z = roundf(xi_z*d_inv);
     q.w = roundf(xi_w*d_inv);
+    const float d = amax > 0.0f ? 1.0f / d_inv : 0.0f;
+
+    // The DS4 sum is d * (sum of the quantized values), as in llama.cpp, not
+    // the sum of the floats: the min term of Q4_K / Q5_K then sees the same
+    // rounded activations as the scale term, and the two rounding errors
+    // cancel (with the float sum, simulations give 1.4x the error on
+    // activations that are mostly one sign, as silu(gate) * up is).
+    float sum = 0.0f;
+    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+        int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
+#pragma unroll
+        for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
+            sum_q += __shfl_xor_sync(0xFFFFFFFF, sum_q, offset, WARP_SIZE);
+        }
+        sum = d * float(sum_q);
+    }
 
     char4 * yqs4 = (char4 *) y[ib].qs;
     yqs4[iqs/4] = q;
@@ -71,7 +78,6 @@ static __device__ __forceinline__ void aie_mmq_quantize_store(
         return;
     }
 
-    const float d = amax > 0.0f ? 1.0f / d_inv : 0.0f;
     if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
         y[ib].ds4[iqs/32] = make_half2(d, sum);
     } else {
