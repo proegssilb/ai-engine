@@ -35,6 +35,33 @@ pub fn moe_ffn(
     Ok(None)
 }
 
+/// The same layer as [`moe_ffn`] for many tokens (a prefill): the (token,
+/// expert) pairs are sorted by expert on the host (one device-to-host copy of
+/// `routing.ids`) and cut into tiles of up to 8 pairs of one expert, and each
+/// weight row is read once per tile instead of once per pair. Five launches
+/// per chunk of tokens; a long prompt is done in chunks so a launch has at
+/// most 65535 tile slots.
+///
+/// The same types, shapes and `Ok(None)` rules as [`moe_ffn`], without its
+/// limit on the number of tokens.
+pub fn moe_prefill(
+    xs: &Tensor,
+    routing: &Routing,
+    gate: &QTensor,
+    up: &QTensor,
+    down: &QTensor,
+) -> Result<Option<Tensor>> {
+    #[cfg(feature = "cuda")]
+    if crate::enabled()
+        && crate::cuda::moe_prefill_supported(xs, &routing.ids, gate, up, down).is_some()
+    {
+        return crate::cuda::moe_prefill(xs, &routing.ids, &routing.weights, gate, up, down)
+            .map(Some);
+    }
+    let _ = (xs, routing, gate, up, down);
+    Ok(None)
+}
+
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
     use super::*;
@@ -170,5 +197,108 @@ mod tests {
         };
         let xs = Tensor::zeros((8192, 512), DType::F32, &gpu).unwrap();
         assert!(moe_ffn(&xs, &big, &gate, &up, &down).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_prefill_kernels_match_plain_rust() {
+        let Ok(gpu) = Device::new_cuda(0) else {
+            eprintln!("no CUDA device: skipped");
+            return;
+        };
+        let (n_exp, ff, width, k) = (7, 256, 512, 3);
+        for (gtype, dtype) in [
+            (GgmlDType::Q4K, GgmlDType::Q6K),
+            (GgmlDType::Q5K, GgmlDType::Q8_0),
+            (GgmlDType::Q8_0, GgmlDType::Q4K),
+        ] {
+            let (gate, g) = stack((n_exp, ff, width), gtype, 1, &gpu);
+            let (up, u) = stack((n_exp, ff, width), gtype, 2, &gpu);
+            let (down, d) = stack((n_exp, width, ff), dtype, 3, &gpu);
+            for tokens in [1usize, 7, 33, 200] {
+                let x = values(tokens * width, 4 + tokens);
+                let xs = Tensor::from_vec(x.clone(), (tokens, width), &gpu).unwrap();
+                // skewed: slot 0 is expert 0 for three tokens in four (full
+                // tiles and a partial one), slot 1 spreads over 1..=3 and
+                // slot 2 is expert 5; expert 4 and 6 are never picked
+                let ids: Vec<u32> = (0..tokens * k)
+                    .map(|p| {
+                        let t = p / k;
+                        match p % k {
+                            0 => {
+                                if t % 4 == 3 {
+                                    2
+                                } else {
+                                    0
+                                }
+                            }
+                            1 => 1 + (t * 5 % 3) as u32,
+                            _ => 5,
+                        }
+                    })
+                    .collect();
+                let w: Vec<f32> = (0..tokens * k)
+                    .map(|p| 1.0 / (p % k + 1) as f32 + (p % 5) as f32 * 0.01)
+                    .collect();
+                let routing = Routing {
+                    ids: Tensor::from_vec(ids.clone(), (tokens, k), &gpu).unwrap(),
+                    weights: Tensor::from_vec(w.clone(), (tokens, k), &gpu).unwrap(),
+                };
+                let got = moe_prefill(&xs, &routing, &gate, &up, &down)
+                    .unwrap()
+                    .expect("the kernels take these");
+                assert_eq!(got.dims(), &[tokens, width]);
+                assert_eq!(got.dtype(), DType::F32);
+                let got: Vec<Vec<f32>> = got.to_vec2().unwrap();
+
+                for t in 0..tokens {
+                    let xt = &x[t * width..(t + 1) * width];
+                    let mut want = vec![0.0f32; width];
+                    for j in 0..k {
+                        let e = ids[t * k + j] as usize;
+                        let act: Vec<f32> = (0..ff)
+                            .map(|r| {
+                                let at = (e * ff + r) * width;
+                                let a = dot(&g[at..at + width], xt);
+                                let b = dot(&u[at..at + width], xt);
+                                a / (1.0 + (-a).exp()) * b
+                            })
+                            .collect();
+                        for (r, o) in want.iter_mut().enumerate() {
+                            let at = (e * width + r) * ff;
+                            *o += w[t * k + j] * dot(&d[at..at + ff], &act);
+                        }
+                    }
+                    let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                    let err = got[t]
+                        .iter()
+                        .zip(&want)
+                        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                    assert!(
+                        err <= 0.03 * scale,
+                        "{gtype:?}/{dtype:?} {tokens} tokens, token {t}: error {err} vs scale {scale}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prefill_declines_other_inputs() {
+        let Ok(gpu) = Device::new_cuda(0) else {
+            return;
+        };
+        let (gate, _) = stack((2, 256, 512), GgmlDType::Q4K, 1, &gpu);
+        let (up, _) = stack((2, 256, 512), GgmlDType::Q4K, 2, &gpu);
+        let (down, _) = stack((2, 512, 256), GgmlDType::Q6K, 3, &gpu);
+        let routing = Routing {
+            ids: Tensor::zeros((1, 1), DType::U32, &gpu).unwrap(),
+            weights: Tensor::ones((1, 1), DType::F32, &gpu).unwrap(),
+        };
+        let wrong = Tensor::zeros((1, 256), DType::F32, &gpu).unwrap();
+        assert!(
+            moe_prefill(&wrong, &routing, &gate, &up, &down)
+                .unwrap()
+                .is_none()
+        );
     }
 }

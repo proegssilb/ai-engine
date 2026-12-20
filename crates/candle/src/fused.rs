@@ -1,7 +1,8 @@
 //! The whole-GPU MoE layer: candle-transformers' `FusedMoeGGUF`, with the
 //! routing (softmax, top k, weights) done by one `aie-kernels` launch instead
 //! of seven candle ops. For a few tokens (decode) the experts run in
-//! `aie_kernels::moe_ffn` too; a prefill uses candle's `moe_gemm_gguf`.
+//! `aie_kernels::moe_ffn` too; a prefill uses `aie_kernels::moe_prefill`, and
+//! candle's `moe_gemm_gguf` for what the kernels don't take.
 
 use candle_core::quantized::QTensor;
 use candle_core::{D, DType, Result, Tensor};
@@ -32,19 +33,19 @@ impl FusedMoe {
         let logits = self.gate.forward(&xs)?;
         let routing =
             aie_kernels::topk_softmax(&logits, self.num_experts_per_tok, self.norm_topk_prob)?;
-        // A few tokens: the whole layer in four launches of our own (the
-        // kernels are SiLU-gated); otherwise candle's moe_gemm_gguf below.
-        if !is_prefill
-            && matches!(self.act, Activation::Silu)
-            && let Some(ys) = aie_kernels::moe_ffn(
-                &xs,
-                &routing,
-                &self.gate_experts,
-                &self.up_experts,
-                &self.down_experts,
-            )?
-        {
-            return ys.to_dtype(original_dtype);
+        // Our own kernels (they are SiLU-gated): four launches for a few
+        // tokens, tiles of tokens per expert for a prefill; otherwise
+        // candle's moe_gemm_gguf below.
+        if matches!(self.act, Activation::Silu) {
+            let (g, u, d) = (&self.gate_experts, &self.up_experts, &self.down_experts);
+            let ys = if is_prefill {
+                aie_kernels::moe_prefill(&xs, &routing, g, u, d)?
+            } else {
+                aie_kernels::moe_ffn(&xs, &routing, g, u, d)?
+            };
+            if let Some(ys) = ys {
+                return ys.to_dtype(original_dtype);
+            }
         }
         // (expert, slot) pairs ordered by expert, as moe_gemm_gguf wants them
         let (expert_ids, sorted_token_ids) = routing.ids.flatten_all()?.sort_last_dim(true)?;
