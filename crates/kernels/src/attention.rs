@@ -39,6 +39,61 @@ pub fn decode_attention(
     Ok(None)
 }
 
+/// Attention of `n` queries over a causal prefix, on llama.cpp's
+/// tensor-core flash attention (prefill; the keys and values are made
+/// contiguous by the caller's gather, then converted to F16 for the kernel).
+///
+/// - `q`: `(1, n_head, n, dim)` F32 (any strides, last one 1), the queries,
+///   already rotated.
+/// - `k`, `v`: `(1, n_kv, total, dim)` F32, contiguous, the sequence's keys
+///   and values from position 0 up to and including the new ones, so the
+///   queries sit at positions `total - n ..`. (Keys and values are
+///   rounded to F16 for the kernel; the engine's cache already holds F16
+///   values.)
+/// - `scale` multiplies the scores; `window` hides keys `window` or more
+///   before the query (sliding-window layers).
+///
+/// Returns `(n, n_head * dim)`, as [`decode_attention`] does for rows.
+/// `Ok(None)` when the kernels are off, the crate was built without `cuda`,
+/// or the inputs are not ones the kernel takes (`dim` 64 or 128, a multiple
+/// of 8 query heads per kv head, `n >= 1`); the caller attends another way.
+pub fn prefill_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f32,
+    window: Option<usize>,
+) -> Result<Option<Tensor>> {
+    #[cfg(feature = "cuda")]
+    if crate::enabled() && prefill_supported(q, k, v) {
+        return crate::cuda::prefill_attention(q, k, v, scale, window).map(Some);
+    }
+    let _ = (q, k, v, scale, window);
+    Ok(None)
+}
+
+#[cfg(feature = "cuda")]
+fn prefill_supported(q: &Tensor, k: &Tensor, v: &Tensor) -> bool {
+    use candle_core::DType;
+    let (Ok((1, n_head, n, dim)), Ok((1, n_kv, total, dk))) = (q.dims4(), k.dims4()) else {
+        return false;
+    };
+    n > 0
+        && total >= n
+        && dk == dim
+        && crate::cuda::fattn_supported(n_head, n_kv, dim)
+        && v.dims4().ok() == Some((1, n_kv, total, dim))
+        && [q, k, v].iter().all(|t| t.dtype() == DType::F32)
+        && k.is_contiguous()
+        && v.is_contiguous()
+        && q.stride()[3] == 1
+        && q.stride()[1].is_multiple_of(2)
+        && q.stride()[2].is_multiple_of(2)
+        && [k, v].iter().all(|t| t.device().same_device(q.device()))
+        && q.device().is_cuda()
+        && crate::cuda::fattn_device_ok(q.device())
+}
+
 #[cfg(feature = "cuda")]
 fn supported(
     q: &Tensor,
@@ -189,6 +244,182 @@ mod tests {
                 "lens {lens:?} heads {n_head}/{n_kv} dim {dim}: error {err}"
             );
         }
+    }
+
+    /// `prefill_attention`'s reference in plain Rust: `q` is `(n_head, n,
+    /// dim)`, `k` and `v` `(n_kv, total, dim)`; result `(n, n_head * dim)`.
+    #[allow(clippy::too_many_arguments)]
+    fn naive_prefill(
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        (n_head, n_kv, n, total, dim): (usize, usize, usize, usize, usize),
+        scale: f32,
+        window: Option<usize>,
+    ) -> Vec<f32> {
+        let group = n_head / n_kv;
+        let mut out = vec![0.0; n * n_head * dim];
+        for i in 0..n {
+            let pos = total - n + i;
+            for h in 0..n_head {
+                let g = h / group;
+                let qh = &q[(h * n + i) * dim..][..dim];
+                let live: Vec<usize> = (0..=pos)
+                    .filter(|p| window.is_none_or(|w| pos - p < w))
+                    .collect();
+                let scores: Vec<f32> = live
+                    .iter()
+                    .map(|&p| {
+                        let kr = &k[(g * total + p) * dim..][..dim];
+                        qh.iter().zip(kr).map(|(a, b)| a * b).sum::<f32>() * scale
+                    })
+                    .collect();
+                let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let e: Vec<f32> = scores.iter().map(|s| (s - m).exp()).collect();
+                let sum: f32 = e.iter().sum();
+                for (&p, w) in live.iter().zip(&e) {
+                    let vr = &v[(g * total + p) * dim..][..dim];
+                    for (o, x) in out[(i * n_head + h) * dim..][..dim].iter_mut().zip(vr) {
+                        *o += w / sum * x;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Values on the F16 grid, as the engine's cache holds them (the kernel
+    /// converts keys and values to F16).
+    fn f16_values(n: usize, salt: usize) -> Vec<f32> {
+        use candle_core::DType;
+        Tensor::from_vec(values(n, salt), n, &Device::Cpu)
+            .and_then(|t| t.to_dtype(DType::F16)?.to_dtype(DType::F32)?.to_vec1())
+            .unwrap()
+    }
+
+    #[test]
+    fn the_prefill_kernel_matches_plain_rust() {
+        let Ok(gpu) = Device::new_cuda(0) else {
+            eprintln!("no CUDA device: skipped");
+            return;
+        };
+        if !crate::cuda::fattn_device_ok(&gpu) {
+            eprintln!("not a Volta device: skipped");
+            return;
+        }
+        // (n new tokens, total with the cache, n_head, n_kv, dim, window)
+        for (n, total, n_head, n_kv, dim, window) in [
+            (33, 33, 32, 4, 128, None),
+            (64, 64, 32, 4, 128, None),
+            (512, 512, 32, 4, 128, None),
+            (100, 700, 32, 4, 128, None),
+            (37, 1100, 16, 2, 128, None),
+            (512, 1536, 32, 4, 128, Some(300)),
+            (45, 45, 16, 2, 64, None),
+            (130, 400, 8, 1, 64, Some(64)),
+            (5, 261, 8, 1, 128, None),
+        ] {
+            let q = f16_values(n_head * n * dim, 1);
+            let k = f16_values(n_kv * total * dim, 2);
+            let v = f16_values(n_kv * total * dim, 3);
+            let scale = 1.0 / (dim as f32).sqrt();
+            let t = |x: &[f32], s: (usize, usize, usize, usize)| {
+                Tensor::from_slice(x, s, &gpu).unwrap()
+            };
+            let got = prefill_attention(
+                &t(&q, (1, n_head, n, dim)),
+                &t(&k, (1, n_kv, total, dim)),
+                &t(&v, (1, n_kv, total, dim)),
+                scale,
+                window,
+            )
+            .unwrap()
+            .expect("the kernel takes these");
+            assert_eq!(got.dims(), &[n, n_head * dim]);
+            let got: Vec<f32> = got.flatten_all().unwrap().to_vec1().unwrap();
+            let want = naive_prefill(&q, &k, &v, (n_head, n_kv, n, total, dim), scale, window);
+            let err = got
+                .iter()
+                .zip(&want)
+                .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(
+                err < 5e-3,
+                "{n} of {total} tokens, heads {n_head}/{n_kv}, dim {dim}, window {window:?}: error {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_prefill_kernel_reads_a_strided_query() {
+        let Ok(gpu) = Device::new_cuda(0) else {
+            return;
+        };
+        if !crate::cuda::fattn_device_ok(&gpu) {
+            return;
+        }
+        // the rows of one sequence inside a batch: q is a narrow of (1, heads, rows, d)
+        let (n_head, n_kv, dim, rows, first, n, total) = (16, 2, 64, 90, 17, 40, 70);
+        let all = f16_values(n_head * rows * dim, 4);
+        let k = f16_values(n_kv * total * dim, 5);
+        let v = f16_values(n_kv * total * dim, 6);
+        let q_all = Tensor::from_slice(&all, (1, n_head, rows, dim), &gpu).unwrap();
+        let q = q_all.narrow(2, first, n).unwrap();
+        let got = prefill_attention(
+            &q,
+            &Tensor::from_slice(&k, (1, n_kv, total, dim), &gpu).unwrap(),
+            &Tensor::from_slice(&v, (1, n_kv, total, dim), &gpu).unwrap(),
+            0.125,
+            None,
+        )
+        .unwrap()
+        .expect("the kernel takes a strided query");
+        let q_host: Vec<f32> = q
+            .contiguous()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1()
+            .unwrap();
+        let got: Vec<f32> = got.flatten_all().unwrap().to_vec1().unwrap();
+        let want = naive_prefill(&q_host, &k, &v, (n_head, n_kv, n, total, dim), 0.125, None);
+        let err = got
+            .iter()
+            .zip(&want)
+            .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(err < 5e-3, "error {err}");
+    }
+
+    #[test]
+    fn the_prefill_kernel_declines_what_it_does_not_take() {
+        let Ok(gpu) = Device::new_cuda(0) else {
+            return;
+        };
+        let z = |s: (usize, usize, usize, usize)| {
+            Tensor::zeros(s, candle_core::DType::F32, &gpu).unwrap()
+        };
+        // 4 query heads per kv head, and a head size of 96
+        assert!(
+            prefill_attention(
+                &z((1, 8, 40, 128)),
+                &z((1, 2, 40, 128)),
+                &z((1, 2, 40, 128)),
+                1.0,
+                None
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            prefill_attention(
+                &z((1, 8, 40, 96)),
+                &z((1, 1, 40, 96)),
+                &z((1, 1, 40, 96)),
+                1.0,
+                None
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 
     #[test]

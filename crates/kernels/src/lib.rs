@@ -36,7 +36,7 @@ mod launch;
 mod moe;
 mod routing;
 
-pub use attention::decode_attention;
+pub use attention::{decode_attention, prefill_attention};
 pub use moe::{moe_ffn, moe_prefill, moe_prefill_mmq};
 pub use routing::{Routing, set_reference_nudge, topk_softmax};
 

@@ -12,7 +12,8 @@
 
 use candle_core::cuda::cudarc::driver::sys::CUfunction_attribute;
 use candle_core::cuda::cudarc::driver::{
-    CudaSlice, CudaView, DevicePtr, DeviceSlice, LaunchConfig, PushKernelArg, SyncOnDrop,
+    CudaSlice, CudaView, DevicePtr, DeviceRepr, DeviceSlice, LaunchConfig, PushKernelArg,
+    SyncOnDrop,
 };
 use candle_core::cuda::{CudaDevice, WrapErr};
 use candle_core::quantized::QTensor;
@@ -34,6 +35,9 @@ const DEFAULT_SHARED_BYTES: u32 = 48 * 1024;
 pub(crate) enum Ty {
     /// `const float*`
     F32In,
+    /// `const float2*`: an `f32` input at an 8-byte aligned address
+    /// (`launch` checks)
+    F32In2,
     /// `const uint32_t*`
     U32In,
     /// `const void*` or a pointer to a block struct: counted in bytes
@@ -52,6 +56,16 @@ pub(crate) enum Ty {
     U32,
     /// `float`
     F32,
+    /// `long long` / `int64_t`
+    I64,
+    /// `uint3` holding llama.cpp's fast-division constants (`mp`, `L`, `d`)
+    /// of a divisor
+    Fastdiv,
+    /// A pointer parameter the kernel is given as null (and, for this
+    /// launch, never reads or writes)
+    Null,
+    /// llama.cpp's `fattn_bias_indexed` struct, all zero (no bias)
+    NullBias,
 }
 
 /// One argument of a launch, in the order of the kernel's parameters.
@@ -81,13 +95,52 @@ pub(crate) enum Arg<'a> {
     U32(u32),
     /// `Ty::F32`
     F32(f32),
+    /// `Ty::I64`
+    I64(i64),
+    /// `Ty::Fastdiv`, for this divisor (not zero)
+    Fastdiv(u32),
+    /// `Ty::Null`
+    Null,
+    /// `Ty::NullBias`
+    NullBias,
+}
+
+/// A `uint3` kernel parameter.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Uint3([u32; 3]);
+
+// SAFETY: plain old data with the size and alignment of CUDA's `uint3`
+// (three 4-byte words); any bit pattern is a valid `uint3`.
+unsafe impl DeviceRepr for Uint3 {}
+
+/// 40 zero bytes, aligned to 8: `fattn_bias_indexed` (two pointers and
+/// three `int64_t`) with no bias.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Zeros40([u64; 5]);
+
+// SAFETY: plain old data of the size and alignment of that struct; all
+// zero is a valid value for it (null pointers and zero counts).
+unsafe impl DeviceRepr for Zeros40 {}
+
+/// llama.cpp's `init_fastdiv_values` (`fastdiv` in common.cuh divides by
+/// the result): `(mp, L, d)` with `L = ceil(log2 d)`. `None` for a zero
+/// divisor, or one above 2^31 (where `L` would be 32).
+fn fastdiv_values(d: u32) -> Option<Uint3> {
+    if d == 0 || d > 1 << 31 {
+        return None;
+    }
+    let l = d.next_power_of_two().trailing_zeros();
+    let mp = ((1u64 << 32) * ((1u64 << l) - u64::from(d)) / u64::from(d) + 1) as u32;
+    Some(Uint3([mp, l, d]))
 }
 
 impl Arg<'_> {
     fn matches(&self, ty: Ty) -> bool {
         matches!(
             (self, ty),
-            (Arg::InF32(_), Ty::F32In)
+            (Arg::InF32(_), Ty::F32In | Ty::F32In2)
                 | (Arg::InU32(_), Ty::U32In)
                 | (Arg::InBytes(_) | Arg::InWeights(_), Ty::BytesIn)
                 | (Arg::OutF32(_), Ty::F32Out)
@@ -97,6 +150,10 @@ impl Arg<'_> {
                 | (Arg::I32(_), Ty::I32)
                 | (Arg::U32(_), Ty::U32)
                 | (Arg::F32(_), Ty::F32)
+                | (Arg::I64(_), Ty::I64)
+                | (Arg::Fastdiv(_), Ty::Fastdiv)
+                | (Arg::Null, Ty::Null)
+                | (Arg::NullBias, Ty::NullBias)
         )
     }
 
@@ -122,7 +179,13 @@ impl Arg<'_> {
             Arg::InBytes(v) => Some(v.len()),
             Arg::InWeights(w) => Some(w.storage_size_in_bytes()),
             Arg::OutF32(n) | Arg::OutF32Zeroed(n) | Arg::OutU32(n) | Arg::OutBytes(n) => Some(*n),
-            Arg::I32(_) | Arg::U32(_) | Arg::F32(_) => None,
+            Arg::I32(_)
+            | Arg::U32(_)
+            | Arg::F32(_)
+            | Arg::I64(_)
+            | Arg::Fastdiv(_)
+            | Arg::Null
+            | Arg::NullBias => None,
         }
     }
 }
@@ -180,7 +243,10 @@ impl Buf {
 ///   not a multiple of 16, and buffers it allocates are at least that
 ///   aligned). It needs only the natural alignment of an `f32` or `u32`
 ///   input, which `launch` does not check: a view is a whole allocation or
-///   starts at an element offset of one;
+///   starts at an element offset of one. (A `float2` input is `Ty::F32In2`,
+///   whose 8-byte alignment `launch` checks.) A `Ty::Null` parameter is
+///   passed as a null pointer and a `Ty::NullBias` one as zeros, and for any
+///   launch `extents` accepts the kernel does not dereference or use them;
 /// - it writes nothing through an `...In` pointer;
 /// - for those launches it writes every element of every `...Out` buffer
 ///   (so an uninitialised one is fully initialised afterwards). `launch`
@@ -211,14 +277,25 @@ pub(crate) unsafe trait Kernel {
 }
 
 /// The scalar argument `i` of a launch as a count. Errors for a negative
-/// one or when argument `i` is not an `I32`/`U32`.
+/// one or when argument `i` is not an `I32`/`U32`/`I64`.
 pub(crate) fn int(args: &[Arg], i: usize) -> Result<usize> {
     let n = match args.get(i) {
         Some(Arg::I32(n)) => usize::try_from(*n).ok(),
         Some(Arg::U32(n)) => usize::try_from(*n).ok(),
+        Some(Arg::I64(n)) => usize::try_from(*n).ok(),
         _ => None,
     };
     n.ok_or_else(|| candle_core::Error::msg(format!("launch: argument {i} is not a count")))
+}
+
+/// The divisor of a `Fastdiv` argument `i`.
+pub(crate) fn divisor(args: &[Arg], i: usize) -> Result<usize> {
+    match args.get(i) {
+        Some(Arg::Fastdiv(d)) => Ok(*d as usize),
+        _ => Err(candle_core::Error::msg(format!(
+            "launch: argument {i} is not a divisor"
+        ))),
+    }
 }
 
 /// The product of counts; an error on overflow.
@@ -260,7 +337,13 @@ pub(crate) fn launch<K: Kernel>(
         bail!("{entry}: an input buffer is on another device");
     }
     let stream = dev.cuda_stream();
-    for arg in args {
+    for (arg, ty) in args.iter().zip(K::PARAMS) {
+        if let (Arg::InF32(v), Ty::F32In2) = (arg, ty) {
+            let (ptr, _guard) = v.device_ptr(&stream);
+            if !ptr.is_multiple_of(8) {
+                bail!("{entry}: a float2 input buffer is not 8-byte aligned");
+            }
+        }
         if let Arg::InBytes(v) = arg {
             // reading the address only; the guard is dropped at once
             let (ptr, _guard) = v.device_ptr(&stream);
@@ -348,6 +431,17 @@ pub(crate) fn launch<K: Kernel>(
         outs.extend(alloc(arg)?);
     }
 
+    let fastdivs: Vec<Uint3> = args
+        .iter()
+        .filter_map(|a| match a {
+            Arg::Fastdiv(d) => Some(fastdiv_values(*d)),
+            _ => None,
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(|| candle_core::Error::msg(format!("{entry}: a divisor is zero or too big")))?;
+    let null_ptr: u64 = 0;
+    let null_bias = Zeros40([0; 5]);
+    let mut next_fastdiv = fastdivs.iter();
     let mut builder = stream.launch_builder(&func);
     let mut next_out = outs.iter_mut();
     let mut next_weight = weight_ptrs.iter();
@@ -371,6 +465,13 @@ pub(crate) fn launch<K: Kernel>(
             Arg::I32(x) => builder.arg(x),
             Arg::U32(x) => builder.arg(x),
             Arg::F32(x) => builder.arg(x),
+            Arg::I64(x) => builder.arg(x),
+            Arg::Fastdiv(_) => match next_fastdiv.next() {
+                Some(v) => builder.arg(v),
+                None => bail!("{entry}: internal error: divisor missing"),
+            },
+            Arg::Null => builder.arg(&null_ptr),
+            Arg::NullBias => builder.arg(&null_bias),
         };
     }
     // SAFETY: the arguments were pushed in order and match `K::PARAMS` (the
@@ -392,4 +493,108 @@ pub(crate) fn take<const N: usize>(outs: Vec<Buf>) -> Result<[Buf; N]> {
     <[Buf; N]>::try_from(outs).map_err(|v| {
         candle_core::Error::msg(format!("launch: expected {N} outputs, got {}", v.len()))
     })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::{Kernel, Ty, fastdiv_values};
+
+    /// The `.param` declarations of `.entry name(` in `ptx`, as
+    /// `(type, bytes)`, e.g. `("u64", 8)` or `("b8", 40)` for a by-value
+    /// struct of 40 bytes. `None` when the entry is missing.
+    fn ptx_params(ptx: &str, name: &str) -> Option<Vec<(String, usize)>> {
+        let mut lines = ptx.lines();
+        let header = format!(".entry {name}(");
+        lines.find(|l| {
+            l.trim_start().starts_with(".visible") && l.contains(&header)
+                || l.trim_start().starts_with(&header)
+        })?;
+        let mut params = Vec::new();
+        for l in lines {
+            let l = l.trim();
+            if l.starts_with(')') {
+                return Some(params);
+            }
+            let words: Vec<&str> = l
+                .trim_end_matches(',')
+                .split_whitespace()
+                .skip_while(|w| *w != ".param")
+                .skip(1)
+                .filter(|w| *w != ".align" && !w.chars().all(|c| c.is_ascii_digit()))
+                .collect();
+            let ty = words.first()?.trim_start_matches('.').to_string();
+            let name = words.get(1)?;
+            let bytes = match name.split_once('[') {
+                Some((_, n)) => n.trim_end_matches(']').parse().ok()?,
+                None => match ty.as_str() {
+                    "u64" | "s64" | "b64" | "f64" => 8,
+                    "u32" | "s32" | "b32" | "f32" => 4,
+                    other => panic!("unexpected .param type {other}"),
+                },
+            };
+            params.push((ty, bytes));
+        }
+        None
+    }
+
+    /// Whether PTX parameter `(ty, bytes)` is what `Ty` promises.
+    fn ptx_param_fits(t: Ty, (ty, bytes): &(String, usize)) -> bool {
+        let ty = ty.as_str();
+        match t {
+            Ty::F32In
+            | Ty::F32In2
+            | Ty::U32In
+            | Ty::BytesIn
+            | Ty::F32Out
+            | Ty::F32OutZeroed
+            | Ty::U32Out
+            | Ty::BytesOut
+            | Ty::Null => *bytes == 8 && ty == "u64",
+            Ty::I32 | Ty::U32 => *bytes == 4 && matches!(ty, "u32" | "s32"),
+            Ty::F32 => *bytes == 4 && ty == "f32",
+            Ty::I64 => *bytes == 8 && matches!(ty, "u64" | "s64"),
+            Ty::Fastdiv => *bytes == 12 && ty == "b8",
+            Ty::NullBias => *bytes == 40 && ty == "b8",
+        }
+    }
+
+    /// Check `K::PARAMS` against the `.param` list of the kernel's entry in
+    /// its compiled PTX: same count, and the size and kind of each. Needs
+    /// no GPU, so a drifted signature is caught without one.
+    pub(crate) fn assert_signature<K: Kernel>(k: &K) {
+        let entry = k.entry();
+        let Some(params) = ptx_params(K::PTX, &entry) else {
+            panic!("{entry}: no such entry in the PTX");
+        };
+        assert_eq!(
+            params.len(),
+            K::PARAMS.len(),
+            "{entry}: PTX has {} parameters, PARAMS {}: {params:?}",
+            params.len(),
+            K::PARAMS.len()
+        );
+        for (i, (t, p)) in K::PARAMS.iter().zip(&params).enumerate() {
+            assert!(
+                ptx_param_fits(*t, p),
+                "{entry}: parameter {i} is {p:?} in the PTX but {t:?} in PARAMS"
+            );
+        }
+    }
+
+    /// llama.cpp's `fastdiv`: `(mulhi(n, mp) + n) >> L`.
+    #[test]
+    fn fastdiv_values_divide_like_llama_cpp() {
+        for d in (1u32..2000).chain([4096, 65_535, 1_000_003, 1 << 31]) {
+            let Some(super::Uint3([mp, l, dd])) = fastdiv_values(d) else {
+                panic!("no values for {d}");
+            };
+            assert_eq!(dd, d);
+            for n in (0u32..5000).chain([u32::MAX, u32::MAX - 1, 1 << 31, 123_456_789]) {
+                let hi = ((u64::from(n) * u64::from(mp)) >> 32) as u32;
+                let q = ((u64::from(hi) + u64::from(n)) >> l) as u32;
+                assert_eq!(q, n / d, "{n} / {d}");
+            }
+        }
+        assert!(fastdiv_values(0).is_none());
+    }
 }
