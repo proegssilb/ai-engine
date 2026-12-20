@@ -1,7 +1,7 @@
 //! Our own CUDA kernels (`aie-kernels`) against their candle-op references,
 //! on a real model on the first GPU. Needs the `cuda` feature, a GPU, and
 //! `AIE_CANDLE_TEST_MODELS` (see `real_models.rs`); otherwise it does nothing.
-//! The prompts are short, so set `AIE_CANDLE_ATTN_KERNEL_MIN_LEN=1` to
+//! Four prompts are short; the fifth is over 300 tokens so the MoE prefill kernel runs. Set `AIE_CANDLE_ATTN_KERNEL_MIN_LEN=1` to
 //! include the decode-attention kernel (it is used from 1024 positions).
 //!
 //! The model generates 64 tokens greedily with the kernels; then it is fed
@@ -34,7 +34,34 @@ const PROMPTS: &[&str] = &[
     "Explain why the square root of 2 is irrational.",
     "Write a Rust function that merges two sorted vectors into one sorted vector.",
     "Compare TCP and UDP, and say when you would use each.",
+    LONG_PROMPT,
 ];
+/// Over 300 tokens, so the first step (the prompt) is a prefill of more
+/// rows than `AIE_CANDLE_FUSED_MOE_PREFILL_ROWS` (128 by default) and runs
+/// the MoE prefill kernel.
+const LONG_PROMPT: &str = "A hash table stores key and value pairs so that a value can be found \
+from its key in roughly constant time. It keeps an array of buckets. To insert a pair, the table \
+runs the key through a hash function, which turns the key into a large integer, and reduces that \
+integer modulo the number of buckets to pick one. Two different keys can land in the same bucket; \
+this is called a collision, and every practical design has to deal with it.\n\n\
+There are two common ways to handle collisions. In separate chaining, each bucket holds a small \
+list of the pairs that hashed to it, and a lookup walks that list comparing keys. In open \
+addressing, all pairs live in the array itself, and a colliding key is placed in another slot found \
+by probing: linear probing tries the next slot, quadratic probing tries slots at growing \
+distances, and double hashing uses a second hash function to choose the step. Open addressing is \
+friendly to the processor cache, but it degrades quickly as the table fills, and deleting a key \
+needs a marker so that later probes do not stop too early.\n\n\
+The load factor, the number of stored pairs divided by the number of buckets, controls the cost of \
+all this. When it grows past a threshold, usually between one half and one, the table allocates a \
+larger array, often twice the size, and moves every pair into its new bucket. A single insert can \
+therefore be slow, while the average cost over many inserts stays constant. Some designs spread \
+the move over several later operations to avoid a long pause.\n\n\
+The quality of the hash function matters as much as the layout. A weak function sends many keys to \
+few buckets and turns a lookup into a linear scan, and a table fed by untrusted input can be \
+attacked on purpose with keys chosen to collide. Many languages therefore seed their hash \
+functions with a random value chosen at program start. Explain in your own words how a lookup \
+works in each of the two designs above, and say which one you would pick for a cache that is read \
+far more often than it is written.";
 const STEPS: usize = 64;
 
 fn load(path: &Path) -> Arc<Model> {
@@ -159,6 +186,24 @@ fn kernels_match_the_reference_on_real_models() {
             steps += kernel.steps;
             kernel_misses += kernel.steps - kernel.agree;
             nudge_misses += noise.steps - noise.agree;
+            // the prompt step alone (the prefill pass's final-position
+            // logits), under the same rules: a near tie at most, and no more
+            // than rounding noise (the nudge's) in the logits
+            let (first, first_noise) = (
+                compare(&with[..1], &without[..1]),
+                compare(&nudged[..1], &without[..1]),
+            );
+            assert!(
+                first.worst_gap < 0.5,
+                "the prompt step missed the top token by {} logits, not a near tie",
+                first.worst_gap
+            );
+            assert!(
+                first.max <= (3.0 * first_noise.max).max(0.05),
+                "the prompt step's logits differ by {} (a nudge: {})",
+                first.max,
+                first_noise.max
+            );
             assert!(
                 kernel.worst_gap < 0.5,
                 "a miss {} logits below the top is not a near tie",

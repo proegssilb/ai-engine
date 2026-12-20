@@ -35,7 +35,7 @@ mod moe;
 mod routing;
 
 pub use attention::decode_attention;
-pub use moe::moe_ffn;
+pub use moe::{moe_ffn, moe_prefill};
 pub use routing::{Routing, set_reference_nudge, topk_softmax};
 
 use std::sync::atomic::{AtomicU8, Ordering};

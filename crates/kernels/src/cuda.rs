@@ -355,9 +355,9 @@ unsafe impl Kernel for Down {
     }
 }
 
-/// Whether `cuda/moe_ffn.cu` takes these shapes and types (see
-/// [`crate::moe_ffn`]); `None` when it doesn't.
-pub(crate) fn moe_ffn_supported(
+/// Whether `cuda/moe_ffn.cu` takes these shapes and types, whatever the
+/// number of tokens; `None` when it doesn't.
+fn moe_shapes_supported(
     xs: &Tensor,
     ids: &Tensor,
     gate: &QTensor,
@@ -377,14 +377,35 @@ pub(crate) fn moe_ffn_supported(
         && [gate.device(), up.device(), down.device()]
             .iter()
             .all(|d| d.same_device(xs.device()));
-    // one launch's grid takes at most 65535 (token, expert) pairs
     let (tokens, k) = ids.dims2().ok()?;
     let x_tokens = xs.dims2().ok()?.0;
-    let pairs_fit =
-        k > 0 && tokens == x_tokens && tokens.checked_mul(k).is_some_and(|p| p <= 65_535);
     let gq = moe_quant(gate.dtype())?.block;
     let dq = moe_quant(down.dtype())?.block;
-    (ok && pairs_fit && n_exp > 0 && width > 0 && ff > 0 && width % gq == 0 && ff % dq == 0)
+    (ok && k > 0
+        && tokens == x_tokens
+        && n_exp > 0
+        && width > 0
+        && ff > 0
+        && width % gq == 0
+        && ff % dq == 0)
+        .then_some(())
+}
+
+/// Whether `moe_ffn` takes these (see [`crate::moe_ffn`]); `None` when it
+/// doesn't.
+pub(crate) fn moe_ffn_supported(
+    xs: &Tensor,
+    ids: &Tensor,
+    gate: &QTensor,
+    up: &QTensor,
+    down: &QTensor,
+) -> Option<()> {
+    moe_shapes_supported(xs, ids, gate, up, down)?;
+    // one launch's grid takes at most 65535 (token, expert) pairs
+    let (tokens, k) = ids.dims2().ok()?;
+    tokens
+        .checked_mul(k)
+        .is_some_and(|p| p <= 65_535)
         .then_some(())
 }
 
@@ -538,6 +559,464 @@ pub(crate) fn moe_ffn(
     )?)?;
 
     drop((xs_s, ids_s, w_s));
+    Ok(Tensor::from_storage(
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(out.into_f32()?, dev)),
+        (tokens, width),
+        BackpropOp::none(),
+        false,
+    ))
+}
+
+// ---- prefill: tiles of pairs on one expert ---------------------------------
+
+/// Slots per tile (`TILE` in `cuda/moe_ffn.cu`).
+const TILE: usize = 8;
+/// A slot no pair is in (anything >= pairs is empty to the kernels).
+const EMPTY_SLOT: u32 = u32::MAX;
+/// The most slots one set of launches takes (the quantize launch has one
+/// grid row per slot).
+const MAX_SLOTS: usize = 65_535;
+
+/// `aie_moe_gate_up_tiled_*(gate, up, xq, tile_exp, slots, act, k, pairs,
+/// n_exp, ff, width)`.
+struct GateUpTiled(MoeQuant);
+
+// SAFETY: `cuda/moe_ffn.cu`, `gate_up_tiled` (`aie_moe_gate_up_tiled_*`). The
+// grid is (ceil(ff / 4), tiles) of (32, 4) blocks (checked): block y is the
+// tile t and warp threadIdx.y of block x takes row blockIdx.x * 4 +
+// threadIdx.y, returning if row >= ff (a whole warp at once). It reads
+// tile_exp[t], t < tiles (the 4th extent), and slots[t * 8 + i], i < 8, inside
+// the 5th (tiles * 8). A pair p read from a slot is used only if p < pairs
+// and the tile's expert e < n_exp (otherwise the slot is empty and gets 0),
+// whatever those buffers contain. Then it reads the q8_1 row of token p / k,
+// <= (pairs - 1) / k, inside the third extent (width % block == 0, and block
+// is a multiple of 32), and the row's width / block blocks of expert e of
+// gate and up, inside n_exp * ff * (width / block) blocks of the weight
+// type's size (the first two extents, as the CUDA structs have the sizes
+// given in `moe_quant`). It writes act[(t * 8 + i) * ff + row] for every
+// i < 8 and row < ff (the grid covers ff, checked), in every case: all of
+// `act`, whatever the table holds.
+unsafe impl Kernel for GateUpTiled {
+    const MODULE: &'static str = "aie_moe_ffn";
+    const PTX: &'static str = ptx::MOE_FFN;
+    const PARAMS: &'static [Ty] = &[
+        Ty::BytesIn,
+        Ty::BytesIn,
+        Ty::BytesIn,
+        Ty::U32In,
+        Ty::U32In,
+        Ty::F32Out,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+    ];
+
+    fn entry(&self) -> String {
+        format!("aie_moe_gate_up_tiled_{}", self.0.suffix)
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (k, pairs, n_exp) = (int(args, 6)?, int(args, 7)?, int(args, 8)?);
+        let (ff, width) = (int(args, 9)?, int(args, 10)?);
+        let [gx, tiles, gz] = grid(cfg);
+        require(
+            block(cfg) == [32, 4, 1] && gz == 1,
+            "gate_up_tiled: needs (32, 4) blocks",
+        )?;
+        require(
+            k > 0 && width % self.0.block == 0 && gx == ff.div_ceil(4),
+            "gate_up_tiled: k, width or the grid is wrong",
+        )?;
+        require(
+            tiles <= MAX_SLOTS / TILE,
+            "gate_up_tiled: too many tiles for one launch",
+        )?;
+        // the kernel computes blockIdx.x * blockDim.y in 32-bit int
+        require(
+            product(&[gx, 4])? <= i32::MAX as usize,
+            "gate_up_tiled: the grid is too wide",
+        )?;
+        let weights = product(&[n_exp, ff, width / self.0.block, self.0.bytes])?;
+        let tokens = pairs.div_ceil(k);
+        let slots = product(&[tiles, TILE])?;
+        Ok(vec![
+            weights,
+            weights,
+            product(&[tokens, width / Q8_1_BLOCK, Q8_1_BLOCK_BYTES])?,
+            tiles,
+            slots,
+            product(&[slots, ff])?,
+        ])
+    }
+}
+
+/// `aie_moe_down_tiled_*(down, actq, tile_exp, slots, weights, out, pairs,
+/// n_exp, width, ff)`.
+struct DownTiled(MoeQuant);
+
+// SAFETY: `cuda/moe_ffn.cu`, `down_tiled` (`aie_moe_down_tiled_*`). The grid
+// is (ceil(width / 4), tiles) of (32, 4) blocks (checked): block y is the
+// tile t and each warp takes row blockIdx.x * 4 + threadIdx.y, returning if
+// row >= width (a whole warp at once). It reads tile_exp[t] and slots[t * 8 +
+// i], i < 8, inside the 3rd and 4th extents. A pair p from a slot is used
+// only if p < pairs and the tile's expert e < n_exp (otherwise the slot is
+// empty and gets 0), whatever those buffers contain; then it reads weights[p]
+// (the 5th extent, pairs), the q8_1 rows (t * 8 + i) of actq, each ff / 32
+// blocks, inside the 2nd extent (tiles * 8 rows), and the row's ff / block
+// blocks of expert e of `down`, inside the first extent. It writes
+// out[(t * 8 + i) * width + row] for every i < 8 and row < width (the grid
+// covers width, checked), in every case: all of `out`.
+unsafe impl Kernel for DownTiled {
+    const MODULE: &'static str = "aie_moe_ffn";
+    const PTX: &'static str = ptx::MOE_FFN;
+    const PARAMS: &'static [Ty] = &[
+        Ty::BytesIn,
+        Ty::BytesIn,
+        Ty::U32In,
+        Ty::U32In,
+        Ty::F32In,
+        Ty::F32Out,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+    ];
+
+    fn entry(&self) -> String {
+        format!("aie_moe_down_tiled_{}", self.0.suffix)
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (pairs, n_exp, width, ff) =
+            (int(args, 6)?, int(args, 7)?, int(args, 8)?, int(args, 9)?);
+        let [gx, tiles, gz] = grid(cfg);
+        require(
+            block(cfg) == [32, 4, 1] && gz == 1,
+            "down_tiled: needs (32, 4) blocks",
+        )?;
+        require(
+            ff % self.0.block == 0 && gx == width.div_ceil(4),
+            "down_tiled: ff or the grid is wrong",
+        )?;
+        require(
+            tiles <= MAX_SLOTS / TILE,
+            "down_tiled: too many tiles for one launch",
+        )?;
+        // the kernel computes blockIdx.x * blockDim.y in 32-bit int
+        require(
+            product(&[gx, 4])? <= i32::MAX as usize,
+            "down_tiled: the grid is too wide",
+        )?;
+        let slots = product(&[tiles, TILE])?;
+        Ok(vec![
+            product(&[n_exp, width, ff / self.0.block, self.0.bytes])?,
+            product(&[slots, ff / Q8_1_BLOCK, Q8_1_BLOCK_BYTES])?,
+            tiles,
+            slots,
+            pairs,
+            product(&[slots, width])?,
+        ])
+    }
+}
+
+/// `aie_moe_sum_pairs(rows, pair_slot, out, k, n_slots, width)`.
+struct SumPairs;
+
+// SAFETY: `cuda/moe_ffn.cu`, `aie_moe_sum_pairs`. The grid is (ceil(width /
+// 256), tokens) of (256, 1) blocks (checked): block y is the token t, thread
+// ix = blockIdx.x * 256 + threadIdx.x returns if ix >= width. Otherwise it
+// reads pair_slot[t * k + j], j < k (the 2nd extent, tokens * k), and, only
+// for a value s < n_slots, rows[s * width + ix], inside n_slots * width (the
+// first extent), whatever pair_slot holds. It writes out[t * width + ix] for
+// every t < tokens and ix < width (the grid covers width, checked): all of
+// `out`.
+unsafe impl Kernel for SumPairs {
+    const MODULE: &'static str = "aie_moe_ffn";
+    const PTX: &'static str = ptx::MOE_FFN;
+    const PARAMS: &'static [Ty] = &[Ty::F32In, Ty::U32In, Ty::F32Out, Ty::I32, Ty::I32, Ty::I32];
+
+    fn entry(&self) -> String {
+        "aie_moe_sum_pairs".into()
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (k, n_slots, width) = (int(args, 3)?, int(args, 4)?, int(args, 5)?);
+        let [gx, tokens, gz] = grid(cfg);
+        require(
+            block(cfg) == [256, 1, 1] && gz == 1,
+            "sum_pairs: needs 256-thread blocks",
+        )?;
+        require(
+            gx == width.div_ceil(256) && product(&[gx, 256])? <= i32::MAX as usize,
+            "sum_pairs: the grid is wrong",
+        )?;
+        Ok(vec![
+            product(&[n_slots, width])?,
+            product(&[tokens, k])?,
+            product(&[tokens, width])?,
+        ])
+    }
+}
+
+/// Whether [`moe_prefill`] takes these; `None` when it doesn't. Any number of
+/// tokens (they are done in chunks).
+pub(crate) fn moe_prefill_supported(
+    xs: &Tensor,
+    ids: &Tensor,
+    gate: &QTensor,
+    up: &QTensor,
+    down: &QTensor,
+) -> Option<()> {
+    moe_shapes_supported(xs, ids, gate, up, down)?;
+    let (_, k) = ids.dims2().ok()?;
+    let (n_exp, _, _) = gate.shape().dims3().ok()?;
+    // a chunk of at least one token must fit: its pairs plus the padding
+    // of up to TILE - 1 slots per expert
+    (k.checked_add(n_exp.checked_mul(TILE - 1)?)? <= MAX_SLOTS).then_some(())
+}
+
+/// The prefill MoE layer: see [`crate::moe_prefill`]. `moe_prefill_supported`
+/// has said yes. Tokens are done in chunks that fit one set of launches.
+pub(crate) fn moe_prefill(
+    xs: &Tensor,
+    ids: &Tensor,
+    weights: &Tensor,
+    gate: &QTensor,
+    up: &QTensor,
+    down: &QTensor,
+) -> Result<Tensor> {
+    if moe_prefill_supported(xs, ids, gate, up, down).is_none() {
+        bail!("moe_prefill kernel: unsupported inputs");
+    }
+    let (tokens, width) = xs.dims2()?;
+    let (n_exp, _, _) = gate.shape().dims3()?;
+    let (_, k) = ids.dims2()?;
+    if weights.dims2()? != (tokens, k)
+        || weights.dtype() != DType::F32
+        || !weights.device().same_device(xs.device())
+    {
+        bail!("moe_prefill kernel: ids/weights must be [{tokens}, k] u32/f32 on the same device");
+    }
+    if tokens == 0 {
+        return Tensor::zeros((0, width), DType::F32, xs.device());
+    }
+    // pairs + padding <= MAX_SLOTS; the support check made this >= 1
+    let chunk = ((MAX_SLOTS - n_exp * (TILE - 1)) / k).max(1);
+    let mut parts = Vec::new();
+    let mut start = 0;
+    while start < tokens {
+        let n = chunk.min(tokens - start);
+        parts.push(moe_prefill_chunk(
+            &xs.narrow(0, start, n)?,
+            &ids.narrow(0, start, n)?,
+            &weights.narrow(0, start, n)?,
+            gate,
+            up,
+            down,
+        )?);
+        start += n;
+    }
+    if parts.len() == 1 {
+        Ok(parts.remove(0))
+    } else {
+        Tensor::cat(&parts, 0)
+    }
+}
+
+/// A tensor's CUDA buffer: its device, the buffer and where the tensor
+/// starts in it. `$guard` keeps the storage borrowed.
+macro_rules! cuda_buf {
+    ($t:expr, $ty:ty, $guard:ident) => {{
+        let (s, l) = $t.storage_and_layout();
+        $guard = s;
+        let Storage::Cuda(c) = &*$guard else {
+            bail!("moe_prefill kernel: an input is not on a CUDA device");
+        };
+        (
+            c.device().clone(),
+            c.as_cuda_slice::<$ty>()?,
+            l.start_offset(),
+        )
+    }};
+}
+
+/// One chunk of [`moe_prefill`], with at most `MAX_SLOTS` slots.
+fn moe_prefill_chunk(
+    xs: &Tensor,
+    ids: &Tensor,
+    weights: &Tensor,
+    gate: &QTensor,
+    up: &QTensor,
+    down: &QTensor,
+) -> Result<Tensor> {
+    let (tokens, width) = xs.dims2()?;
+    let (n_exp, ff, _) = gate.shape().dims3()?;
+    let (_, k) = ids.dims2()?;
+    let pairs = product(&[tokens, k])?;
+    let gate_q = moe_quant(gate.dtype()).expect("checked above");
+    let down_q = moe_quant(down.dtype()).expect("checked above");
+
+    // Host side: pairs sorted by expert (then by pair), cut into tiles of
+    // up to TILE pairs of one expert. Tile t owns slots t * TILE ..
+    // t * TILE + TILE, padded with EMPTY_SLOT.
+    let id_host: Vec<u32> = ids.flatten_all()?.to_vec1()?;
+    let mut order: Vec<u32> = (0..pairs as u32).collect();
+    order.sort_by_key(|&p| (id_host[p as usize], p));
+    let mut tile_exp: Vec<u32> = Vec::new();
+    let mut slots: Vec<u32> = Vec::new();
+    let mut pair_slot = vec![EMPTY_SLOT; pairs];
+    let mut in_tile = TILE;
+    for &p in &order {
+        let e = id_host[p as usize];
+        if in_tile == TILE || tile_exp.last() != Some(&e) {
+            slots.resize(slots.len().div_ceil(TILE) * TILE, EMPTY_SLOT);
+            tile_exp.push(e);
+            in_tile = 0;
+        }
+        pair_slot[p as usize] = slots.len() as u32;
+        slots.push(p);
+        in_tile += 1;
+    }
+    slots.resize(tile_exp.len() * TILE, EMPTY_SLOT);
+    let (tiles, n_slots) = (tile_exp.len(), slots.len());
+    if n_slots > MAX_SLOTS {
+        bail!("moe_prefill kernel: {n_slots} slots is more than one launch takes");
+    }
+
+    let device = xs.device();
+    let tile_exp_t = Tensor::from_vec(tile_exp, tiles, device)?;
+    let slots_t = Tensor::from_vec(slots, n_slots, device)?;
+    let pair_slot_t = Tensor::from_vec(pair_slot, pairs, device)?;
+
+    let int32 = |n: usize, what: &str| -> Result<i32> {
+        i32::try_from(n)
+            .map_err(|_| candle_core::Error::msg(format!("moe_prefill: {what} = {n} is too large")))
+    };
+    let (k_i, pairs_i, n_exp_i, ff_i, width_i, slots_i) = (
+        int32(k, "k")?,
+        int32(pairs, "pairs")?,
+        int32(n_exp, "experts")?,
+        int32(ff, "ff")?,
+        int32(width, "width")?,
+        int32(n_slots, "slots")?,
+    );
+    let tiles_u =
+        u32::try_from(tiles).map_err(|_| candle_core::Error::msg("moe_prefill: too many tiles"))?;
+    let slots_u = u32::try_from(n_slots)
+        .map_err(|_| candle_core::Error::msg("moe_prefill: too many slots"))?;
+    let tokens_u = u32::try_from(tokens)
+        .map_err(|_| candle_core::Error::msg("moe_prefill: too many tokens"))?;
+    let rows4 = |rows: usize| {
+        u32::try_from(rows.div_ceil(4))
+            .map_err(|_| candle_core::Error::msg("moe_prefill: too many rows"))
+    };
+    let wide = |cols: usize, y: u32, block: u32| -> Result<LaunchConfig> {
+        Ok(LaunchConfig {
+            grid_dim: (
+                u32::try_from(cols.div_ceil(block as usize))
+                    .map_err(|_| candle_core::Error::msg("moe_prefill: too wide"))?,
+                y,
+                1,
+            ),
+            block_dim: (block, 1, 1),
+            shared_mem_bytes: 0,
+        })
+    };
+    let warp_rows = |rows: usize, y: u32| -> Result<LaunchConfig> {
+        Ok(LaunchConfig {
+            grid_dim: (rows4(rows)?, y, 1),
+            block_dim: (32, 4, 1),
+            shared_mem_bytes: 0,
+        })
+    };
+
+    let xs = xs.contiguous()?;
+    let weights = weights.contiguous()?;
+    let (xs_g, ts_g, sl_g, ps_g, w_g);
+    let (dev, x, x_at) = cuda_buf!(xs, f32, xs_g);
+    let (_, tile_exp_b, _) = cuda_buf!(tile_exp_t, u32, ts_g);
+    let (_, slots_b, _) = cuda_buf!(slots_t, u32, sl_g);
+    let (_, pair_slot_b, _) = cuda_buf!(pair_slot_t, u32, ps_g);
+    let (_, wt, wt_at) = cuda_buf!(weights, f32, w_g);
+    let dev: CudaDevice = dev;
+
+    // 1: x -> xq
+    let [xq] = take(launch(
+        &dev,
+        &Quantize,
+        &[
+            Arg::InF32(x.slice(x_at..x_at + tokens * width)),
+            Arg::OutBytes(product(&[tokens, width / Q8_1_BLOCK, Q8_1_BLOCK_BYTES])?),
+            Arg::I32(width_i),
+        ],
+        wide(width, tokens_u, 256)?,
+    )?)?;
+    // 2: gate, up -> act (per slot)
+    let [act] = take(launch(
+        &dev,
+        &GateUpTiled(gate_q),
+        &[
+            Arg::InWeights(gate),
+            Arg::InWeights(up),
+            xq.as_arg(),
+            Arg::InU32(tile_exp_b.as_view()),
+            Arg::InU32(slots_b.as_view()),
+            Arg::OutF32(product(&[n_slots, ff])?),
+            Arg::I32(k_i),
+            Arg::I32(pairs_i),
+            Arg::I32(n_exp_i),
+            Arg::I32(ff_i),
+            Arg::I32(width_i),
+        ],
+        warp_rows(ff, tiles_u)?,
+    )?)?;
+    // 3: act -> actq
+    let [actq] = take(launch(
+        &dev,
+        &Quantize,
+        &[
+            act.as_arg(),
+            Arg::OutBytes(product(&[n_slots, ff / Q8_1_BLOCK, Q8_1_BLOCK_BYTES])?),
+            Arg::I32(ff_i),
+        ],
+        wide(ff, slots_u, 256)?,
+    )?)?;
+    // 4: down, scaled by the routing weights -> one row per slot
+    let [rows] = take(launch(
+        &dev,
+        &DownTiled(down_q),
+        &[
+            Arg::InWeights(down),
+            actq.as_arg(),
+            Arg::InU32(tile_exp_b.as_view()),
+            Arg::InU32(slots_b.as_view()),
+            Arg::InF32(wt.slice(wt_at..wt_at + pairs)),
+            Arg::OutF32(product(&[n_slots, width])?),
+            Arg::I32(pairs_i),
+            Arg::I32(n_exp_i),
+            Arg::I32(width_i),
+            Arg::I32(ff_i),
+        ],
+        warp_rows(width, tiles_u)?,
+    )?)?;
+    // 5: add each token's k rows
+    let [out] = take(launch(
+        &dev,
+        &SumPairs,
+        &[
+            rows.as_arg(),
+            Arg::InU32(pair_slot_b.as_view()),
+            Arg::OutF32(product(&[tokens, width])?),
+            Arg::I32(k_i),
+            Arg::I32(slots_i),
+            Arg::I32(width_i),
+        ],
+        wide(width, tokens_u, 256)?,
+    )?)?;
+
+    drop((xs_g, ts_g, sl_g, ps_g, w_g));
     Ok(Tensor::from_storage(
         Storage::Cuda(CudaStorage::wrap_cuda_slice(out.into_f32()?, dev)),
         (tokens, width),
