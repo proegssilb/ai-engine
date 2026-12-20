@@ -2343,17 +2343,32 @@ fn fattn_shared_bytes(dim: usize) -> Option<usize> {
 
 /// The PTX entry whose (mangled) name contains `marker`: llama.cpp's
 /// kernels are `static` templates, so their entry names are the compiler's.
-fn ptx_entry(ptx: &str, marker: &str) -> String {
-    ptx.lines()
-        .filter_map(|l| {
-            l.trim_start()
-                .strip_prefix(".visible .entry ")
-                .or_else(|| l.trim_start().strip_prefix(".entry "))
+fn ptx_entry(ptx: &'static str, marker: &str) -> String {
+    // The PTX is megabytes long, so scanning it on every launch costs
+    // ~160 us of CPU per launch; remember each (PTX, marker) answer.
+    type Key = (usize, String);
+    static FOUND: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, String>>> =
+        std::sync::OnceLock::new();
+    let key = (ptx.as_ptr() as usize, marker.to_string());
+    let mut found = FOUND
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    found
+        .entry(key)
+        .or_insert_with(|| {
+            ptx.lines()
+                .filter_map(|l| {
+                    l.trim_start()
+                        .strip_prefix(".visible .entry ")
+                        .or_else(|| l.trim_start().strip_prefix(".entry "))
+                })
+                .map(|rest| rest.trim_end_matches('(').trim())
+                .find(|name| name.contains(marker))
+                .unwrap_or("missing_entry")
+                .to_string()
         })
-        .map(|rest| rest.trim_end_matches('(').trim())
-        .find(|name| name.contains(marker))
-        .unwrap_or("missing_entry")
-        .to_string()
+        .clone()
 }
 
 /// `aie_fattn_to_f16_padded(in, out, heads, rows_in, rows_out, d)`.
