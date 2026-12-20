@@ -211,8 +211,8 @@ pub(crate) fn block(cfg: &LaunchConfig) -> [usize; 3] {
 
 /// Launch `kernel` on `dev`'s stream and return its output buffers, in the
 /// order of its `Out` arguments. Nothing is launched unless every pointer
-/// argument is at least as long as the kernel's [`extents`](Kernel::extents)
-/// for this launch say it needs to be. The inputs must be on `dev`.
+/// input is at least as long, and every output exactly as long, as the
+/// kernel's [`extents`](Kernel::extents) for this launch say. The inputs must be on `dev`.
 pub(crate) fn launch<K: Kernel>(
     dev: &CudaDevice,
     kernel: &K,
@@ -230,8 +230,22 @@ pub(crate) fn launch<K: Kernel>(
         bail!("{entry}: an input buffer is on another device");
     }
     let lens: Vec<usize> = args.iter().filter_map(Arg::len).collect();
+    let is_out: Vec<bool> = args
+        .iter()
+        .filter(|a| a.len().is_some())
+        .map(|a| matches!(a, Arg::OutF32(_) | Arg::OutU32(_) | Arg::OutBytes(_)))
+        .collect();
     let extents = kernel.extents(args, &cfg)?;
-    if extents.len() != lens.len() || extents.iter().zip(&lens).any(|(need, have)| have < need) {
+    // Inputs may be longer than the launch needs. Outputs must be exactly
+    // as long, because the kernel only writes up to its extent and anything
+    // past it would stay uninitialised.
+    if extents.len() != lens.len()
+        || extents
+            .iter()
+            .zip(&lens)
+            .zip(&is_out)
+            .any(|((need, have), out)| if *out { have != need } else { have < need })
+    {
         bail!(
             "{entry}: a buffer is shorter than this launch needs (has {lens:?}, needs {extents:?})"
         );
