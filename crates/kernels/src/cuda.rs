@@ -20,6 +20,8 @@ mod ptx {
     include!(concat!(env!("OUT_DIR"), "/ptx.rs"));
 }
 
+pub mod owned;
+
 /// Error unless `ok`; the message names the kernel and what was wrong.
 fn require(ok: bool, what: &str) -> Result<()> {
     if ok {
@@ -2079,6 +2081,58 @@ fn decode_parallel_blocks(
     best.clamp(2, key_tiles.max(2))
 }
 
+/// The arguments of [`DecodeTile`] after its pointers (index 9 on), for
+/// `seqs` sequences padded to `total_pad` keys.
+pub(crate) fn decode_tile_scalars(
+    scale: f32,
+    dim: usize,
+    n_head: usize,
+    n_kv: usize,
+    seqs: usize,
+    total_pad: usize,
+) -> Result<Vec<Arg<'static>>> {
+    let msg = |w: &str| candle_core::Error::msg(format!("decode_attention: {w} too large"));
+    let to_i32 = |x: usize, w: &str| i32::try_from(x).map_err(|_| msg(w));
+    let half_d = to_i32(dim / 2, "dim")?;
+    let kv_head = to_i32(total_pad * (dim / 2), "max_len")?;
+    let kv_seq = i64::try_from(n_kv * total_pad * (dim / 2)).map_err(|_| msg("context"))?;
+    let q_row = to_i32(n_head * (dim / 2), "q")?;
+    let total_i = to_i32(total_pad, "max_len")?;
+    let seqs_i = to_i32(seqs, "seqs")?;
+    Ok(vec![
+        Arg::F32(scale),
+        Arg::F32(0.0),
+        Arg::F32(0.0),
+        Arg::F32(0.0),
+        Arg::U32(0),
+        Arg::F32(0.0),
+        Arg::I32(to_i32(dim, "dim")?),
+        Arg::Fastdiv(1),
+        Arg::I32(to_i32(n_head, "n_head")?),
+        Arg::I32(seqs_i),
+        Arg::I32(q_row),
+        Arg::I32(half_d),
+        Arg::I32(q_row),
+        Arg::I32(to_i32(dim, "dim")?),
+        Arg::I32(total_i),
+        Arg::I32(to_i32(n_kv, "n_kv")?),
+        Arg::I32(seqs_i),
+        Arg::I32(half_d),
+        Arg::I32(kv_head),
+        Arg::I64(kv_seq),
+        Arg::I32(half_d),
+        Arg::I32(kv_head),
+        Arg::I64(kv_seq),
+        Arg::I32(1),
+        Arg::I32(1),
+        Arg::I32(seqs_i),
+        Arg::I32(total_i),
+        Arg::I64(0),
+        Arg::I64(i64::from(total_i)),
+        Arg::NullBias,
+    ])
+}
+
 /// `cuda/decode_attention.cu`. The caller ([`crate::decode_attention`]) has
 /// checked shapes and types; the limits the kernels rely on are checked
 /// again here.
@@ -2227,56 +2281,23 @@ pub(crate) fn decode_attention(
         .filter(|z| *z <= 65_535)
         .ok_or_else(|| msg("seqs"))?;
 
-    let half_d = to_i32(dim / 2, "dim")?;
-    let kv_head = to_i32(total_pad * (dim / 2), "max_len")?;
-    let kv_seq = i64::try_from(n_kv * total_pad * (dim / 2)).map_err(|_| msg("context"))?;
-    let q_row = to_i32(n_head * (dim / 2), "q")?;
-    let total_i = to_i32(total_pad, "max_len")?;
-    let seqs_i = to_i32(seqs, "seqs")?;
+    let scalars = decode_tile_scalars(scale, dim, n_head, n_kv, seqs, total_pad)?;
+    let mut tile_args = vec![
+        Arg::InF32(qv),
+        k16.as_arg(),
+        v16.as_arg(),
+        mask.as_arg(),
+        Arg::Null,
+        kv_max.as_arg(),
+        Arg::Null,
+        Arg::OutF32(seqs * n_head * parallel_blocks * dim),
+        Arg::OutF32(seqs * n_head * parallel_blocks * 2),
+    ];
+    tile_args.extend(scalars);
     let [parts, meta] = take(launch(
         &dev,
         &tile,
-        &mut [
-            Arg::InF32(qv),
-            k16.as_arg(),
-            v16.as_arg(),
-            mask.as_arg(),
-            Arg::Null,
-            kv_max.as_arg(),
-            Arg::Null,
-            Arg::OutF32(seqs * n_head * parallel_blocks * dim),
-            Arg::OutF32(seqs * n_head * parallel_blocks * 2),
-            Arg::F32(scale),
-            Arg::F32(0.0),
-            Arg::F32(0.0),
-            Arg::F32(0.0),
-            Arg::U32(0),
-            Arg::F32(0.0),
-            Arg::I32(to_i32(dim, "dim")?),
-            Arg::Fastdiv(1),
-            Arg::I32(to_i32(n_head, "n_head")?),
-            Arg::I32(seqs_i),
-            Arg::I32(q_row),
-            Arg::I32(half_d),
-            Arg::I32(q_row),
-            Arg::I32(to_i32(dim, "dim")?),
-            Arg::I32(total_i),
-            Arg::I32(to_i32(n_kv, "n_kv")?),
-            Arg::I32(seqs_i),
-            Arg::I32(half_d),
-            Arg::I32(kv_head),
-            Arg::I64(kv_seq),
-            Arg::I32(half_d),
-            Arg::I32(kv_head),
-            Arg::I64(kv_seq),
-            Arg::I32(1),
-            Arg::I32(1),
-            Arg::I32(seqs_i),
-            Arg::I32(total_i),
-            Arg::I64(0),
-            Arg::I64(i64::from(total_i)),
-            Arg::NullBias,
-        ],
+        &mut tile_args,
         LaunchConfig {
             grid_dim: (1, parallel_u, tiles_z_u),
             block_dim: (32, DECODE_WARPS as u32, 1),

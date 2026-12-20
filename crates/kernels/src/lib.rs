@@ -32,6 +32,8 @@ mod attention;
 #[cfg(feature = "cuda")]
 mod cuda;
 #[cfg(feature = "cuda")]
+pub use cuda::owned;
+#[cfg(feature = "cuda")]
 mod launch;
 mod moe;
 mod routing;

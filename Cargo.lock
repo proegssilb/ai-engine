@@ -101,6 +101,7 @@ name = "aie-kernels"
 version = "0.1.0"
 dependencies = [
  "candle-core",
+ "candle-kernels",
  "cudaforge",
  "half",
 ]
