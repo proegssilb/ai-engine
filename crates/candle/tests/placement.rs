@@ -324,11 +324,15 @@ fn accounting_is_the_sum_of_the_tensors_and_the_dry_run_agrees() {
             let shards = aie_gguf::open_shards(&file.0, true).unwrap();
             assert_eq!(&aie_candle::predict(&cfg, &shards, &p), a, "{kind:?}");
 
-            // KV: keys and values of every layer, f32, on the layer's place
+            // KV: keys and values of every layer on the layer's place, f32 on
+            // the CPU and f16 on a GPU
             let per_layer = (2 * cfg.n_head_kv * cfg.head_dim * 4) as u64;
+            let elems = |p: Place| if p == Place::Cpu { 4 } else { 2 };
             assert_eq!(
                 a.kv_per_token.values().sum::<u64>(),
-                per_layer * cfg.n_layer as u64
+                (0..cfg.n_layer)
+                    .map(|il| per_layer / 4 * elems(p.home(il)))
+                    .sum::<u64>()
             );
             for il in 0..cfg.n_layer {
                 assert!(a.kv_per_token.contains_key(&p.home(il)));
@@ -336,7 +340,7 @@ fn accounting_is_the_sum_of_the_tensors_and_the_dry_run_agrees() {
             assert_eq!(
                 // the pool is whole blocks of 16 tokens
                 a.kv_pool_bytes(10).values().sum::<u64>(),
-                16 * per_layer * cfg.n_layer as u64
+                16 * a.kv_per_token.values().sum::<u64>()
             );
         }
     }

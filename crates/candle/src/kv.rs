@@ -97,6 +97,20 @@ struct LayerPool {
     v: Tensor,
 }
 
+/// The type the cache stores keys and values in on `device`: f16 on a GPU,
+/// which halves its memory and is what the decode attention kernel reads
+/// (llama.cpp keeps its cache in f16 too), and f32 on the CPU, whose
+/// activations are f32 and where f16 arithmetic is slow. Values are rounded
+/// to f16 before attention anyway (see `Layer::attend` in `weights.rs`), so
+/// storing f16 changes no number.
+pub fn storage_dtype(device: &Device) -> DType {
+    if device.is_cuda() {
+        DType::F16
+    } else {
+        DType::F32
+    }
+}
+
 /// The blocks of every layer, and which of them are free.
 pub struct BlockPool {
     block_size: usize,
@@ -108,8 +122,9 @@ pub struct BlockPool {
 
 impl BlockPool {
     /// A pool of `n_blocks` blocks, with one layer on each of `devices`.
-    /// Storage is f32 (the activations' type). Memory is allocated here, all
-    /// of it, so a pool that was made is a pool that fits.
+    /// Storage is [`storage_dtype`] of the layer's device (f16 on a GPU, f32
+    /// on the CPU); what is read back for candle's operations is f32 again.
+    /// Memory is allocated here, all of it, so a pool that was made is a pool that fits.
     pub fn new(
         n_blocks: usize,
         block_size: usize,
@@ -117,13 +132,32 @@ impl BlockPool {
         head_dim: usize,
         devices: &[&Device],
     ) -> Result<BlockPool> {
+        Self::with_dtype(
+            n_blocks,
+            block_size,
+            n_kv_head,
+            head_dim,
+            devices,
+            storage_dtype,
+        )
+    }
+
+    /// [`new`](Self::new) with the storage type chosen by `dtype`, per device.
+    fn with_dtype(
+        n_blocks: usize,
+        block_size: usize,
+        n_kv_head: usize,
+        head_dim: usize,
+        devices: &[&Device],
+        dtype: impl Fn(&Device) -> DType,
+    ) -> Result<BlockPool> {
         let shape = (n_blocks * block_size, n_kv_head, head_dim);
         let layers = devices
             .iter()
             .map(|d| {
                 Ok(LayerPool {
-                    k: Tensor::zeros(shape, DType::F32, d)?,
-                    v: Tensor::zeros(shape, DType::F32, d)?,
+                    k: Tensor::zeros(shape, dtype(d), d)?,
+                    v: Tensor::zeros(shape, dtype(d), d)?,
                 })
             })
             .collect::<Result<_>>()?;
@@ -205,7 +239,13 @@ impl BlockPool {
         }
         let pool = &self.layers[layer];
         // (1, heads, n, d) -> (n, heads, d)
-        let rows = |t: &Tensor| t.squeeze(0)?.transpose(0, 1)?.contiguous();
+        // (the cast to the storage type happens once here, on the new rows)
+        let rows = |t: &Tensor| {
+            t.squeeze(0)?
+                .transpose(0, 1)?
+                .to_dtype(pool.k.dtype())?
+                .contiguous()
+        };
         let (k, v) = (rows(k)?, rows(v)?);
         let mut done = 0;
         while done < n {
@@ -259,7 +299,7 @@ impl BlockPool {
     ///
     /// The rows of a run are read in place (a view of the pool, no index
     /// tensor, no gather kernel), and the one copy that is made puts the
-    /// heads first. This copies the sequence's positions for every layer at
+    /// heads first (and, on a GPU, widens f16 to f32). This copies the sequence's positions for every layer at
     /// every step; a kernel that reads blocks in place would avoid that.
     pub fn gather(&self, layer: usize, runs: &[(usize, usize)]) -> Result<(Tensor, Tensor)> {
         let pool = &self.layers[layer];
@@ -273,7 +313,7 @@ impl BlockPool {
                 [one] => one.contiguous()?,
                 _ => Tensor::cat(&views, 1)?,
             };
-            all.unsqueeze(0)
+            all.unsqueeze(0)?.to_dtype(DType::F32)
         };
         Ok((one(&pool.k)?, one(&pool.v)?))
     }
@@ -320,8 +360,8 @@ impl BlockPool {
     /// are not changed; see [`mark_written`](Self::mark_written).
     pub fn write_rows(&self, layer: usize, index: &Tensor, k: &Tensor, v: &Tensor) -> Result<()> {
         let pool = &self.layers[layer];
-        pool.k.scatter_set(index, k, 0)?;
-        pool.v.scatter_set(index, v, 0)
+        pool.k.scatter_set(index, &k.to_dtype(pool.k.dtype())?, 0)?;
+        pool.v.scatter_set(index, &v.to_dtype(pool.v.dtype())?, 0)
     }
 
     /// Say that the positions up to `end` of `seq` were written (by
@@ -331,7 +371,8 @@ impl BlockPool {
     }
 
     /// One layer's keys and values as stored: `(slots, n_kv_head,
-    /// head_dim)` each, for kernels that read the pool in place.
+    /// head_dim)` each, in [`storage_dtype`] (not necessarily f32), for
+    /// kernels that read the pool in place.
     pub fn layer(&self, layer: usize) -> (&Tensor, &Tensor) {
         let pool = &self.layers[layer];
         (&pool.k, &pool.v)
@@ -353,6 +394,7 @@ impl BlockPool {
             t.index_select(index, 0)?
                 .reshape((seqs, max_len, heads, dim))?
                 .transpose(1, 2)?
+                .to_dtype(DType::F32)?
                 .contiguous()
         };
         Ok((one(&pool.k)?, one(&pool.v)?))
@@ -384,6 +426,49 @@ mod tests {
             }
         }
         Tensor::from_vec(data, (1, HEADS, n, DIM), &Device::Cpu).unwrap()
+    }
+
+    /// A pool that stores f16, as on a GPU, made on the CPU.
+    fn pool_f16(n_blocks: usize) -> BlockPool {
+        BlockPool::with_dtype(n_blocks, B, HEADS, DIM, &[&Device::Cpu], |_| DType::F16).unwrap()
+    }
+
+    #[test]
+    fn an_f16_pool_stores_f16_and_reads_back_f32() {
+        let mut p = pool_f16(3);
+        assert_eq!(p.layer(0).0.dtype(), DType::F16);
+        assert_eq!(p.layer(0).1.dtype(), DType::F16);
+        let mut s = SeqKv::new();
+        p.reserve(&mut s, 7).unwrap();
+        // 6 positions through `write` (across a block border), one more
+        // through `write_rows`; all values are exact in f16
+        p.write(0, &mut s, 0, &values(0, 6), &values(0, 6)).unwrap();
+        let (k, v) = p.gather(0, &p.runs(&s, 6)).unwrap();
+        assert_eq!((k.dtype(), v.dtype()), (DType::F32, DType::F32));
+        let flat = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        assert_eq!(flat(&k), flat(&values(0, 6)));
+        assert_eq!(flat(&v), flat(&values(0, 6)));
+
+        let one = |t: Tensor| {
+            t.squeeze(0)
+                .unwrap()
+                .transpose(0, 1)
+                .unwrap()
+                .contiguous()
+                .unwrap()
+        };
+        let index = p.row_index(&[&s], HEADS, DIM, &Device::Cpu).unwrap();
+        assert_eq!(s.len(), 6);
+        p.write_rows(0, &index, &one(values(6, 1)), &one(values(6, 1)))
+            .unwrap();
+        p.mark_written(&mut s, 7);
+        let gi = p.gather_index(&[(&s, 7)], 8, &Device::Cpu).unwrap();
+        let (k, _) = p.gather_rows(0, &gi, 1).unwrap();
+        assert_eq!(k.dtype(), DType::F32);
+        assert_eq!(k.dims(), &[1, HEADS, 8, DIM]);
+        let want = flat(&values(0, 7));
+        let got = flat(&k.narrow(2, 0, 7).unwrap());
+        assert_eq!(got, want);
     }
 
     #[test]

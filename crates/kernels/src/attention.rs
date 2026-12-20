@@ -7,11 +7,13 @@ use candle_core::{Result, Tensor};
 /// and values, read from a paged pool, on llama.cpp's flash attention
 /// (`flash_attn_tile` and `flash_attn_combine_results`, what llama.cpp
 /// itself picks on Volta for one query token). A kernel gathers each
-/// sequence's rows of the pool into F16 first (the engine's cache holds F16
-/// values; the kernel rounds the queries to F16 too).
+/// sequence's rows of the pool into padded buffers first (the engine's cache
+/// holds F16 values on a GPU, so that is a copy; the kernel rounds the queries
+/// to F16 too).
 ///
 /// - `q`: `[seqs, n_head, dim]` F32, the new rows' queries (already rotated).
-/// - `k`, `v`: `[slots, n_kv, dim]` F32, one layer's pool, contiguous.
+/// - `k`, `v`: `[slots, n_kv, dim]` F16, one layer's pool (the cache's
+///   storage type on a GPU), contiguous.
 /// - `rows`: `[seqs * max_len]` U32, the pool row of each position of each
 ///   sequence, padded to `max_len` (the padding is not read).
 /// - `lens`: `[seqs]` U32, how many positions each sequence has, the new one
@@ -137,7 +139,8 @@ fn supported(
         && max_len > 0
         && rows.dims1().ok() == Some(seqs * max_len)
         && lens.dims1().ok() == Some(seqs)
-        && [q, k, v].iter().all(|t| t.dtype() == DType::F32)
+        && q.dtype() == DType::F32
+        && [k, v].iter().all(|t| t.dtype() == DType::F16)
         && [rows, lens].iter().all(|t| t.dtype() == DType::U32)
         && k.is_contiguous()
         && v.is_contiguous()
@@ -240,8 +243,12 @@ mod tests {
             let t = |x: &[f32], s: (usize, usize, usize)| Tensor::from_slice(x, s, &gpu).unwrap();
             let got = decode_attention(
                 &t(&q, (seqs, n_head, dim)),
-                &t(&k, (slots, n_kv, dim)),
-                &t(&v, (slots, n_kv, dim)),
+                &t(&k, (slots, n_kv, dim))
+                    .to_dtype(candle_core::DType::F16)
+                    .unwrap(),
+                &t(&v, (slots, n_kv, dim))
+                    .to_dtype(candle_core::DType::F16)
+                    .unwrap(),
                 &Tensor::from_slice(&rows, seqs * max_len, &gpu).unwrap(),
                 &Tensor::from_slice(&lens, seqs, &gpu).unwrap(),
                 max_len,
@@ -279,14 +286,16 @@ mod tests {
             return;
         };
         let z = |s: (usize, usize, usize)| Tensor::zeros(s, candle_core::DType::F32, &gpu).unwrap();
+        let z16 =
+            |s: (usize, usize, usize)| Tensor::zeros(s, candle_core::DType::F16, &gpu).unwrap();
         let rows = Tensor::from_slice(&[0u32], 1, &gpu).unwrap();
         // 4 query heads per kv head, and a head size of 96
         for (n_head, n_kv, dim) in [(8, 2, 128), (8, 1, 96)] {
             assert!(
                 decode_attention(
                     &z((1, n_head, dim)),
-                    &z((4, n_kv, dim)),
-                    &z((4, n_kv, dim)),
+                    &z16((4, n_kv, dim)),
+                    &z16((4, n_kv, dim)),
                     &rows,
                     &rows,
                     1,
@@ -485,8 +494,8 @@ mod tests {
         }
         let (n_head, n_kv, dim, slots) = (16, 2, 64, 10);
         let q = Tensor::ones((1, n_head, dim), candle_core::DType::F32, &gpu).unwrap();
-        let k = Tensor::ones((slots, n_kv, dim), candle_core::DType::F32, &gpu).unwrap();
-        let v = Tensor::ones((slots, n_kv, dim), candle_core::DType::F32, &gpu).unwrap();
+        let k = Tensor::ones((slots, n_kv, dim), candle_core::DType::F16, &gpu).unwrap();
+        let v = Tensor::ones((slots, n_kv, dim), candle_core::DType::F16, &gpu).unwrap();
         // one good row, one far outside the pool, and a length past max_len
         let rows = Tensor::from_slice(&[3u32, 1_000_000], 2, &gpu).unwrap();
         let lens = Tensor::from_slice(&[5u32], 1, &gpu).unwrap();
