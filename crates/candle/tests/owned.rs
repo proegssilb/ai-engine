@@ -4,8 +4,9 @@
 //! `real_models.rs`); otherwise it does nothing.
 //!
 //! The model generates greedily on candle's path; then the prompt and those
-//! tokens are fed one at a time with the owned path and with candle's, and
-//! the logits compared under the rule `kernels.rs` uses: the owned path
+//! tokens are fed one at a time with the owned path and with candle's ops
+//! alone (our kernels off, the reference of `kernels.rs`), and the logits
+//! compared under the rule `kernels.rs` uses: the owned path
 //! sums in a different order than candle's (the router, the quantized
 //! matvecs), so it may route a near tie differently; it must stay within a
 //! small multiple of what a rounding-sized nudge of the reference's router
@@ -86,10 +87,16 @@ fn owned_decode_matches_candle_on_real_models() {
             if tokens.len() < 2 {
                 continue;
             }
+            // candle's path with our kernels (the path the owned one replaces)
+            let kernels = forced(&model, &prompt, &tokens);
+            // the reference and the rounding floor are candle ops alone, as in
+            // tests/kernels.rs: the nudge only acts with the kernels off
+            aie_kernels::set_enabled(false);
             let reference = forced(&model, &prompt, &tokens);
             aie_kernels::set_reference_nudge(true);
             let nudged = forced(&model, &prompt, &tokens);
             aie_kernels::set_reference_nudge(false);
+            aie_kernels::set_enabled(true);
             set_owned_decode(Some(true));
             let ran_before = owned_decode_steps();
             let owned = forced(&model, &prompt, &tokens);
@@ -102,9 +109,14 @@ fn owned_decode_matches_candle_on_real_models() {
 
             let diff = compare(&owned, &reference);
             let noise = compare(&nudged, &reference);
+            let kernels_diff = compare(&kernels, &reference);
             eprintln!(
-                "{} {text:?}\n  owned vs candle: {diff}\n  nudged reference vs reference: {noise}",
+                "{} {text:?}\n  owned vs reference: {diff}\n  candle+kernels vs reference: {kernels_diff}\n  nudged reference vs reference: {noise}",
                 path.display()
+            );
+            assert!(
+                noise.median > 0.0,
+                "the nudge changed nothing, so there is no rounding floor to compare with"
             );
             steps += diff.steps;
             owned_misses += diff.steps - diff.agree;
