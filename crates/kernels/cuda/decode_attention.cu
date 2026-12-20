@@ -15,10 +15,11 @@
 //     their PTX entry names are mangled; the Rust side finds them by the
 //     template arguments in the name;
 //   - one small kernel that makes their inputs from the paged KV pool: it
-//     gathers the pool rows of each sequence, converts them to F16, zero
-//     pads them, and writes the F16 mask (a pool row is f32 here; llama.cpp
-//     keeps its cache in F16 per sequence, which would make this kernel
-//     unnecessary).
+//     gathers the pool rows of each sequence, zero pads them, and
+//     writes the F16 mask. The pool is F16 on the GPU (kv.rs), so this is a
+//     copy; llama.cpp's kernel indexes keys and values by one base pointer
+//     and strides per sequence, which a sequence of scattered pool blocks
+//     is not, so the copy stays.
 //
 // Layouts:
 //   q      [seqs, n_head, d] f32, contiguous
@@ -73,10 +74,10 @@ static_assert(ggml_cuda_fattn_tile_get_config_nvidia_fp16(128, 128, 8) ==
 //   mask[b * total_pad + p] = visible ? 0 : -inf
 //   for g < n_kv, e < d:
 //     k_out[((b * n_kv + g) * total_pad + p) * d + e]
-//         = visible ? half(k[(row * n_kv + g) * d + e]) : 0     (v likewise)
+//         = visible ? k[(row * n_kv + g) * d + e] : 0           (v likewise)
 // Every element of the three outputs is written; the pool is read only at
 // rows below `slots`.
-extern "C" __global__ void aie_fattn_gather_f16(const float * k, const float * v,
+extern "C" __global__ void aie_fattn_gather_f16(const half * k, const half * v,
                                                 const unsigned * rows, const unsigned * lens,
                                                 half * k_out, half * v_out, half * mask,
                                                 const int n_kv, const int d, const int max_len,
@@ -95,7 +96,7 @@ extern "C" __global__ void aie_fattn_gather_f16(const float * k, const float * v
         const int e = i % d;
         const int64_t src = ((int64_t) row * n_kv + g) * d + e;
         const int64_t dst = (((int64_t) b * n_kv + g) * total_pad + p) * d + e;
-        k_out[dst] = visible ? __float2half(k[src]) : __float2half(0.0f);
-        v_out[dst] = visible ? __float2half(v[src]) : __float2half(0.0f);
+        k_out[dst] = visible ? k[src] : __float2half(0.0f);
+        v_out[dst] = visible ? v[src] : __float2half(0.0f);
     }
 }

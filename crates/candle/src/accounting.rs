@@ -279,12 +279,18 @@ pub fn predict(cfg: &Config, shards: &[Shard], placement: &Placement) -> Allocat
 }
 
 /// Bytes of KV cache per token on each place: keys and values of every
-/// layer homed there, as f32 (the cache keeps the activations' type).
+/// layer homed there, in the cache's storage type: f16 on a GPU, f32 on the
+/// CPU (see [`crate::kv::storage_dtype`]).
 pub fn kv_per_token(cfg: &Config, placement: &Placement) -> BTreeMap<Place, u64> {
-    let per_layer = 2 * cfg.n_head_kv as u64 * cfg.head_dim as u64 * 4;
+    let per_layer = 2 * cfg.n_head_kv as u64 * cfg.head_dim as u64;
     let mut m = BTreeMap::new();
     for il in 0..cfg.n_layer {
-        *m.entry(placement.home(il)).or_insert(0) += per_layer;
+        let home = placement.home(il);
+        let elem = match home {
+            Place::Cpu => 4,
+            Place::Cuda(_) => 2,
+        };
+        *m.entry(home).or_insert(0) += per_layer * elem;
     }
     m
 }

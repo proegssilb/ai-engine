@@ -38,6 +38,8 @@ pub(crate) enum Ty {
     /// `const float2*`: an `f32` input at an 8-byte aligned address
     /// (`launch` checks)
     F32In2,
+    /// `const half*`
+    F16In,
     /// `const uint32_t*`
     U32In,
     /// `const void*` or a pointer to a block struct: counted in bytes
@@ -72,6 +74,8 @@ pub(crate) enum Ty {
 pub(crate) enum Arg<'a> {
     /// An input buffer (`Ty::F32In`).
     InF32(CudaView<'a, f32>),
+    /// An input buffer (`Ty::F16In`).
+    InF16(CudaView<'a, half::f16>),
     /// An input buffer (`Ty::U32In`).
     InU32(CudaView<'a, u32>),
     /// An input buffer (`Ty::BytesIn`).
@@ -141,6 +145,7 @@ impl Arg<'_> {
         matches!(
             (self, ty),
             (Arg::InF32(_), Ty::F32In | Ty::F32In2)
+                | (Arg::InF16(_), Ty::F16In)
                 | (Arg::InU32(_), Ty::U32In)
                 | (Arg::InBytes(_) | Arg::InWeights(_), Ty::BytesIn)
                 | (Arg::OutF32(_), Ty::F32Out)
@@ -165,6 +170,7 @@ impl Arg<'_> {
         };
         match self {
             Arg::InF32(v) => of(v.stream()),
+            Arg::InF16(v) => of(v.stream()),
             Arg::InU32(v) => of(v.stream()),
             Arg::InBytes(v) => of(v.stream()),
             _ => true,
@@ -175,6 +181,7 @@ impl Arg<'_> {
     fn len(&self) -> Option<usize> {
         match self {
             Arg::InF32(v) => Some(v.len()),
+            Arg::InF16(v) => Some(v.len()),
             Arg::InU32(v) => Some(v.len()),
             Arg::InBytes(v) => Some(v.len()),
             Arg::InWeights(w) => Some(w.storage_size_in_bytes()),
@@ -448,6 +455,7 @@ pub(crate) fn launch<K: Kernel>(
     for arg in args {
         match arg {
             Arg::InF32(v) => builder.arg(v),
+            Arg::InF16(v) => builder.arg(v),
             Arg::InU32(v) => builder.arg(v),
             Arg::InBytes(v) => builder.arg(v),
             Arg::InWeights(_) => match next_weight.next() {
@@ -570,6 +578,7 @@ pub(crate) mod tests {
         match t {
             Ty::F32In
             | Ty::F32In2
+            | Ty::F16In
             | Ty::U32In
             | Ty::BytesIn
             | Ty::F32Out

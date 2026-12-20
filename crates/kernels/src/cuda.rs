@@ -1720,8 +1720,8 @@ struct DecodeGather;
 // (checked). Block (p, b) reads lens[b], b < seqs, and, when p < min(lens[b],
 // max_len), rows[b * max_len + p] (below seqs * max_len); with row < slots
 // (checked in the kernel, else the position is dropped as masked) it reads
-// k and v at (row * n_kv + g) * d + e for g < n_kv, e < d, below slots * n_kv
-// * d. It writes mask[b * total_pad + p] and, for every g < n_kv and e < d,
+// k and v (half) at (row * n_kv + g) * d + e for g < n_kv, e < d, below slots
+// * n_kv * d. It writes mask[b * total_pad + p] and, for every g < n_kv and e < d,
 // k_out and v_out at ((b * n_kv + g) * total_pad + p) * d + e: over the grid
 // that is every element of the three outputs and none past them. All index
 // arithmetic is 64-bit apart from n_kv * d and total_pad, which are checked
@@ -1730,8 +1730,8 @@ unsafe impl Kernel for DecodeGather {
     const MODULE: &'static str = "aie_decode_attention";
     const PTX: &'static str = ptx::DECODE_ATTENTION;
     const PARAMS: &'static [Ty] = &[
-        Ty::F32In,
-        Ty::F32In,
+        Ty::F16In,
+        Ty::F16In,
         Ty::U32In,
         Ty::U32In,
         Ty::BytesOut,
@@ -2102,7 +2102,8 @@ pub(crate) fn decode_attention(
         || max_len == 0
         || rows.dims1()? != seqs * max_len
         || lens.dims1()? != seqs
-        || [q, k, v].iter().any(|t| t.dtype() != DType::F32)
+        || q.dtype() != DType::F32
+        || [k, v].iter().any(|t| t.dtype() != DType::F16)
         || [rows, lens].iter().any(|t| t.dtype() != DType::U32)
         || !k.is_contiguous()
         || !v.is_contiguous()
@@ -2150,10 +2151,10 @@ pub(crate) fn decode_attention(
     let span = |l: &candle_core::Layout, n: usize| l.start_offset()..l.start_offset() + n;
     let qv = qc.as_cuda_slice::<f32>()?.slice(span(q_l, out_len));
     let kv = kc
-        .as_cuda_slice::<f32>()?
+        .as_cuda_slice::<half::f16>()?
         .slice(span(k_l, slots * n_kv * dim));
     let vv = vc
-        .as_cuda_slice::<f32>()?
+        .as_cuda_slice::<half::f16>()?
         .slice(span(v_l, slots * n_kv * dim));
     let rv = rc.as_cuda_slice::<u32>()?.slice(span(r_l, seqs * max_len));
     let nv = nc.as_cuda_slice::<u32>()?.slice(span(n_l, seqs));
@@ -2163,8 +2164,8 @@ pub(crate) fn decode_attention(
         &dev,
         &DecodeGather,
         &[
-            Arg::InF32(kv),
-            Arg::InF32(vv),
+            Arg::InF16(kv),
+            Arg::InF16(vv),
             Arg::InU32(rv),
             Arg::InU32(nv),
             Arg::OutBytes(kv_out * 2),
