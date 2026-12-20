@@ -2558,6 +2558,46 @@ mod tests {
     }
     use candle_core::Device;
 
+    /// Every kernel's `PARAMS` agrees with the `.param` list of its entry in
+    /// the compiled PTX (count, sizes and kinds). Needs no GPU.
+    #[test]
+    fn params_match_the_ptx_signatures() {
+        use crate::launch::tests::assert_signature as check;
+        check(&TopkSoftmax);
+        check(&SumPairs);
+        check(&MmqRowScale);
+        check(&MmqSum);
+        check(&DecodeSplit);
+        check(&DecodeCombine);
+        check(&FattnToF16);
+        check(&FattnMask);
+        check(&FattnKvMax);
+        check(&Quantize);
+        for dt in [
+            GgmlDType::Q8_0,
+            GgmlDType::Q4K,
+            GgmlDType::Q5K,
+            GgmlDType::Q6K,
+        ] {
+            let q = moe_quant(dt).unwrap();
+            check(&GateUp(q));
+            check(&Down(q));
+            check(&GateUpTiled(q));
+            check(&DownTiled(q));
+            let ty = mmq_type(dt).unwrap();
+            for mmq_x in [64, 128] {
+                check(&MmqTile { ty, mmq_x });
+            }
+        }
+        for l in [MmqLayout::Ds4, MmqLayout::D4] {
+            check(&MmqQuantizeX(l));
+            check(&MmqSiluQuantize(l));
+        }
+        for dim in [64, 128] {
+            check(&FattnMma { dim });
+        }
+    }
+
     /// `nbytes_shared_total` of llama.cpp's `ggml_cuda_flash_attn_ext_mma_f16_case`
     /// for 8 x 8 columns on Volta, worked out from the vendored header's
     /// configuration (which `prefill_attention.cu` static_asserts).

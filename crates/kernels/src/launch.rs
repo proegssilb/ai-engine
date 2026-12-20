@@ -140,7 +140,7 @@ impl Arg<'_> {
     fn matches(&self, ty: Ty) -> bool {
         matches!(
             (self, ty),
-            (Arg::InF32(_), Ty::F32In)
+            (Arg::InF32(_), Ty::F32In | Ty::F32In2)
                 | (Arg::InU32(_), Ty::U32In)
                 | (Arg::InBytes(_) | Arg::InWeights(_), Ty::BytesIn)
                 | (Arg::OutF32(_), Ty::F32Out)
@@ -496,8 +496,90 @@ pub(crate) fn take<const N: usize>(outs: Vec<Buf>) -> Result<[Buf; N]> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::fastdiv_values;
+pub(crate) mod tests {
+    use super::{Kernel, Ty, fastdiv_values};
+
+    /// The `.param` declarations of `.entry name(` in `ptx`, as
+    /// `(type, bytes)`, e.g. `("u64", 8)` or `("b8", 40)` for a by-value
+    /// struct of 40 bytes. `None` when the entry is missing.
+    fn ptx_params(ptx: &str, name: &str) -> Option<Vec<(String, usize)>> {
+        let mut lines = ptx.lines();
+        let header = format!(".entry {name}(");
+        lines.find(|l| {
+            l.trim_start().starts_with(".visible") && l.contains(&header)
+                || l.trim_start().starts_with(&header)
+        })?;
+        let mut params = Vec::new();
+        for l in lines {
+            let l = l.trim();
+            if l.starts_with(')') {
+                return Some(params);
+            }
+            let words: Vec<&str> = l
+                .trim_end_matches(',')
+                .split_whitespace()
+                .skip_while(|w| *w != ".param")
+                .skip(1)
+                .filter(|w| *w != ".align" && !w.chars().all(|c| c.is_ascii_digit()))
+                .collect();
+            let ty = words.first()?.trim_start_matches('.').to_string();
+            let name = words.get(1)?;
+            let bytes = match name.split_once('[') {
+                Some((_, n)) => n.trim_end_matches(']').parse().ok()?,
+                None => match ty.as_str() {
+                    "u64" | "s64" | "b64" | "f64" => 8,
+                    "u32" | "s32" | "b32" | "f32" => 4,
+                    other => panic!("unexpected .param type {other}"),
+                },
+            };
+            params.push((ty, bytes));
+        }
+        None
+    }
+
+    /// Whether PTX parameter `(ty, bytes)` is what `Ty` promises.
+    fn ptx_param_fits(t: Ty, (ty, bytes): &(String, usize)) -> bool {
+        let ty = ty.as_str();
+        match t {
+            Ty::F32In
+            | Ty::F32In2
+            | Ty::U32In
+            | Ty::BytesIn
+            | Ty::F32Out
+            | Ty::F32OutZeroed
+            | Ty::U32Out
+            | Ty::BytesOut
+            | Ty::Null => *bytes == 8 && ty == "u64",
+            Ty::I32 | Ty::U32 => *bytes == 4 && matches!(ty, "u32" | "s32"),
+            Ty::F32 => *bytes == 4 && ty == "f32",
+            Ty::I64 => *bytes == 8 && matches!(ty, "u64" | "s64"),
+            Ty::Fastdiv => *bytes == 12 && ty == "b8",
+            Ty::NullBias => *bytes == 40 && ty == "b8",
+        }
+    }
+
+    /// Check `K::PARAMS` against the `.param` list of the kernel's entry in
+    /// its compiled PTX: same count, and the size and kind of each. Needs
+    /// no GPU, so a drifted signature is caught without one.
+    pub(crate) fn assert_signature<K: Kernel>(k: &K) {
+        let entry = k.entry();
+        let Some(params) = ptx_params(K::PTX, &entry) else {
+            panic!("{entry}: no such entry in the PTX");
+        };
+        assert_eq!(
+            params.len(),
+            K::PARAMS.len(),
+            "{entry}: PTX has {} parameters, PARAMS {}: {params:?}",
+            params.len(),
+            K::PARAMS.len()
+        );
+        for (i, (t, p)) in K::PARAMS.iter().zip(&params).enumerate() {
+            assert!(
+                ptx_param_fits(*t, p),
+                "{entry}: parameter {i} is {p:?} in the PTX but {t:?} in PARAMS"
+            );
+        }
+    }
 
     /// llama.cpp's `fastdiv`: `(mulhi(n, mp) + n) >> L`.
     #[test]
