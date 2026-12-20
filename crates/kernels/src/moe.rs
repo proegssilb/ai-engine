@@ -318,6 +318,42 @@ mod tests {
         }
     }
 
+    /// Largest allowed error of a token's row, relative to its largest value.
+    const TOLERANCE: f32 = 0.03;
+
+    struct Compared {
+        /// largest error / scale over the tokens
+        max_rel: f32,
+        /// the token it is at
+        worst: usize,
+        /// the tokens over `TOLERANCE`
+        bad: Vec<usize>,
+    }
+
+    /// Per token: max |got - want| over the row's max |want|.
+    fn compare(got: &[Vec<f32>], want: &[Vec<f32>]) -> Compared {
+        let mut c = Compared {
+            max_rel: 0.0,
+            worst: 0,
+            bad: Vec::new(),
+        };
+        for (t, (g, w)) in got.iter().zip(want).enumerate() {
+            let scale = w.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let err = g
+                .iter()
+                .zip(w)
+                .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            let rel = err / scale;
+            if rel > c.max_rel {
+                (c.max_rel, c.worst) = (rel, t);
+            }
+            if err > TOLERANCE * scale {
+                c.bad.push(t);
+            }
+        }
+        c
+    }
+
     /// The MMQ path against plain Rust, for both tile widths, tokens that
     /// fill part of a tile or several, and skewed experts.
     #[test]
@@ -327,6 +363,7 @@ mod tests {
             return;
         };
         let (n_exp, ff, width, k) = (7, 256, 512, 3);
+        let mut failures = Vec::new();
         for (gtype, dtype) in [
             (GgmlDType::Q4K, GgmlDType::Q6K),
             (GgmlDType::Q4K, GgmlDType::Q4K),
@@ -377,21 +414,9 @@ mod tests {
                     );
                     return;
                 }
-                for mmq_x in [Some(64), Some(128), None] {
-                    let got = crate::cuda::moe_prefill_mmq(
-                        &xs,
-                        &routing.ids,
-                        &routing.weights,
-                        &gate,
-                        &up,
-                        &down,
-                        mmq_x,
-                    )
-                    .unwrap();
-                    assert_eq!(got.dims(), &[tokens, width]);
-                    assert_eq!(got.dtype(), DType::F32);
-                    let got: Vec<Vec<f32>> = got.to_vec2().unwrap();
-                    for t in 0..tokens {
+                // the reference, once per case
+                let want: Vec<Vec<f32>> = (0..tokens)
+                    .map(|t| {
                         let xt = &x[t * width..(t + 1) * width];
                         let mut want = vec![0.0f32; width];
                         for j in 0..k {
@@ -409,19 +434,53 @@ mod tests {
                                 *o += w[t * k + j] * dot(&d[at..at + ff], &act);
                             }
                         }
-                        let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-                        let err = got[t]
-                            .iter()
-                            .zip(&want)
-                            .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
-                        assert!(
-                            err <= 0.03 * scale,
-                            "{gtype:?}/{dtype:?} {tokens} tokens, tile {mmq_x:?}, token {t}: error {err} vs scale {scale}"
-                        );
+                        want
+                    })
+                    .collect();
+                // the tiled kernel's error on the same case: what the 8-bit
+                // activations cost by themselves
+                let tiled: Vec<Vec<f32>> = moe_prefill(&xs, &routing, &gate, &up, &down)
+                    .unwrap()
+                    .expect("the tiled kernels take these")
+                    .to_vec2()
+                    .unwrap();
+                let base = compare(&tiled, &want);
+                for mmq_x in [Some(64), Some(128), None] {
+                    let got = crate::cuda::moe_prefill_mmq(
+                        &xs,
+                        &routing.ids,
+                        &routing.weights,
+                        &gate,
+                        &up,
+                        &down,
+                        mmq_x,
+                    )
+                    .unwrap();
+                    assert_eq!(got.dims(), &[tokens, width]);
+                    assert_eq!(got.dtype(), DType::F32);
+                    let got: Vec<Vec<f32>> = got.to_vec2().unwrap();
+                    let c = compare(&got, &want);
+                    let line = format!(
+                        "{gtype:?}/{dtype:?} {tokens} tokens, tile {mmq_x:?}: max error {:.4} of scale (token {}), {} over {TOLERANCE}, first {:?}; tiled kernel: max {:.4}, {} over",
+                        c.max_rel,
+                        c.worst,
+                        c.bad.len(),
+                        &c.bad[..c.bad.len().min(5)],
+                        base.max_rel,
+                        base.bad.len(),
+                    );
+                    eprintln!("{line}");
+                    if !c.bad.is_empty() {
+                        failures.push(line);
                     }
                 }
             }
         }
+        assert!(
+            failures.is_empty(),
+            "MMQ error above {TOLERANCE} of scale:\n{}",
+            failures.join("\n")
+        );
     }
 
     #[test]
