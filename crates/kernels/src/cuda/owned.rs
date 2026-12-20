@@ -1307,12 +1307,12 @@ mod tests {
         for h in 0..heads {
             for i in 0..d / 2 {
                 let (a, b) = (vs[h * d + i], vs[h * d + i + d / 2]);
-                assert_eq!(got[h * d + i], a * cs[i] - b * sn[i], "rope {h} {i}");
-                assert_eq!(
-                    got[h * d + i + d / 2],
-                    a * sn[i] + b * cs[i],
-                    "rope {h} {i}"
-                );
+                // The GPU may fuse the multiply-add (FMA), so allow a few ulps
+                // against the host's separate multiply and add.
+                let close = |got: f32, want: f32| (got - want).abs() <= 1e-6 * (1.0 + want.abs());
+                let (lo, hi) = (got[h * d + i], got[h * d + i + d / 2]);
+                assert!(close(lo, a * cs[i] - b * sn[i]), "rope {h} {i}: {lo}");
+                assert!(close(hi, a * sn[i] + b * cs[i]), "rope {h} {i}: {hi}");
             }
         }
 
