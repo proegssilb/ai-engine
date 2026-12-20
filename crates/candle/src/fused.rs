@@ -9,12 +9,14 @@ use candle_core::{D, DType, Result, Tensor};
 use candle_nn::{Activation, Linear, Module};
 use std::sync::Arc;
 
-/// Whether a prefill's experts run on MMQ tiles (`aie_kernels::moe_prefill_mmq`):
-/// `AIE_CANDLE_MOE_PREFILL=mmq`; `tiled` (the default) is the 8-pair tiles.
+/// Whether a prefill's experts run on MMQ tiles (`aie_kernels::moe_prefill_mmq`,
+/// the default; it declines off Volta and the tiled kernel takes over) or
+/// only on the 8-pair tiles (`AIE_CANDLE_MOE_PREFILL=tiled`).
 fn use_mmq_prefill() -> bool {
     static MMQ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *MMQ.get_or_init(|| {
-        std::env::var("AIE_CANDLE_MOE_PREFILL").is_ok_and(|v| v.trim().eq_ignore_ascii_case("mmq"))
+        !std::env::var("AIE_CANDLE_MOE_PREFILL")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("tiled"))
     })
 }
 

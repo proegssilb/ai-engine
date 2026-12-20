@@ -1358,7 +1358,9 @@ unsafe impl Kernel for MmqSum {
             "mmq sum: needs 256-thread blocks",
         )?;
         require(
-            gx == width.div_ceil(256) && product(&[gx, 256])? <= i32::MAX as usize,
+            gx == width.div_ceil(256)
+                && product(&[gx, 256])? <= i32::MAX as usize
+                && tokens <= 65_535,
             "mmq sum: the grid is wrong",
         )?;
         let rows = product(&[tokens, k])?;
