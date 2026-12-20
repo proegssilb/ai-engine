@@ -572,6 +572,19 @@ fn attn_kernel_min_len() -> usize {
     })
 }
 
+/// The fewest new tokens of one sequence for which prefill attention goes to
+/// llama.cpp's flash-attention kernel (`aie_kernels::prefill_attention`)
+/// instead of candle's matmul, mask and softmax. `AIE_CANDLE_PREFILL_ATTN=candle`
+/// keeps candle's ops (read once).
+const PREFILL_ATTN_MIN_TOKENS: usize = 32;
+
+fn prefill_attn_kernel() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("AIE_CANDLE_PREFILL_ATTN").map_or(true, |v| v.trim() != "candle")
+    })
+}
+
 /// The sequences that add one token each (decoding), in groups whose longest
 /// cache is at most twice the shortest, so that padding to the longest costs
 /// less than twice the real work. Built once per step.
@@ -1511,6 +1524,19 @@ impl Weights {
             pool.write(il, w.kv, span.start, &ks, &vs)?;
             let index = st.blocks.as_ref().expect("a sequence that is not batched");
             let (k_all, v_all) = pool.gather(il, index)?;
+            if span.n >= PREFILL_ATTN_MIN_TOKENS
+                && prefill_attn_kernel()
+                && let Some(o) = aie_kernels::prefill_attention(
+                    &qs,
+                    &k_all,
+                    &v_all,
+                    score_scale as f32,
+                    if sliding { c.sliding_window } else { None },
+                )?
+            {
+                outs.push(o);
+                continue;
+            }
             let mask = if sliding { &st.mask_swa } else { &st.mask_full };
             outs.push(ops::attention(
                 &qs,

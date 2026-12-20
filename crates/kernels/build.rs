@@ -12,6 +12,8 @@ fn main() {
             .source_dir("cuda")
             .arg("-std=c++17")
             .arg("-O3")
+            // llama.cpp's flash-attention headers use device lambdas
+            .arg("--extended-lambda")
             .build_ptx()
             .expect("compiling the CUDA kernels in cuda/ (is nvcc on PATH?)");
         ptx.write(out.join("ptx.rs"))

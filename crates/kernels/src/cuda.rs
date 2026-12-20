@@ -5,7 +5,7 @@
 
 #![allow(unsafe_code)]
 
-use crate::launch::{Arg, Kernel, Ty, block, grid, int, launch, product, take};
+use crate::launch::{Arg, Kernel, Ty, block, divisor, grid, int, launch, product, take};
 use candle_core::backend::BackendStorage;
 use candle_core::cuda::CudaDevice;
 use candle_core::cuda::cudarc::driver::LaunchConfig;
@@ -1991,6 +1991,548 @@ pub(crate) fn decode_attention(
     ))
 }
 
+// ---- prefill attention (llama.cpp's flash attention) -----------------------
+
+/// Keys per tile of llama.cpp's kernel; the key rows are zero-padded to a
+/// multiple of this, as llama.cpp pads its cache.
+const FATTN_KV_PAD: usize = 256;
+/// Queries per tile (`ncols1`), and query heads per tile (`ncols2`).
+const FATTN_COLS1: usize = 8;
+pub(crate) const FATTN_COLS2: usize = 8;
+/// Threads per block: 4 warps (checked against `ggml_cuda_fattn_mma_get_config_volta`
+/// by a `static_assert` in `cuda/prefill_attention.cu`).
+const FATTN_WARPS: usize = 4;
+
+/// `nbytes_shared_total` of llama.cpp's `ggml_cuda_flash_attn_ext_mma_f16_case`
+/// for head size `dim`, 64 columns (8 x 8) on Volta (no cp.async: one stage
+/// of K/V tiles, no swizzling, Q kept in registers). The configuration
+/// numbers `(nbatch_fa, nbatch_K2, nbatch_combine)` are those that
+/// `prefill_attention.cu` static_asserts.
+fn fattn_shared_bytes(dim: usize) -> Option<usize> {
+    let (nbatch_fa, nbatch_k2, nbatch_combine) = match dim {
+        64 => (64, 32, 32),
+        128 => (64, 64, 64),
+        _ => return None,
+    };
+    let ncols = FATTN_COLS1 * FATTN_COLS2;
+    let half2 = 4;
+    let stride_kv = nbatch_k2 + 4; // K and V tiles share nbatch_K2 == nbatch_V2
+    let kv = nbatch_fa * stride_kv * half2;
+    let q = ncols * (dim / 2 + 4) * half2;
+    let mask = FATTN_COLS1 * (nbatch_fa / 2 + 4) * half2;
+    let combine = FATTN_WARPS * 32.min(ncols) * (nbatch_combine + 4) * half2;
+    Some(combine.max(q.max(kv + mask)))
+}
+
+/// The PTX entry whose (mangled) name contains `marker`: llama.cpp's
+/// kernels are `static` templates, so their entry names are the compiler's.
+fn ptx_entry(ptx: &str, marker: &str) -> String {
+    ptx.lines()
+        .filter_map(|l| {
+            l.trim_start()
+                .strip_prefix(".visible .entry ")
+                .or_else(|| l.trim_start().strip_prefix(".entry "))
+        })
+        .map(|rest| rest.trim_end_matches('(').trim())
+        .find(|name| name.contains(marker))
+        .unwrap_or("missing_entry")
+        .to_string()
+}
+
+/// `aie_fattn_to_f16_padded(in, out, heads, rows_in, rows_out, d)`.
+struct FattnToF16;
+
+// SAFETY: `cuda/prefill_attention.cu`, `aie_fattn_to_f16_padded`. A
+// grid-stride loop over i < n = heads * rows_out * d (64-bit arithmetic),
+// any 1-D grid and block. It reads in[(h * rows_in + r) * d + e] only when
+// r < rows_in, with h < heads and e < d, so below heads * rows_in * d, and
+// writes out[i] for every i < n, i.e. every half of the `heads * rows_out
+// * d * 2` bytes of the output.
+unsafe impl Kernel for FattnToF16 {
+    const MODULE: &'static str = "aie_prefill_attention";
+    const PTX: &'static str = ptx::PREFILL_ATTENTION;
+    const PARAMS: &'static [Ty] = &[Ty::F32In, Ty::BytesOut, Ty::I32, Ty::I32, Ty::I32, Ty::I32];
+
+    fn entry(&self) -> String {
+        "aie_fattn_to_f16_padded".into()
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (heads, rows_in, rows_out, d) =
+            (int(args, 2)?, int(args, 3)?, int(args, 4)?, int(args, 5)?);
+        let [bx, by, bz] = block(cfg);
+        let [gx, gy, gz] = grid(cfg);
+        require(
+            heads > 0 && rows_in <= rows_out && rows_out > 0 && d > 0,
+            "to_f16: counts out of range",
+        )?;
+        require(
+            bx > 0 && by == 1 && bz == 1 && gx > 0 && gy == 1 && gz == 1,
+            "to_f16: needs a 1-D grid and block",
+        )?;
+        Ok(vec![
+            product(&[heads, rows_in, d])?,
+            product(&[heads, rows_out, d, 2])?,
+        ])
+    }
+}
+
+/// `aie_fattn_mask(mask, n, n_pad, total, total_pad, start, window)`.
+struct FattnMask;
+
+// SAFETY: `cuda/prefill_attention.cu`, `aie_fattn_mask`. A grid-stride loop
+// over x < n_pad * total_pad (64-bit), any 1-D grid and block; it writes
+// mask[x] for every such x, which is every half of the `n_pad * total_pad *
+// 2` bytes of the output, and reads nothing.
+unsafe impl Kernel for FattnMask {
+    const MODULE: &'static str = "aie_prefill_attention";
+    const PTX: &'static str = ptx::PREFILL_ATTENTION;
+    const PARAMS: &'static [Ty] = &[
+        Ty::BytesOut,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+    ];
+
+    fn entry(&self) -> String {
+        "aie_fattn_mask".into()
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (n_pad, total_pad) = (int(args, 2)?, int(args, 4)?);
+        let [bx, by, bz] = block(cfg);
+        let [gx, gy, gz] = grid(cfg);
+        require(
+            bx > 0 && by == 1 && bz == 1 && gx > 0 && gy == 1 && gz == 1,
+            "mask: needs a 1-D grid and block",
+        )?;
+        Ok(vec![product(&[n_pad, total_pad, 2])?])
+    }
+}
+
+/// llama.cpp's `flash_attn_mask_to_KV_max<8>(mask, kv_max, ne30, s31, s33)`.
+struct FattnKvMax;
+
+// SAFETY: `cuda/fattn/fattn-common.cuh`, `flash_attn_mask_to_KV_max<8>`,
+// launched with grid (tiles, 1, 1) and block (128, 1, 1) (both checked; the
+// kernel's `sequence` is blockIdx.y = 0 and its `jt` is blockIdx.x < tiles).
+// It reads half2 mask[(jt * 8 + j) * s31 + kv0 / 2 + tid] for j < 8, tid <
+// 128 and kv0 = 256 * m, m < ne30, so below tiles * 8 * s31 half2 provided
+// s31 >= 128 * ne30 (checked); that is the mask extent, in bytes. It writes
+// kv_max[jt] from thread 0 of each block: every one of the `tiles` elements
+// of the output, and nothing else.
+unsafe impl Kernel for FattnKvMax {
+    const MODULE: &'static str = "aie_prefill_attention";
+    const PTX: &'static str = ptx::PREFILL_ATTENTION;
+    const PARAMS: &'static [Ty] = &[Ty::BytesIn, Ty::U32Out, Ty::I32, Ty::I64, Ty::I64];
+
+    fn entry(&self) -> String {
+        ptx_entry(Self::PTX, "flash_attn_mask_to_KV_maxILi8E")
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (ne30, s31) = (int(args, 2)?, int(args, 3)?);
+        let [tiles, gy, gz] = grid(cfg);
+        require(
+            block(cfg) == [128, 1, 1] && gy == 1 && gz == 1 && tiles > 0,
+            "kv_max: needs grid (tiles, 1, 1) and 128-thread blocks",
+        )?;
+        require(
+            ne30 > 0 && s31 >= product(&[ne30, 128])?,
+            "kv_max: a mask row is shorter than the columns scanned",
+        )?;
+        Ok(vec![product(&[tiles, FATTN_COLS1, s31, 4])?, tiles])
+    }
+}
+
+/// llama.cpp's `flash_attn_ext_f16<dim, dim, 8, 8, false, false, false, F16, F16>`.
+struct FattnMma {
+    dim: usize,
+}
+
+// SAFETY: `cuda/fattn/fattn-mma-f16.cuh`, `flash_attn_ext_f16` for head size
+// D = `dim` (64 or 128), 8 queries x 8 heads per tile, one sequence, no
+// sinks, no KV rows, no bias, no soft cap. Parameter names are llama.cpp's.
+// `extents` checks: ne00 = ne10 = D; n = ne01 queries (the `Fastdiv`
+// divisor), n_kv = ne12 kv heads, ne02 = n_head heads with n_head / n_kv a
+// multiple of 8, ne03 = ne13 = 1, ne11 = total_pad a multiple of 256, the K
+// and V rows `D / 2` half2 apart (s11 = s21) and heads `total_pad * D / 2`
+// apart (s12 = s22), s13 = s23 = 0; mask rows ne31 >= n of s31 = total_pad
+// halves, ne32 = ne33 = 1, s32 = s33 = 0; grid (tiles, 1, 1) with tiles =
+// ceil(n / 8) * (n_head / 8), block (32, 4, 1), and shared memory at least
+// `fattn_shared_bytes`; every product below fits the kernel's 32-bit ints.
+// Then, in the kernel: with gridDim.x equal to the number of output tiles
+// (iter_j * iter_z_gqa * ne12 * ne03), block b's range of the stream-k
+// space is exactly the iter_k work items of tile b, so each block runs
+// `process_tile` once over a whole tile, with `is_fixup` and `needs_fixup`
+// false, and the metadata pointer (null here) is used only on the fixup
+// paths, as are the null sinks and KV-rows pointers (null checks / unused
+// flags). Tile (jt, zt_gqa, z_KV) reads Q float2 at (z_KV * group + zt_gqa
+// * 8 + c) * s02 + (jt * 8 + j) * s01 + k, c < 8, j < 8 with
+// jt * 8 + j < n (rows past ne01 are replaced by zeros, not read), k < D /
+// 2: below (n_head - 1) * s02 + (n - 1) * s01 + D / 2, the Q extent (in
+// floats, twice that). K and V half2 at z_KV * s12 + r * s11 + k, r < ne11
+// rounded up to its tile of 64 (ne11 is a multiple of 256 so none is
+// partial), k < D / 2: below n_kv * total_pad * D halves. The mask at row
+// fastmodulo(jt * 8 + j, n) < n, column < ne11: below n * s31 <= ne31 *
+// s31 halves. KV_max[jt] for jt < ceil(n / 8) (the extent of that input).
+// It writes dst float2 at ((zt_Q) * (D / 2)) + j * n_head * D / 2 + c * D /
+// 2 + k for the same j < n - jt * 8, c, k, which over all tiles is every
+// element of the n * n_head * D floats (group % 8 == 0 so every head is
+// in a tile) and nothing else.
+unsafe impl Kernel for FattnMma {
+    const MODULE: &'static str = "aie_prefill_attention";
+    const PTX: &'static str = ptx::PREFILL_ATTENTION;
+    const PARAMS: &'static [Ty] = &[
+        Ty::F32In2,   // 0 Q
+        Ty::BytesIn,  // 1 K
+        Ty::BytesIn,  // 2 V
+        Ty::BytesIn,  // 3 mask
+        Ty::Null,     // 4 sinks
+        Ty::U32In,    // 5 KV_max
+        Ty::Null,     // 6 KV rows
+        Ty::F32Out,   // 7 dst
+        Ty::Null,     // 8 dst_meta
+        Ty::F32,      // 9 scale
+        Ty::F32,      // 10 max_bias
+        Ty::F32,      // 11 m0
+        Ty::F32,      // 12 m1
+        Ty::U32,      // 13 n_head_log2
+        Ty::F32,      // 14 logit_softcap
+        Ty::I32,      // 15 ne00
+        Ty::Fastdiv,  // 16 ne01
+        Ty::I32,      // 17 ne02
+        Ty::I32,      // 18 ne03
+        Ty::I32,      // 19 s01
+        Ty::I32,      // 20 s02
+        Ty::I32,      // 21 s03
+        Ty::I32,      // 22 ne10
+        Ty::I32,      // 23 ne11
+        Ty::I32,      // 24 ne12
+        Ty::I32,      // 25 ne13
+        Ty::I32,      // 26 s11
+        Ty::I32,      // 27 s12
+        Ty::I64,      // 28 s13
+        Ty::I32,      // 29 s21
+        Ty::I32,      // 30 s22
+        Ty::I64,      // 31 s23
+        Ty::I32,      // 32 ne31
+        Ty::I32,      // 33 ne32
+        Ty::I32,      // 34 ne33
+        Ty::I32,      // 35 s31
+        Ty::I64,      // 36 s32
+        Ty::I64,      // 37 s33
+        Ty::NullBias, // 38 bias
+    ];
+
+    fn entry(&self) -> String {
+        ptx_entry(
+            Self::PTX,
+            &format!(
+                "flash_attn_ext_f16ILi{0}ELi{0}ELi8ELi8ELb0ELb0ELb0E",
+                self.dim
+            ),
+        )
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let d = self.dim;
+        let shared = fattn_shared_bytes(d)
+            .ok_or_else(|| candle_core::Error::msg("fattn: unsupported head size"))?;
+        let (ne00, n, ne02, ne03) = (
+            int(args, 15)?,
+            divisor(args, 16)?,
+            int(args, 17)?,
+            int(args, 18)?,
+        );
+        let (s01, s02) = (int(args, 19)?, int(args, 20)?);
+        let (ne10, total_pad, n_kv, ne13) = (
+            int(args, 22)?,
+            int(args, 23)?,
+            int(args, 24)?,
+            int(args, 25)?,
+        );
+        let (s11, s12, s13) = (int(args, 26)?, int(args, 27)?, int(args, 28)?);
+        let (s21, s22, s23) = (int(args, 29)?, int(args, 30)?, int(args, 31)?);
+        let (ne31, ne32, ne33) = (int(args, 32)?, int(args, 33)?, int(args, 34)?);
+        let (s31, s32, s33) = (int(args, 35)?, int(args, 36)?, int(args, 37)?);
+        let half_d = d / 2;
+        require(
+            ne00 == d && ne10 == d && ne03 == 1 && ne13 == 1 && ne32 == 1 && ne33 == 1,
+            "fattn: head size or batch counts are not the kernel's",
+        )?;
+        require(
+            n > 0
+                && n_kv > 0
+                && ne02 % (FATTN_COLS2 * n_kv) == 0
+                && total_pad > 0
+                && total_pad % FATTN_KV_PAD == 0,
+            "fattn: heads or lengths out of range",
+        )?;
+        require(
+            s11 == half_d
+                && s21 == half_d
+                && s12 == product(&[total_pad, half_d])?
+                && s22 == s12
+                && s13 == 0
+                && s23 == 0
+                && s31 == total_pad
+                && s32 == 0
+                && s33 == 0
+                && ne31 >= n,
+            "fattn: K, V or mask strides are not the kernel's",
+        )?;
+        let tiles_x = n.div_ceil(FATTN_COLS1);
+        let tiles = product(&[tiles_x, ne02 / FATTN_COLS2])?;
+        let [gx, gy, gz] = grid(cfg);
+        require(
+            gx == tiles && gy == 1 && gz == 1 && block(cfg) == [32, FATTN_WARPS, 1],
+            "fattn: the grid must be one block per output tile",
+        )?;
+        require(
+            cfg.shared_mem_bytes as usize >= shared,
+            "fattn: not enough shared memory",
+        )?;
+        // the kernel's index arithmetic is 32-bit
+        let q_f2 = product(&[ne02 - 1, s02])?
+            .checked_add(product(&[n - 1, s01])?)
+            .and_then(|x| x.checked_add(half_d))
+            .ok_or_else(|| candle_core::Error::msg("fattn: Q extent overflows"))?;
+        let kv_half = product(&[n_kv, total_pad, d])?;
+        let mask_half = product(&[ne31, s31])?;
+        let out = product(&[n, ne02, d])?;
+        require(
+            [q_f2, kv_half / 2, mask_half / 2, out / 2, s01, s02]
+                .iter()
+                .all(|x| *x < i32::MAX as usize / 2),
+            "fattn: sizes overflow the kernel's 32-bit indices",
+        )?;
+        Ok(vec![
+            product(&[q_f2, 2])?,
+            product(&[kv_half, 2])?,
+            product(&[kv_half, 2])?,
+            product(&[mask_half, 2])?,
+            tiles_x,
+            out,
+        ])
+    }
+}
+
+/// Whether the kernels' tile code can run on this device: llama.cpp's
+/// Volta (`m8n8k4`) tensor-core path, which is what sm_70 and sm_72 take
+/// (the PTX is built for sm_70).
+pub(crate) fn fattn_device_ok(device: &Device) -> bool {
+    let Device::Cuda(dev) = device else {
+        return false;
+    };
+    dev.cuda_stream()
+        .context()
+        .compute_capability()
+        .is_ok_and(|cc| cc.0 == 7 && cc.1 < 5)
+}
+
+/// Query head groups the kernel takes (`n_head / n_kv` a multiple of this)
+/// and head sizes.
+pub(crate) fn fattn_supported(n_head: usize, n_kv: usize, dim: usize) -> bool {
+    n_kv > 0 && n_head.is_multiple_of(FATTN_COLS2 * n_kv) && fattn_shared_bytes(dim).is_some()
+}
+
+/// `cuda/prefill_attention.cu`. The caller ([`crate::prefill_attention`])
+/// has checked shapes and types.
+///
+/// `q`: `(1, n_head, n, dim)`, `k` and `v`: `(1, n_kv, total, dim)`, all
+/// F32, `k` and `v` contiguous, `total >= n`; the `n` queries sit at
+/// positions `total - n ..`.
+pub(crate) fn prefill_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f32,
+    window: Option<usize>,
+) -> Result<Tensor> {
+    let (b, n_head, n, dim) = q.dims4()?;
+    let (b_k, n_kv, total, dim_k) = k.dims4()?;
+    if b != 1
+        || b_k != 1
+        || dim_k != dim
+        || v.dims4()? != (1, n_kv, total, dim)
+        || total < n
+        || n == 0
+        || !fattn_supported(n_head, n_kv, dim)
+        || [q, k, v].iter().any(|t| t.dtype() != DType::F32)
+        || !k.is_contiguous()
+        || !v.is_contiguous()
+        || q.stride()[3] != 1
+    {
+        bail!("prefill_attention kernel: unsupported inputs");
+    }
+    let msg = |w: &str| candle_core::Error::msg(format!("prefill_attention: {w} too large"));
+    let total_pad = total.next_multiple_of(FATTN_KV_PAD);
+    let n_pad = n.next_multiple_of(FATTN_COLS1);
+    let to_i32 = |x: usize, w: &str| i32::try_from(x).map_err(|_| msg(w));
+    let [_, s_head, s_tok, _] = *q.stride() else {
+        bail!("prefill_attention kernel: q is not 4-D");
+    };
+    if !s_head.is_multiple_of(2) || !s_tok.is_multiple_of(2) {
+        bail!("prefill_attention kernel: q strides are odd");
+    }
+    let start = total - n;
+    let window_i = match window {
+        Some(w) => to_i32(w.max(1), "window").unwrap_or(i32::MAX),
+        None => 0,
+    };
+
+    let (q_s, q_l) = q.storage_and_layout();
+    let (k_s, k_l) = k.storage_and_layout();
+    let (v_s, v_l) = v.storage_and_layout();
+    let (Storage::Cuda(qc), Storage::Cuda(kc), Storage::Cuda(vc)) = (&*q_s, &*k_s, &*v_s) else {
+        bail!("prefill_attention kernel: inputs are not on a CUDA device");
+    };
+    let dev: CudaDevice = qc.device().clone();
+    let q_slice = qc.as_cuda_slice::<f32>()?;
+    let q_view = q_slice.slice(q_l.start_offset()..q_slice.len());
+    let kv_len = n_kv * total * dim;
+    let span = |l: &candle_core::Layout| l.start_offset()..l.start_offset() + kv_len;
+    let k_view = kc.as_cuda_slice::<f32>()?.slice(span(k_l));
+    let v_view = vc.as_cuda_slice::<f32>()?.slice(span(v_l));
+
+    let pad_out = n_kv * total_pad * dim;
+    let elems = u32::try_from(pad_out.div_ceil(256).min(4096)).map_err(|_| msg("kv"))?;
+    let to_f16 = LaunchConfig {
+        grid_dim: (elems, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let f16_of = |view| -> Result<_> {
+        let [out] = take(launch(
+            &dev,
+            &FattnToF16,
+            &[
+                Arg::InF32(view),
+                Arg::OutBytes(pad_out * 2),
+                Arg::I32(to_i32(n_kv, "n_kv")?),
+                Arg::I32(to_i32(total, "total")?),
+                Arg::I32(to_i32(total_pad, "total")?),
+                Arg::I32(to_i32(dim, "dim")?),
+            ],
+            to_f16,
+        )?)?;
+        Ok(out)
+    };
+    let k16 = f16_of(k_view)?;
+    let v16 = f16_of(v_view)?;
+
+    let mask_elems = n_pad * total_pad;
+    let [mask] = take(launch(
+        &dev,
+        &FattnMask,
+        &[
+            Arg::OutBytes(mask_elems * 2),
+            Arg::I32(to_i32(n, "n")?),
+            Arg::I32(to_i32(n_pad, "n")?),
+            Arg::I32(to_i32(total, "total")?),
+            Arg::I32(to_i32(total_pad, "total")?),
+            Arg::I32(to_i32(start, "start")?),
+            Arg::I32(window_i),
+        ],
+        LaunchConfig {
+            grid_dim: (
+                u32::try_from(mask_elems.div_ceil(256).min(4096)).map_err(|_| msg("mask"))?,
+                1,
+                1,
+            ),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        },
+    )?)?;
+
+    let tiles_x = n.div_ceil(FATTN_COLS1);
+    let [kv_max] = take(launch(
+        &dev,
+        &FattnKvMax,
+        &[
+            mask.as_arg(),
+            Arg::OutU32(tiles_x),
+            Arg::I32(to_i32(total_pad / FATTN_KV_PAD, "total")?),
+            Arg::I64(i64::try_from(total_pad / 2).map_err(|_| msg("total"))?),
+            Arg::I64(0),
+        ],
+        LaunchConfig {
+            grid_dim: (u32::try_from(tiles_x).map_err(|_| msg("n"))?, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        },
+    )?)?;
+
+    let tiles = tiles_x * (n_head / FATTN_COLS2);
+    let half_d = to_i32(dim / 2, "dim")?;
+    let kv_head = to_i32(total_pad * (dim / 2), "total")?;
+    let out_len = n * n_head * dim;
+    let [out] = take(launch(
+        &dev,
+        &FattnMma { dim },
+        &[
+            Arg::InF32(q_view),
+            k16.as_arg(),
+            v16.as_arg(),
+            mask.as_arg(),
+            Arg::Null,
+            kv_max.as_arg(),
+            Arg::Null,
+            Arg::OutF32(out_len),
+            Arg::Null,
+            Arg::F32(scale),
+            Arg::F32(0.0),
+            Arg::F32(0.0),
+            Arg::F32(0.0),
+            Arg::U32(0),
+            Arg::F32(0.0),
+            Arg::I32(to_i32(dim, "dim")?),
+            Arg::Fastdiv(u32::try_from(n).map_err(|_| msg("n"))?),
+            Arg::I32(to_i32(n_head, "n_head")?),
+            Arg::I32(1),
+            Arg::I32(to_i32(s_tok / 2, "q")?),
+            Arg::I32(to_i32(s_head / 2, "q")?),
+            Arg::I32(0),
+            Arg::I32(to_i32(dim, "dim")?),
+            Arg::I32(to_i32(total_pad, "total")?),
+            Arg::I32(to_i32(n_kv, "n_kv")?),
+            Arg::I32(1),
+            Arg::I32(half_d),
+            Arg::I32(kv_head),
+            Arg::I64(0),
+            Arg::I32(half_d),
+            Arg::I32(kv_head),
+            Arg::I64(0),
+            Arg::I32(to_i32(n_pad, "n")?),
+            Arg::I32(1),
+            Arg::I32(1),
+            Arg::I32(to_i32(total_pad, "total")?),
+            Arg::I64(0),
+            Arg::I64(0),
+            Arg::NullBias,
+        ],
+        LaunchConfig {
+            grid_dim: (u32::try_from(tiles).map_err(|_| msg("tiles"))?, 1, 1),
+            block_dim: (32, FATTN_WARPS as u32, 1),
+            shared_mem_bytes: fattn_shared_bytes(dim)
+                .and_then(|s| u32::try_from(s).ok())
+                .ok_or_else(|| msg("shared memory"))?,
+        },
+    )?)?;
+
+    drop((q_s, k_s, v_s));
+    Ok(Tensor::from_storage(
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(out.into_f32()?, dev)),
+        (n, n_head * dim),
+        BackpropOp::none(),
+        false,
+    ))
+}
+
 /// `launch` must refuse, without launching, arguments the kernel's extents
 /// do not accept (skipped without a GPU).
 #[cfg(test)]
@@ -2015,6 +2557,27 @@ mod tests {
         assert!(mmq_shared_bytes(&q8, 128) > 48 * 1024);
     }
     use candle_core::Device;
+
+    /// `nbytes_shared_total` of llama.cpp's `ggml_cuda_flash_attn_ext_mma_f16_case`
+    /// for 8 x 8 columns on Volta, worked out from the vendored header's
+    /// configuration (which `prefill_attention.cu` static_asserts).
+    #[test]
+    fn fattn_shared_memory_sizes() {
+        assert_eq!(fattn_shared_bytes(128), Some(34_816));
+        assert_eq!(fattn_shared_bytes(64), Some(18_432));
+        assert_eq!(fattn_shared_bytes(96), None);
+    }
+
+    #[test]
+    fn ptx_entries_are_found_by_template_arguments() {
+        let ptx = ".visible .entry plain(\n.entry _Z18flash_attn_ext_f16ILi128ELi128EEv(\n.entry _Z18flash_attn_ext_f16ILi64ELi64EEv(\n";
+        assert_eq!(
+            ptx_entry(ptx, "flash_attn_ext_f16ILi64E"),
+            "_Z18flash_attn_ext_f16ILi64ELi64EEv"
+        );
+        assert_eq!(ptx_entry(ptx, "plain"), "plain");
+        assert_eq!(ptx_entry(ptx, "nope"), "missing_entry");
+    }
 
     fn cfg(grid: (u32, u32, u32)) -> LaunchConfig {
         LaunchConfig {
