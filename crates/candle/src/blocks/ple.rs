@@ -21,6 +21,7 @@
 use super::step::StepCx;
 use super::{Block, StateNeed, not_implemented};
 use crate::config::PleConfig;
+use crate::recurrent::StateBuf;
 use candle_core::quantized::{GgmlDType, QMatMul};
 use candle_core::{Result, Tensor, bail};
 use std::any::Any;
@@ -85,16 +86,39 @@ pub(crate) struct Ple {
     pub(crate) params: PleConfig,
 }
 
+impl Ple {
+    /// What one sequence keeps, given the model's `ple.*` settings and the
+    /// width of the streams (`hc_streams * n_embd`, the convolution's channels):
+    ///
+    /// - `ple_conv`: the convolution's history, `(conv_kernel - 1) * ngram_size`
+    ///   columns (its taps are dilated by the n-gram size, llama.cpp's `hist`)
+    ///   of `hc_dim` channels;
+    /// - `ple_prev`: the last `ngram_size - 1` token ids, which the hash needs
+    ///   (llama.cpp reads them from the KV cells; there is no KV here). State
+    ///   buffers are f32 only, and a token id is exact in f32 up to 2^24
+    ///   (vocabulary: 248320), so ids are stored as f32 and cast back. Zeros
+    ///   at the start: the block treats a sequence shorter than the window by
+    ///   its length, not by the stored values.
+    pub(crate) fn state_buffers(p: &PleConfig, hc_dim: usize) -> Vec<StateBuf> {
+        vec![
+            StateBuf::f32("ple_conv", (p.conv_kernel - 1) * p.ngram_size * hc_dim),
+            StateBuf::f32("ple_prev", p.ngram_size - 1),
+        ]
+    }
+}
+
 impl Block for Ple {
     fn kind(&self) -> &'static str {
         "ple"
     }
 
-    /// TODO(PR 111): the convolution's history (`conv_kernel - 1` columns)
-    /// is recurrent state, and the hash needs the previous `ngram_size - 1`
-    /// tokens of the sequence.
     fn state(&self) -> StateNeed {
-        StateNeed::None
+        StateNeed::Recurrent {
+            buffers: Self::state_buffers(
+                &self.params,
+                self.conv1d.elem_count() / self.params.conv_kernel,
+            ),
+        }
     }
 
     fn forward(&self, _x: &Tensor, _cx: &mut StepCx<'_, '_>) -> Result<Tensor> {

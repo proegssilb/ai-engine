@@ -15,27 +15,34 @@ pub(crate) mod hyper;
 pub(crate) mod moe;
 pub(crate) mod moe_shared;
 pub(crate) mod ple;
+pub(crate) mod probe;
 pub(crate) mod qsa;
 pub(crate) mod step;
 
 use crate::ops;
 use crate::placement::Place;
+use crate::recurrent::StateBuf;
 use candle_core::{Error, Result, Tensor};
 use hyper::HyperMix;
 use std::any::Any;
 use step::{Phase, StepCx};
 
 /// What a block keeps from one step to the next.
-///
-/// Only the key/value cache for now. Recurrent state (a linear-attention
-/// layer's matrix per sequence) is a later addition: it will be a new
-/// variant here, and the pool that allocates the state will read it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StateNeed {
     /// Nothing: the output depends on this step's rows only.
     None,
     /// Keys and values of every past token, `n_kv_head` heads of `head_dim`.
     Kv { n_kv_head: usize, head_dim: usize },
+    /// A fixed amount of state per sequence that every token updates (a
+    /// linear-attention layer's matrix, a short convolution history, the
+    /// last few token ids). It does not grow with the sequence and cannot be
+    /// cut back to a shorter one: only restored from a snapshot (see
+    /// [`crate::recurrent`]). Each buffer is zero at the start of a sequence.
+    /// The block reads and writes them with `StepCx::state_get` and
+    /// `StepCx::state_set`.
+    #[cfg_attr(not(test), allow(dead_code))] // only the test probe uses it yet
+    Recurrent { buffers: Vec<StateBuf> },
 }
 
 /// One computation of a layer: attention, a feed-forward network, ...

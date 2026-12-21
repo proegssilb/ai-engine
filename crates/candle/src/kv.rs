@@ -25,10 +25,15 @@
 //! for every architecture, because the cache holds only keys and values, and
 //! keys and values of a position don't depend on what comes after it.
 //!
+//! A model with recurrent layers (see [`crate::recurrent`]) cannot do that:
+//! their state can only go back to a snapshot, so `truncate` may keep fewer
+//! positions than asked, and says how many it kept.
+//!
 //! Layers with a sliding window never give back their old blocks: all layers
 //! share the block list, and the attention mask is what hides positions that
 //! have slid out of the window.
 
+use crate::recurrent::{SeqState, Snapshot, StateLayout, copy_bufs};
 use candle_core::{DType, Device, Error, Result, Tensor};
 use std::fmt;
 
@@ -70,6 +75,9 @@ impl From<PoolFull> for Error {
 pub struct SeqKv {
     blocks: Vec<BlockId>,
     len: usize,
+    /// Recurrent state; `None` until the sequence first runs on a pool that
+    /// has any, and again after it is released.
+    state: Option<SeqState>,
 }
 
 impl SeqKv {
@@ -123,10 +131,18 @@ pub struct BlockPool {
     /// Free block ids. The last one is handed out first, so a block that was
     /// just given back (and is likely still in a cache) is reused first.
     free: Vec<BlockId>,
-    layers: Vec<LayerPool>,
+    /// Index = layer; `None` for a layer that keeps no keys and values.
+    layers: Vec<Option<LayerPool>>,
+    /// What recurrent state each layer keeps per sequence (empty for a
+    /// model that has none).
+    state_layout: StateLayout,
+    /// How many copies of a sequence's whole state are alive: one for each
+    /// sequence that has state, one more for each that has a snapshot.
+    state_copies: u64,
 }
 
 impl BlockPool {
+    #[cfg_attr(not(test), allow(dead_code))] // the model builds its pools with `with_kv_layers`
     /// A pool of `n_blocks` blocks, with one layer on each of `devices`.
     /// Storage is [`storage_dtype`] of the layer's device (f16 on a GPU, f32
     /// on the CPU); what is read back for candle's operations is f32 again.
@@ -137,6 +153,20 @@ impl BlockPool {
         n_kv_head: usize,
         head_dim: usize,
         devices: &[&Device],
+    ) -> Result<BlockPool> {
+        let devices: Vec<Option<&Device>> = devices.iter().map(|d| Some(*d)).collect();
+        Self::with_kv_layers(n_blocks, block_size, n_kv_head, head_dim, &devices)
+    }
+
+    /// Like [`new`](Self::new), but a layer whose entry is `None` keeps no
+    /// keys and values (its block keeps recurrent state, or nothing): it gets
+    /// no storage, and must never be written or read.
+    pub(crate) fn with_kv_layers(
+        n_blocks: usize,
+        block_size: usize,
+        n_kv_head: usize,
+        head_dim: usize,
+        devices: &[Option<&Device>],
     ) -> Result<BlockPool> {
         Self::with_dtype(
             n_blocks,
@@ -154,17 +184,20 @@ impl BlockPool {
         block_size: usize,
         n_kv_head: usize,
         head_dim: usize,
-        devices: &[&Device],
+        devices: &[Option<&Device>],
         dtype: impl Fn(&Device) -> DType,
     ) -> Result<BlockPool> {
         let shape = (n_blocks * block_size, n_kv_head, head_dim);
         let layers = devices
             .iter()
             .map(|d| {
-                Ok(LayerPool {
-                    k: Tensor::zeros(shape, dtype(d), d)?,
-                    v: Tensor::zeros(shape, dtype(d), d)?,
+                d.map(|d| {
+                    Ok(LayerPool {
+                        k: Tensor::zeros(shape, dtype(d), d)?,
+                        v: Tensor::zeros(shape, dtype(d), d)?,
+                    })
                 })
+                .transpose()
             })
             .collect::<Result<_>>()?;
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -175,13 +208,43 @@ impl BlockPool {
             // reversed, so that block 0 is handed out first
             free: (0..n_blocks as BlockId).rev().collect(),
             layers,
+            state_layout: StateLayout::default(),
+            state_copies: 0,
         })
+    }
+
+    /// The same pool, which also keeps the recurrent state of `layout` for
+    /// each sequence. The state is allocated when a sequence first runs.
+    pub(crate) fn with_state(mut self, layout: StateLayout) -> BlockPool {
+        self.state_layout = layout;
+        self
+    }
+
+    /// Whether any layer keeps recurrent state.
+    pub(crate) fn has_state(&self) -> bool {
+        !self.state_layout.is_empty()
+    }
+
+    /// Bytes of recurrent state alive now (states and snapshots of all
+    /// sequences, on all devices together).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn state_bytes_in_use(&self) -> u64 {
+        self.state_copies * self.state_layout.seq_bytes()
     }
 
     /// A number no other pool of this process has.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    /// The storage of `layer`'s keys and values. Asking for a layer that
+    /// keeps none is a bug of the caller (a block that did not declare a KV
+    /// need).
+    fn kv(&self, layer: usize) -> &LayerPool {
+        self.layers[layer]
+            .as_ref()
+            .unwrap_or_else(|| panic!("layer {layer} keeps no keys and values"))
     }
 
     /// How many positions the pool holds in all (rows of each layer).
@@ -223,19 +286,179 @@ impl BlockPool {
         Ok(())
     }
 
+    /// How many positions of `seq` [`truncate`](Self::truncate) would keep
+    /// if asked for `n`: `n` (or the length, if shorter), except that a
+    /// sequence with recurrent state can only go back to its snapshot (see
+    /// [`crate::recurrent`]). That is the snapshot's length if it is not past
+    /// `n`, and 0 (start over) if there is none.
+    pub fn reusable_len(&self, seq: &SeqKv, n: usize) -> usize {
+        let n = n.min(seq.len);
+        match &seq.state {
+            Some(st) if n < st.len => match &st.snapshot {
+                Some(snap) if snap.len <= n => snap.len,
+                _ => 0,
+            },
+            _ => n,
+        }
+    }
+
     /// Keep the first `n` positions of `seq` (rolling it back), and give
     /// back the blocks past them (also blocks that were reserved but not
     /// written). Does nothing if `seq` has no more than `n` positions and blocks.
-    pub fn truncate(&mut self, seq: &mut SeqKv, n: usize) {
-        seq.len = seq.len.min(n);
-        let keep = self.blocks_for(n).min(seq.blocks.len());
+    ///
+    /// Returns how many positions are kept, which is
+    /// [`reusable_len`](Self::reusable_len): less than `n` for a sequence
+    /// with recurrent state and no snapshot at `n`. The caller must feed the
+    /// tokens after the returned length again.
+    pub fn truncate(&mut self, seq: &mut SeqKv, n: usize) -> usize {
+        let kept = self.reusable_len(seq, n);
+        // the state forced a shorter cut than asked: cut there
+        let cut = if kept < n.min(seq.len) { kept } else { n };
+        self.roll_back_state(seq, kept);
+        seq.len = seq.len.min(kept);
+        let keep = self.blocks_for(cut).min(seq.blocks.len());
         // pushed in reverse, so the lowest of them comes out first again
         self.free.extend(seq.blocks.drain(keep..).rev());
+        seq.len
     }
 
-    /// Give back all of `seq`'s blocks.
+    /// Give back all of `seq`'s blocks and its recurrent state.
     pub fn release(&mut self, seq: &mut SeqKv) {
         self.truncate(seq, 0);
+        self.drop_state(seq);
+    }
+
+    /// Put the state of `seq` back at `kept` positions, which
+    /// [`reusable_len`](Self::reusable_len) chose: the snapshot's length
+    /// (the snapshot becomes the state and is used up), or 0 (state dropped,
+    /// to be made again, zeroed, by the next step).
+    fn roll_back_state(&mut self, seq: &mut SeqKv, kept: usize) {
+        let Some(st) = seq.state.as_mut() else { return };
+        if kept >= st.len {
+            return;
+        }
+        if let Some(snap) = st.snapshot.take_if(|s| s.len == kept) {
+            st.bufs = snap.bufs;
+            st.len = kept;
+            self.state_copies -= 1; // the old state is gone
+        } else {
+            self.drop_state(seq);
+        }
+    }
+
+    /// Free the recurrent state of `seq`, snapshot included.
+    fn drop_state(&mut self, seq: &mut SeqKv) {
+        if let Some(st) = seq.state.take() {
+            self.state_copies -= 1 + u64::from(st.snapshot.is_some());
+        }
+    }
+
+    /// Make sure `seq` has its recurrent state (zeros, for a sequence that
+    /// starts), ready for a step. Nothing to do for a model without any.
+    /// Fails if the state is not at the length of the sequence, which would
+    /// mean a step was cut short.
+    pub(crate) fn ensure_state(&mut self, seq: &mut SeqKv) -> Result<()> {
+        if !self.has_state() {
+            return Ok(());
+        }
+        match &seq.state {
+            Some(st) if st.len != seq.len => Err(Error::msg(format!(
+                "recurrent state holds {} positions, the sequence {}",
+                st.len, seq.len
+            ))),
+            Some(_) => Ok(()),
+            None if seq.len != 0 => Err(Error::msg(format!(
+                "a sequence of {} positions has no recurrent state",
+                seq.len
+            ))),
+            None => {
+                seq.state = Some(SeqState {
+                    len: 0,
+                    bufs: self.state_layout.zeros()?,
+                    snapshot: None,
+                });
+                self.state_copies += 1;
+                Ok(())
+            }
+        }
+    }
+
+    /// Keep a copy of the recurrent state of `seq` as it is now, for
+    /// [`truncate`](Self::truncate) to go back to. Replaces the previous
+    /// snapshot (a sequence has one). Does nothing for a model without
+    /// recurrent state, or a sequence that has not run.
+    pub fn snapshot(&mut self, seq: &mut SeqKv) -> Result<()> {
+        let Some(st) = seq.state.as_mut() else {
+            return Ok(());
+        };
+        let snap = Snapshot {
+            len: st.len,
+            bufs: copy_bufs(&st.bufs)?,
+        };
+        if st.snapshot.replace(snap).is_none() {
+            self.state_copies += 1;
+        }
+        Ok(())
+    }
+
+    /// The length at which `seq` has a snapshot, if it does.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn snapshot_len(&self, seq: &SeqKv) -> Option<usize> {
+        seq.state.as_ref()?.snapshot.as_ref().map(|s| s.len)
+    }
+
+    /// A copy of the buffer `name` of `layer`'s state of `seq`, flat
+    /// `(elems,)`, on the layer's device. The state must exist
+    /// ([`ensure_state`](Self::ensure_state)).
+    pub(crate) fn state_get(&self, seq: &SeqKv, layer: usize, name: &str) -> Result<Tensor> {
+        self.state_buf(seq, layer, name)?.copy()
+    }
+
+    /// Overwrite the buffer `name` of `layer`'s state of `seq` with `value`
+    /// (any shape with the right number of elements, any device).
+    pub(crate) fn state_set(
+        &self,
+        seq: &SeqKv,
+        layer: usize,
+        name: &str,
+        value: &Tensor,
+    ) -> Result<()> {
+        let buf = self.state_buf(seq, layer, name)?;
+        if value.elem_count() != buf.elem_count() {
+            return Err(Error::msg(format!(
+                "state buffer {name:?} has {} elements, got {}",
+                buf.elem_count(),
+                value.elem_count()
+            )));
+        }
+        let flat = value
+            .flatten_all()?
+            .to_dtype(buf.dtype())?
+            .to_device(buf.device())?;
+        buf.slice_set(&flat, 0, 0)
+    }
+
+    fn state_buf<'a>(&self, seq: &'a SeqKv, layer: usize, name: &str) -> Result<&'a Tensor> {
+        let st = seq
+            .state
+            .as_ref()
+            .ok_or_else(|| Error::msg("the sequence has no recurrent state"))?;
+        let at = self
+            .state_layout
+            .buffers
+            .get(layer)
+            .and_then(|b| b.iter().position(|b| b.name == name))
+            .ok_or_else(|| Error::msg(format!("layer {layer} has no state buffer {name:?}")))?;
+        Ok(&st.bufs[layer][at])
+    }
+
+    /// Say that a step took `seq` to `end` positions: its length and its
+    /// recurrent state, which has absorbed the same tokens.
+    pub(crate) fn finish_step(&self, seq: &mut SeqKv, end: usize) {
+        seq.len = seq.len.max(end);
+        if let Some(st) = seq.state.as_mut() {
+            st.len = seq.len;
+        }
     }
 
     /// Store `k` and `v`, both `(1, n_kv_head, n, head_dim)`, as the
@@ -258,7 +481,7 @@ impl BlockPool {
         if seq.blocks.len() * self.block_size < start + n {
             return Err(Error::msg("write past the reserved blocks"));
         }
-        let pool = &self.layers[layer];
+        let pool = self.kv(layer);
         // (1, heads, n, d) -> (n, heads, d)
         // (the cast to the storage type happens once here, on the new rows)
         let rows = |t: &Tensor| {
@@ -339,7 +562,7 @@ impl BlockPool {
     /// heads first (and, on a GPU, widens f16 to f32). This copies the sequence's positions for every layer at
     /// every step; a kernel that reads blocks in place would avoid that.
     pub fn gather(&self, layer: usize, runs: &[(usize, usize)]) -> Result<(Tensor, Tensor)> {
-        let pool = &self.layers[layer];
+        let pool = self.kv(layer);
         let one = |t: &Tensor| -> Result<Tensor> {
             // (rows, heads, d) -> (heads, rows, d)
             let views = runs
@@ -396,7 +619,7 @@ impl BlockPool {
     /// `index` is [`row_index`](Self::row_index). The lengths of the sequences
     /// are not changed; see [`mark_written`](Self::mark_written).
     pub fn write_rows(&self, layer: usize, index: &Tensor, k: &Tensor, v: &Tensor) -> Result<()> {
-        let pool = &self.layers[layer];
+        let pool = self.kv(layer);
         pool.k.scatter_set(index, &k.to_dtype(pool.k.dtype())?, 0)?;
         pool.v.scatter_set(index, &v.to_dtype(pool.v.dtype())?, 0)
     }
@@ -411,7 +634,7 @@ impl BlockPool {
     /// head_dim)` each, in [`storage_dtype`] (not necessarily f32), for
     /// kernels that read the pool in place.
     pub fn layer(&self, layer: usize) -> (&Tensor, &Tensor) {
-        let pool = &self.layers[layer];
+        let pool = self.kv(layer);
         (&pool.k, &pool.v)
     }
 
@@ -424,7 +647,7 @@ impl BlockPool {
         index: &Tensor,
         seqs: usize,
     ) -> Result<(Tensor, Tensor)> {
-        let pool = &self.layers[layer];
+        let pool = self.kv(layer);
         let one = |t: &Tensor| -> Result<Tensor> {
             let (_, heads, dim) = t.dims3()?;
             let max_len = index.dim(0)? / seqs;
@@ -467,7 +690,36 @@ mod tests {
 
     /// A pool that stores f16, as on a GPU, made on the CPU.
     fn pool_f16(n_blocks: usize) -> BlockPool {
-        BlockPool::with_dtype(n_blocks, B, HEADS, DIM, &[&Device::Cpu], |_| DType::F16).unwrap()
+        BlockPool::with_dtype(n_blocks, B, HEADS, DIM, &[Some(&Device::Cpu)], |_| {
+            DType::F16
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_layer_that_keeps_no_kv_has_no_storage() {
+        let cpu = Device::Cpu;
+        let mut p =
+            BlockPool::with_kv_layers(3, B, HEADS, DIM, &[Some(&cpu), None, Some(&cpu)]).unwrap();
+        assert!(p.layers[1].is_none());
+        let mut s = SeqKv::new();
+        p.reserve(&mut s, 5).unwrap();
+        // the layers that have a cache work, whatever is between them
+        for il in [0, 2] {
+            p.write(il, &mut s, 0, &values(il, 5), &values(il, 5))
+                .unwrap();
+            let (k, _) = p.gather(il, &p.runs(&s, 5)).unwrap();
+            assert_eq!(k.dims(), &[1, HEADS, 5, DIM]);
+        }
+        assert_eq!(p.layer(2).0.dims(), &[3 * B, HEADS, DIM]);
+    }
+
+    #[test]
+    #[should_panic(expected = "keeps no keys and values")]
+    fn reading_the_kv_of_a_layer_without_one_is_a_bug() {
+        let cpu = Device::Cpu;
+        let p = BlockPool::with_kv_layers(1, B, HEADS, DIM, &[None, Some(&cpu)]).unwrap();
+        p.layer(0);
     }
 
     #[test]

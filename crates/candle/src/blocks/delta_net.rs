@@ -20,6 +20,8 @@
 
 use super::step::StepCx;
 use super::{Block, StateNeed, not_implemented};
+use crate::config::SsmConfig;
+use crate::recurrent::StateBuf;
 use candle_core::quantized::QMatMul;
 use candle_core::{Result, Tensor};
 use std::any::Any;
@@ -40,17 +42,38 @@ pub(crate) struct DeltaNet {
     pub(crate) rms_eps: f32,
 }
 
+impl DeltaNet {
+    /// What one sequence keeps, from the file's `ssm.*` settings alone (the
+    /// loader and the memory prediction both use this):
+    ///
+    /// - `ssm_state`: the delta-rule matrix, `(n_v_heads, head_dim, head_dim)`
+    ///   f32 (llama.cpp's `n_embd_s`: `head_v_dim * head_v_dim * num_v_heads`);
+    /// - `conv`: the last `conv_kernel - 1` columns of the convolution's
+    ///   input, `conv_dim` channels each (queries, keys, values: the first
+    ///   `2 * key_dim + value_dim` rows of `attn_qkv_gate`, not the gate's).
+    pub(crate) fn state_buffers(s: &SsmConfig) -> Vec<StateBuf> {
+        vec![
+            StateBuf::f32("ssm_state", s.n_v_heads * s.state_size * s.state_size),
+            StateBuf::f32("conv", (s.conv_kernel - 1) * s.conv_dim()),
+        ]
+    }
+}
+
 impl Block for DeltaNet {
     fn kind(&self) -> &'static str {
         "delta_net"
     }
 
-    /// TODO(PR 111): `StateNeed::Recurrent`: per sequence, a
-    /// `(n_v_heads, head_dim, head_dim)` matrix and the last
-    /// `conv_kernel - 1` columns of the convolution's input. Until the state
-    /// store lands there is nothing to ask for.
     fn state(&self) -> StateNeed {
-        StateNeed::None
+        StateNeed::Recurrent {
+            buffers: Self::state_buffers(&SsmConfig {
+                conv_kernel: self.conv_kernel,
+                state_size: self.head_dim,
+                n_k_heads: self.n_k_heads,
+                n_v_heads: self.n_v_heads,
+                inner_size: self.n_v_heads * self.head_dim,
+            }),
+        }
     }
 
     fn forward(&self, _x: &Tensor, _cx: &mut StepCx<'_, '_>) -> Result<Tensor> {

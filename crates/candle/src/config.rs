@@ -665,6 +665,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::{Arch, Config, ExpertGating};
+    use crate::blocks::StateNeed;
     use aie_gguf::{Gguf, Value, write::Writer};
 
     fn ints(v: &[u64]) -> Value {
@@ -747,6 +748,56 @@ mod tests {
         let mut bytes = Vec::new();
         w.write(&mut bytes).unwrap();
         Gguf::from_reader(bytes.as_slice()).unwrap()
+    }
+
+    /// Per-sequence recurrent state at the production sizes (Qwen4-35B-A3B:
+    /// 40 trunk layers, 30 of them DeltaNet; `ssm` 128 x 32 value heads,
+    /// 16 key heads, kernel 4; PLE on blk.1 only). The n_embd, hc count and
+    /// n-gram size are assumptions (2048, 4, 3): only the PLE part depends
+    /// on them.
+    #[test]
+    fn production_recurrent_state_per_sequence() {
+        let attn: Vec<usize> = (3..40).step_by(4).collect();
+        let rec: Vec<bool> = (0..41).map(|i| !attn.contains(&i) && i != 40).collect();
+        let ratios: Vec<u64> = (0..41).map(|i| if rec[i] { 0 } else { 4 }).collect();
+        let g = production_with(
+            &[],
+            vec![
+                ("block_count", Value::U32(41)),
+                ("embedding_length", Value::U32(2048)),
+                ("attention.recurrent_layers", flags(&rec)),
+                ("attention.compress_ratios", ints(&ratios)),
+                ("ssm.state_size", Value::U32(128)),
+                ("ssm.group_count", Value::U32(16)),
+                ("ssm.time_step_rank", Value::U32(32)),
+                ("ssm.inner_size", Value::U32(4096)),
+            ],
+        );
+        let c = Config::from_gguf(&g).unwrap();
+        assert_eq!(c.n_layer, 40);
+        let q = c.qwen4.as_ref().unwrap();
+        assert_eq!(q.ssm.conv_dim(), 8192);
+        let bytes = |n: &[StateNeed]| -> u64 {
+            n.iter()
+                .map(|n| match n {
+                    StateNeed::Recurrent { buffers } => buffers.iter().map(|b| b.bytes()).sum(),
+                    _ => 0,
+                })
+                .sum()
+        };
+        // DeltaNet: (32 * 128 * 128 + 3 * 8192) f32
+        let delta = 4 * (32 * 128 * 128 + 3 * 8192);
+        assert_eq!(delta, 2_195_456);
+        // PLE (3-gram, 4 streams of 2048): 3 * 3 * 8192 history + 2 ids, f32
+        let ple = 4 * (3 * 3 * 4 * 2048 + 2);
+        assert_eq!(bytes(&crate::weights::declared_state(&c, 0)), delta);
+        assert_eq!(bytes(&crate::weights::declared_state(&c, 1)), delta + ple);
+        assert_eq!(bytes(&crate::weights::declared_state(&c, 3)), 0); // attention: KV
+        let total: u64 = (0..c.n_layer)
+            .map(|il| bytes(&crate::weights::declared_state(&c, il)))
+            .sum();
+        assert_eq!(total, 30 * delta + ple);
+        println!("recurrent state per sequence: {total} bytes");
     }
 
     #[test]

@@ -9,6 +9,7 @@ use crate::blocks::hyper::{HyperHead, HyperMix};
 use crate::blocks::moe::{FusedMoeFfn, MoeFfn};
 use crate::blocks::moe_shared::MoeShared;
 use crate::blocks::ple::{Ple, PleTable};
+use crate::blocks::probe::StateProbe;
 use crate::blocks::qsa::{Indexer, Qsa};
 use crate::blocks::step::{
     DecodeGroup, DecodeTables, Phase, SeqTables, Span, StepCx, StepTiming, Tables,
@@ -22,6 +23,7 @@ use crate::moe::{ChunkedMat, DiskCache, GpuStack, Moe, StackSource, split_expert
 use crate::ops;
 use crate::placement::{Devices, Place, Placement};
 use crate::reader::{AdvisedFile, ReaderPool, Threaded};
+use crate::recurrent::{StateBuf, StateLayout};
 use crate::usage::Usage;
 use aie_gguf::{Shard, TensorInfo};
 use candle_core::quantized::{
@@ -531,6 +533,65 @@ impl<'a> Loader<'a> {
     }
 }
 
+/// What layer `il` of a model with this config keeps between steps, as the
+/// blocks [`load_layer`] makes for it declare ([`Block::state`]), without
+/// loading anything, in the order of the layer's blocks. [`accounting::predict`]
+/// counts from this (the one source of truth: there is no other special case
+/// for a kind of layer), and the loader checks (in debug builds, and a test)
+/// that the real blocks say the same.
+///
+/// - Most models: attention keeps keys and values, the feed-forward nothing.
+/// - `qwen4exp`: a PLE layer's PLE block (recurrent), then the token mixer:
+///   DeltaNet (recurrent) or sparse attention (keys and values). The sparse
+///   attention's indexer cache is not counted yet (milestone 2c).
+pub(crate) fn declared_state(c: &Config, il: usize) -> Vec<StateNeed> {
+    let Some(q) = c.qwen4.as_ref() else {
+        return vec![StateNeed::Kv {
+            n_kv_head: c.n_head_kv,
+            head_dim: c.head_dim,
+        }];
+    };
+    let mut needs = Vec::new();
+    if let (true, Some(p)) = (q.is_ple(il), q.ple.as_ref()) {
+        needs.push(StateNeed::Recurrent {
+            buffers: Ple::state_buffers(p, q.hc_streams * c.n_embd),
+        });
+    }
+    needs.push(if q.recurrent[il] {
+        StateNeed::Recurrent {
+            buffers: DeltaNet::state_buffers(&q.ssm),
+        }
+    } else {
+        StateNeed::Kv {
+            n_kv_head: c.n_head_kv,
+            head_dim: c.head_dim,
+        }
+    });
+    needs
+}
+
+/// The needs the blocks of `layer` declare, in order, without the `None`s.
+fn layer_needs(layer: &Layer) -> Vec<StateNeed> {
+    layer
+        .sublayers
+        .iter()
+        .map(|s| s.block.state())
+        .filter(|n| *n != StateNeed::None)
+        .collect()
+}
+
+/// The recurrent state buffers of all the blocks of `layer`.
+fn state_buffers(layer: &Layer) -> Vec<StateBuf> {
+    layer
+        .sublayers
+        .iter()
+        .flat_map(|s| match s.block.state() {
+            StateNeed::Recurrent { buffers } => buffers,
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
 /// One sequence's part of a batch step: its cache, the tokens to add to it,
 /// and whether the caller wants the logits after the last of them.
 pub struct SeqWork<'a> {
@@ -591,6 +652,8 @@ struct LayerEnv<'a> {
     expert_cache: &'a Arc<DiskCache>,
     /// `qwen4exp`'s n-gram table, shared by its PLE layers.
     ple_table: &'a Option<Arc<PleTable>>,
+    /// Add a [`StateProbe`] to every layer (tests of recurrent state).
+    probe: bool,
 }
 
 /// The choices that depend on the model's architecture, in one place. The
@@ -690,24 +753,32 @@ fn load_layer(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Layer> {
         (None, None)
     };
     let home = env.placement.home(il);
-    Ok(Layer {
-        sublayers: vec![
-            Sublayer {
-                pre_norm: Some(attn_pre),
-                block: Box::new(attention),
-                post_norm: attn_post,
-                hyper: None,
-                place: home,
-            },
-            Sublayer {
-                pre_norm: Some(ffn_pre),
-                block: ffn,
-                post_norm: ffn_post,
-                hyper: None,
-                place: ffn_place,
-            },
-        ],
-    })
+    let mut sublayers = vec![
+        Sublayer {
+            pre_norm: Some(attn_pre),
+            block: Box::new(attention),
+            post_norm: attn_post,
+            hyper: None,
+            place: home,
+        },
+        Sublayer {
+            pre_norm: Some(ffn_pre),
+            block: ffn,
+            post_norm: ffn_post,
+            hyper: None,
+            place: ffn_place,
+        },
+    ];
+    if env.probe {
+        sublayers.push(Sublayer {
+            pre_norm: None,
+            block: Box::new(StateProbe),
+            post_norm: None,
+            hyper: None,
+            place: home,
+        });
+    }
+    Ok(Layer { sublayers })
 }
 
 /// Layer `il` of a `qwen4exp` model: an optional PLE step, the token mixer
@@ -1012,6 +1083,7 @@ fn moe_block(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Box<dyn Block>
 pub(crate) static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 impl Weights {
+    #[allow(clippy::too_many_arguments)]
     pub fn load(
         shards: &[Shard],
         cfg: Config,
@@ -1020,6 +1092,7 @@ impl Weights {
         moe: MoeMode,
         disk: DiskOptions,
         usage_opts: UsageOptions<'_>,
+        state_probe: bool,
     ) -> Result<Weights> {
         let usage = (cfg.arch == Arch::Qwen3Moe && cfg.n_expert > 0).then(|| {
             let u = Usage::new(cfg.n_layer, cfg.n_expert, usage_opts.halflife);
@@ -1176,6 +1249,7 @@ impl Weights {
             usage: &usage,
             expert_cache: &expert_cache,
             ple_table: &ple_table,
+            probe: state_probe,
         };
         let mut layers = Vec::with_capacity(c.n_layer);
         for il in 0..c.n_layer {
@@ -1207,7 +1281,16 @@ impl Weights {
             None => Residual::Plain,
         };
         let mut alloc = l.alloc;
-        alloc.kv_per_token = accounting::kv_per_token(c, placement);
+        let needs: Vec<Vec<StateNeed>> = layers.iter().map(layer_needs).collect();
+        debug_assert!(
+            state_probe
+                || needs
+                    .iter()
+                    .enumerate()
+                    .all(|(il, n)| *n == declared_state(c, il)),
+            "the blocks declare other state than `declared_state` says"
+        );
+        accounting::add_state(&mut alloc, placement, &needs);
         Ok(Weights {
             cfg,
             devices: places,
@@ -1259,6 +1342,11 @@ impl Weights {
     /// What the hot-expert cache has done so far.
     pub fn expert_cache_stats(&self) -> CacheStats {
         self.expert_cache.stats()
+    }
+
+    /// Whether any layer keeps recurrent state per sequence.
+    pub fn has_recurrent_state(&self) -> bool {
+        !self.alloc.recurrent_per_seq.is_empty()
     }
 
     /// What the model holds, per place, counted while loading.
@@ -1315,13 +1403,30 @@ impl Weights {
     pub fn new_pool(&self, n_blocks: usize) -> Result<BlockPool> {
         let _gate = GATE.read().unwrap_or_else(|e| e.into_inner());
         let devices: Vec<&Device> = self.homes.iter().map(|p| self.device(*p)).collect();
-        BlockPool::new(
+        // only the layers with a block that declares a KV need get storage
+        let kv_devices: Vec<Option<&Device>> = self
+            .layers
+            .iter()
+            .zip(&devices)
+            .map(|(layer, d)| {
+                layer_needs(layer)
+                    .iter()
+                    .any(|n| matches!(n, StateNeed::Kv { .. }))
+                    .then_some(*d)
+            })
+            .collect();
+        let pool = BlockPool::with_kv_layers(
             n_blocks,
             BLOCK_SIZE,
             self.cfg.n_head_kv,
             self.cfg.head_dim,
-            &devices,
-        )
+            &kv_devices,
+        )?;
+        let layout = StateLayout {
+            buffers: self.layers.iter().map(state_buffers).collect(),
+            devices: devices.iter().map(|d| (*d).clone()).collect(),
+        };
+        Ok(pool.with_state(layout))
     }
 
     /// Embeddings of `tokens`, `(n, n_embd)` f32, on the embeddings' place.
@@ -1577,10 +1682,15 @@ impl Weights {
                 return Err(e.into());
             }
         }
+        for w in work.iter_mut() {
+            pool.ensure_state(w.kv)?;
+        }
         // one sequence adding one token, on a GPU that holds the whole model:
         // the owned decode path, when it is on
         #[cfg(feature = "cuda")]
-        if let [one] = work
+        // (it knows nothing of recurrent state)
+        if !pool.has_state()
+            && let [one] = work
             && let [token] = one.tokens
             && let Some(out) = self
                 .owned
@@ -1627,6 +1737,12 @@ impl Weights {
             for sub in &layer.sublayers {
                 h = self.residual.apply(h, sub, &mut cx)?;
             }
+        }
+
+        // the lengths, and the recurrent state, are now at the end of the
+        // new tokens
+        for (w, span) in work.iter_mut().zip(&spans) {
+            pool.finish_step(w.kv, span.start + span.n);
         }
 
         // the last row of every sequence that wants logits
