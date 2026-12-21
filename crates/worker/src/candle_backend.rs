@@ -293,8 +293,20 @@ fn vocab_size(shards: &[aie_gguf::Shard]) -> u64 {
         .unwrap_or(0)
 }
 
-/// One memory row per place the model uses: the weights and the KV pool
-/// for `n_ctx` tokens (rounded up to whole blocks) that the engine's accounting gives for it.
+/// How many sequences hold recurrent state (and a snapshot of it) at once:
+/// the batcher's running and retained ones (`aie_candle::max_state_seqs`), or
+/// the one of a session. Only matters for models with recurrent layers.
+fn state_seqs(ctx: &aie_llama::ContextParams, batched: bool) -> u64 {
+    if batched {
+        aie_candle::max_state_seqs(ctx.max_batch.max(1)) as u64
+    } else {
+        1
+    }
+}
+
+/// One memory row per place the model uses: the weights, the KV pool
+/// for `n_ctx` tokens (rounded up to whole blocks) and the recurrent state of
+/// `n_seqs` sequences that the engine's accounting gives for it.
 /// (`n_ctx` is the pool's size in tokens: see [`kv_and_scratch`].)
 ///
 /// A GPU row also carries the GPU's `(free, total)` memory from `gpu_mem`
@@ -307,11 +319,15 @@ fn vocab_size(shards: &[aie_gguf::Shard]) -> u64 {
 fn memory_rows(
     a: &aie_candle::Allocated,
     n_ctx: u64,
+    n_seqs: u64,
     scratch: u64,
     host_scratch: u64,
     gpu_mem: impl Fn(usize) -> Option<(u64, u64)>,
 ) -> Vec<aie_llama::fit::Measured> {
     let kv = a.kv_pool_bytes(n_ctx);
+    // recurrent state of every sequence that can be alive, each with its
+    // snapshot (none for most models)
+    let recurrent = a.recurrent_pool_bytes(n_seqs);
     a.places()
         .into_iter()
         .map(|place| {
@@ -331,7 +347,8 @@ fn memory_rows(
                 total,
                 free,
                 model: a.weights.get(&place).copied().unwrap_or(0),
-                context: kv.get(&place).copied().unwrap_or(0),
+                context: kv.get(&place).copied().unwrap_or(0)
+                    + recurrent.get(&place).copied().unwrap_or(0),
                 compute,
             }
         })
@@ -387,6 +404,7 @@ pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
         measured: memory_rows(
             &predicted,
             kv,
+            state_seqs(&cfg.context, cfg.context.max_batch >= 1 && own),
             scratch,
             host_scratch(&p, &predicted, cfg.context.n_ctx.into()),
             aie_candle::gpu::mem_info,
@@ -447,6 +465,7 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
     let rows = memory_rows(
         model.allocated(),
         kv_tokens,
+        state_seqs(&cfg.context, batched),
         scratch,
         disk_scratch,
         aie_candle::gpu::mem_info,
@@ -713,7 +732,7 @@ mod tests {
         a.add_weights(Place::Cpu, 100);
         a.add_weights(Place::Cuda(1), 40);
         a.kv_per_token.insert(Place::Cuda(1), 8);
-        let rows = memory_rows(&a, 10, 7, 5, |n| (n == 1).then_some((50, 1000)));
+        let rows = memory_rows(&a, 10, 1, 7, 5, |n| (n == 1).then_some((50, 1000)));
         assert_eq!(rows.len(), 2);
         assert_eq!(
             (rows[0].name.as_str(), rows[0].kind.as_str()),
@@ -732,6 +751,26 @@ mod tests {
             (50, 1000, 7)
         );
         assert_eq!((rows[0].free, rows[0].total, rows[0].compute), (0, 0, 5));
+    }
+
+    #[test]
+    fn recurrent_state_counts_every_sequence_that_can_be_alive() {
+        let mut a = aie_candle::Allocated::default();
+        a.kv_per_token.insert(Place::Cuda(1), 8);
+        a.recurrent_per_seq.insert(Place::Cuda(1), 1000);
+        let ctx = aie_llama::ContextParams {
+            max_batch: 4,
+            ..Default::default()
+        };
+        // batched: 4 running and 4 retained, each with a snapshot: 8 * 2 copies
+        let n = state_seqs(&ctx, true);
+        assert_eq!(n, 8);
+        let rows = memory_rows(&a, 16, n, 0, 0, |_| None);
+        assert_eq!(rows[0].context, 128 + 16_000);
+        // one session: its state and a snapshot
+        assert_eq!(state_seqs(&ctx, false), 1);
+        let rows = memory_rows(&a, 16, 1, 0, 0, |_| None);
+        assert_eq!(rows[0].context, 128 + 2000);
     }
 
     #[test]

@@ -27,6 +27,11 @@
 //! experts a step selects needs host memory, which is the estimate
 //! [`disk_scratch_bytes`].
 //!
+//! Only layers whose blocks declare a KV need ([`StateNeed::Kv`]) hold keys
+//! and values; a layer that keeps recurrent state counts it per sequence
+//! ([`Allocated::recurrent_per_seq`]). Both the loader and [`predict`] get
+//! the declarations from the same place (`weights::declared_state`).
+//!
 //! The KV cache is not a weight: it depends on the context, so it is given
 //! per token ([`Allocated::kv_per_token`]) and sized when a session is made.
 //! It lives in blocks of [`BLOCK_SIZE`] tokens, and the pool is allocated
@@ -34,6 +39,7 @@
 //!
 //! [`Weights::allocated`]: crate::weights::Weights::allocated
 
+use crate::blocks::StateNeed;
 use crate::config::{Arch, Config};
 use crate::kv::BLOCK_SIZE;
 use crate::placement::{Place, Placement};
@@ -48,6 +54,11 @@ pub struct Allocated {
     /// Bytes of KV cache for each token of context (keys and values of the
     /// layers homed there).
     pub kv_per_token: BTreeMap<Place, u64>,
+    /// Bytes of recurrent state of one sequence (one copy), on the place of
+    /// the layers that keep it. Empty for a model without such layers. Unlike
+    /// the KV cache it does not depend on the context, only on how many
+    /// sequences run: see [`recurrent_pool_bytes`](Self::recurrent_pool_bytes).
+    pub recurrent_per_seq: BTreeMap<Place, u64>,
     /// Bytes of weights that stay in the GGUF files (streamed experts). They
     /// are not in `weights`: no RAM or GPU memory is held for them.
     pub disk: u64,
@@ -100,12 +111,22 @@ impl Allocated {
             .collect()
     }
 
+    /// Bytes of recurrent state per place for `n_seqs` sequences, each with
+    /// its state and one snapshot of it (two copies).
+    pub fn recurrent_pool_bytes(&self, n_seqs: u64) -> BTreeMap<Place, u64> {
+        self.recurrent_per_seq
+            .iter()
+            .map(|(p, b)| (*p, 2 * b * n_seqs))
+            .collect()
+    }
+
     /// Every place that holds anything.
     pub fn places(&self) -> Vec<Place> {
         let mut v: Vec<Place> = self
             .weights
             .keys()
             .chain(self.kv_per_token.keys())
+            .chain(self.recurrent_per_seq.keys())
             .copied()
             .collect();
         v.sort_unstable();
@@ -274,25 +295,65 @@ pub fn predict(cfg: &Config, shards: &[Shard], placement: &Placement) -> Allocat
     if tied && out != placement.of("token_embd.weight") {
         a.add_weights(out, embd_bytes);
     }
-    a.kv_per_token = kv_per_token(cfg, placement);
+    // what the layers' blocks would declare, as the loader finds when it
+    // builds them (a test checks the two agree)
+    let state = predict_state(cfg, placement);
+    a.kv_per_token = state.kv_per_token;
+    a.recurrent_per_seq = state.recurrent_per_seq;
     a
 }
 
-/// Bytes of KV cache per token on each place: keys and values of every
-/// layer homed there, in the cache's storage type: f16 on a GPU, f32 on the
-/// CPU (see [`crate::kv::storage_dtype`]).
-pub fn kv_per_token(cfg: &Config, placement: &Placement) -> BTreeMap<Place, u64> {
-    let per_layer = 2 * cfg.n_head_kv as u64 * cfg.head_dim as u64;
-    let mut m = BTreeMap::new();
-    for il in 0..cfg.n_layer {
+/// Count what the layers keep between steps, from what their blocks declare
+/// (`needs[layer]`): the keys and values of layers with a
+/// [`StateNeed::Kv`] go in [`Allocated::kv_per_token`], the buffers of
+/// [`StateNeed::Recurrent`] in [`Allocated::recurrent_per_seq`], each on the
+/// layer's home. A layer without such a need holds nothing. The loader
+/// ([`Weights::allocated`]) and [`predict`] both call this.
+///
+/// [`Weights::allocated`]: crate::weights::Weights::allocated
+pub(crate) fn add_state(a: &mut Allocated, placement: &Placement, needs: &[Vec<StateNeed>]) {
+    for (il, layer) in needs.iter().enumerate() {
         let home = placement.home(il);
-        let elem = match home {
-            Place::Cpu => 4,
-            Place::Cuda(_) => 2,
-        };
-        *m.entry(home).or_insert(0) += per_layer * elem;
+        for need in layer {
+            match need {
+                StateNeed::None => {}
+                StateNeed::Kv {
+                    n_kv_head,
+                    head_dim,
+                } => {
+                    let elem = match home {
+                        Place::Cpu => 4,
+                        Place::Cuda(_) => 2,
+                    };
+                    let bytes = 2 * *n_kv_head as u64 * *head_dim as u64 * elem;
+                    *a.kv_per_token.entry(home).or_insert(0) += bytes;
+                }
+                StateNeed::Recurrent { buffers } => {
+                    let bytes: u64 = buffers.iter().map(|b| b.bytes()).sum();
+                    if bytes > 0 {
+                        *a.recurrent_per_seq.entry(home).or_insert(0) += bytes;
+                    }
+                }
+            }
+        }
     }
-    m
+}
+
+/// Bytes of KV cache per token on each place: keys and values of every
+/// layer that keeps them and is homed there, in the cache's storage type:
+/// f16 on a GPU, f32 on the CPU (see [`crate::kv::storage_dtype`]).
+pub fn kv_per_token(cfg: &Config, placement: &Placement) -> BTreeMap<Place, u64> {
+    predict_state(cfg, placement).kv_per_token
+}
+
+/// The state part of [`predict`] alone.
+fn predict_state(cfg: &Config, placement: &Placement) -> Allocated {
+    let needs: Vec<Vec<StateNeed>> = (0..cfg.n_layer)
+        .map(|il| crate::weights::declared_state(cfg, il))
+        .collect();
+    let mut a = Allocated::default();
+    add_state(&mut a, placement, &needs);
+    a
 }
 
 /// A rough estimate of the temporary memory one forward pass needs on a
@@ -342,4 +403,82 @@ pub fn disk_scratch_bytes(cfg: &Config, a: &Allocated, n_ctx: u64) -> u64 {
 /// host row next to [`disk_scratch_bytes`], by the dry run and the load alike.
 pub fn expert_cache_bytes(a: &Allocated, budget: u64) -> u64 {
     budget.min(a.disk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recurrent::StateBuf;
+
+    fn kv(heads: usize, dim: usize) -> StateNeed {
+        StateNeed::Kv {
+            n_kv_head: heads,
+            head_dim: dim,
+        }
+    }
+
+    fn recurrent(elems: usize) -> StateNeed {
+        StateNeed::Recurrent {
+            buffers: vec![StateBuf::f32("s", elems), StateBuf::f32("c", 1)],
+        }
+    }
+
+    #[test]
+    fn only_layers_that_declare_kv_count_kv_and_state_counts_per_sequence() {
+        let mut p = Placement::single(Place::Cpu);
+        p.layer_home = vec![Place::Cuda(0), Place::Cuda(0), Place::Cpu, Place::Cuda(1)];
+        // a hybrid: attention, recurrent, recurrent, attention + recurrent
+        let needs = vec![
+            vec![kv(2, 8)],
+            vec![recurrent(10)],
+            vec![StateNeed::None, recurrent(20)],
+            vec![kv(2, 8), recurrent(30)],
+        ];
+        let mut a = Allocated::default();
+        add_state(&mut a, &p, &needs);
+        // keys and values: 2 (k, v) * 2 heads * 8 dim * 2 bytes on a GPU
+        assert_eq!(a.kv_per_token.get(&Place::Cuda(0)), Some(&64));
+        assert_eq!(a.kv_per_token.get(&Place::Cuda(1)), Some(&64));
+        // the recurrent layers 1 and 2 hold no KV, on the CPU nothing at all
+        assert_eq!(a.kv_per_token.get(&Place::Cpu), None);
+        // 4 bytes per element, each buffer and its counter
+        assert_eq!(a.recurrent_per_seq.get(&Place::Cuda(0)), Some(&44));
+        assert_eq!(a.recurrent_per_seq.get(&Place::Cpu), Some(&84));
+        assert_eq!(a.recurrent_per_seq.get(&Place::Cuda(1)), Some(&124));
+        // each sequence holds a state and a snapshot
+        let pool = a.recurrent_pool_bytes(3);
+        assert_eq!(pool.get(&Place::Cpu), Some(&(2 * 3 * 84)));
+    }
+
+    #[test]
+    fn kv_per_token_of_an_all_attention_model_is_unchanged() {
+        let cfg = Config {
+            arch: Arch::Qwen3,
+            n_layer: 3,
+            n_embd: 16,
+            n_head: 4,
+            n_head_kv: 2,
+            head_dim: 8,
+            rms_eps: 1e-6,
+            act: crate::config::Activation::Silu,
+            rope_interleaved: false,
+            rope_base: 10000.0,
+            rope_scale: 1.0,
+            rope_base_swa: 10000.0,
+            rope_scale_swa: 1.0,
+            sliding_window: None,
+            swa_layers: Vec::new(),
+            attn_scale: 1.0,
+            embed_scale: None,
+            logit_softcap: None,
+            n_expert: 0,
+            n_expert_used: 0,
+            n_ff_exp: 0,
+        };
+        let mut p = Placement::single(Place::Cpu);
+        p.layer_home = vec![Place::Cpu, Place::Cuda(0), Place::Cuda(0)];
+        let m = kv_per_token(&cfg, &p);
+        assert_eq!(m.get(&Place::Cpu), Some(&(2 * 2 * 8 * 4)));
+        assert_eq!(m.get(&Place::Cuda(0)), Some(&(2 * 2 * 2 * 8 * 2)));
+    }
 }
