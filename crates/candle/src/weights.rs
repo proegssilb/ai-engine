@@ -877,7 +877,11 @@ fn load_qwen4_layer(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Layer> 
             n_kv_head: c.n_head_kv,
             head_dim: c.head_dim,
             compress_ratio: q.compress_ratios[il],
+            rope_dim: q.rope_dim,
+            rope_base: c.rope_base,
+            rope_scale: c.rope_scale,
             rms_eps: c.rms_eps,
+            record: Default::default(),
         })
     };
     sublayers.push(Sublayer {
@@ -1426,7 +1430,26 @@ impl Weights {
             buffers: self.layers.iter().map(state_buffers).collect(),
             devices: devices.iter().map(|d| (*d).clone()).collect(),
         };
-        Ok(pool.with_state(layout))
+        // a sparse-attention layer also caches one indexer key per position
+        let aux: Vec<usize> = self
+            .layers
+            .iter()
+            .map(|l| l.find::<Qsa>().map_or(0, |q| q.indexer.head_dim))
+            .collect();
+        Ok(pool.with_aux(&aux)?.with_state(layout))
+    }
+
+    /// Test hook: the QSA block of `layer`'s sublayer `sub`.
+    pub(crate) fn qsa_block(&self, layer: usize, sub: usize) -> Result<&Qsa> {
+        let block = self
+            .layers
+            .get(layer)
+            .and_then(|l| l.sublayers.get(sub))
+            .map(|s| s.block.as_any());
+        match block.and_then(|b| b.downcast_ref::<Qsa>()) {
+            Some(q) => Ok(q),
+            None => bail!("layer {layer} sublayer {sub} is not a qsa block"),
+        }
     }
 
     /// Embeddings of `tokens`, `(n, n_embd)` f32, on the embeddings' place.
