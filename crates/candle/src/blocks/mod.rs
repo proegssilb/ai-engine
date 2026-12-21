@@ -97,8 +97,8 @@ pub(crate) struct Sublayer {
     /// The hyper-connection around the block (`qwen4exp`): its norm and
     /// gates make the block's input from the residual streams and say how
     /// the output is spread back over them. Then `pre_norm` and `post_norm`
-    /// are `None`, and [`Residual::Hyper`] does the work.
-    #[allow(dead_code)] // `Residual::Hyper` will read it (milestone 2x)
+    /// are `None`, and [`Residual::Hyper`] does the work. `None` in a
+    /// hyper model means a full-residual block (PLE): see [`Residual::Hyper`].
     pub(crate) hyper: Option<HyperMix>,
     /// Where the block runs. Not the layer's home for a hybrid layer
     /// (experts in RAM, attention on a GPU): the normalized hidden state is
@@ -125,33 +125,37 @@ impl Layer {
 
 /// How a sublayer's output joins the hidden state.
 ///
-/// This is the seam for residual schemes other than the plain one: a model
-/// with several residual streams (hyper-connections) keeps `N` streams,
-/// mixes them into the block's input and spreads the output back over them.
-/// `Weights::forward_batch` only calls [`start`](Self::start) and
-/// [`apply`](Self::apply).
+/// This is the seam for residual schemes other than the plain one.
+/// `Weights::forward_batch` only calls [`check`](Self::check),
+/// [`start`](Self::start) and [`apply`](Self::apply).
 pub(crate) enum Residual {
     /// `h = h + post_norm(block(pre_norm(h)))`
     Plain,
     /// `qwen4exp`: `streams` residual streams, `(rows, streams * n_embd)`,
-    /// stream-major. Each sublayer's [`HyperMix`] makes the block's input
-    /// and the weights that add its output to each stream; a sublayer
-    /// without one (PLE) adds its output to the streams as it is.
-    /// Not implemented yet: both methods fail with a clear error.
-    Hyper {
-        #[allow(dead_code)] // read by the forward pass (milestone 2x)
-        streams: usize,
-    },
+    /// stream-major (the embedding repeated `streams` times at the start).
+    ///
+    /// A sublayer with a [`HyperMix`] (the token mixer and the experts) is a
+    /// *single-input block*: the mix makes its input `(rows, n_embd)` from
+    /// the streams, the block runs, and its output `y` is added to every
+    /// stream `s` scaled by `2 * sigmoid(inject)[s]`.
+    ///
+    /// A sublayer with `hyper: None` (PLE) is a *full-residual block*: its
+    /// `forward` gets the streams as they are, `x` = `(rows, streams *
+    /// n_embd)` (no norm, no mix), and returns `(rows, streams * n_embd)`,
+    /// which is ADDED to the streams directly (no inject weights). The
+    /// layer's first sublayer is the PLE one, so the following mixers read
+    /// the streams with PLE added. A block's shape rule is thus: `hyper`
+    /// is `Some` -> `n_embd` in and out; `None` -> `streams * n_embd` in
+    /// and out.
+    Hyper { streams: usize },
 }
 
 impl Residual {
-    /// Fails if this residual scheme can't run yet. Called before a step
-    /// takes any resource, so the error leaves nothing to undo.
+    /// Fails if this residual scheme can't run. Called before a step takes
+    /// any resource, so the error leaves nothing to undo. (Every scheme
+    /// runs now; a block that isn't written fails in its own `forward`.)
     pub(crate) fn check(&self) -> Result<()> {
-        match self {
-            Residual::Plain => Ok(()),
-            Residual::Hyper { .. } => Err(not_implemented("hyper_connection")),
-        }
+        Ok(())
     }
 
     /// The hidden state a layer stack starts from, made from the embeddings
@@ -159,8 +163,8 @@ impl Residual {
     pub(crate) fn start(&self, h: Tensor) -> Result<Tensor> {
         match self {
             Residual::Plain => Ok(h),
-            // TODO(milestone 2x): `streams` copies of the embedding, side by side
-            Residual::Hyper { .. } => Err(not_implemented("hyper_connection")),
+            // every stream starts as the embedding
+            Residual::Hyper { streams } => h.repeat((1, *streams)),
         }
     }
 
@@ -172,11 +176,11 @@ impl Residual {
         sub: &Sublayer,
         cx: &mut StepCx<'_, '_>,
     ) -> Result<Tensor> {
+        let w = cx.weights;
+        let eps = w.cfg.rms_eps;
+        let home = cx.home;
         match self {
             Residual::Plain => {
-                let w = cx.weights;
-                let eps = w.cfg.rms_eps;
-                let home = cx.home;
                 let x = match &sub.pre_norm {
                     Some(n) => n.forward(&h, eps)?,
                     None => h.clone(),
@@ -195,9 +199,25 @@ impl Residual {
                 h + y
             }
             Residual::Hyper { .. } => {
-                // TODO(milestone 2x): sub.hyper.mix(h) -> block -> sub.hyper.spread
-                let _ = (h, sub, cx);
-                Err(not_implemented("hyper_connection"))
+                // the mix (and its inject weights) is computed at the home
+                let (x, inject_w) = match &sub.hyper {
+                    Some(hc) => {
+                        let (mixed, inject_w) = hc.pre(&h, eps)?;
+                        (mixed, Some(inject_w))
+                    }
+                    // a full-residual block reads the streams as they are
+                    None => (h.clone(), None),
+                };
+                cx.timing.lap(Phase::Other, w.device(home));
+                let x = w.move_to(x, home, sub.place)?;
+                let y = sub.block.forward(&x, cx)?;
+                cx.timing
+                    .lap(Phase::of(sub.block.kind()), w.device(sub.place));
+                let y = w.move_to(y, sub.place, home)?;
+                match (&sub.hyper, inject_w) {
+                    (Some(hc), Some(inject_w)) => hc.inject(&h, &y, &inject_w),
+                    _ => h + y,
+                }
             }
         }
     }

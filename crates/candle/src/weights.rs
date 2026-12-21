@@ -1759,10 +1759,8 @@ impl Weights {
         }
         let h = self.move_to(h, at, self.out_place)?;
         let index = Tensor::from_slice(&last_rows, last_rows.len(), self.device(self.out_place))?;
-        let Some(output_norm) = &self.output_norm else {
-            bail!("this model has no output norm (its head is not written yet)");
-        };
-        let last = ops::rms_norm(&h.index_select(&index, 0)?, output_norm, c.rms_eps)?;
+        let rows = h.index_select(&index, 0)?;
+        let last = self.head_norm(&rows)?;
         let mut logits = self.output.forward(&last)?.to_dtype(DType::F32)?;
         if let Some(cap) = c.logit_softcap {
             logits = ((logits / f64::from(cap))?.tanh()? * f64::from(cap))?;
@@ -1844,6 +1842,73 @@ impl Weights {
             .to_dtype(DType::F32)?;
         pool.finish_step(&mut *work[0].kv, start + n);
         Ok(y)
+    }
+
+    /// What comes before the output matrix: the output norm, or for
+    /// `qwen4exp` the head's hyper-connection mix of the streams
+    /// (`(rows, streams * n_embd)` in, `(rows, n_embd)` out).
+    fn head_norm(&self, rows: &Tensor) -> Result<Tensor> {
+        match (&self.output_norm, &self.hyper_head, &self.residual) {
+            (Some(n), _, _) => ops::rms_norm(rows, n, self.cfg.rms_eps),
+            (None, Some(head), Residual::Hyper { streams }) => {
+                head.mix(rows, *streams, self.cfg.rms_eps)
+            }
+            _ => bail!("this model has neither an output norm nor a head mixer"),
+        }
+    }
+
+    /// Test hook: the head mixer on `h`, `(rows, streams * n_embd)`, on the CPU.
+    pub(crate) fn run_head(&self, h: &Tensor) -> Result<Tensor> {
+        let h = self.move_to(h.clone(), Place::Cpu, self.out_place)?;
+        let y = self.head_norm(&h)?;
+        self.move_to(y, self.out_place, Place::Cpu)
+    }
+
+    /// Test hook: `sub`'s hyper-connection of `layer` on the streams `h`,
+    /// `(rows, streams * n_embd)`: `(mixed, inject_w)` on the CPU.
+    pub(crate) fn run_hyper_pre(
+        &self,
+        layer: usize,
+        sub: usize,
+        h: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        let hc = self.hyper_of(layer, sub)?;
+        let home = self.homes[layer];
+        let h = self.move_to(h.clone(), Place::Cpu, home)?;
+        let (m, w) = hc.pre(&h, self.cfg.rms_eps)?;
+        Ok((
+            self.move_to(m, home, Place::Cpu)?,
+            self.move_to(w, home, Place::Cpu)?,
+        ))
+    }
+
+    /// Test hook: the residual after `sub` of `layer` added its output `y`
+    /// (`(rows, n_embd)`) with `inject_w` to the streams `h`; on the CPU.
+    pub(crate) fn run_hyper_inject(
+        &self,
+        layer: usize,
+        sub: usize,
+        h: &Tensor,
+        y: &Tensor,
+        inject_w: &Tensor,
+    ) -> Result<Tensor> {
+        let hc = self.hyper_of(layer, sub)?;
+        let home = self.homes[layer];
+        let m = |t: &Tensor| self.move_to(t.clone(), Place::Cpu, home);
+        let out = hc.inject(&m(h)?, &m(y)?, &m(inject_w)?)?;
+        self.move_to(out, home, Place::Cpu)
+    }
+
+    fn hyper_of(&self, layer: usize, sub: usize) -> Result<&HyperMix> {
+        match self
+            .layers
+            .get(layer)
+            .and_then(|l| l.sublayers.get(sub))
+            .and_then(|s| s.hyper.as_ref())
+        {
+            Some(hc) => Ok(hc),
+            None => bail!("sublayer {sub} of layer {layer} has no hyper-connection"),
+        }
     }
 
     /// Test hook: the norm that comes before `layer`'s sublayer `sub`'s block

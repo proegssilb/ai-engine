@@ -622,6 +622,50 @@ impl Model {
         w.sublayer_pre_norm(layer, sub, h).map_err(err)
     }
 
+    /// Test hook: the hyper-connection of layer `layer`'s sublayer `sub` on
+    /// the residual streams `h`, `(rows, streams * n_embd)`: returns the
+    /// block's input `(rows, n_embd)` and the injection weights `(rows,
+    /// streams)`.
+    #[doc(hidden)]
+    pub fn hyper_pre(
+        &self,
+        layer: usize,
+        sub: usize,
+        h: &candle_core::Tensor,
+    ) -> Result<(candle_core::Tensor, candle_core::Tensor)> {
+        let Engine::Own(w) = &self.engine else {
+            return Err(Error("blocks need the engine's own model code".into()));
+        };
+        w.run_hyper_pre(layer, sub, h).map_err(err)
+    }
+
+    /// Test hook: the streams after the block of `layer`'s sublayer `sub`
+    /// added its output `y`, `(rows, n_embd)`, with `inject_w` to `h`.
+    #[doc(hidden)]
+    pub fn hyper_inject(
+        &self,
+        layer: usize,
+        sub: usize,
+        h: &candle_core::Tensor,
+        y: &candle_core::Tensor,
+        inject_w: &candle_core::Tensor,
+    ) -> Result<candle_core::Tensor> {
+        let Engine::Own(w) = &self.engine else {
+            return Err(Error("blocks need the engine's own model code".into()));
+        };
+        w.run_hyper_inject(layer, sub, h, y, inject_w).map_err(err)
+    }
+
+    /// Test hook: the head mixer (the final hyper-connection) on `h`,
+    /// `(rows, streams * n_embd)`, giving what the output matrix reads.
+    #[doc(hidden)]
+    pub fn hyper_head(&self, h: &candle_core::Tensor) -> Result<candle_core::Tensor> {
+        let Engine::Own(w) = &self.engine else {
+            return Err(Error("blocks need the engine's own model code".into()));
+        };
+        w.run_head(h).map_err(err)
+    }
+
     /// Run `f` on our thread pool, if we have one.
     fn run<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
         match &self.pool {
