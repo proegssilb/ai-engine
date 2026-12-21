@@ -2,13 +2,18 @@
 
 use crate::MoeMode;
 use crate::accounting::{self, Allocated};
+use crate::blocks::attention::{Attention, Qkv, fused_qkv_enabled};
+use crate::blocks::dense_ffn::DenseFfn;
+use crate::blocks::moe::{FusedMoeFfn, MoeFfn};
+use crate::blocks::step::{
+    DecodeGroup, DecodeTables, Phase, SeqTables, Span, StepCx, StepTiming, Tables,
+};
+use crate::blocks::{Block, Layer, Residual, RmsNorm, StateNeed, Sublayer};
 use crate::cache::CacheStats;
 use crate::config::{Arch, Config};
 use crate::fused::FusedMoe;
 use crate::kv::{BLOCK_SIZE, BlockPool, SeqKv};
-use crate::moe::{
-    ChunkedMat, DiskCache, GpuStack, Moe, StackSource, fused_moe_prefill_rows, split_experts,
-};
+use crate::moe::{ChunkedMat, DiskCache, GpuStack, Moe, StackSource, split_experts};
 use crate::ops;
 use crate::placement::{Devices, Place, Placement};
 use crate::reader::{AdvisedFile, ReaderPool, Threaded};
@@ -445,223 +450,6 @@ impl<'a> Loader<'a> {
     }
 }
 
-/// The query, key and value projections: three matrices, or one with their
-/// rows stacked (q, then k, then v) when they share a type and a place, which
-/// is one quantize-and-multiply instead of three. Each output row is the
-/// same product either way.
-enum Qkv {
-    Split {
-        wq: QMatMul,
-        wk: QMatMul,
-        wv: QMatMul,
-    },
-    Fused {
-        w: QMatMul,
-        q_dim: usize,
-        kv_dim: usize,
-    },
-}
-
-impl Qkv {
-    /// `(q, k, v)` for the rows `x`, each `(rows, dim)`.
-    fn forward(&self, x: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
-        match self {
-            Qkv::Split { wq, wk, wv } => Ok((wq.forward(x)?, wk.forward(x)?, wv.forward(x)?)),
-            Qkv::Fused { w, q_dim, kv_dim } => {
-                let y = w.forward(x)?;
-                // one row is a contiguous run, so its slices are views
-                Ok((
-                    y.narrow(1, 0, *q_dim)?,
-                    y.narrow(1, *q_dim, *kv_dim)?,
-                    y.narrow(1, q_dim + kv_dim, *kv_dim)?,
-                ))
-            }
-        }
-    }
-}
-
-/// Whether to stack q, k and v into one matrix (`AIE_CANDLE_FUSED_QKV=0`
-/// turns it off, to compare).
-fn fused_qkv_enabled() -> bool {
-    std::env::var("AIE_CANDLE_FUSED_QKV").is_ok_and(|v| v != "0")
-        || std::env::var_os("AIE_CANDLE_FUSED_QKV").is_none()
-}
-
-/// Attention weights of one layer.
-struct Attention {
-    qkv: Qkv,
-    wo: QMatMul,
-    /// Per-head RMS norms of the queries and keys (Qwen 3, Gemma 3).
-    q_norm: Option<Tensor>,
-    k_norm: Option<Tensor>,
-}
-
-/// The feed-forward block of one layer.
-enum Ffn {
-    Dense {
-        gate: QMatMul,
-        up: QMatMul,
-        down: QMatMul,
-    },
-    /// Experts run as jobs on the CPU's thread pool.
-    Moe(Moe),
-    /// Experts on a CUDA device, run by candle's fused kernel. It takes the
-    /// stacked expert tensors as they are, so nothing is cut or copied.
-    FusedMoe(FusedMoe),
-}
-
-struct Layer {
-    attn_norm: Tensor,
-    attn: Attention,
-    /// Gemma 3 normalizes the attention output again before adding it back.
-    attn_post_norm: Option<Tensor>,
-    ffn_norm: Tensor,
-    ffn: Ffn,
-    /// Where `ffn` runs. Not the layer's home for a hybrid layer (experts in
-    /// RAM, attention on a GPU): the normalized hidden state is sent there
-    /// and the result sent back.
-    ffn_place: Place,
-    /// And the feed-forward output.
-    ffn_post_norm: Option<Tensor>,
-}
-
-/// What one sequence of a batch needs on one place: its mask, and its
-/// positions in the pool as runs of rows. A sequence that
-/// is in the batch's [`DecodeTables`] has none of it.
-struct SeqTables {
-    mask_full: Option<Tensor>,
-    mask_swa: Option<Tensor>,
-    blocks: Option<Vec<(usize, usize)>>,
-}
-
-/// What a group of decoding sequences of similar length needs on one place,
-/// so that their attention runs as one batched operation per layer: one write
-/// of all their new keys and values, one gather of all their caches (padded
-/// to the longest of the group), one matrix product.
-struct DecodeGroup {
-    /// Which spans these are, in order.
-    spans: Vec<usize>,
-    /// The batch rows of these spans; `None` when they are all the rows, in
-    /// order.
-    rows: Option<Tensor>,
-    /// Pool rows to write (see `BlockPool::row_index`).
-    write: Tensor,
-    /// Pool rows to read, padded (see `BlockPool::gather_index`).
-    gather: Tensor,
-    /// Each sequence's length, the new position included (U32), and the
-    /// longest: what `aie_kernels::decode_attention` reads `gather` with.
-    lens: Tensor,
-    max_len: usize,
-    mask_full: Option<Tensor>,
-    mask_swa: Option<Tensor>,
-}
-
-/// The fewest new tokens of one sequence for which prefill attention goes to
-/// llama.cpp's flash-attention kernel (`aie_kernels::prefill_attention`)
-/// instead of candle's matmul, mask and softmax. `AIE_CANDLE_PREFILL_ATTN=candle`
-/// keeps candle's ops (read once).
-const PREFILL_ATTN_MIN_TOKENS: usize = 32;
-
-fn prefill_attn_kernel() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("AIE_CANDLE_PREFILL_ATTN").map_or(true, |v| v.trim() != "candle")
-    })
-}
-
-/// The sequences that add one token each (decoding), in groups whose longest
-/// cache is at most twice the shortest, so that padding to the longest costs
-/// less than twice the real work. Built once per step.
-struct DecodeTables {
-    groups: Vec<DecodeGroup>,
-    /// The spans of all groups, in the order of the outputs.
-    spans: Vec<usize>,
-    /// Puts the outputs, decode ones last, back in row order; `None` when
-    /// they already are.
-    unpermute: Option<Tensor>,
-}
-
-/// Rotation tables and masks for one place, built once per forward pass.
-/// They are tensors, so each device that runs layers needs its own.
-struct Tables {
-    /// One row per token of the whole batch, each at its own position.
-    rope_full: (Tensor, Tensor),
-    rope_swa: Option<(Tensor, Tensor)>,
-    /// One entry per sequence of the batch, in order.
-    seqs: Vec<SeqTables>,
-    /// The decoding sequences, when there are enough to batch.
-    decode: Option<DecodeTables>,
-}
-
-/// What a step spends its time on, for the `AIE_CANDLE_STEP_TIMING` log.
-#[derive(Clone, Copy)]
-enum Phase {
-    Attention,
-    Ffn,
-    Logits,
-    Other,
-}
-
-/// Per-step timing, printed to stderr when `AIE_CANDLE_STEP_TIMING` is set.
-/// The device is synchronized at every lap, so the times are the work's own
-/// and not the queueing of asynchronous GPU calls; leave it off for speed.
-struct StepTiming {
-    on: bool,
-    t0: std::time::Instant,
-    last: std::time::Instant,
-    spent: [std::time::Duration; 4],
-}
-
-impl StepTiming {
-    fn new() -> Self {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on = *ON.get_or_init(|| std::env::var_os("AIE_CANDLE_STEP_TIMING").is_some());
-        let now = std::time::Instant::now();
-        StepTiming {
-            on,
-            t0: now,
-            last: now,
-            spent: Default::default(),
-        }
-    }
-
-    /// Charge the time since the last lap to `phase`.
-    fn lap(&mut self, phase: Phase, device: &Device) {
-        if !self.on {
-            return;
-        }
-        let _ = device.synchronize();
-        let now = std::time::Instant::now();
-        self.spent[phase as usize] += now - self.last;
-        self.last = now;
-    }
-
-    fn report(&self, seqs: usize, rows: usize) {
-        if self.on {
-            let ms = |p: Phase| self.spent[p as usize].as_secs_f64() * 1e3;
-            eprintln!(
-                "candle step: {seqs} seqs {rows} rows, total {:.1} ms: attention (kv write+gather) {:.1}, ffn/moe {:.1}, logits+host copy {:.1}, other {:.1}",
-                self.t0.elapsed().as_secs_f64() * 1e3,
-                ms(Phase::Attention),
-                ms(Phase::Ffn),
-                ms(Phase::Logits),
-                ms(Phase::Other),
-            );
-        }
-    }
-}
-
-/// One sequence's share of a batch: where it starts in the sequence, and
-/// which rows of the batch's matrices are its tokens.
-struct Span {
-    /// The first position of the new tokens in the sequence.
-    start: usize,
-    /// The first row of the sequence in the batch.
-    row: usize,
-    /// How many new tokens.
-    n: usize,
-}
-
 /// One sequence's part of a batch step: its cache, the tokens to add to it,
 /// and whether the caller wants the logits after the last of them.
 pub struct SeqWork<'a> {
@@ -692,6 +480,8 @@ pub struct Weights {
     /// Llama 3's per-frequency divisors, if the file has them.
     rope_freqs: Option<Vec<f32>>,
     layers: Vec<Layer>,
+    /// How a sublayer's output joins the hidden state.
+    residual: Residual,
     alloc: Allocated,
     /// How many times a tensor crossed from one place to another.
     transfers: AtomicUsize,
@@ -699,6 +489,276 @@ pub struct Weights {
     expert_cache: Arc<DiskCache>,
     /// Which experts the router picked, for the cache and the profile.
     usage: Option<Arc<Usage>>,
+}
+
+/// What loading one layer needs besides the files: the model's settings and
+/// the shared state of the experts.
+struct LayerEnv<'a> {
+    c: &'a Config,
+    placement: &'a Placement,
+    devices: &'a Devices,
+    moe: MoeMode,
+    usage: &'a Option<Arc<Usage>>,
+    expert_cache: &'a Arc<DiskCache>,
+}
+
+/// The choices that depend on the model's architecture, in one place. The
+/// loader asks this once per layer; nothing else (the forward pass least of
+/// all) looks at `Config::arch`. Sizes, expert counts and the sliding
+/// pattern are not choices: they come from the file's metadata.
+struct LayerPlan {
+    /// Per-head norms on the queries and keys.
+    qk_norms: bool,
+    /// Gemma 3 normalizes each sublayer's output again before adding it back.
+    post_norms: bool,
+    /// Gemma 3 scales the queries, the others the scores.
+    scale_queries: bool,
+    /// The feed-forward block is routed experts, run where the placement
+    /// puts the layer's experts.
+    moe_ffn: bool,
+}
+
+impl LayerPlan {
+    fn of(c: &Config) -> LayerPlan {
+        LayerPlan {
+            qk_norms: matches!(c.arch, Arch::Qwen3 | Arch::Qwen3Moe | Arch::Gemma3),
+            post_norms: c.arch == Arch::Gemma3,
+            scale_queries: c.arch == Arch::Gemma3,
+            moe_ffn: c.arch == Arch::Qwen3Moe,
+        }
+    }
+}
+
+/// Layer `il` as its list of sublayers: attention, then the feed-forward
+/// block.
+fn load_layer(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Layer> {
+    let c = env.c;
+    let plan = LayerPlan::of(c);
+    let name = |s: &str| format!("blk.{il}.{s}");
+    let q_dim = c.n_head * c.head_dim;
+    let kv_dim = c.n_head_kv * c.head_dim;
+    let norm = |l: &mut Loader, what: &str| -> Result<RmsNorm> {
+        Ok(RmsNorm {
+            weight: l.f32(&name(what), &[c.n_embd])?,
+        })
+    };
+
+    let attention = Attention {
+        qkv: l.qkv(il, q_dim, kv_dim, c.n_embd)?,
+        wo: l.matmul(&name("attn_output.weight"), c.n_embd, q_dim)?,
+        q_norm: if plan.qk_norms {
+            Some(l.f32(&name("attn_q_norm.weight"), &[c.head_dim])?)
+        } else {
+            None
+        },
+        k_norm: if plan.qk_norms {
+            Some(l.f32(&name("attn_k_norm.weight"), &[c.head_dim])?)
+        } else {
+            None
+        },
+        n_head: c.n_head,
+        n_kv_head: c.n_head_kv,
+        head_dim: c.head_dim,
+        rms_eps: c.rms_eps,
+        window: if c.is_sliding(il) {
+            c.sliding_window
+        } else {
+            None
+        },
+        interleaved: c.rope_interleaved,
+        scale_queries: plan.scale_queries,
+        attn_scale: c.attn_scale,
+    };
+    let (ffn, ffn_place): (Box<dyn Block>, Place) = if plan.moe_ffn {
+        (moe_block(l, env, il)?, env.placement.experts_place(il))
+    } else {
+        // the width is whatever the gate matrix says
+        let gate_info = l
+            .info(&name("ffn_gate.weight"))
+            .ok_or_else(|| Error::msg(format!("no tensor {:?}", name("ffn_gate.weight"))))?;
+        let ff = *gate_info.dims.get(1).unwrap_or(&0) as usize;
+        let block = DenseFfn {
+            gate: l.matmul(&name("ffn_gate.weight"), ff, c.n_embd)?,
+            up: l.matmul(&name("ffn_up.weight"), ff, c.n_embd)?,
+            down: l.matmul(&name("ffn_down.weight"), c.n_embd, ff)?,
+            act: c.act,
+        };
+        (Box::new(block), env.placement.home(il))
+    };
+    let attn_pre = norm(l, "attn_norm.weight")?;
+    let ffn_pre = norm(l, "ffn_norm.weight")?;
+    let (attn_post, ffn_post) = if plan.post_norms {
+        (
+            Some(norm(l, "post_attention_norm.weight")?),
+            Some(norm(l, "post_ffw_norm.weight")?),
+        )
+    } else {
+        (None, None)
+    };
+    let home = env.placement.home(il);
+    Ok(Layer {
+        sublayers: vec![
+            Sublayer {
+                pre_norm: Some(attn_pre),
+                block: Box::new(attention),
+                post_norm: attn_post,
+                place: home,
+            },
+            Sublayer {
+                pre_norm: Some(ffn_pre),
+                block: ffn,
+                post_norm: ffn_post,
+                place: ffn_place,
+            },
+        ],
+    })
+}
+
+/// The routed-experts feed-forward block of layer `il`, laid out as the
+/// placement says (fused kernel on a GPU, resident, on disk, or split).
+fn moe_block(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Box<dyn Block>> {
+    let LayerEnv {
+        c,
+        placement,
+        devices,
+        moe,
+        usage,
+        expert_cache,
+    } = env;
+    let moe = *moe;
+    let expert_cache = *expert_cache;
+    let name = |s: &str| format!("blk.{il}.{s}");
+    let wrap = |m: Moe| -> Box<dyn Block> { Box::new(MoeFfn { moe: m, act: c.act }) };
+    let fused = |m: FusedMoe| -> Box<dyn Block> { Box::new(FusedMoeFfn { moe: m }) };
+    Ok({
+        let ff = c.n_ff_exp;
+        let router = l.f32(&name("ffn_gate_inp.weight"), &[c.n_expert, c.n_embd])?;
+        let (gate_dims, down_dims) = ([c.n_expert, ff, c.n_embd], [c.n_expert, c.n_embd, ff]);
+        if devices.get(placement.experts_place(il))?.is_cuda() {
+            // The fused kernel reads the stacks as they are. All of
+            // them stay in memory, so loading counted them once.
+            // The kernel routes on the GPU and tells the host
+            // nothing, so this layer's usage is unknown, not zero.
+            if let Some(u) = &usage {
+                u.mark_uncounted(il);
+            }
+            let (gate_experts, _) = l.experts(&name("ffn_gate_exps.weight"), gate_dims)?;
+            let (up_experts, _) = l.experts(&name("ffn_up_exps.weight"), gate_dims)?;
+            let (down_experts, _) = l.experts(&name("ffn_down_exps.weight"), down_dims)?;
+            fused(FusedMoe {
+                gate: Linear::new(router, None),
+                gate_experts: Arc::new(gate_experts),
+                up_experts: Arc::new(up_experts),
+                down_experts: Arc::new(down_experts),
+                // Qwen 3 MoE: SiLU, and the chosen experts' weights
+                // are divided by their sum (llama.cpp's
+                // `expert_weights_norm`)
+                act: candle_nn::Activation::Silu,
+                norm_topk_prob: true,
+                num_experts_per_tok: c.n_expert_used,
+                // the kernel's prefill path takes F16 (a V100 has no
+                // BF16); it rounds its input to this itself
+                dtype: DType::F16,
+            })
+        } else if placement.cold_experts_of(il).is_some() || placement.gpu_experts_of(il).is_some()
+        {
+            // Some experts resident, some in the file (phase 4c),
+            // some on GPUs (phase 4e).
+            if moe != MoeMode::OneJob {
+                bail!("experts on disk or on a GPU need the one-job MoE mode");
+            }
+            let none = BTreeSet::new();
+            let cold = placement.cold_experts_of(il).unwrap_or(&none);
+            let none = BTreeMap::new();
+            let on_gpu = placement.gpu_experts_of(il).unwrap_or(&none);
+            l.alloc
+                .add_weights(Place::Cpu, 4 * router.elem_count() as u64);
+            let (gate, g) =
+                l.experts_split(&name("ffn_gate_exps.weight"), gate_dims, cold, on_gpu)?;
+            let (up, u) = l.experts_split(&name("ffn_up_exps.weight"), gate_dims, cold, on_gpu)?;
+            let (down, d) =
+                l.experts_split(&name("ffn_down_exps.weight"), down_dims, cold, on_gpu)?;
+            let resident = g
+                .into_iter()
+                .zip(u)
+                .zip(d)
+                .map(|((g, u), d)| Some((g?, u?, d?)))
+                .collect();
+            let mut gpu_g = l.experts_gpu(&name("ffn_gate_exps.weight"), gate_dims, on_gpu)?;
+            let mut gpu_u = l.experts_gpu(&name("ffn_up_exps.weight"), gate_dims, on_gpu)?;
+            let mut gpu_d = l.experts_gpu(&name("ffn_down_exps.weight"), down_dims, on_gpu)?;
+            let mut stacks = Vec::new();
+            for (place, (ids, g)) in std::mem::take(&mut gpu_g) {
+                let (Some((_, u)), Some((_, d))) = (gpu_u.remove(&place), gpu_d.remove(&place))
+                else {
+                    bail!("layer {il}: the GPU experts' stacks differ");
+                };
+                stacks.push(GpuStack::new(
+                    devices.get(place)?,
+                    c.n_expert,
+                    &ids,
+                    [g, u, d],
+                )?);
+            }
+            wrap(counted(
+                Moe::new_split(
+                    router,
+                    [gate, up, down],
+                    resident,
+                    c.n_expert_used,
+                    il,
+                    expert_cache.clone(),
+                )?
+                .with_gpu(stacks),
+                il,
+                usage,
+            ))
+        } else if placement.is_disk(&name("ffn_gate_exps.weight")) {
+            if moe != MoeMode::OneJob {
+                bail!("experts on disk need the one-job MoE mode");
+            }
+            // the router's host copy (see `Moe`)
+            l.alloc
+                .add_weights(Place::Cpu, 4 * router.elem_count() as u64);
+            let gate = l.experts_on_disk(&name("ffn_gate_exps.weight"), gate_dims)?;
+            let up = l.experts_on_disk(&name("ffn_up_exps.weight"), gate_dims)?;
+            let down = l.experts_on_disk(&name("ffn_down_exps.weight"), down_dims)?;
+            wrap(counted(
+                Moe::new_streamed(
+                    router,
+                    gate,
+                    up,
+                    down,
+                    c.n_expert_used,
+                    il,
+                    expert_cache.clone(),
+                )?,
+                il,
+                usage,
+            ))
+        } else {
+            // the router's host copy (see `Moe`)
+            l.alloc
+                .add_weights(Place::Cpu, 4 * router.elem_count() as u64);
+            // The chunks hold their own copy of the weights (candle
+            // builds typed blocks from raw bytes), so chunk each
+            // stacked tensor straight away and drop it before reading
+            // the next one. Holding a stack next to its chunks would
+            // double the memory of the experts.
+            let mut experts = |what: &str, dims: [usize; 3]| {
+                let (stack, place) = l.experts(&name(what), dims)?;
+                split_experts(stack, moe, &devices.get(place)?)
+            };
+            let gate = experts("ffn_gate_exps.weight", gate_dims)?;
+            let up = experts("ffn_up_exps.weight", gate_dims)?;
+            let down = experts("ffn_down_exps.weight", down_dims)?;
+            wrap(counted(
+                Moe::new(router, gate, up, down, c.n_expert_used)?,
+                il,
+                usage,
+            ))
+        }
+    })
 }
 
 impl Weights {
@@ -781,9 +841,6 @@ impl Weights {
                 drop_page_cache: disk.drop_page_cache,
             });
         }
-        let q_dim = c.n_head * c.head_dim;
-        let kv_dim = c.n_head_kv * c.head_dim;
-
         let tok_embd = l.read_at("token_embd.weight", embd_place)?;
         l.alloc
             .add_weights(embd_place, tok_embd.storage_size_in_bytes() as u64);
@@ -811,193 +868,36 @@ impl Weights {
             None
         };
 
+        let env = LayerEnv {
+            c,
+            placement,
+            devices,
+            moe,
+            usage: &usage,
+            expert_cache: &expert_cache,
+        };
         let mut layers = Vec::with_capacity(c.n_layer);
         for il in 0..c.n_layer {
-            let name = |s: &str| format!("blk.{il}.{s}");
-            let gemma = c.arch == Arch::Gemma3;
-            let qk_norms = matches!(c.arch, Arch::Qwen3 | Arch::Qwen3Moe | Arch::Gemma3);
-            let attn = Attention {
-                qkv: l.qkv(il, q_dim, kv_dim, c.n_embd)?,
-                wo: l.matmul(&name("attn_output.weight"), c.n_embd, q_dim)?,
-                q_norm: if qk_norms {
-                    Some(l.f32(&name("attn_q_norm.weight"), &[c.head_dim])?)
-                } else {
-                    None
-                },
-                k_norm: if qk_norms {
-                    Some(l.f32(&name("attn_k_norm.weight"), &[c.head_dim])?)
-                } else {
-                    None
-                },
-            };
-            let ffn = if c.arch == Arch::Qwen3Moe {
-                let ff = c.n_ff_exp;
-                let router = l.f32(&name("ffn_gate_inp.weight"), &[c.n_expert, c.n_embd])?;
-                let (gate_dims, down_dims) =
-                    ([c.n_expert, ff, c.n_embd], [c.n_expert, c.n_embd, ff]);
-                if devices.get(placement.experts_place(il))?.is_cuda() {
-                    // The fused kernel reads the stacks as they are. All of
-                    // them stay in memory, so loading counted them once.
-                    // The kernel routes on the GPU and tells the host
-                    // nothing, so this layer's usage is unknown, not zero.
-                    if let Some(u) = &usage {
-                        u.mark_uncounted(il);
-                    }
-                    let (gate_experts, _) = l.experts(&name("ffn_gate_exps.weight"), gate_dims)?;
-                    let (up_experts, _) = l.experts(&name("ffn_up_exps.weight"), gate_dims)?;
-                    let (down_experts, _) = l.experts(&name("ffn_down_exps.weight"), down_dims)?;
-                    Ffn::FusedMoe(FusedMoe {
-                        gate: Linear::new(router, None),
-                        gate_experts: Arc::new(gate_experts),
-                        up_experts: Arc::new(up_experts),
-                        down_experts: Arc::new(down_experts),
-                        // Qwen 3 MoE: SiLU, and the chosen experts' weights
-                        // are divided by their sum (llama.cpp's
-                        // `expert_weights_norm`)
-                        act: candle_nn::Activation::Silu,
-                        norm_topk_prob: true,
-                        num_experts_per_tok: c.n_expert_used,
-                        // the kernel's prefill path takes F16 (a V100 has no
-                        // BF16); it rounds its input to this itself
-                        dtype: DType::F16,
-                    })
-                } else if placement.cold_experts_of(il).is_some()
-                    || placement.gpu_experts_of(il).is_some()
+            layers.push(load_layer(&mut l, &env, il)?);
+        }
+        // the KV pool is one shape for every layer: refuse blocks that need another
+        for (il, layer) in layers.iter().enumerate() {
+            for sub in &layer.sublayers {
+                if let StateNeed::Kv {
+                    n_kv_head,
+                    head_dim,
+                } = sub.block.state()
+                    && (n_kv_head, head_dim) != (c.n_head_kv, c.head_dim)
                 {
-                    // Some experts resident, some in the file (phase 4c),
-                    // some on GPUs (phase 4e).
-                    if moe != MoeMode::OneJob {
-                        bail!("experts on disk or on a GPU need the one-job MoE mode");
-                    }
-                    let none = BTreeSet::new();
-                    let cold = placement.cold_experts_of(il).unwrap_or(&none);
-                    let none = BTreeMap::new();
-                    let on_gpu = placement.gpu_experts_of(il).unwrap_or(&none);
-                    l.alloc
-                        .add_weights(Place::Cpu, 4 * router.elem_count() as u64);
-                    let (gate, g) =
-                        l.experts_split(&name("ffn_gate_exps.weight"), gate_dims, cold, on_gpu)?;
-                    let (up, u) =
-                        l.experts_split(&name("ffn_up_exps.weight"), gate_dims, cold, on_gpu)?;
-                    let (down, d) =
-                        l.experts_split(&name("ffn_down_exps.weight"), down_dims, cold, on_gpu)?;
-                    let resident = g
-                        .into_iter()
-                        .zip(u)
-                        .zip(d)
-                        .map(|((g, u), d)| Some((g?, u?, d?)))
-                        .collect();
-                    let mut gpu_g =
-                        l.experts_gpu(&name("ffn_gate_exps.weight"), gate_dims, on_gpu)?;
-                    let mut gpu_u =
-                        l.experts_gpu(&name("ffn_up_exps.weight"), gate_dims, on_gpu)?;
-                    let mut gpu_d =
-                        l.experts_gpu(&name("ffn_down_exps.weight"), down_dims, on_gpu)?;
-                    let mut stacks = Vec::new();
-                    for (place, (ids, g)) in std::mem::take(&mut gpu_g) {
-                        let (Some((_, u)), Some((_, d))) =
-                            (gpu_u.remove(&place), gpu_d.remove(&place))
-                        else {
-                            bail!("layer {il}: the GPU experts' stacks differ");
-                        };
-                        stacks.push(GpuStack::new(
-                            devices.get(place)?,
-                            c.n_expert,
-                            &ids,
-                            [g, u, d],
-                        )?);
-                    }
-                    Ffn::Moe(counted(
-                        Moe::new_split(
-                            router,
-                            [gate, up, down],
-                            resident,
-                            c.n_expert_used,
-                            il,
-                            expert_cache.clone(),
-                        )?
-                        .with_gpu(stacks),
-                        il,
-                        &usage,
-                    ))
-                } else if placement.is_disk(&name("ffn_gate_exps.weight")) {
-                    if moe != MoeMode::OneJob {
-                        bail!("experts on disk need the one-job MoE mode");
-                    }
-                    // the router's host copy (see `Moe`)
-                    l.alloc
-                        .add_weights(Place::Cpu, 4 * router.elem_count() as u64);
-                    let gate = l.experts_on_disk(&name("ffn_gate_exps.weight"), gate_dims)?;
-                    let up = l.experts_on_disk(&name("ffn_up_exps.weight"), gate_dims)?;
-                    let down = l.experts_on_disk(&name("ffn_down_exps.weight"), down_dims)?;
-                    Ffn::Moe(counted(
-                        Moe::new_streamed(
-                            router,
-                            gate,
-                            up,
-                            down,
-                            c.n_expert_used,
-                            il,
-                            expert_cache.clone(),
-                        )?,
-                        il,
-                        &usage,
-                    ))
-                } else {
-                    // the router's host copy (see `Moe`)
-                    l.alloc
-                        .add_weights(Place::Cpu, 4 * router.elem_count() as u64);
-                    // The chunks hold their own copy of the weights (candle
-                    // builds typed blocks from raw bytes), so chunk each
-                    // stacked tensor straight away and drop it before reading
-                    // the next one. Holding a stack next to its chunks would
-                    // double the memory of the experts.
-                    let mut experts = |what: &str, dims: [usize; 3]| {
-                        let (stack, place) = l.experts(&name(what), dims)?;
-                        split_experts(stack, moe, &devices.get(place)?)
-                    };
-                    let gate = experts("ffn_gate_exps.weight", gate_dims)?;
-                    let up = experts("ffn_up_exps.weight", gate_dims)?;
-                    let down = experts("ffn_down_exps.weight", down_dims)?;
-                    Ffn::Moe(counted(
-                        Moe::new(router, gate, up, down, c.n_expert_used)?,
-                        il,
-                        &usage,
-                    ))
+                    bail!(
+                        "layer {il}: the {} block needs a cache of {n_kv_head} heads of \
+                         {head_dim}, the pool has {} of {}",
+                        sub.block.kind(),
+                        c.n_head_kv,
+                        c.head_dim
+                    );
                 }
-            } else {
-                // the width is whatever the gate matrix says
-                let gate_info = l.info(&name("ffn_gate.weight")).ok_or_else(|| {
-                    Error::msg(format!("no tensor {:?}", name("ffn_gate.weight")))
-                })?;
-                let ff = *gate_info.dims.get(1).unwrap_or(&0) as usize;
-                Ffn::Dense {
-                    gate: l.matmul(&name("ffn_gate.weight"), ff, c.n_embd)?,
-                    up: l.matmul(&name("ffn_up.weight"), ff, c.n_embd)?,
-                    down: l.matmul(&name("ffn_down.weight"), c.n_embd, ff)?,
-                }
-            };
-            layers.push(Layer {
-                attn_norm: l.f32(&name("attn_norm.weight"), &[c.n_embd])?,
-                attn,
-                attn_post_norm: if gemma {
-                    Some(l.f32(&name("post_attention_norm.weight"), &[c.n_embd])?)
-                } else {
-                    None
-                },
-                ffn_norm: l.f32(&name("ffn_norm.weight"), &[c.n_embd])?,
-                ffn,
-                ffn_place: if c.arch == Arch::Qwen3Moe {
-                    placement.experts_place(il)
-                } else {
-                    placement.home(il)
-                },
-                ffn_post_norm: if gemma {
-                    Some(l.f32(&name("post_ffw_norm.weight"), &[c.n_embd])?)
-                } else {
-                    None
-                },
-            });
+            }
         }
         let mut alloc = l.alloc;
         alloc.kv_per_token = accounting::kv_per_token(c, placement);
@@ -1012,6 +912,7 @@ impl Weights {
             output,
             rope_freqs,
             layers,
+            residual: Residual::Plain,
             alloc,
             transfers: AtomicUsize::new(0),
             expert_cache,
@@ -1046,13 +947,13 @@ impl Weights {
         self.transfers.load(Ordering::Relaxed)
     }
 
-    fn device(&self, place: Place) -> &Device {
+    pub(crate) fn device(&self, place: Place) -> &Device {
         // every place of the model was put in the table when loading
         &self.devices[&place]
     }
 
     /// `t`, which is on `from`, on `to`. A no-op when they are the same place.
-    fn move_to(&self, t: Tensor, from: Place, to: Place) -> Result<Tensor> {
+    pub(crate) fn move_to(&self, t: Tensor, from: Place, to: Place) -> Result<Tensor> {
         if from == to {
             return Ok(t);
         }
@@ -1360,38 +1261,19 @@ impl Weights {
             let home = self.homes[il];
             h = self.move_to(h, at, home)?;
             at = home;
-            let x = ops::rms_norm(&h, &layer.attn_norm, c.rms_eps)?;
-            timing.lap(Phase::Other, self.device(home));
-            let mut a = self.attention(layer, il, &x, pool, work, &spans, &tables[&home])?;
-            timing.lap(Phase::Attention, self.device(home));
-            if let Some(w) = &layer.attn_post_norm {
-                a = ops::rms_norm(&a, w, c.rms_eps)?;
-            }
-            h = (h + a)?;
-
-            let x = ops::rms_norm(&h, &layer.ffn_norm, c.rms_eps)?;
-            // a hybrid layer's experts are elsewhere: send the input there
-            let x = self.move_to(x, home, layer.ffn_place)?;
-            let mut f = match &layer.ffn {
-                Ffn::Dense { gate, up, down } => {
-                    let hidden = (ops::activate(&gate.forward(&x)?, c.act)? * up.forward(&x)?)?;
-                    down.forward(&hidden)?
-                }
-                Ffn::Moe(m) => m.forward(&x, c.act)?,
-                // A run of several rows is the kernel's "prefill" path.
-                // Only a long run of rows is a prefill: that kernel
-                // dequantizes whole experts and tiles by experts, which
-                // costs far more than the per-row kernel for a handful of
-                // rows (a batch of decoding sequences).
-                Ffn::FusedMoe(m) => m.forward(&x, x.dim(0)? > fused_moe_prefill_rows())?,
+            let mut cx = StepCx {
+                weights: self,
+                il,
+                home,
+                pool: &mut *pool,
+                work: &mut *work,
+                spans: &spans,
+                tables: &tables[&home],
+                timing: &mut timing,
             };
-            timing.lap(Phase::Ffn, self.device(layer.ffn_place));
-            // ... and bring the result back to the layer's home
-            f = self.move_to(f, layer.ffn_place, home)?;
-            if let Some(w) = &layer.ffn_post_norm {
-                f = ops::rms_norm(&f, w, c.rms_eps)?;
+            for sub in &layer.sublayers {
+                h = self.residual.apply(h, sub, &mut cx)?;
             }
-            h = (h + f)?;
         }
 
         // the last row of every sequence that wants logits
@@ -1426,205 +1308,12 @@ impl Weights {
         timing.report(spans.len(), row);
         Ok(out)
     }
-
-    /// Self-attention of one layer for the batch's rows `x`, `(rows, n_embd)`.
-    /// Everything but the attention itself works on all rows at once; each
-    /// sequence then stores its rows' keys and values in the pool and
-    /// attends over its own cache.
-    #[allow(clippy::too_many_arguments)]
-    fn attention(
-        &self,
-        layer: &Layer,
-        il: usize,
-        x: &Tensor,
-        pool: &mut BlockPool,
-        work: &mut [SeqWork],
-        spans: &[Span],
-        tables: &Tables,
-    ) -> Result<Tensor> {
-        let c = &self.cfg;
-        let a = &layer.attn;
-        let rows = x.dim(0)?;
-        let (q, k, v) = a.qkv.forward(x)?;
-        let q = q.reshape((1, rows, c.n_head, c.head_dim))?;
-        let k = k.reshape((1, rows, c.n_head_kv, c.head_dim))?;
-        let v = v.reshape((1, rows, c.n_head_kv, c.head_dim))?;
-        // per-head norms act on the last axis, before the rotation
-        let q = match &a.q_norm {
-            Some(w) => ops::rms_norm(&q, w, c.rms_eps)?,
-            None => q,
-        };
-        let k = match &a.k_norm {
-            Some(w) => ops::rms_norm(&k, w, c.rms_eps)?,
-            None => k,
-        };
-        // (1, rows, heads, d) -> (1, heads, rows, d)
-        let q = q.transpose(1, 2)?.contiguous()?;
-        let k = k.transpose(1, 2)?.contiguous()?;
-        let v = v.transpose(1, 2)?.contiguous()?;
-        let sliding = c.is_sliding(il);
-        let (cos, sin) = if sliding {
-            tables.rope_swa.as_ref().unwrap_or(&tables.rope_full)
-        } else {
-            &tables.rope_full
-        };
-        let q = ops::rope(&q, cos, sin, c.rope_interleaved)?;
-        let k = ops::rope(&k, cos, sin, c.rope_interleaved)?;
-        // Gemma 3 scales the queries; the others scale the scores
-        let (q, score_scale) = if c.arch == Arch::Gemma3 {
-            ((q * f64::from(c.attn_scale))?, 1.0)
-        } else {
-            (q, f64::from(c.attn_scale))
-        };
-        // llama.cpp keeps its cache in f16, and its CPU attention kernel
-        // (flash attention, on by default) rounds the queries to f16 too.
-        // Round the same way, so that the two engines see the same numbers
-        // and pick the same token when two are nearly tied.
-        let round = |t: &Tensor| t.to_dtype(DType::F16)?.to_dtype(DType::F32);
-        let (q, k, v) = (round(&q)?, round(&k)?, round(&v)?);
-
-        let mut outs = Vec::with_capacity(spans.len());
-        let batched = tables.decode.as_ref().map_or(&[][..], |d| &d.spans);
-        for (i, ((span, w), st)) in spans
-            .iter()
-            .zip(work.iter_mut())
-            .zip(&tables.seqs)
-            .enumerate()
-        {
-            if batched.contains(&i) {
-                continue;
-            }
-            // this sequence's rows, as (1, heads, n, d)
-            let part = |t: &Tensor| t.narrow(2, span.row, span.n);
-            let (qs, ks, vs) = (part(&q)?, part(&k)?, part(&v)?);
-            pool.write(il, w.kv, span.start, &ks, &vs)?;
-            let index = st.blocks.as_ref().expect("a sequence that is not batched");
-            let (k_all, v_all) = pool.gather(il, index)?;
-            if span.n >= PREFILL_ATTN_MIN_TOKENS
-                && prefill_attn_kernel()
-                && let Some(o) = aie_kernels::prefill_attention(
-                    &qs,
-                    &k_all,
-                    &v_all,
-                    score_scale as f32,
-                    if sliding { c.sliding_window } else { None },
-                )?
-            {
-                outs.push(o);
-                continue;
-            }
-            let mask = if sliding { &st.mask_swa } else { &st.mask_full };
-            outs.push(ops::attention(
-                &qs,
-                &k_all,
-                &v_all,
-                mask.as_ref(),
-                score_scale,
-            )?);
-        }
-        for d in tables.decode.iter().flat_map(|t| &t.groups) {
-            // the decoding rows: (1, heads, rows, d) -> (b, heads, 1, d) for
-            // the queries, (b, heads, d) for the keys and values to store
-            let n = d.spans.len();
-            let pick = |t: &Tensor| match &d.rows {
-                Some(r) => t.index_select(r, 2),
-                None => Ok(t.clone()),
-            };
-            let qd = pick(&q)?.transpose(0, 2)?.contiguous()?;
-            let store = |t: &Tensor| pick(t)?.squeeze(0)?.transpose(0, 1)?.contiguous();
-            pool.write_rows(il, &d.write, &store(&k)?, &store(&v)?)?;
-            for &i in &d.spans {
-                let end = spans[i].start + 1;
-                pool.mark_written(work[i].kv, end);
-            }
-            // our kernel gathers from the pool itself; otherwise gather and
-            // attend
-            let (k_pool, v_pool) = pool.layer(il);
-            if let Some(o) = aie_kernels::decode_attention(
-                &qd.squeeze(2)?,
-                k_pool,
-                v_pool,
-                &d.gather,
-                &d.lens,
-                d.max_len,
-                score_scale as f32,
-                if sliding { c.sliding_window } else { None },
-            )? {
-                outs.push(o);
-                continue;
-            }
-            let (k_all, v_all) = pool.gather_rows(il, &d.gather, n)?;
-            let mask = if sliding { &d.mask_swa } else { &d.mask_full };
-            // (b, n_head * head_dim): one output row per sequence of the group
-            outs.push(ops::attention(
-                &qd,
-                &k_all,
-                &v_all,
-                mask.as_ref(),
-                score_scale,
-            )?);
-        }
-        let mut out = if outs.len() == 1 {
-            outs.remove(0)
-        } else {
-            Tensor::cat(&outs, 0)?
-        };
-        if let Some(u) = tables.decode.as_ref().and_then(|d| d.unpermute.as_ref()) {
-            out = out.index_select(u, 0)?;
-        }
-        a.wo.forward(&out)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use aie_gguf::{GgmlType, write::Writer};
-
-    #[test]
-    fn stacked_qkv_gives_the_same_rows_as_three_matrices() {
-        let dev = Device::Cpu;
-        let (q_dim, kv_dim, n_embd) = (64, 32, 64);
-        let noise = |n: usize, seed: usize| -> Vec<f32> {
-            (0..n)
-                .map(|i| (((i * 37 + seed * 11) % 101) as f32 - 50.0) / 25.0)
-                .collect()
-        };
-        let mk = |rows: usize, seed: usize| {
-            let t = Tensor::from_vec(noise(rows * n_embd, seed), (rows, n_embd), &dev).unwrap();
-            QTensor::quantize(&t, GgmlDType::Q8_0).unwrap()
-        };
-        let (q, k, v) = (mk(q_dim, 1), mk(kv_dim, 2), mk(kv_dim, 3));
-        let mut bytes = Vec::new();
-        for t in [&q, &k, &v] {
-            bytes.extend_from_slice(&t.data().unwrap());
-        }
-        let all = qtensor_from_ggml(
-            GgmlDType::Q8_0,
-            &bytes,
-            vec![q_dim + 2 * kv_dim, n_embd],
-            &dev,
-        )
-        .unwrap();
-        let split = Qkv::Split {
-            wq: QMatMul::from_qtensor(q).unwrap(),
-            wk: QMatMul::from_qtensor(k).unwrap(),
-            wv: QMatMul::from_qtensor(v).unwrap(),
-        };
-        let fused = Qkv::Fused {
-            w: QMatMul::from_qtensor(all).unwrap(),
-            q_dim,
-            kv_dim,
-        };
-        for rows in [1, 5] {
-            let x = Tensor::from_vec(noise(rows * n_embd, 9), (rows, n_embd), &dev).unwrap();
-            let (a, b) = (split.forward(&x).unwrap(), fused.forward(&x).unwrap());
-            for (a, b) in [(a.0, b.0), (a.1, b.1), (a.2, b.2)] {
-                let flat = |t: Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-                assert_eq!(flat(a), flat(b));
-            }
-        }
-    }
 
     #[test]
     fn the_same_tensor_in_two_files_is_refused() {

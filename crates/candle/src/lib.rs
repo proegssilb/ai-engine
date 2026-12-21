@@ -55,6 +55,7 @@
 
 mod accounting;
 mod batch;
+mod blocks;
 mod cache;
 mod config;
 mod fused;
