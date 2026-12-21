@@ -186,6 +186,12 @@ impl Qsa {
             for (j, p) in (complete * ratio..seen).enumerate() {
                 row[slots * ratio + j] = p as i64;
             }
+            // the loader refuses a budget below one block, so a row is never
+            // empty; but an empty row would be all -inf (NaN), so keep the
+            // query's own position whatever the configuration
+            if row.iter().all(|&p| p < 0) {
+                row[0] = (seen - 1) as i64;
+            }
         }
         Ok(out)
     }

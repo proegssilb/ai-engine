@@ -189,6 +189,25 @@ fn a_tensor_the_loader_does_not_read_is_refused() {
     }
 }
 
+/// Sigmoid expert gating is refused when the file is read, not by the first
+/// step that would run it (after earlier layers changed the state).
+#[test]
+fn sigmoid_expert_gating_is_refused_at_load() {
+    let _serial = serial();
+    let kv = vec![(
+        "qwen4exp.expert_gating_func".to_string(),
+        aie_gguf::Value::U32(2),
+    )];
+    let path = rewritten("sigmoid", kv, &[]);
+    let r = Model::load(&path, &LoadOptions::with_threads(2));
+    let _ = std::fs::remove_file(&path);
+    let e = r.err().expect("sigmoid gating loaded").to_string();
+    assert!(
+        e.contains("sigmoid") && e.contains("expert_gating_func"),
+        "{e}"
+    );
+}
+
 /// A hybrid placement (layers on a GPU, routed experts in RAM) with the
 /// GPU stood in for by the CPU: the whole sublayer, its shared expert and
 /// its hyper-connection stay on the layer's home, only the routed experts

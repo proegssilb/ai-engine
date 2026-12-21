@@ -817,6 +817,14 @@ fn load_qwen4_layer(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Layer> 
         let (Some(p), Some(table)) = (&q.ple, env.ple_table) else {
             bail!("layer {il} is a PLE layer but the model has no PLE table");
         };
+        // refused here, not by the first step that runs the block
+        if p.n_heads() * p.head_dim != n {
+            bail!(
+                "ple: {} heads of {} do not make the {n}-wide embedding the projections read",
+                p.n_heads(),
+                p.head_dim
+            );
+        }
         let ple = Ple {
             table: table.clone(),
             key: l.matmul(&name("ple_key.weight"), wide, n)?,
@@ -898,7 +906,6 @@ fn load_qwen4_layer(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Layer> 
     let moe = MoeShared {
         routed: moe_block(l, env, il)?,
         routed_place: env.placement.experts_place(il),
-        gating: q.expert_gating,
         shared_gate: l.matmul(&name("ffn_gate_shexp.weight"), ff, n)?,
         shared_up: l.matmul(&name("ffn_up_shexp.weight"), ff, n)?,
         shared_down: l.matmul(&name("ffn_down_shexp.weight"), n, ff)?,
@@ -1671,14 +1678,16 @@ impl Weights {
     /// token if it asked for them. No sequence may end up longer than
     /// `max_len`, and every one needs at least one token. If anything
     /// fails before the work starts (an empty list of tokens, too long, no
-    /// room in the pool) no sequence has changed in length.
+    /// room in the pool) no sequence has changed in length. If the step
+    /// fails after it started, every sequence is rolled back (see
+    /// `roll_back_failed_step`): to its old length for a model with KV caches
+    /// only, to length 0 for one with recurrent state.
     pub fn forward_batch(
         &self,
         pool: &mut BlockPool,
         work: &mut [SeqWork],
         max_len: usize,
     ) -> Result<Vec<Option<Vec<f32>>>> {
-        let c = &self.cfg;
         // refuse before taking anything from the pool
         self.residual.check()?;
         let mut spans = Vec::with_capacity(work.len());
@@ -1708,6 +1717,46 @@ impl Weights {
                 return Err(e.into());
             }
         }
+        // from here a step can fail with the sequences half changed (their
+        // lengths, the pool's blocks, the recurrent state some layers have
+        // already stored): put them back, see `roll_back_failed_step`
+        let result = self.run_step(pool, work, &spans, row);
+        if result.is_err() {
+            Self::roll_back_failed_step(pool, work, &spans);
+        }
+        result
+    }
+
+    /// Undo a step that failed after it started. The sequences are usable
+    /// again, and give the same results as fresh ones fed the same tokens.
+    ///
+    /// A model with only KV caches goes back to each sequence's length
+    /// before the step: positions past it are rewritten by the next step. A
+    /// model with recurrent state cannot: its layers store the state of the
+    /// new tokens as they go, and there is no copy of the old (a copy per
+    /// step would cost the whole state of every sequence). Its sequences are
+    /// emptied instead (length 0, state dropped) and the caller feeds their
+    /// tokens again; a session does the same (`Session::keep(0)`).
+    fn roll_back_failed_step(pool: &mut BlockPool, work: &mut [SeqWork], spans: &[Span]) {
+        for (w, span) in work.iter_mut().zip(spans) {
+            if pool.has_state() {
+                pool.release(w.kv);
+            } else {
+                pool.truncate(w.kv, span.start);
+            }
+        }
+    }
+
+    /// The part of [`forward_batch`](Self::forward_batch) after the room is
+    /// reserved: `row` is the number of rows of the batch.
+    fn run_step(
+        &self,
+        pool: &mut BlockPool,
+        work: &mut [SeqWork],
+        spans: &[Span],
+        row: usize,
+    ) -> Result<Vec<Option<Vec<f32>>>> {
+        let c = &self.cfg;
         for w in work.iter_mut() {
             pool.ensure_state(w.kv)?;
         }
@@ -1742,7 +1791,7 @@ impl Weights {
         let mut tables: BTreeMap<Place, Tables> = BTreeMap::new();
         for p in &self.homes {
             if !tables.contains_key(p) {
-                tables.insert(*p, self.tables(*p, &spans, work, pool)?);
+                tables.insert(*p, self.tables(*p, spans, work, pool)?);
             }
         }
 
@@ -1756,7 +1805,7 @@ impl Weights {
                 home,
                 pool: &mut *pool,
                 work: &mut *work,
-                spans: &spans,
+                spans,
                 tables: &tables[&home],
                 timing: &mut timing,
             };
@@ -1767,7 +1816,7 @@ impl Weights {
 
         // the lengths, and the recurrent state, are now at the end of the
         // new tokens
-        for (w, span) in work.iter_mut().zip(&spans) {
+        for (w, span) in work.iter_mut().zip(spans) {
             pool.finish_step(w.kv, span.start + span.n);
         }
 

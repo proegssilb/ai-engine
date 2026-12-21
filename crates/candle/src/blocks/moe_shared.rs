@@ -12,15 +12,15 @@
 //! whose weights are renormalized to sum to 1: what the routed block
 //! (`crate::moe`) does for Qwen 3 and what transformers' `qwen4_moe` does
 //! (`norm_topk_prob` is on; there is no extra scale). Another gating
-//! function is refused when the forward pass runs.
+//! function is refused when the configuration is read.
 
 use super::step::StepCx;
 use super::{Block, StateNeed};
-use crate::config::{Activation, ExpertGating};
+use crate::config::Activation;
 use crate::ops;
 use crate::placement::Place;
 use candle_core::quantized::QMatMul;
-use candle_core::{Result, Tensor, bail};
+use candle_core::{Result, Tensor};
 use candle_nn::Module;
 use std::any::Any;
 
@@ -31,7 +31,6 @@ pub(crate) struct MoeShared {
     /// when its layer is on a GPU (hybrid). The forward pass moves the rows
     /// there and the result back; the rest of the block is on the layer's home.
     pub(crate) routed_place: Place,
-    pub(crate) gating: ExpertGating,
     pub(crate) shared_gate: QMatMul,
     pub(crate) shared_up: QMatMul,
     pub(crate) shared_down: QMatMul,
@@ -51,9 +50,6 @@ impl Block for MoeShared {
 
     /// `x` is `(n, n_embd)` on the sublayer's place (`cx.home`).
     fn forward(&self, x: &Tensor, cx: &mut StepCx<'_, '_>) -> Result<Tensor> {
-        if self.gating != ExpertGating::Softmax {
-            bail!("moe_shared: only softmax expert gating is implemented");
-        }
         // Routed experts: on the routed place, which is not the layer's home
         // when the experts are in RAM under a GPU layer (hybrid).
         let routed_in = cx.weights.move_to(x.clone(), cx.home, self.routed_place)?;

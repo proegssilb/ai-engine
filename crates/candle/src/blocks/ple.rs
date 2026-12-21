@@ -244,13 +244,6 @@ impl Block for Ple {
         if hc_dim % n_embd != 0 || self.conv1d.elem_count() != hc_dim * p.conv_kernel {
             bail!("ple: input is {hc_dim} wide, the weights are for another width");
         }
-        if p.n_heads() * p.head_dim != n_embd {
-            bail!(
-                "ple: {} heads of {} do not make the {n_embd}-wide embedding the projections read",
-                p.n_heads(),
-                p.head_dim
-            );
-        }
         let hist = (p.conv_kernel - 1) * p.ngram_size;
         let eps = cx.weights.cfg.rms_eps;
         let mut out = Vec::with_capacity(cx.spans.len());

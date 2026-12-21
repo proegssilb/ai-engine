@@ -539,8 +539,10 @@ impl Model {
 
     /// One step for several sequences at once: each entry of `work` is a
     /// sequence, the tokens to add to it, and whether to return the logits
-    /// after the last of them. See `Weights::forward_batch`. A failing step
-    /// may leave the sequences in an unknown state: drop them.
+    /// after the last of them. See `Weights::forward_batch`. If the step fails
+    /// after it started, the sequences are usable again: a model with KV caches
+    /// only has them at their old lengths, one with recurrent state (qwen4exp)
+    /// has them emptied (length 0), and the caller feeds their tokens again.
     ///
     /// Not a session API yet: a scheduler will own the pool and sequences.
     #[doc(hidden)]
