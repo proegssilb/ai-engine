@@ -133,7 +133,7 @@ impl Owned {
     /// `Ok(Some(logits))`, or `Ok(None)` when the step is for candle's path
     /// (nothing has been changed then). The caller has reserved the blocks.
     ///
-    /// The step holds the model's device gate exclusive (see `Weights::gate`),
+    /// The step holds the process-wide device gate exclusive (see `GATE`),
     /// then the state: with the gate, nothing else uses the stream, and the
     /// state's lock is never contended.
     pub(super) fn try_step(
@@ -148,7 +148,7 @@ impl Owned {
             return Ok(None);
         }
         // declared first, so dropped last
-        let _gate = w.gate.write().unwrap_or_else(|e| e.into_inner());
+        let _gate = super::GATE.write().unwrap_or_else(|e| e.into_inner());
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.resolve(&mut state, w);
         let State::On(exec) = &mut *state else {

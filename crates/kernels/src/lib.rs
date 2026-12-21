@@ -67,3 +67,12 @@ pub fn enabled() -> bool {
 pub fn set_enabled(on: bool) {
     ENABLED.store(if on { 1 } else { 2 }, Ordering::Relaxed);
 }
+
+/// One GPU test at a time: a test that captures a CUDA graph can be
+/// invalidated by GPU work another test thread does meanwhile (as in the
+/// daemon, where the device gate in aie-candle keeps them apart).
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) fn gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}

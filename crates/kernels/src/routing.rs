@@ -159,6 +159,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn the_kernel_matches_plain_rust() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(gpu) = Device::new_cuda(0) else {
             eprintln!("no CUDA device: skipped");
             return;

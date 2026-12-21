@@ -1263,6 +1263,7 @@ mod tests {
     /// at the time: capture once, change the input, launch again.
     #[test]
     fn a_captured_graph_replays_with_new_inputs() {
+        let _gpu = crate::gpu_test_lock();
         let Some(dev) = gpu() else { return };
         let n = 1000;
         let mut a = dev.alloc_zeros::<f32>(n).unwrap();
@@ -1294,6 +1295,7 @@ mod tests {
     fn the_launches_agree_with_candle_ops() {
         use candle_core::Module;
         use candle_core::quantized::QMatMul;
+        let _gpu = crate::gpu_test_lock();
         let Some(dev) = gpu() else { return };
         let device = Device::Cuda(dev.clone());
         let (rows, cols) = (64usize, 512usize);

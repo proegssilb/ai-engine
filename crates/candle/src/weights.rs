@@ -708,14 +708,17 @@ pub struct Weights {
     /// The owned GPU decode path (`AIE_OWNED_DECODE=1`).
     #[cfg(feature = "cuda")]
     owned: owned::Owned,
-    /// The device gate. The owned path captures CUDA graphs on the model's
-    /// (shared) stream, and a capture also records whatever another thread
-    /// queues on that stream meanwhile. So every forward pass on the candle
-    /// path holds this shared, and an owned step holds it exclusive: nothing
-    /// else runs on the stream while one is captured or replayed. Lock
-    /// order: this gate, then the owned state's mutex.
-    gate: std::sync::RwLock<()>,
 }
+
+/// The device gate, one for the whole process. The owned path captures CUDA
+/// graphs, and a capture can record, or be invalidated by, GPU work another
+/// thread queues meanwhile (on the same stream, or on a stream that
+/// synchronizes with it), from this model or another one in the process.
+/// So every forward pass on the candle path, and every pool made, holds
+/// this shared, and an owned step holds it exclusive: nothing else of ours
+/// runs on a GPU while one is captured or replayed. Lock order: this gate,
+/// then the owned state's mutex.
+pub(crate) static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 impl Weights {
     pub fn load(
@@ -1034,7 +1037,6 @@ impl Weights {
             usage,
             #[cfg(feature = "cuda")]
             owned: owned::Owned::new(),
-            gate: std::sync::RwLock::new(()),
         })
     }
 
@@ -1105,7 +1107,7 @@ impl Weights {
     /// A pool of `n_blocks` blocks of KV cache, with each layer's part on
     /// the layer's own device. All of it is allocated now.
     pub fn new_pool(&self, n_blocks: usize) -> Result<BlockPool> {
-        let _gate = self.gate.read().unwrap_or_else(|e| e.into_inner());
+        let _gate = GATE.read().unwrap_or_else(|e| e.into_inner());
         let devices: Vec<&Device> = self.homes.iter().map(|p| self.device(*p)).collect();
         BlockPool::new(
             n_blocks,
@@ -1380,7 +1382,7 @@ impl Weights {
         }
         // the candle path: shared with other forward passes, never with an
         // owned step (which captures on the same stream)
-        let _gate = self.gate.read().unwrap_or_else(|e| e.into_inner());
+        let _gate = GATE.read().unwrap_or_else(|e| e.into_inner());
         let mut timing = StepTiming::new();
         let tokens: Vec<u32> = work.iter().flat_map(|w| w.tokens.iter().copied()).collect();
         let mut h = self.embed(&tokens)?;
