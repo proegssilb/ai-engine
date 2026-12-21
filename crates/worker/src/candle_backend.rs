@@ -607,6 +607,21 @@ mod tests {
         assert_eq!(p.of("output.weight"), Place::Cuda(0));
     }
 
+    /// The anatomy numbers layers over every block, MTP ones included, so a
+    /// planned placement has a home for them; the loader accepts that.
+    #[test]
+    fn a_planned_placement_has_homes_for_mtp_blocks() {
+        let mut a = moe_anatomy();
+        a.layers = 3; // two trunk layers and one MTP block
+        let intent = aie_plan::Intent::all_on(Tier::Gpu(0), 128);
+        let plan = plan_for_candle(&a, &intent, 1, &Default::default()).unwrap();
+        let p = to_placement(&aie_plan::candle::compile(&a, &plan, 1).unwrap());
+        assert_eq!(p.layer_home.len(), 3);
+        let names = || a.parts.iter().map(|t| t.name.as_str());
+        assert!(p.check_with_mtp(names(), 2, 1).is_ok());
+        assert!(p.check(names(), 2).is_err());
+    }
+
     /// An intent with the experts on disk streams them: the experts are in
     /// the placement's disk set, computed on the CPU, with the router in RAM.
     /// With partial shares only some layers stream. Anything else on disk is

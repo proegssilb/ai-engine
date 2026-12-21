@@ -102,6 +102,7 @@ impl Block for Attention {
         StateNeed::Kv {
             n_kv_head: self.n_kv_head,
             head_dim: self.head_dim,
+            aux_width: 0,
         }
     }
 

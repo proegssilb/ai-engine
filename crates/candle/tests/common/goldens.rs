@@ -46,6 +46,17 @@ impl Goldens {
             .unwrap_or_else(|| panic!("the golden file has no tensor {name:?}"))
     }
 
+    /// `n` rows from row `start` of a `[T, D]` golden, as an f32 tensor.
+    pub fn rows(&self, name: &str, start: usize, n: usize) -> Tensor {
+        self.tensor(name)
+            .narrow(0, start, n)
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .contiguous()
+            .unwrap()
+    }
+
     pub fn shape(&self, name: &str) -> Vec<usize> {
         self.tensor(name).dims().to_vec()
     }

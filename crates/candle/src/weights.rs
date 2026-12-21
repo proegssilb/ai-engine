@@ -3,9 +3,14 @@
 use crate::MoeMode;
 use crate::accounting::{self, Allocated};
 use crate::blocks::attention::{Attention, Qkv, fused_qkv_enabled};
+use crate::blocks::delta_net::DeltaNet;
 use crate::blocks::dense_ffn::DenseFfn;
+use crate::blocks::hyper::{HyperHead, HyperMix};
 use crate::blocks::moe::{FusedMoeFfn, MoeFfn};
+use crate::blocks::moe_shared::MoeShared;
+use crate::blocks::ple::{Ple, PleTable};
 use crate::blocks::probe::StateProbe;
+use crate::blocks::qsa::{Indexer, Qsa};
 use crate::blocks::step::{
     DecodeGroup, DecodeTables, Phase, SeqTables, Span, StepCx, StepTiming, Tables,
 };
@@ -443,6 +448,76 @@ impl<'a> Loader<'a> {
         Ok(f)
     }
 
+    /// A float tensor with `n` elements in all, whatever its shape (the file
+    /// may store a per-stream gamma as `(streams, n_embd)` or flat: llama.cpp
+    /// reshapes it), as a flat f32 tensor of `n` values in file order.
+    fn f32_flat(&mut self, name: &str, n: usize) -> Result<Tensor> {
+        let place = self.placement.of(name);
+        let t = self.read_at(name, place)?;
+        if t.shape().elem_count() != n {
+            bail!(
+                "tensor {name:?} is {:?}, expected {n} values",
+                t.shape().dims()
+            );
+        }
+        self.f32_of(t, place)?.flatten_all()
+    }
+
+    /// A lookup table `(n_rows, width)` that stays in its file: where its
+    /// bytes are, counted in [`Allocated::table_disk`]. Nothing is read, and
+    /// the place the placement gives the tensor does not matter: it is never
+    /// on a device.
+    fn table_on_disk(&mut self, name: &str, min_rows: u64) -> Result<PleTable> {
+        let Some(&i) = self.index.get(name) else {
+            bail!("the file has no tensor {name:?}");
+        };
+        let f = &self.files[i];
+        let path = self.shards[i].path.display();
+        let Some(info) = f.content.tensor_infos.get(name) else {
+            bail!("{path}: no tensor {name:?}");
+        };
+        let &[n_rows, width] = info.shape.dims() else {
+            bail!(
+                "{path}: tensor {name:?} is {:?}, not a table",
+                info.shape.dims()
+            );
+        };
+        if (n_rows as u64) < min_rows {
+            bail!("{path}: tensor {name:?} has {n_rows} rows, its heads address {min_rows}");
+        }
+        let dtype = info.ggml_dtype;
+        let (_, bytes) = stack_sizes(dtype, [1, n_rows, width])
+            .map_err(|e| Error::msg(format!("{path}: {name:?}: {e}")))?;
+        let too_big = || Error::msg(format!("{path}: tensor {name:?} is too large to address"));
+        let offset = f
+            .content
+            .tensor_data_offset
+            .checked_add(info.offset)
+            .ok_or_else(too_big)?;
+        let end = offset.checked_add(bytes as u64).ok_or_else(too_big)?;
+        let file_len = f
+            .file
+            .metadata()
+            .map_err(|e| Error::msg(format!("{path}: {e}")))?
+            .len();
+        if end > file_len {
+            bail!(
+                "{path}: tensor {name:?} ends at byte {end}, past the end of the file ({file_len} bytes)"
+            );
+        }
+        let label = format!("{path}: {name}");
+        let file = f.file.clone();
+        self.alloc.add_table_disk(bytes as u64);
+        Ok(PleTable {
+            file,
+            label,
+            offset,
+            dtype,
+            n_rows,
+            width,
+        })
+    }
+
     /// The `Vec<f32>` of `rope_freqs.weight`: host memory, whatever the
     /// placement says about the tensor.
     fn host_f32(&mut self, name: &str, dims: &[usize]) -> Result<Vec<f32>> {
@@ -460,15 +535,41 @@ impl<'a> Loader<'a> {
 
 /// What layer `il` of a model with this config keeps between steps, as the
 /// blocks [`load_layer`] makes for it declare ([`Block::state`]), without
-/// loading anything. [`accounting::predict`] counts from this, and the loader
-/// checks (in debug builds, and a test) that the real blocks say the same.
-/// Today every layer is attention (keys and values) and a feed-forward block
-/// (nothing); a block with other needs changes this, and `load_layer`, together.
-pub(crate) fn declared_state(c: &Config, _il: usize) -> Vec<StateNeed> {
-    vec![StateNeed::Kv {
-        n_kv_head: c.n_head_kv,
-        head_dim: c.head_dim,
-    }]
+/// loading anything, in the order of the layer's blocks. [`accounting::predict`]
+/// counts from this (the one source of truth: there is no other special case
+/// for a kind of layer), and the loader checks (in debug builds, and a test)
+/// that the real blocks say the same.
+///
+/// - Most models: attention keeps keys and values, the feed-forward nothing.
+/// - `qwen4exp`: a PLE layer's PLE block (recurrent), then the token mixer:
+///   DeltaNet (recurrent) or sparse attention (keys and values, plus the
+///   indexer's raw keys as an aux row of `indexer.head_dim` values a token).
+pub(crate) fn declared_state(c: &Config, il: usize) -> Vec<StateNeed> {
+    let Some(q) = c.qwen4.as_ref() else {
+        return vec![StateNeed::Kv {
+            n_kv_head: c.n_head_kv,
+            head_dim: c.head_dim,
+            aux_width: 0,
+        }];
+    };
+    let mut needs = Vec::new();
+    if let (true, Some(p)) = (q.is_ple(il), q.ple.as_ref()) {
+        needs.push(StateNeed::Recurrent {
+            buffers: Ple::state_buffers(p, q.hc_streams * c.n_embd),
+        });
+    }
+    needs.push(if q.recurrent[il] {
+        StateNeed::Recurrent {
+            buffers: DeltaNet::state_buffers(&q.ssm),
+        }
+    } else {
+        StateNeed::Kv {
+            n_kv_head: c.n_head_kv,
+            head_dim: c.head_dim,
+            aux_width: q.indexer.head_dim,
+        }
+    });
+    needs
 }
 
 /// The needs the blocks of `layer` declare, in order, without the `None`s.
@@ -516,7 +617,12 @@ pub struct Weights {
     embd_place: Place,
     out_place: Place,
     tok_embd: Arc<QTensor>,
-    output_norm: Tensor,
+    /// `None` for `qwen4exp`, whose head mixer ([`hyper_head`](Self::hyper_head))
+    /// does the job.
+    output_norm: Option<Tensor>,
+    /// The final hyper-connection mixer (`qwen4exp`).
+    #[allow(dead_code)] // read by the forward pass, when it is written
+    hyper_head: Option<Box<HyperHead>>,
     /// The output projection; the embedding matrix again when the file has
     /// no `output.weight` (tied embeddings).
     output: QMatMul,
@@ -546,6 +652,8 @@ struct LayerEnv<'a> {
     moe: MoeMode,
     usage: &'a Option<Arc<Usage>>,
     expert_cache: &'a Arc<DiskCache>,
+    /// `qwen4exp`'s n-gram table, shared by its PLE layers.
+    ple_table: &'a Option<Arc<PleTable>>,
     /// Add a [`StateProbe`] to every layer (tests of recurrent state).
     probe: bool,
 }
@@ -581,6 +689,9 @@ impl LayerPlan {
 /// block.
 fn load_layer(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Layer> {
     let c = env.c;
+    if c.arch == Arch::Qwen4Exp {
+        return load_qwen4_layer(l, env, il);
+    }
     let plan = LayerPlan::of(c);
     let name = |s: &str| format!("blk.{il}.{s}");
     let q_dim = c.n_head * c.head_dim;
@@ -649,12 +760,14 @@ fn load_layer(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Layer> {
             pre_norm: Some(attn_pre),
             block: Box::new(attention),
             post_norm: attn_post,
+            hyper: None,
             place: home,
         },
         Sublayer {
             pre_norm: Some(ffn_pre),
             block: ffn,
             post_norm: ffn_post,
+            hyper: None,
             place: ffn_place,
         },
     ];
@@ -663,10 +776,165 @@ fn load_layer(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Layer> {
             pre_norm: None,
             block: Box::new(StateProbe),
             post_norm: None,
+            hyper: None,
             place: home,
         });
     }
     Ok(Layer { sublayers })
+}
+
+/// Layer `il` of a `qwen4exp` model: an optional PLE step, the token mixer
+/// (DeltaNet or sparse attention, by the file's per-layer pattern) and the
+/// experts, each with its hyper-connection. Every shape is the one the
+/// metadata implies, checked against the file.
+fn load_qwen4_layer(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Layer> {
+    let c = env.c;
+    let Some(q) = c.qwen4.as_ref() else {
+        bail!("a qwen4exp model without its configuration");
+    };
+    let name = |s: &str| format!("blk.{il}.{s}");
+    let n = c.n_embd;
+    let wide = q.hc_streams * n;
+    let (q_dim, kv_dim) = (c.n_head * c.head_dim, c.n_head_kv * c.head_dim);
+    let home = env.placement.home(il);
+
+    let hyper = |l: &mut Loader, side: &str| -> Result<HyperMix> {
+        Ok(HyperMix {
+            norm: l.f32_flat(&name(&format!("hc_{side}_norm.weight")), wide)?,
+            down_inject: l.matmul(
+                &name(&format!("hc_{side}_down_inject.weight")),
+                q.hc_low_rank + q.hc_streams,
+                wide,
+            )?,
+            up: l.matmul(&name(&format!("hc_{side}_up.weight")), wide, q.hc_low_rank)?,
+            streams: q.hc_streams,
+            low_rank: q.hc_low_rank,
+        })
+    };
+
+    let mut sublayers = Vec::new();
+    if q.is_ple(il) {
+        let (Some(p), Some(table)) = (&q.ple, env.ple_table) else {
+            bail!("layer {il} is a PLE layer but the model has no PLE table");
+        };
+        // refused here, not by the first step that runs the block
+        if p.n_heads() * p.head_dim != n {
+            bail!(
+                "ple: {} heads of {} do not make the {n}-wide embedding the projections read",
+                p.n_heads(),
+                p.head_dim
+            );
+        }
+        let ple = Ple {
+            table: table.clone(),
+            key: l.matmul(&name("ple_key.weight"), wide, n)?,
+            value: l.matmul(&name("ple_value.weight"), n, n)?,
+            conv1d: l.f32_flat(&name("ple_conv1d.weight"), wide * p.conv_kernel)?,
+            norm_conv: l.f32_flat(&name("ple_norm_conv.weight"), wide)?,
+            norm_key: l.f32_flat(&name("ple_norm_key.weight"), wide)?,
+            norm_query: l.f32_flat(&name("ple_norm_query.weight"), wide)?,
+            params: p.clone(),
+        };
+        sublayers.push(Sublayer {
+            pre_norm: None,
+            block: Box::new(ple),
+            post_norm: None,
+            hyper: None,
+            place: home,
+        });
+    }
+
+    let mixer: Box<dyn Block> = if q.recurrent[il] {
+        let s = q.ssm;
+        let (key_dim, value_dim) = (s.key_dim(), s.inner_size);
+        Box::new(DeltaNet {
+            qkv_gate: l.matmul(
+                &name("attn_qkv_gate.weight"),
+                2 * key_dim + 2 * value_dim,
+                n,
+            )?,
+            conv1d: l.f32(&name("ssm_conv1d.weight"), &[s.conv_dim(), s.conv_kernel])?,
+            beta_alpha: l.matmul(&name("ssm_beta_alpha.weight"), 2 * s.n_v_heads, n)?,
+            a: l.f32(&name("ssm_a"), &[s.n_v_heads])?,
+            dt_bias: l.f32(&name("ssm_dt.bias"), &[s.n_v_heads])?,
+            norm: l.f32(&name("ssm_norm.weight"), &[s.state_size])?,
+            out: l.matmul(&name("ssm_out.weight"), n, value_dim)?,
+            n_k_heads: s.n_k_heads,
+            n_v_heads: s.n_v_heads,
+            head_dim: s.state_size,
+            conv_kernel: s.conv_kernel,
+            rms_eps: c.rms_eps,
+        })
+    } else {
+        let ix = q.indexer;
+        Box::new(Qsa {
+            wq: l.matmul(&name("attn_q.weight"), 2 * q_dim, n)?,
+            wk: l.matmul(&name("attn_k.weight"), kv_dim, n)?,
+            wv: l.matmul(&name("attn_v.weight"), kv_dim, n)?,
+            wo: l.matmul(&name("attn_output.weight"), n, q_dim)?,
+            q_norm: l.f32(&name("attn_q_norm.weight"), &[c.head_dim])?,
+            k_norm: l.f32(&name("attn_k_norm.weight"), &[c.head_dim])?,
+            indexer: Indexer {
+                q_proj: l.matmul(&name("indexer.q_proj.weight"), ix.n_head * ix.head_dim, n)?,
+                k_proj: l.matmul(&name("indexer.k_proj.weight"), ix.head_dim, n)?,
+                q_norm: l.f32(&name("indexer.q_norm.weight"), &[ix.head_dim])?,
+                k_norm: l.f32(&name("indexer.k_norm.weight"), &[ix.head_dim])?,
+                n_head: ix.n_head,
+                head_dim: ix.head_dim,
+                top_k: ix.top_k,
+            },
+            n_head: c.n_head,
+            n_kv_head: c.n_head_kv,
+            head_dim: c.head_dim,
+            compress_ratio: q.compress_ratios[il],
+            rope_dim: q.rope_dim,
+            rope_base: c.rope_base,
+            rope_scale: c.rope_scale,
+            rms_eps: c.rms_eps,
+            record: Default::default(),
+        })
+    };
+    sublayers.push(Sublayer {
+        pre_norm: None,
+        block: mixer,
+        post_norm: None,
+        hyper: Some(hyper(l, "attn")?),
+        place: home,
+    });
+
+    let ff = q.n_ff_shexp;
+    let moe = MoeShared {
+        routed: moe_block(l, env, il)?,
+        routed_place: env.placement.experts_place(il),
+        shared_gate: l.matmul(&name("ffn_gate_shexp.weight"), ff, n)?,
+        shared_up: l.matmul(&name("ffn_up_shexp.weight"), ff, n)?,
+        shared_down: l.matmul(&name("ffn_down_shexp.weight"), n, ff)?,
+        shared_gate_inp: l.f32_flat(&name("ffn_gate_inp_shexp.weight"), n)?,
+        act: c.act,
+    };
+    sublayers.push(Sublayer {
+        pre_norm: None,
+        block: Box::new(moe),
+        post_norm: None,
+        hyper: Some(hyper(l, "ffn")?),
+        // The sublayer stays on the layer's home with the shared expert and
+        // the hyper-connection (the planner keeps those on the home); only
+        // the routed experts may be in RAM, and `MoeShared` moves the rows
+        // there and back (`routed_place`).
+        place: home,
+    });
+    Ok(Layer { sublayers })
+}
+
+/// The tensors the qwen4exp loader reads that the generic guard would
+/// refuse (a `.bias`, a merged `attn_qkv*`): `ssm_dt.bias` and
+/// `attn_qkv_gate.weight` of the trunk layers and the MTP blocks.
+fn qwen4_reads_fused(name: &str) -> bool {
+    let base = name
+        .strip_prefix("blk.")
+        .and_then(|r| r.split_once('.'))
+        .map(|(_, b)| b);
+    matches!(base, Some("ssm_dt.bias" | "attn_qkv_gate.weight"))
 }
 
 /// The routed-experts feed-forward block of layer `il`, laid out as the
@@ -679,7 +947,7 @@ fn moe_block(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Box<dyn Block>
         moe,
         usage,
         expert_cache,
-        probe: _,
+        ..
     } = env;
     let moe = *moe;
     let expert_cache = *expert_cache;
@@ -855,9 +1123,12 @@ impl Weights {
             if t.name.starts_with("rope_factors_") {
                 bail!("tensor {:?}: LongRoPE isn't supported", t.name);
             }
-            if t.name.ends_with(".bias")
+            // (qwen4exp has a bias of its own, `ssm_dt.bias`, and a merged
+            // `attn_qkv_gate`: only those are let through)
+            if (t.name.ends_with(".bias")
                 || t.name.contains("attn_qkv")
-                || t.name.contains("ffn_gate_up")
+                || t.name.contains("ffn_gate_up"))
+                && !(cfg.arch == Arch::Qwen4Exp && qwen4_reads_fused(&t.name))
             {
                 bail!(
                     "tensor {:?}: biases and fused weights aren't supported",
@@ -867,11 +1138,12 @@ impl Weights {
         }
         let c = &cfg;
         placement
-            .check(
+            .check_with_mtp(
                 shards
                     .iter()
                     .flat_map(|s| s.gguf.tensors.iter().map(|t| t.name.as_str())),
                 c.n_layer,
+                c.qwen4.as_ref().map_or(0, |q| q.n_mtp_layers),
             )
             .map_err(Error::msg)?;
         let homes: Vec<Place> = (0..c.n_layer).map(|il| placement.home(il)).collect();
@@ -884,7 +1156,13 @@ impl Weights {
                  (a few rows are read per token)"
             );
         }
-        let out_place = placement.of("output_norm.weight");
+        // qwen4exp has no output norm: its head mixer is the first output tensor
+        let out_name = if c.arch == Arch::Qwen4Exp {
+            "output_hc_norm.weight"
+        } else {
+            "output_norm.weight"
+        };
+        let out_place = placement.of(out_name);
         // `of`, not the map: an output head the placement does not list is on
         // the default place, which may not be where the norm is
         if shards
@@ -893,9 +1171,20 @@ impl Weights {
             && placement.of("output.weight") != out_place
         {
             bail!(
-                "output.weight is placed on {} but output_norm.weight on {out_place}",
+                "output.weight is placed on {} but {out_name} on {out_place}",
                 placement.of("output.weight")
             );
+        }
+        if c.arch == Arch::Qwen4Exp {
+            for n in ["output_hc_down.weight", "output_hc_up.weight"] {
+                if shards.iter().any(|s| s.gguf.tensor(n).is_some()) && placement.of(n) != out_place
+                {
+                    bail!(
+                        "{n} is placed on {} but the head on {out_place}",
+                        placement.of(n)
+                    );
+                }
+            }
         }
         let mut places: BTreeMap<Place, Device> = BTreeMap::new();
         for p in homes.iter().chain([&embd_place, &out_place, &Place::Cpu]) {
@@ -917,7 +1206,18 @@ impl Weights {
         if width != c.n_embd {
             bail!("token_embd.weight is {width} wide, the model {}", c.n_embd);
         }
-        let output_norm = l.f32("output_norm.weight", &[c.n_embd])?;
+        let (output_norm, hyper_head) = match &c.qwen4 {
+            None => (Some(l.f32("output_norm.weight", &[c.n_embd])?), None),
+            Some(q) => {
+                let wide = q.hc_streams * c.n_embd;
+                let head = HyperHead {
+                    norm: l.f32_flat("output_hc_norm.weight", wide)?,
+                    down: l.matmul("output_hc_down.weight", q.hc_low_rank, wide)?,
+                    up: l.matmul("output_hc_up.weight", wide, q.hc_low_rank)?,
+                };
+                (None, Some(Box::new(head)))
+            }
+        };
         let output = if l.has("output.weight") {
             l.matmul("output.weight", n_vocab, c.n_embd)?
         } else if out_place == embd_place {
@@ -936,6 +1236,24 @@ impl Weights {
             None
         };
 
+        // the n-gram table: in the file, never loaded (see `blocks::ple`)
+        let ple_table = match c.qwen4.as_ref().and_then(|q| q.ple.as_ref()) {
+            Some(p) => {
+                let t = l.table_on_disk(
+                    "per_layer_token_embd.weight",
+                    p.min_rows().map_err(Error::msg)?,
+                )?;
+                if t.width != p.head_dim {
+                    bail!(
+                        "per_layer_token_embd.weight is {} wide, the file says {}",
+                        t.width,
+                        p.head_dim
+                    );
+                }
+                Some(Arc::new(t))
+            }
+            None => None,
+        };
         let env = LayerEnv {
             c,
             placement,
@@ -943,6 +1261,7 @@ impl Weights {
             moe,
             usage: &usage,
             expert_cache: &expert_cache,
+            ple_table: &ple_table,
             probe: state_probe,
         };
         let mut layers = Vec::with_capacity(c.n_layer);
@@ -955,6 +1274,7 @@ impl Weights {
                 if let StateNeed::Kv {
                     n_kv_head,
                     head_dim,
+                    ..
                 } = sub.block.state()
                     && (n_kv_head, head_dim) != (c.n_head_kv, c.head_dim)
                 {
@@ -968,6 +1288,12 @@ impl Weights {
                 }
             }
         }
+        let residual = match &c.qwen4 {
+            Some(q) => Residual::Hyper {
+                streams: q.hc_streams,
+            },
+            None => Residual::Plain,
+        };
         let mut alloc = l.alloc;
         let needs: Vec<Vec<StateNeed>> = layers.iter().map(layer_needs).collect();
         debug_assert!(
@@ -987,10 +1313,11 @@ impl Weights {
             out_place,
             tok_embd,
             output_norm,
+            hyper_head,
             output,
             rope_freqs,
             layers,
-            residual: Residual::Plain,
+            residual,
             alloc,
             transfers: AtomicUsize::new(0),
             expert_cache,
@@ -998,6 +1325,22 @@ impl Weights {
             #[cfg(feature = "cuda")]
             owned: owned::Owned::new(),
         })
+    }
+
+    /// The kind of each block of each layer (see [`Block::kind`]).
+    pub fn layer_kinds(&self) -> Vec<Vec<&'static str>> {
+        self.layers
+            .iter()
+            .map(|l| l.sublayers.iter().map(|s| s.block.kind()).collect())
+            .collect()
+    }
+
+    /// The place each layer's sublayers run on.
+    pub fn sublayer_places(&self) -> Vec<Vec<Place>> {
+        self.layers
+            .iter()
+            .map(|l| l.sublayers.iter().map(|s| s.place).collect())
+            .collect()
     }
 
     /// The experts' usage counts so far (`None` without routed experts).
@@ -1097,7 +1440,26 @@ impl Weights {
             buffers: self.layers.iter().map(state_buffers).collect(),
             devices: devices.iter().map(|d| (*d).clone()).collect(),
         };
-        Ok(pool.with_state(layout))
+        // a sparse-attention layer also caches one indexer key per position
+        let aux: Vec<usize> = self
+            .layers
+            .iter()
+            .map(|l| l.find::<Qsa>().map_or(0, |q| q.indexer.head_dim))
+            .collect();
+        Ok(pool.with_aux(&aux)?.with_state(layout))
+    }
+
+    /// Test hook: the QSA block of `layer`'s sublayer `sub`.
+    pub(crate) fn qsa_block(&self, layer: usize, sub: usize) -> Result<&Qsa> {
+        let block = self
+            .layers
+            .get(layer)
+            .and_then(|l| l.sublayers.get(sub))
+            .map(|s| s.block.as_any());
+        match block.and_then(|b| b.downcast_ref::<Qsa>()) {
+            Some(q) => Ok(q),
+            None => bail!("layer {layer} sublayer {sub} is not a qsa block"),
+        }
     }
 
     /// Embeddings of `tokens`, `(n, n_embd)` f32, on the embeddings' place.
@@ -1316,14 +1678,18 @@ impl Weights {
     /// token if it asked for them. No sequence may end up longer than
     /// `max_len`, and every one needs at least one token. If anything
     /// fails before the work starts (an empty list of tokens, too long, no
-    /// room in the pool) no sequence has changed in length.
+    /// room in the pool) no sequence has changed in length. If the step
+    /// fails after it started, every sequence is rolled back (see
+    /// `roll_back_failed_step`): to its old length for a model with KV caches
+    /// only, to length 0 for one with recurrent state.
     pub fn forward_batch(
         &self,
         pool: &mut BlockPool,
         work: &mut [SeqWork],
         max_len: usize,
     ) -> Result<Vec<Option<Vec<f32>>>> {
-        let c = &self.cfg;
+        // refuse before taking anything from the pool
+        self.residual.check()?;
         let mut spans = Vec::with_capacity(work.len());
         let mut row = 0;
         for w in work.iter() {
@@ -1351,6 +1717,46 @@ impl Weights {
                 return Err(e.into());
             }
         }
+        // from here a step can fail with the sequences half changed (their
+        // lengths, the pool's blocks, the recurrent state some layers have
+        // already stored): put them back, see `roll_back_failed_step`
+        let result = self.run_step(pool, work, &spans, row);
+        if result.is_err() {
+            Self::roll_back_failed_step(pool, work, &spans);
+        }
+        result
+    }
+
+    /// Undo a step that failed after it started. The sequences are usable
+    /// again, and give the same results as fresh ones fed the same tokens.
+    ///
+    /// A model with only KV caches goes back to each sequence's length
+    /// before the step: positions past it are rewritten by the next step. A
+    /// model with recurrent state cannot: its layers store the state of the
+    /// new tokens as they go, and there is no copy of the old (a copy per
+    /// step would cost the whole state of every sequence). Its sequences are
+    /// emptied instead (length 0, state dropped) and the caller feeds their
+    /// tokens again; a session does the same (`Session::keep(0)`).
+    fn roll_back_failed_step(pool: &mut BlockPool, work: &mut [SeqWork], spans: &[Span]) {
+        for (w, span) in work.iter_mut().zip(spans) {
+            if pool.has_state() {
+                pool.release(w.kv);
+            } else {
+                pool.truncate(w.kv, span.start);
+            }
+        }
+    }
+
+    /// The part of [`forward_batch`](Self::forward_batch) after the room is
+    /// reserved: `row` is the number of rows of the batch.
+    fn run_step(
+        &self,
+        pool: &mut BlockPool,
+        work: &mut [SeqWork],
+        spans: &[Span],
+        row: usize,
+    ) -> Result<Vec<Option<Vec<f32>>>> {
+        let c = &self.cfg;
         for w in work.iter_mut() {
             pool.ensure_state(w.kv)?;
         }
@@ -1376,6 +1782,7 @@ impl Weights {
         if let Some(s) = c.embed_scale {
             h = (h * f64::from(s))?;
         }
+        h = self.residual.start(h)?;
         // where `h` is now
         let mut at = self.embd_place;
 
@@ -1384,7 +1791,7 @@ impl Weights {
         let mut tables: BTreeMap<Place, Tables> = BTreeMap::new();
         for p in &self.homes {
             if !tables.contains_key(p) {
-                tables.insert(*p, self.tables(*p, &spans, work, pool)?);
+                tables.insert(*p, self.tables(*p, spans, work, pool)?);
             }
         }
 
@@ -1398,7 +1805,7 @@ impl Weights {
                 home,
                 pool: &mut *pool,
                 work: &mut *work,
-                spans: &spans,
+                spans,
                 tables: &tables[&home],
                 timing: &mut timing,
             };
@@ -1409,7 +1816,7 @@ impl Weights {
 
         // the lengths, and the recurrent state, are now at the end of the
         // new tokens
-        for (w, span) in work.iter_mut().zip(&spans) {
+        for (w, span) in work.iter_mut().zip(spans) {
             pool.finish_step(w.kv, span.start + span.n);
         }
 
@@ -1427,7 +1834,8 @@ impl Weights {
         }
         let h = self.move_to(h, at, self.out_place)?;
         let index = Tensor::from_slice(&last_rows, last_rows.len(), self.device(self.out_place))?;
-        let last = ops::rms_norm(&h.index_select(&index, 0)?, &self.output_norm, c.rms_eps)?;
+        let rows = h.index_select(&index, 0)?;
+        let last = self.head_norm(&rows)?;
         let mut logits = self.output.forward(&last)?.to_dtype(DType::F32)?;
         if let Some(cap) = c.logit_softcap {
             logits = ((logits / f64::from(cap))?.tanh()? * f64::from(cap))?;
@@ -1444,6 +1852,150 @@ impl Weights {
         timing.lap(Phase::Logits, self.device(Place::Cpu));
         timing.report(spans.len(), row);
         Ok(out)
+    }
+}
+
+impl Weights {
+    /// Test hook: run `layer`'s sublayer `sub` block alone on `x`, the rows
+    /// `(tokens.len(), n_embd)` of its (already normalized) input, as
+    /// `forward_batch` would for one sequence: the same tables, spans and
+    /// `StepCx`, with positions starting at `seq.len()`. No norm, no residual,
+    /// no logits. The sequence grows by `tokens.len()` (and keeps its KV and
+    /// recurrent state) on success. `x` and the result are on the CPU.
+    pub(crate) fn run_block(
+        &self,
+        pool: &mut BlockPool,
+        seq: &mut SeqKv,
+        layer: usize,
+        sub: usize,
+        x: &Tensor,
+        tokens: &[u32],
+    ) -> Result<Tensor> {
+        let Some(l) = self.layers.get(layer) else {
+            bail!("no layer {layer}");
+        };
+        let Some(sublayer) = l.sublayers.get(sub) else {
+            bail!("layer {layer} has no sublayer {sub}");
+        };
+        let n = tokens.len();
+        if n == 0 {
+            bail!("no tokens");
+        }
+        if x.dims().len() != 2 || x.dim(0)? != n {
+            bail!(
+                "x must have one row per token ({n}), has shape {:?}",
+                x.dims()
+            );
+        }
+        let start = seq.len();
+        pool.reserve(seq, start + n)?;
+        pool.ensure_state(seq)?;
+        let _gate = GATE.read().unwrap_or_else(|e| e.into_inner());
+        let home = self.homes[layer];
+        let mut work = [SeqWork {
+            kv: seq,
+            tokens,
+            want_logits: false,
+        }];
+        let spans = [Span { start, row: 0, n }];
+        let tables = self.tables(home, &spans, &work, pool)?;
+        let mut timing = StepTiming::new();
+        let mut cx = StepCx {
+            weights: self,
+            il: layer,
+            home,
+            pool: &mut *pool,
+            work: &mut work,
+            spans: &spans,
+            tables: &tables,
+            timing: &mut timing,
+        };
+        let x = self.move_to(x.to_dtype(DType::F32)?, Place::Cpu, sublayer.place)?;
+        let y = sublayer.block.forward(&x, &mut cx)?;
+        let y = self
+            .move_to(y, sublayer.place, Place::Cpu)?
+            .to_dtype(DType::F32)?;
+        pool.finish_step(&mut *work[0].kv, start + n);
+        Ok(y)
+    }
+
+    /// What comes before the output matrix: the output norm, or for
+    /// `qwen4exp` the head's hyper-connection mix of the streams
+    /// (`(rows, streams * n_embd)` in, `(rows, n_embd)` out).
+    fn head_norm(&self, rows: &Tensor) -> Result<Tensor> {
+        match (&self.output_norm, &self.hyper_head, &self.residual) {
+            (Some(n), _, _) => ops::rms_norm(rows, n, self.cfg.rms_eps),
+            (None, Some(head), Residual::Hyper { streams }) => {
+                head.mix(rows, *streams, self.cfg.rms_eps)
+            }
+            _ => bail!("this model has neither an output norm nor a head mixer"),
+        }
+    }
+
+    /// Test hook: the head mixer on `h`, `(rows, streams * n_embd)`, on the CPU.
+    pub(crate) fn run_head(&self, h: &Tensor) -> Result<Tensor> {
+        let h = self.move_to(h.clone(), Place::Cpu, self.out_place)?;
+        let y = self.head_norm(&h)?;
+        self.move_to(y, self.out_place, Place::Cpu)
+    }
+
+    /// Test hook: `sub`'s hyper-connection of `layer` on the streams `h`,
+    /// `(rows, streams * n_embd)`: `(mixed, inject_w)` on the CPU.
+    pub(crate) fn run_hyper_pre(
+        &self,
+        layer: usize,
+        sub: usize,
+        h: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        let hc = self.hyper_of(layer, sub)?;
+        let home = self.homes[layer];
+        let h = self.move_to(h.clone(), Place::Cpu, home)?;
+        let (m, w) = hc.pre(&h, self.cfg.rms_eps)?;
+        Ok((
+            self.move_to(m, home, Place::Cpu)?,
+            self.move_to(w, home, Place::Cpu)?,
+        ))
+    }
+
+    /// Test hook: the residual after `sub` of `layer` added its output `y`
+    /// (`(rows, n_embd)`) with `inject_w` to the streams `h`; on the CPU.
+    pub(crate) fn run_hyper_inject(
+        &self,
+        layer: usize,
+        sub: usize,
+        h: &Tensor,
+        y: &Tensor,
+        inject_w: &Tensor,
+    ) -> Result<Tensor> {
+        let hc = self.hyper_of(layer, sub)?;
+        let home = self.homes[layer];
+        let m = |t: &Tensor| self.move_to(t.clone(), Place::Cpu, home);
+        let out = hc.inject(&m(h)?, &m(y)?, &m(inject_w)?)?;
+        self.move_to(out, home, Place::Cpu)
+    }
+
+    fn hyper_of(&self, layer: usize, sub: usize) -> Result<&HyperMix> {
+        match self
+            .layers
+            .get(layer)
+            .and_then(|l| l.sublayers.get(sub))
+            .and_then(|s| s.hyper.as_ref())
+        {
+            Some(hc) => Ok(hc),
+            None => bail!("sublayer {sub} of layer {layer} has no hyper-connection"),
+        }
+    }
+
+    /// Test hook: the norm that comes before `layer`'s sublayer `sub`'s block
+    /// (none for a hyper-connection layer: then `h` is returned as it is).
+    pub(crate) fn sublayer_pre_norm(&self, layer: usize, sub: usize, h: &Tensor) -> Result<Tensor> {
+        let Some(s) = self.layers.get(layer).and_then(|l| l.sublayers.get(sub)) else {
+            bail!("no sublayer {sub} in layer {layer}");
+        };
+        match &s.pre_norm {
+            Some(n) => n.forward(h, self.cfg.rms_eps),
+            None => Ok(h.clone()),
+        }
     }
 }
 

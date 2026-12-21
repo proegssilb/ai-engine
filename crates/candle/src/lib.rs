@@ -84,7 +84,7 @@ pub use accounting::{
 };
 pub use batch::{BatchOptions, Batcher, max_retained, max_state_seqs};
 pub use cache::CacheStats;
-pub use config::{Arch, Config};
+pub use config::{Arch, Config, ExpertGating, IndexerConfig, PleConfig, Qwen4Config, SsmConfig};
 pub use placement::{Devices, Place, Placement};
 pub use sampler::Sampler;
 #[cfg(feature = "cuda")]
@@ -147,6 +147,8 @@ pub fn default_model_code(arch: Arch, single: bool) -> ModelCode {
         // feeds it the whole prompt at once), and decoded at 64 against 72.
         // That is the "upstream lacks what we need to compete" exception.
         Arch::Qwen3Moe => ModelCode::Own,
+        // upstream candle has no Qwen 4
+        Arch::Qwen4Exp => ModelCode::Own,
     }
 }
 
@@ -306,6 +308,12 @@ impl Model {
             placement
                 .by_tensor
                 .insert("token_embd.weight".into(), Place::Cpu);
+            // the same for qwen4exp's n-gram table (it is read from the
+            // file and the loader ignores its place; this keeps the
+            // placement honest)
+            placement
+                .by_tensor
+                .insert("per_layer_token_embd.weight".into(), Place::Cpu);
         }
         let (engine, n_vocab, alloc) = match code {
             ModelCode::Own => {
@@ -457,6 +465,25 @@ impl Model {
         }
     }
 
+    /// The kind of each block of each layer, in the order they run
+    /// (`"delta_net"`, `"qsa"`, `"moe_shared"`, ...). For tests and tools;
+    /// empty for the upstream model code.
+    #[doc(hidden)]
+    pub fn layer_kinds(&self) -> Vec<Vec<&'static str>> {
+        match &self.engine {
+            Engine::Own(w) => w.layer_kinds(),
+            Engine::Upstream(_) => Vec::new(),
+        }
+    }
+
+    /// The place each sublayer of each layer runs on (our own code only).
+    pub fn sublayer_places(&self) -> Vec<Vec<Place>> {
+        match &self.engine {
+            Engine::Own(w) => w.sublayer_places(),
+            Engine::Upstream(_) => Vec::new(),
+        }
+    }
+
     /// A one-line summary for status pages: architecture, layer count and
     /// engine, like llama.cpp's model description.
     pub fn description(&self) -> String {
@@ -465,6 +492,7 @@ impl Model {
             Arch::Qwen3Moe => "qwen3moe",
             Arch::Llama => "llama",
             Arch::Gemma3 => "gemma3",
+            Arch::Qwen4Exp => "qwen4exp",
         };
         format!("{arch}, {} layers, candle", self.cfg.n_layer)
     }
@@ -511,8 +539,10 @@ impl Model {
 
     /// One step for several sequences at once: each entry of `work` is a
     /// sequence, the tokens to add to it, and whether to return the logits
-    /// after the last of them. See `Weights::forward_batch`. A failing step
-    /// may leave the sequences in an unknown state: drop them.
+    /// after the last of them. See `Weights::forward_batch`. If the step fails
+    /// after it started, the sequences are usable again: a model with KV caches
+    /// only has them at their old lengths, one with recurrent state (qwen4exp)
+    /// has them emptied (length 0), and the caller feeds their tokens again.
     ///
     /// Not a session API yet: a scheduler will own the pool and sequences.
     #[doc(hidden)]
@@ -558,6 +588,84 @@ impl Model {
             l.truncate(n_vocab);
         }
         Ok(out)
+    }
+
+    /// Test hook for developing blocks one at a time: a pool and per-block
+    /// sequences for [`BlockSession::run`]. Room for `n_ctx` positions per
+    /// block. Only our own model code has blocks.
+    #[doc(hidden)]
+    pub fn block_session(self: &Arc<Self>, n_ctx: usize) -> Result<BlockSession> {
+        let Engine::Own(w) = &self.engine else {
+            return Err(Error("blocks need the engine's own model code".into()));
+        };
+        let n_blocks: usize = w.layer_kinds().iter().map(Vec::len).sum();
+        Ok(BlockSession {
+            model: self.clone(),
+            pool: w
+                .new_pool((n_ctx.div_ceil(kv::BLOCK_SIZE) + 1) * n_blocks.max(1))
+                .map_err(err)?,
+            seqs: std::collections::BTreeMap::new(),
+        })
+    }
+
+    /// Test hook: the norm before layer `layer`'s sublayer `sub`'s block
+    /// applied to `h`, `(rows, n_embd)` (the block's input in a plain
+    /// residual model; a no-op where the block has no such norm).
+    #[doc(hidden)]
+    pub fn sublayer_pre_norm(
+        &self,
+        layer: usize,
+        sub: usize,
+        h: &candle_core::Tensor,
+    ) -> Result<candle_core::Tensor> {
+        let Engine::Own(w) = &self.engine else {
+            return Err(Error("blocks need the engine's own model code".into()));
+        };
+        w.sublayer_pre_norm(layer, sub, h).map_err(err)
+    }
+
+    /// Test hook: the hyper-connection of layer `layer`'s sublayer `sub` on
+    /// the residual streams `h`, `(rows, streams * n_embd)`: returns the
+    /// block's input `(rows, n_embd)` and the injection weights `(rows,
+    /// streams)`.
+    #[doc(hidden)]
+    pub fn hyper_pre(
+        &self,
+        layer: usize,
+        sub: usize,
+        h: &candle_core::Tensor,
+    ) -> Result<(candle_core::Tensor, candle_core::Tensor)> {
+        let Engine::Own(w) = &self.engine else {
+            return Err(Error("blocks need the engine's own model code".into()));
+        };
+        w.run_hyper_pre(layer, sub, h).map_err(err)
+    }
+
+    /// Test hook: the streams after the block of `layer`'s sublayer `sub`
+    /// added its output `y`, `(rows, n_embd)`, with `inject_w` to `h`.
+    #[doc(hidden)]
+    pub fn hyper_inject(
+        &self,
+        layer: usize,
+        sub: usize,
+        h: &candle_core::Tensor,
+        y: &candle_core::Tensor,
+        inject_w: &candle_core::Tensor,
+    ) -> Result<candle_core::Tensor> {
+        let Engine::Own(w) = &self.engine else {
+            return Err(Error("blocks need the engine's own model code".into()));
+        };
+        w.run_hyper_inject(layer, sub, h, y, inject_w).map_err(err)
+    }
+
+    /// Test hook: the head mixer (the final hyper-connection) on `h`,
+    /// `(rows, streams * n_embd)`, giving what the output matrix reads.
+    #[doc(hidden)]
+    pub fn hyper_head(&self, h: &candle_core::Tensor) -> Result<candle_core::Tensor> {
+        let Engine::Own(w) = &self.engine else {
+            return Err(Error("blocks need the engine's own model code".into()));
+        };
+        w.run_head(h).map_err(err)
     }
 
     /// Run `f` on our thread pool, if we have one.
@@ -739,6 +847,77 @@ impl BatchPool {
     /// back to (nothing for a model without any).
     pub(crate) fn snapshot(&mut self, seq: &mut BatchSeq) -> Result<()> {
         self.pool.snapshot(&mut seq.0).map_err(err)
+    }
+}
+
+/// Test hook (see [`Model::block_session`]): runs single blocks of a layer,
+/// each (layer, sublayer) with its own sequence, so its KV cache, recurrent
+/// state and positions continue from one [`run`](Self::run) to the next.
+///
+/// ```ignore
+/// let mut s = model.block_session(64)?;
+/// let pre = s.run(layer, sub, &prefill_in, &prefill_tokens)?; // (44, n_embd)
+/// let d0 = s.run(layer, sub, &decode0_in, &[decode_tokens[0]])?; // position 44
+/// ```
+#[doc(hidden)]
+pub struct BlockSession {
+    model: Arc<Model>,
+    pool: kv::BlockPool,
+    seqs: std::collections::BTreeMap<(usize, usize), kv::SeqKv>,
+}
+
+impl BlockSession {
+    /// Run `layer`'s sublayer `sub` block alone, exactly its `Block::forward`
+    /// (not the norms, not the residual), on `x`, `(tokens.len(), n_embd)`:
+    /// the block's input rows for the new `tokens` (their ids matter to PLE),
+    /// at the positions after those of earlier calls for the same
+    /// (layer, sublayer). Returns the block's output, f32, same shape. A
+    /// block that is not written yet returns its error.
+    pub fn run(
+        &mut self,
+        layer: usize,
+        sub: usize,
+        x: &candle_core::Tensor,
+        tokens: &[Token],
+    ) -> Result<candle_core::Tensor> {
+        let Engine::Own(w) = &self.model.engine else {
+            return Err(Error("blocks need the engine's own model code".into()));
+        };
+        let n_vocab = self.model.tokenizer.n_vocab();
+        let mut ids = Vec::with_capacity(tokens.len());
+        for &t in tokens {
+            match u32::try_from(t) {
+                Ok(id) if (id as usize) < n_vocab => ids.push(id),
+                _ => return Err(Error(format!("token {t} is outside the vocabulary"))),
+            }
+        }
+        let seq = self.seqs.entry((layer, sub)).or_default();
+        let pool = &mut self.pool;
+        self.model
+            .run(|| w.run_block(pool, seq, layer, sub, x, &ids))
+            .map_err(err)
+    }
+
+    /// Start (or stop) keeping the token positions that the sparse-attention
+    /// block of `layer`'s sublayer `sub` selects, for
+    /// [`last_selection`](Self::last_selection).
+    pub fn record_selection(&self, layer: usize, sub: usize, on: bool) -> Result<()> {
+        let Engine::Own(w) = &self.model.engine else {
+            return Err(Error("blocks need the engine's own model code".into()));
+        };
+        w.qsa_block(layer, sub).map_err(err)?.record_selection(on);
+        Ok(())
+    }
+
+    /// The selection of the last [`run`](Self::run) of that block, if it was
+    /// recording: `(rows, width)`, where row `r` of the flat vector lists
+    /// the positions query `r` attends to (the best blocks in score order,
+    /// then the unfinished one), `-1` where there is none.
+    pub fn last_selection(&self, layer: usize, sub: usize) -> Result<Option<(usize, Vec<i64>)>> {
+        let Engine::Own(w) = &self.model.engine else {
+            return Err(Error("blocks need the engine's own model code".into()));
+        };
+        Ok(w.qsa_block(layer, sub).map_err(err)?.last_selection())
     }
 }
 

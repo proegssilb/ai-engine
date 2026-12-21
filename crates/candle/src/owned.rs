@@ -714,6 +714,9 @@ fn record(
     }
 
     // the output head
+    let Some(output_norm) = &w.output_norm else {
+        bail!("owned decode: the model has no output norm");
+    };
     let last = if cur_is_a {
         a.h_a.as_view()
     } else {
@@ -722,7 +725,7 @@ fn record(
     owned::rms_norm(
         dev,
         last,
-        &w.output_norm,
+        output_norm,
         a.x.as_view_mut(),
         1,
         n_embd,

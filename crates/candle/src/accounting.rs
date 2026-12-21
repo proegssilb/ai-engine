@@ -15,6 +15,7 @@
 //! | norm weight | `elements * 4` (it is turned into f32) | its place |
 //! | router (`ffn_gate_inp`) | `elements * 4`; on the CPU twice: the tensor and a plain `Vec<f32>` copy for one-token steps | its place (and the copy, if the place is the CPU) |
 //! | `rope_freqs.weight` (Llama) | `elements * 4`, as a `Vec<f32>` | the CPU |
+//! | PLE n-gram table (`qwen4exp`) | its size in the file, in [`Allocated::table_disk`]: never loaded, read row by row | the file |
 //! | the output head of a tied model on another place than the embeddings | the embedding matrix again | the output place |
 //!
 //! Routed-expert stacks on disk ([`Placement::on_disk`]) are counted in
@@ -65,6 +66,11 @@ pub struct Allocated {
     /// For each layer with experts on disk, the bytes of ONE expert (its
     /// gate, up and down matrices together). See [`disk_scratch_bytes`].
     pub disk_expert_layers: BTreeMap<usize, u64>,
+    /// Bytes of lookup tables that stay in the GGUF files and are read a few
+    /// rows at a time (`qwen4exp`'s PLE n-gram table). Not in `weights`, and
+    /// not in `disk` either: that one is the experts', and the hot-expert
+    /// cache and the expert scratch are sized from it.
+    pub table_disk: u64,
 }
 
 impl Allocated {
@@ -88,6 +94,11 @@ impl Allocated {
         if n_cold > 0 {
             *self.disk_expert_layers.entry(layer).or_insert(0) += per_expert;
         }
+    }
+
+    /// Count `bytes` of a lookup table as staying in the file.
+    pub fn add_table_disk(&mut self, bytes: u64) {
+        self.table_disk += bytes;
     }
 
     /// Bytes of one expert of the layer whose experts are the biggest, among
@@ -146,6 +157,9 @@ pub(crate) enum Role {
     Router,
     /// `rope_freqs.weight`: a host `Vec<f32>`.
     HostTable,
+    /// A lookup table read row by row from the file, never loaded
+    /// (`per_layer_token_embd.weight`).
+    FileTable,
 }
 
 /// What the loader does with the tensor `name`, or `None` if it does not
@@ -156,6 +170,9 @@ pub(crate) fn role(cfg: &Config, name: &str) -> Option<Role> {
         "output_norm.weight" => return Some(Role::Norm),
         "rope_freqs.weight" => return (cfg.arch == Arch::Llama).then_some(Role::HostTable),
         _ => {}
+    }
+    if cfg.arch == Arch::Qwen4Exp {
+        return qwen4_role(cfg, name);
     }
     let rest = name.strip_prefix("blk.")?;
     let (layer, base) = rest.split_once('.')?;
@@ -178,6 +195,69 @@ pub(crate) fn role(cfg: &Config, name: &str) -> Option<Role> {
         "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight" => {
             (cfg.arch != Arch::Qwen3Moe).then_some(Role::Matrix)
         }
+        _ => None,
+    }
+}
+
+/// [`role`] for `qwen4exp`. The multi-token-prediction layers (`blk.<n>` from
+/// `cfg.n_layer` on) are not loaded yet.
+fn qwen4_role(cfg: &Config, name: &str) -> Option<Role> {
+    match name {
+        "output_hc_down.weight" | "output_hc_up.weight" => return Some(Role::Matrix),
+        "output_hc_norm.weight" => return Some(Role::Norm),
+        "per_layer_token_embd.weight" => {
+            let has_ple = cfg.qwen4.as_ref().is_some_and(|q| q.ple.is_some());
+            return has_ple.then_some(Role::FileTable);
+        }
+        _ => {}
+    }
+    let (layer, base) = name.strip_prefix("blk.")?.split_once('.')?;
+    let layer: usize = layer.parse().ok()?;
+    if layer >= cfg.n_layer {
+        return None;
+    }
+    // PLE tensors only count in the layers the file lists
+    if base.starts_with("ple_") && !cfg.qwen4.as_ref().is_some_and(|q| q.is_ple(layer)) {
+        return None;
+    }
+    match base {
+        "attn_q.weight"
+        | "attn_k.weight"
+        | "attn_v.weight"
+        | "attn_output.weight"
+        | "attn_qkv_gate.weight"
+        | "ssm_beta_alpha.weight"
+        | "ssm_out.weight"
+        | "hc_attn_down_inject.weight"
+        | "hc_attn_up.weight"
+        | "hc_ffn_down_inject.weight"
+        | "hc_ffn_up.weight"
+        | "ffn_gate_shexp.weight"
+        | "ffn_up_shexp.weight"
+        | "ffn_down_shexp.weight"
+        | "indexer.q_proj.weight"
+        | "indexer.k_proj.weight"
+        | "ple_key.weight"
+        | "ple_value.weight"
+        | "ffn_gate_exps.weight"
+        | "ffn_up_exps.weight"
+        | "ffn_down_exps.weight" => Some(Role::Matrix),
+        "ffn_gate_inp.weight" => Some(Role::Router),
+        "hc_attn_norm.weight"
+        | "hc_ffn_norm.weight"
+        | "attn_q_norm.weight"
+        | "attn_k_norm.weight"
+        | "indexer.q_norm.weight"
+        | "indexer.k_norm.weight"
+        | "ssm_conv1d.weight"
+        | "ssm_dt.bias"
+        | "ssm_a"
+        | "ssm_norm.weight"
+        | "ffn_gate_inp_shexp.weight"
+        | "ple_conv1d.weight"
+        | "ple_norm_conv.weight"
+        | "ple_norm_key.weight"
+        | "ple_norm_query.weight" => Some(Role::Norm),
         _ => None,
     }
 }
@@ -282,6 +362,7 @@ pub fn predict(cfg: &Config, shards: &[Shard], placement: &Placement) -> Allocat
                 }
             }
             Role::HostTable => a.add_weights(Place::Cpu, f32_bytes(t)),
+            Role::FileTable => a.add_table_disk(t.size),
         }
         match t.name.as_str() {
             "output.weight" => tied = false,
@@ -291,7 +372,11 @@ pub fn predict(cfg: &Config, shards: &[Shard], placement: &Placement) -> Allocat
     }
     // A tied model projects with the embedding matrix. Where the output
     // head is not on the embeddings' place, the loader reads it a second time.
-    let out = placement.of("output_norm.weight");
+    let out = placement.of(if cfg.arch == Arch::Qwen4Exp {
+        "output_hc_norm.weight"
+    } else {
+        "output_norm.weight"
+    });
     if tied && out != placement.of("token_embd.weight") {
         a.add_weights(out, embd_bytes);
     }
@@ -320,12 +405,14 @@ pub(crate) fn add_state(a: &mut Allocated, placement: &Placement, needs: &[Vec<S
                 StateNeed::Kv {
                     n_kv_head,
                     head_dim,
+                    aux_width,
                 } => {
                     let elem = match home {
                         Place::Cpu => 4,
                         Place::Cuda(_) => 2,
                     };
-                    let bytes = 2 * *n_kv_head as u64 * *head_dim as u64 * elem;
+                    let bytes =
+                        (2 * *n_kv_head as u64 * *head_dim as u64 + *aux_width as u64) * elem;
                     *a.kv_per_token.entry(home).or_insert(0) += bytes;
                 }
                 StateNeed::Recurrent { buffers } => {
@@ -414,6 +501,7 @@ mod tests {
         StateNeed::Kv {
             n_kv_head: heads,
             head_dim: dim,
+            aux_width: 0,
         }
     }
 
@@ -474,6 +562,7 @@ mod tests {
             n_expert: 0,
             n_expert_used: 0,
             n_ff_exp: 0,
+            qwen4: None,
         };
         let mut p = Placement::single(Place::Cpu);
         p.layer_home = vec![Place::Cpu, Place::Cuda(0), Place::Cuda(0)];
