@@ -156,8 +156,8 @@ fn tiny_qwen3_attention_block_alone_matches_transformers() {
     }
 }
 
-/// The same hook on tiny-qwen4 while its blocks are not written: the DeltaNet
-/// block's own error comes back (and a bad layer is refused).
+/// The same hook on tiny-qwen4 while some blocks are not written (the QSA
+/// attention): the block's own error comes back (and a bad layer is refused).
 #[test]
 fn tiny_qwen4_block_session_reports_unwritten_blocks() {
     let _serial = serial();
@@ -166,8 +166,13 @@ fn tiny_qwen4_block_session_reports_unwritten_blocks() {
     let model = Model::load(&dir.join("tiny-qwen4.gguf"), &LoadOptions::with_threads(2)).unwrap();
     let mut session = model.block_session(64).unwrap();
     let toks = tokens(&g, "input_ids.prefill");
-    let x = g.rows("prefill.layer.0.attn_hc.pre", 0, toks.len());
-    let e = session.run(0, 0, &x, &toks).unwrap_err().to_string();
+    let layer = model
+        .layer_kinds()
+        .iter()
+        .position(|k| k.contains(&"qsa"))
+        .expect("tiny-qwen4 has a QSA layer");
+    let x = g.rows(&format!("prefill.layer.{layer}.attn_hc.pre"), 0, toks.len());
+    let e = session.run(layer, 0, &x, &toks).unwrap_err().to_string();
     assert!(e.contains("not implemented"), "{e}");
     assert!(session.run(99, 0, &x, &toks).is_err());
 }
