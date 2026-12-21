@@ -20,6 +20,8 @@ aie-tokenizer = { path = "../tokenizer" }
 candle-core = "0.11"
 candle-nn = "0.11"
 candle-transformers = "0.11"
+# candle's f16, to build the F16 matrix an IQ4_NL embedding is loaded as.
+half = "2"
 # candle runs its CPU kernels on rayon's pool; a pool of our own sets the thread count.
 rayon = "1"
 

@@ -245,6 +245,7 @@ impl GgmlType {
     pub const F16: GgmlType = GgmlType(1);
     pub const Q4_K: GgmlType = GgmlType(12);
     pub const Q6_K: GgmlType = GgmlType(14);
+    pub const IQ4_NL: GgmlType = GgmlType(20);
 
     fn traits(self) -> Option<&'static Traits> {
         TABLE.iter().find(|t| t.id == self.0)

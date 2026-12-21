@@ -11,7 +11,7 @@
 //!
 //! | tensor | bytes held | where |
 //! |---|---|---|
-//! | weight matrix, embeddings, experts | its size in the file | its place |
+//! | weight matrix, embeddings, experts | its size in the file (IQ4_NL embeddings: 2 bytes a value, as F16) | its place |
 //! | norm weight | `elements * 4` (it is turned into f32) | its place |
 //! | router (`ffn_gate_inp`) | `elements * 4`; on the CPU twice: the tensor and a plain `Vec<f32>` copy for one-token steps | its place (and the copy, if the place is the CPU) |
 //! | `rope_freqs.weight` (Llama) | `elements * 4`, as a `Vec<f32>` | the CPU |
@@ -44,7 +44,7 @@ use crate::blocks::StateNeed;
 use crate::config::{Arch, Config};
 use crate::kv::BLOCK_SIZE;
 use crate::placement::{Place, Placement};
-use aie_gguf::{Shard, TensorInfo};
+use aie_gguf::{GgmlType, Shard, TensorInfo};
 use std::collections::BTreeMap;
 
 /// What a model holds, per place.
@@ -352,7 +352,7 @@ pub fn predict(cfg: &Config, shards: &[Shard], placement: &Placement) -> Allocat
                 );
                 a.add_cold(layer, per_expert, n_cold.min(cfg.n_expert));
             }
-            Role::Matrix => a.add_weights(place, t.size),
+            Role::Matrix => a.add_weights(place, loaded_bytes(t)),
             Role::Norm => a.add_weights(place, f32_bytes(t)),
             Role::Router => {
                 // only the CPU's one-job experts keep a plain host copy
@@ -366,7 +366,7 @@ pub fn predict(cfg: &Config, shards: &[Shard], placement: &Placement) -> Allocat
         }
         match t.name.as_str() {
             "output.weight" => tied = false,
-            "token_embd.weight" => embd_bytes = t.size,
+            "token_embd.weight" => embd_bytes = loaded_bytes(t),
             _ => {}
         }
     }
@@ -386,6 +386,16 @@ pub fn predict(cfg: &Config, shards: &[Shard], placement: &Placement) -> Allocat
     a.kv_per_token = state.kv_per_token;
     a.recurrent_per_seq = state.recurrent_per_seq;
     a
+}
+
+/// Bytes a matrix takes once loaded: its size in the file, except an IQ4_NL
+/// embedding matrix, which the loader turns into F16.
+fn loaded_bytes(t: &TensorInfo) -> u64 {
+    if t.name == "token_embd.weight" && t.ty == GgmlType::IQ4_NL {
+        2 * t.elements()
+    } else {
+        t.size
+    }
 }
 
 /// Count what the layers keep between steps, from what their blocks declare
