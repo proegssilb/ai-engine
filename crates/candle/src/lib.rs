@@ -459,6 +459,14 @@ impl Model {
         }
     }
 
+    /// The place each sublayer of each layer runs on (our own code only).
+    pub fn sublayer_places(&self) -> Vec<Vec<Place>> {
+        match &self.engine {
+            Engine::Own(w) => w.sublayer_places(),
+            Engine::Upstream(_) => Vec::new(),
+        }
+    }
+
     /// A one-line summary for status pages: architecture, layer count and
     /// engine, like llama.cpp's model description.
     pub fn description(&self) -> String {

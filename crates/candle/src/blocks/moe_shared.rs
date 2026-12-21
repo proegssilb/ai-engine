@@ -19,6 +19,7 @@
 use super::step::StepCx;
 use super::{Block, StateNeed, not_implemented};
 use crate::config::{Activation, ExpertGating};
+use crate::placement::Place;
 use candle_core::quantized::QMatMul;
 use candle_core::{Result, Tensor};
 use std::any::Any;
@@ -26,6 +27,10 @@ use std::any::Any;
 pub(crate) struct MoeShared {
     /// The routed experts (`moe` or `fused_moe`).
     pub(crate) routed: Box<dyn Block>,
+    /// Where the routed experts run: this block's own place, or the CPU
+    /// when its layer is on a GPU (hybrid). The forward pass moves the rows
+    /// there and the result back; the rest of the block is on the layer's home.
+    pub(crate) routed_place: Place,
     pub(crate) gating: ExpertGating,
     pub(crate) shared_gate: QMatMul,
     pub(crate) shared_up: QMatMul,

@@ -820,6 +820,7 @@ fn load_qwen4_layer(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Layer> 
     let ff = q.n_ff_shexp;
     let moe = MoeShared {
         routed: moe_block(l, env, il)?,
+        routed_place: env.placement.experts_place(il),
         gating: q.expert_gating,
         shared_gate: l.matmul(&name("ffn_gate_shexp.weight"), ff, n)?,
         shared_up: l.matmul(&name("ffn_up_shexp.weight"), ff, n)?,
@@ -832,9 +833,24 @@ fn load_qwen4_layer(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Layer> 
         block: Box::new(moe),
         post_norm: None,
         hyper: Some(hyper(l, "ffn")?),
-        place: env.placement.experts_place(il),
+        // The sublayer stays on the layer's home with the shared expert and
+        // the hyper-connection (the planner keeps those on the home); only
+        // the routed experts may be in RAM, and `MoeShared` moves the rows
+        // there and back (`routed_place`).
+        place: home,
     });
     Ok(Layer { sublayers })
+}
+
+/// The tensors the qwen4exp loader reads that the generic guard would
+/// refuse (a `.bias`, a merged `attn_qkv*`): `ssm_dt.bias` and
+/// `attn_qkv_gate.weight` of the trunk layers and the MTP blocks.
+fn qwen4_reads_fused(name: &str) -> bool {
+    let base = name
+        .strip_prefix("blk.")
+        .and_then(|r| r.split_once('.'))
+        .map(|(_, b)| b);
+    matches!(base, Some("ssm_dt.bias" | "attn_qkv_gate.weight"))
 }
 
 /// The routed-experts feed-forward block of layer `il`, laid out as the
@@ -1022,11 +1038,11 @@ impl Weights {
                 bail!("tensor {:?}: LongRoPE isn't supported", t.name);
             }
             // (qwen4exp has a bias of its own, `ssm_dt.bias`, and a merged
-            // `attn_qkv_gate`; its tensors are checked by name when loading)
-            if cfg.arch != Arch::Qwen4Exp
-                && (t.name.ends_with(".bias")
-                    || t.name.contains("attn_qkv")
-                    || t.name.contains("ffn_gate_up"))
+            // `attn_qkv_gate`: only those are let through)
+            if (t.name.ends_with(".bias")
+                || t.name.contains("attn_qkv")
+                || t.name.contains("ffn_gate_up"))
+                && !(cfg.arch == Arch::Qwen4Exp && qwen4_reads_fused(&t.name))
             {
                 bail!(
                     "tensor {:?}: biases and fused weights aren't supported",
@@ -1036,11 +1052,12 @@ impl Weights {
         }
         let c = &cfg;
         placement
-            .check(
+            .check_with_mtp(
                 shards
                     .iter()
                     .flat_map(|s| s.gguf.tensors.iter().map(|t| t.name.as_str())),
                 c.n_layer,
+                c.qwen4.as_ref().map_or(0, |q| q.n_mtp_layers),
             )
             .map_err(Error::msg)?;
         let homes: Vec<Place> = (0..c.n_layer).map(|il| placement.home(il)).collect();
@@ -1071,6 +1088,17 @@ impl Weights {
                 "output.weight is placed on {} but {out_name} on {out_place}",
                 placement.of("output.weight")
             );
+        }
+        if c.arch == Arch::Qwen4Exp {
+            for n in ["output_hc_down.weight", "output_hc_up.weight"] {
+                if shards.iter().any(|s| s.gguf.tensor(n).is_some()) && placement.of(n) != out_place
+                {
+                    bail!(
+                        "{n} is placed on {} but the head on {out_place}",
+                        placement.of(n)
+                    );
+                }
+            }
         }
         let mut places: BTreeMap<Place, Device> = BTreeMap::new();
         for p in homes.iter().chain([&embd_place, &out_place, &Place::Cpu]) {
@@ -1125,7 +1153,10 @@ impl Weights {
         // the n-gram table: in the file, never loaded (see `blocks::ple`)
         let ple_table = match c.qwen4.as_ref().and_then(|q| q.ple.as_ref()) {
             Some(p) => {
-                let t = l.table_on_disk("per_layer_token_embd.weight", p.min_rows())?;
+                let t = l.table_on_disk(
+                    "per_layer_token_embd.weight",
+                    p.min_rows().map_err(Error::msg)?,
+                )?;
                 if t.width != p.head_dim {
                     bail!(
                         "per_layer_token_embd.weight is {} wide, the file says {}",
@@ -1204,6 +1235,14 @@ impl Weights {
         self.layers
             .iter()
             .map(|l| l.sublayers.iter().map(|s| s.block.kind()).collect())
+            .collect()
+    }
+
+    /// The place each layer's sublayers run on.
+    pub fn sublayer_places(&self) -> Vec<Vec<Place>> {
+        self.layers
+            .iter()
+            .map(|l| l.sublayers.iter().map(|s| s.place).collect())
             .collect()
     }
 

@@ -148,13 +148,15 @@ impl PleConfig {
     }
 
     /// Rows the head ranges address: the table must have at least this many.
-    pub fn min_rows(&self) -> u64 {
-        self.head_offsets
-            .iter()
-            .zip(&self.head_vocab_sizes)
-            .map(|(o, v)| o + v)
-            .max()
-            .unwrap_or(0)
+    pub fn min_rows(&self) -> Result<u64, String> {
+        let mut max = 0u64;
+        for (o, v) in self.head_offsets.iter().zip(&self.head_vocab_sizes) {
+            let end = o
+                .checked_add(*v)
+                .ok_or_else(|| format!("PLE head range {o}+{v} overflows"))?;
+            max = max.max(end);
+        }
+        Ok(max)
     }
 }
 
@@ -168,7 +170,7 @@ impl PleConfig {
 /// | `nextn_predict_layers` | 0 |
 /// | `expert_gating_func` | softmax |
 /// | `attention.recurrent_layers` | every layer but each `full_attention_interval`-th (4 when that is absent too) |
-/// | `attention.compress_ratios` | 0 for every layer |
+/// | `attention.compress_ratios` | 0 for every layer (an error here: every sparse-attention layer needs a ratio above 1) |
 /// | `expert_feed_forward_length` | `feed_forward_length / expert_used_count` |
 /// | `expert_shared_feed_forward_length` | `feed_forward_length` |
 /// | `rope.dimension_count` | the head size |
@@ -313,6 +315,14 @@ fn qwen4_config(
         None => vec![0; n_layer],
     };
     // the attention layers' pooled keys come in one block size
+    // (llama.cpp reads an absent key as all zeros and then runs such a layer
+    // without QSA; this loader has no such layer, so a QSA layer needs a ratio)
+    if let Some(il) = (0..n_layer).find(|&il| !recurrent[il] && compress_ratios[il] <= 1) {
+        return Err(format!(
+            "sparse-attention layer {il} has compress ratio {} (attention.compress_ratios), it must be above 1",
+            compress_ratios[il]
+        ));
+    }
     let mut ratios = compress_ratios
         .iter()
         .zip(&recurrent)
@@ -779,7 +789,25 @@ mod tests {
         assert_eq!((p.conv_kernel, p.head_dim), (4, 4));
         assert_eq!((p.eos_token_id, p.image_token_id), (0, Some(509)));
         assert_eq!(p.layer_multipliers[0], 4295158889763781);
-        assert_eq!(p.min_rows(), 442);
+        assert_eq!(p.min_rows().unwrap(), 442);
+        let mut big = p.clone();
+        big.head_offsets[0] = u64::MAX;
+        assert!(big.min_rows().unwrap_err().contains("overflows"));
+    }
+
+    #[test]
+    fn qwen4exp_qsa_layers_need_a_ratio() {
+        // absent key: every ratio 0, and the attention layer has none
+        let g = production_like(&["attention.compress_ratios"]);
+        let e = Config::from_gguf(&g).unwrap_err();
+        assert!(e.contains("compress ratio 0"), "{e}");
+        // ratio 1 on the attention layer
+        let g = production_with(
+            &[],
+            vec![("attention.compress_ratios", ints(&[0, 0, 0, 1, 1]))],
+        );
+        let e = Config::from_gguf(&g).unwrap_err();
+        assert!(e.contains("above 1"), "{e}");
     }
 
     #[test]
@@ -794,7 +822,6 @@ mod tests {
             &[
                 "nextn_predict_layers",
                 "attention.recurrent_layers",
-                "attention.compress_ratios",
                 "full_attention_interval",
                 "expert_feed_forward_length",
                 "expert_shared_feed_forward_length",
@@ -804,6 +831,7 @@ mod tests {
             vec![
                 ("feed_forward_length", Value::U32(48)),
                 ("block_count", Value::U32(4)),
+                ("attention.compress_ratios", ints(&[0, 0, 0, 4])),
             ],
         );
         let c = Config::from_gguf(&g).unwrap();
@@ -812,7 +840,7 @@ mod tests {
         assert_eq!(q.n_mtp_layers, 0);
         // every fourth layer is attention
         assert_eq!(q.recurrent, [true, true, true, false]);
-        assert_eq!(q.compress_ratios, [0; 4]);
+        assert_eq!(q.compress_ratios, [0, 0, 0, 4]);
         // 48 over the 2 experts used; the shared expert takes the whole 48
         assert_eq!((c.n_ff_exp, q.n_ff_shexp), (24, 48));
         // the whole head rotates

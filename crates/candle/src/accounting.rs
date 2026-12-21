@@ -364,12 +364,16 @@ pub fn predict(cfg: &Config, shards: &[Shard], placement: &Placement) -> Allocat
 }
 
 /// Bytes of KV cache per token on each place: keys and values of every
-/// layer homed there, in the cache's storage type: f16 on a GPU, f32 on the
+/// layer homed there (qwen4exp: only its sparse-attention layers, the
+/// DeltaNet ones keep a recurrent state instead), in the cache's storage type: f16 on a GPU, f32 on the
 /// CPU (see [`crate::kv::storage_dtype`]).
 pub fn kv_per_token(cfg: &Config, placement: &Placement) -> BTreeMap<Place, u64> {
     let per_layer = 2 * cfg.n_head_kv as u64 * cfg.head_dim as u64;
     let mut m = BTreeMap::new();
     for il in 0..cfg.n_layer {
+        if cfg.qwen4.as_ref().is_some_and(|q| q.recurrent[il]) {
+            continue;
+        }
         let home = placement.home(il);
         let elem = match home {
             Place::Cpu => 4,

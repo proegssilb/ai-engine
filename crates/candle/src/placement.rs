@@ -160,10 +160,29 @@ impl Placement {
         names: impl IntoIterator<Item = &'a str>,
         n_layer: usize,
     ) -> std::result::Result<(), String> {
-        if !self.layer_home.is_empty() && self.layer_home.len() != n_layer {
+        self.check_with_mtp(names, n_layer, 0)
+    }
+
+    /// [`check`](Self::check) for a model with `n_mtp` multi-token-prediction
+    /// blocks after its `n_layer` trunk layers. The plan crates number layers
+    /// over every block, so a planned placement has homes for the MTP blocks
+    /// too; they are accepted here and ignored (the engine does not load
+    /// those blocks).
+    pub fn check_with_mtp<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+        n_layer: usize,
+        n_mtp: usize,
+    ) -> std::result::Result<(), String> {
+        let homes = self.layer_home.len();
+        if homes != 0 && homes != n_layer && homes != n_layer + n_mtp {
             return Err(format!(
-                "the placement has homes for {} layers but the model has {n_layer}",
-                self.layer_home.len()
+                "the placement has homes for {homes} layers but the model has {n_layer}{}",
+                if n_mtp > 0 {
+                    format!(" (and {n_mtp} MTP blocks)")
+                } else {
+                    String::new()
+                }
             ));
         }
         let names: Vec<&str> = names.into_iter().collect();
