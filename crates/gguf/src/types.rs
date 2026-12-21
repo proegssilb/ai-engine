@@ -246,6 +246,7 @@ impl GgmlType {
     pub const Q4_K: GgmlType = GgmlType(12);
     pub const Q6_K: GgmlType = GgmlType(14);
     pub const IQ4_NL: GgmlType = GgmlType(20);
+    pub const BF16: GgmlType = GgmlType(30);
 
     fn traits(self) -> Option<&'static Traits> {
         TABLE.iter().find(|t| t.id == self.0)
@@ -275,7 +276,11 @@ impl GgmlType {
         if ne0 % block != 0 {
             return None;
         }
-        let row = ne0 / block * bytes;
+        // the element count must fit too, whatever order it is multiplied in
+        dims.iter()
+            .filter(|&&d| d != 0)
+            .try_fold(1u64, |n, &d| n.checked_mul(d))?;
+        let row = (ne0 / block).checked_mul(bytes)?;
         rest.iter().try_fold(row, |acc, &d| acc.checked_mul(d))
     }
 }
@@ -312,6 +317,9 @@ mod tests {
         assert_eq!(GgmlType::Q4_K.tensor_bytes(&[100]), None);
         assert_eq!(GgmlType(4).tensor_bytes(&[32]), None);
         assert_eq!(GgmlType(4).to_string(), "type#4");
+        // sizes from a hostile header must not overflow
+        assert_eq!(GgmlType::F32.tensor_bytes(&[1 << 62]), None);
+        assert_eq!(GgmlType::F32.tensor_bytes(&[0, 1 << 40, 1 << 40]), None);
     }
 
     #[test]

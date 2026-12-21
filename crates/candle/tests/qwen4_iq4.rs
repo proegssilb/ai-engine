@@ -174,6 +174,7 @@ fn prefill() -> Vec<Token> {
 fn iq4_nl_embeddings_and_table_load_and_run() {
     let _serial = serial();
     let tokens = prefill();
+    let mut held = Vec::new();
     for tied in [false, true] {
         let name = |s: &str| format!("{s}-{}", u8::from(tied));
         let (f32_path, _a) = variant(&name("f32"), Stored::F32, tied, None);
@@ -187,6 +188,8 @@ fn iq4_nl_embeddings_and_table_load_and_run() {
             &predict(iq4.config(), &shards, &Placement::single(Place::Cpu)),
             iq4.allocated()
         );
+
+        held.push(iq4.allocated().weights[&Place::Cpu]);
 
         let got = logits(&iq4, &tokens);
         // the same numbers, decoded before the file was written
@@ -216,6 +219,9 @@ fn iq4_nl_embeddings_and_table_load_and_run() {
         assert!(max < 0.5 * spread, "{max} of {spread}");
         assert!(max > 0.0, "quantizing changed nothing");
     }
+    // tied or not, the head holds an f32 matrix of the same shape: the
+    // fixture's output.weight, or candle's copy of the embeddings
+    assert_eq!(held[0], held[1]);
 }
 
 /// IQ4_NL anywhere else is refused, by name and type.

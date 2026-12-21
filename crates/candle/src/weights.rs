@@ -1272,15 +1272,29 @@ impl Weights {
         };
         let output = if l.has("output.weight") {
             l.matmul("output.weight", n_vocab, c.n_embd)?
-        } else if out_place == embd_place {
-            QMatMul::from_arc(tok_embd.clone())?
         } else {
-            // tied, but the output head is on another place than the
-            // embeddings: it needs a copy of the matrix of its own
-            let copy = l.embeddings("token_embd.weight", out_place)?;
-            l.alloc
-                .add_weights(out_place, copy.storage_size_in_bytes() as u64);
-            QMatMul::from_arc(Arc::new(copy))?
+            // tied: the embedding matrix again, read a second time when the
+            // output head is on another place than the embeddings
+            let matrix = if out_place == embd_place {
+                tok_embd.clone()
+            } else {
+                Arc::new(l.embeddings("token_embd.weight", out_place)?)
+            };
+            let copy_bytes = matrix.storage_size_in_bytes() as u64;
+            let output = QMatMul::from_arc(matrix)?;
+            match &output {
+                // candle turns a float matrix (IQ4_NL is F16 by now) into a
+                // tensor of its own to multiply by it
+                QMatMul::Tensor(t) | QMatMul::TensorF16(t) => l.alloc.add_weights(
+                    out_place,
+                    (t.elem_count() * t.dtype().size_in_bytes()) as u64,
+                ),
+                QMatMul::QTensor(_) if out_place != embd_place => {
+                    l.alloc.add_weights(out_place, copy_bytes)
+                }
+                QMatMul::QTensor(_) => {}
+            }
+            output
         };
         let rope_freqs = if c.arch == Arch::Llama && l.has("rope_freqs.weight") {
             Some(l.host_f32("rope_freqs.weight", &[c.head_dim / 2])?)

@@ -285,7 +285,7 @@ fn expected_weights(path: &Path, p: &Placement) -> std::collections::BTreeMap<Pl
     let shards = aie_gguf::open_shards(path, true).unwrap();
     let mut m = std::collections::BTreeMap::new();
     let mut add = |place, bytes| *m.entry(place).or_insert(0u64) += bytes;
-    let (mut tied, mut embd) = (true, 0);
+    let (mut tied, mut embd) = (true, None);
     for t in shards.iter().flat_map(|s| &s.gguf.tensors) {
         add(p.of(&t.name), t.size);
         if t.name.ends_with("ffn_gate_inp.weight") {
@@ -293,11 +293,17 @@ fn expected_weights(path: &Path, p: &Placement) -> std::collections::BTreeMap<Pl
         }
         tied &= t.name != "output.weight";
         if t.name == "token_embd.weight" {
-            embd = t.size;
+            embd = Some(t);
         }
     }
-    if tied && p.of("output_norm.weight") != p.of("token_embd.weight") {
-        add(p.of("output_norm.weight"), embd);
+    if let Some(t) = embd.filter(|_| tied) {
+        let out = p.of("output_norm.weight");
+        if matches!(t.ty.name(), Some("f32" | "f16" | "bf16")) {
+            // candle multiplies a float matrix as an f32 tensor of its own
+            add(out, 4 * t.elements());
+        } else if out != p.of("token_embd.weight") {
+            add(out, t.size);
+        }
     }
     m
 }

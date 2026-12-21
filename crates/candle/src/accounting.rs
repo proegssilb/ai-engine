@@ -16,7 +16,8 @@
 //! | router (`ffn_gate_inp`) | `elements * 4`; on the CPU twice: the tensor and a plain `Vec<f32>` copy for one-token steps | its place (and the copy, if the place is the CPU) |
 //! | `rope_freqs.weight` (Llama) | `elements * 4`, as a `Vec<f32>` | the CPU |
 //! | PLE n-gram table (`qwen4exp`) | its size in the file, in [`Allocated::table_disk`]: never loaded, read row by row | the file |
-//! | the output head of a tied model on another place than the embeddings | the embedding matrix again | the output place |
+//! | the output head of a tied model, float embeddings (F32, F16, BF16, IQ4_NL) | `elements * 4`, candle's f32 copy | the output place |
+//! | the output head of a tied model, quantized embeddings on another place than the head | the embedding matrix again | the output place |
 //!
 //! Routed-expert stacks on disk ([`Placement::on_disk`]) are counted in
 //! [`Allocated::disk`], not in any place: the file holds them. A layer split
@@ -320,7 +321,7 @@ pub(crate) fn f32_bytes(t: &TensorInfo) -> u64 {
 pub fn predict(cfg: &Config, shards: &[Shard], placement: &Placement) -> Allocated {
     let mut a = Allocated::default();
     let mut tied = true;
-    let mut embd_bytes = 0;
+    let mut embd = None;
     for t in shards.iter().flat_map(|s| &s.gguf.tensors) {
         let Some(role) = role(cfg, &t.name) else {
             continue;
@@ -366,19 +367,32 @@ pub fn predict(cfg: &Config, shards: &[Shard], placement: &Placement) -> Allocat
         }
         match t.name.as_str() {
             "output.weight" => tied = false,
-            "token_embd.weight" => embd_bytes = loaded_bytes(t),
+            "token_embd.weight" => embd = Some(t),
             _ => {}
         }
     }
-    // A tied model projects with the embedding matrix. Where the output
-    // head is not on the embeddings' place, the loader reads it a second time.
+    // A tied model projects with the embedding matrix. candle turns a float
+    // one into an f32 tensor for that, held besides the embeddings. A
+    // quantized one is shared, or read a second time where the output head is
+    // on another place than the embeddings.
     let out = placement.of(if cfg.arch == Arch::Qwen4Exp {
         "output_hc_norm.weight"
     } else {
         "output_norm.weight"
     });
-    if tied && out != placement.of("token_embd.weight") {
-        a.add_weights(out, embd_bytes);
+    if let Some(t) = embd.filter(|_| tied) {
+        // IQ4_NL is loaded as F16, so it is a float matrix too
+        let float = [
+            GgmlType::F32,
+            GgmlType::F16,
+            GgmlType::BF16,
+            GgmlType::IQ4_NL,
+        ];
+        if float.contains(&t.ty) {
+            a.add_weights(out, f32_bytes(t));
+        } else if out != placement.of("token_embd.weight") {
+            a.add_weights(out, t.size);
+        }
     }
     // what the layers' blocks would declare, as the loader finds when it
     // builds them (a test checks the two agree)
