@@ -12,8 +12,8 @@
 
 use candle_core::cuda::cudarc::driver::sys::{CUdevice_attribute, CUfunction_attribute};
 use candle_core::cuda::cudarc::driver::{
-    CudaSlice, CudaView, DevicePtr, DeviceRepr, DeviceSlice, LaunchConfig, PushKernelArg,
-    SyncOnDrop,
+    CudaSlice, CudaView, CudaViewMut, DevicePtr, DeviceRepr, DeviceSlice, LaunchConfig,
+    PushKernelArg, SyncOnDrop,
 };
 use candle_core::cuda::{CudaDevice, WrapErr};
 use candle_core::quantized::QTensor;
@@ -44,6 +44,10 @@ pub(crate) enum Ty {
     U32In,
     /// `const void*` or a pointer to a block struct: counted in bytes
     BytesIn,
+    /// `half*`: read and written in places (any subset), such as one row of
+    /// a KV pool. Only reachable through a shared view of a tensor's
+    /// storage ([`Arg::InOutF16`]).
+    F16InOut,
     /// `float*`
     F32Out,
     /// `float*`, zero-filled before the launch
@@ -83,6 +87,20 @@ pub(crate) enum Arg<'a> {
     /// A quantized weight tensor on the GPU (`Ty::BytesIn`); its whole
     /// buffer counts as the length.
     InWeights(&'a QTensor),
+    /// A buffer of the caller's the kernel writes in full
+    /// (`Ty::F32Out`): no allocation happens. Its length must equal the
+    /// kernel's extent exactly, as for an allocated output.
+    IntoF32(CudaViewMut<'a, f32>),
+    /// ... (`Ty::U32Out`)
+    IntoU32(CudaViewMut<'a, u32>),
+    /// ... (`Ty::BytesOut`); 16-byte aligned like an allocated one.
+    IntoBytes(CudaViewMut<'a, u8>),
+    /// A half-precision buffer the kernel writes only in places, held
+    /// through a shared view because it belongs to a tensor (`Ty::F16InOut`):
+    /// candle's own in-place ops (`scatter_set`, `slice_set`) write device
+    /// memory through `&Tensor` the same way. Its length must be at least
+    /// the kernel's extent.
+    InOutF16(CudaView<'a, half::f16>),
     /// A new output buffer of this many elements, allocated by [`launch`]
     /// (`Ty::F32Out`).
     OutF32(usize),
@@ -148,6 +166,10 @@ impl Arg<'_> {
                 | (Arg::InF16(_), Ty::F16In)
                 | (Arg::InU32(_), Ty::U32In)
                 | (Arg::InBytes(_) | Arg::InWeights(_), Ty::BytesIn)
+                | (Arg::InOutF16(_), Ty::F16InOut)
+                | (Arg::IntoF32(_), Ty::F32Out)
+                | (Arg::IntoU32(_), Ty::U32Out)
+                | (Arg::IntoBytes(_), Ty::BytesOut)
                 | (Arg::OutF32(_), Ty::F32Out)
                 | (Arg::OutF32Zeroed(_), Ty::F32OutZeroed)
                 | (Arg::OutU32(_), Ty::U32Out)
@@ -173,6 +195,10 @@ impl Arg<'_> {
             Arg::InF16(v) => of(v.stream()),
             Arg::InU32(v) => of(v.stream()),
             Arg::InBytes(v) => of(v.stream()),
+            Arg::InOutF16(v) => of(v.stream()),
+            Arg::IntoF32(v) => of(v.stream()),
+            Arg::IntoU32(v) => of(v.stream()),
+            Arg::IntoBytes(v) => of(v.stream()),
             _ => true,
         }
     }
@@ -184,6 +210,10 @@ impl Arg<'_> {
             Arg::InF16(v) => Some(v.len()),
             Arg::InU32(v) => Some(v.len()),
             Arg::InBytes(v) => Some(v.len()),
+            Arg::InOutF16(v) => Some(v.len()),
+            Arg::IntoF32(v) => Some(v.len()),
+            Arg::IntoU32(v) => Some(v.len()),
+            Arg::IntoBytes(v) => Some(v.len()),
             Arg::InWeights(w) => Some(w.storage_size_in_bytes()),
             Arg::OutF32(n) | Arg::OutF32Zeroed(n) | Arg::OutU32(n) | Arg::OutBytes(n) => Some(*n),
             Arg::I32(_)
@@ -244,7 +274,9 @@ impl Buf {
 ///   entry per pointer parameter, in order, counted in elements, or bytes for
 ///   byte buffers), the kernel reads only below `e[i]` of an `...In` buffer
 ///   and reads or writes only below `e[i]` of an `...Out` buffer, whatever
-///   the buffers contain;
+///   the buffers contain; an `F16InOut` buffer is written (and read) only
+///   below `e[i]`, in any subset of its elements, and the rest of the
+///   buffer is left as it was;
 /// - alignment: the kernel needs no more than 16-byte alignment of a byte
 ///   buffer (`launch` refuses a byte input or weight tensor whose address is
 ///   not a multiple of 16, and buffers it allocates are at least that
@@ -272,6 +304,13 @@ pub(crate) unsafe trait Kernel {
     const PTX: &'static str;
     /// The entry point's parameters.
     const PARAMS: &'static [Ty];
+
+    /// The PTX text containing the entry point: [`PTX`](Kernel::PTX), unless
+    /// the PTX is not available as a constant (candle's kernels, which are
+    /// reached through a function; their `PTX` is empty).
+    fn ptx(&self) -> &'static str {
+        Self::PTX
+    }
 
     /// The entry point's name (it may depend on the kernel's configuration).
     fn entry(&self) -> String;
@@ -327,10 +366,12 @@ pub(crate) fn block(cfg: &LaunchConfig) -> [usize; 3] {
 /// order of its `Out` arguments. Nothing is launched unless every pointer
 /// input is at least as long, and every output exactly as long, as the
 /// kernel's [`extents`](Kernel::extents) for this launch say. The inputs must be on `dev`.
+/// Buffers given as `Into...` arguments are written in place (nothing is
+/// allocated for them), so a launch with only those returns no buffers.
 pub(crate) fn launch<K: Kernel>(
     dev: &CudaDevice,
     kernel: &K,
-    args: &[Arg],
+    args: &mut [Arg],
     cfg: LaunchConfig,
 ) -> Result<Vec<Buf>> {
     let entry = kernel.entry();
@@ -358,6 +399,12 @@ pub(crate) fn launch<K: Kernel>(
                 bail!("{entry}: a byte input buffer is not {BYTES_ALIGN}-byte aligned");
             }
         }
+        if let Arg::IntoBytes(v) = arg {
+            let (ptr, _guard) = v.device_ptr(&stream);
+            if !ptr.is_multiple_of(BYTES_ALIGN) {
+                bail!("{entry}: a byte output buffer is not {BYTES_ALIGN}-byte aligned");
+            }
+        }
     }
     let lens: Vec<usize> = args.iter().filter_map(Arg::len).collect();
     let is_out: Vec<bool> = args
@@ -366,7 +413,13 @@ pub(crate) fn launch<K: Kernel>(
         .map(|a| {
             matches!(
                 a,
-                Arg::OutF32(_) | Arg::OutF32Zeroed(_) | Arg::OutU32(_) | Arg::OutBytes(_)
+                Arg::OutF32(_)
+                    | Arg::OutF32Zeroed(_)
+                    | Arg::OutU32(_)
+                    | Arg::OutBytes(_)
+                    | Arg::IntoF32(_)
+                    | Arg::IntoU32(_)
+                    | Arg::IntoBytes(_)
             )
         })
         .collect();
@@ -385,7 +438,7 @@ pub(crate) fn launch<K: Kernel>(
             "{entry}: a buffer is shorter than this launch needs (has {lens:?}, needs {extents:?})"
         );
     }
-    let func = dev.get_or_load_custom_func(&entry, K::MODULE, K::PTX)?;
+    let func = dev.get_or_load_custom_func(&entry, K::MODULE, kernel.ptx())?;
     if cfg.shared_mem_bytes > DEFAULT_SHARED_BYTES {
         let bytes = i32::try_from(cfg.shared_mem_bytes)
             .map_err(|_| candle_core::Error::msg(format!("{entry}: too much shared memory")))?;
@@ -401,7 +454,7 @@ pub(crate) fn launch<K: Kernel>(
     let here = Device::Cuda(dev.clone());
     let mut weight_ptrs: Vec<u64> = Vec::new();
     let mut guards: Vec<SyncOnDrop<'_>> = Vec::new();
-    for arg in args {
+    for arg in args.iter() {
         if let Arg::InWeights(w) = arg {
             if !w.device().same_device(&here) {
                 bail!("{entry}: a weight tensor is not on the launch's device");
@@ -434,7 +487,7 @@ pub(crate) fn launch<K: Kernel>(
         }
     };
     let mut outs: Vec<Buf> = Vec::new();
-    for arg in args {
+    for arg in args.iter() {
         outs.extend(alloc(arg)?);
     }
 
@@ -452,12 +505,16 @@ pub(crate) fn launch<K: Kernel>(
     let mut builder = stream.launch_builder(&func);
     let mut next_out = outs.iter_mut();
     let mut next_weight = weight_ptrs.iter();
-    for arg in args {
+    for arg in args.iter_mut() {
         match arg {
-            Arg::InF32(v) => builder.arg(v),
-            Arg::InF16(v) => builder.arg(v),
-            Arg::InU32(v) => builder.arg(v),
-            Arg::InBytes(v) => builder.arg(v),
+            Arg::InF32(v) => builder.arg(&*v),
+            Arg::InF16(v) => builder.arg(&*v),
+            Arg::InOutF16(v) => builder.arg(&*v),
+            Arg::IntoF32(v) => builder.arg(v),
+            Arg::IntoU32(v) => builder.arg(v),
+            Arg::IntoBytes(v) => builder.arg(v),
+            Arg::InU32(v) => builder.arg(&*v),
+            Arg::InBytes(v) => builder.arg(&*v),
             Arg::InWeights(_) => match next_weight.next() {
                 Some(p) => builder.arg(p),
                 None => bail!("{entry}: internal error: weight pointer missing"),
@@ -470,10 +527,10 @@ pub(crate) fn launch<K: Kernel>(
                     None => bail!("{entry}: internal error: output buffer missing"),
                 }
             }
-            Arg::I32(x) => builder.arg(x),
-            Arg::U32(x) => builder.arg(x),
-            Arg::F32(x) => builder.arg(x),
-            Arg::I64(x) => builder.arg(x),
+            Arg::I32(x) => builder.arg(&*x),
+            Arg::U32(x) => builder.arg(&*x),
+            Arg::F32(x) => builder.arg(&*x),
+            Arg::I64(x) => builder.arg(&*x),
             Arg::Fastdiv(_) => match next_fastdiv.next() {
                 Some(v) => builder.arg(v),
                 None => bail!("{entry}: internal error: divisor missing"),
@@ -485,8 +542,9 @@ pub(crate) fn launch<K: Kernel>(
     // SAFETY: the arguments were pushed in order and match `K::PARAMS` (the
     // `Kernel` contract says that is the entry point's signature), each
     // pointer argument is at least as long as the extent `K::extents`
-    // returned for these arguments and this `cfg`, and so by the contract
-    // the kernel stays inside the buffers and fully writes the outputs. The
+    // returned for these arguments and this `cfg` (an `Into...` output
+    // exactly as long, like an allocated one), and so by the contract the
+    // kernel stays inside the buffers and fully writes the outputs. The
     // views and output slices are borrowed by the builder, and the weight
     // pointers' guards are alive, until this call returns; the launch is
     // queued on the device's stream, which orders it against the other uses
@@ -504,7 +562,7 @@ pub(crate) fn max_blocks_per_sm<K: Kernel>(
     kernel: &K,
     threads: usize,
 ) -> Result<usize> {
-    let func = dev.get_or_load_custom_func(&kernel.entry(), K::MODULE, K::PTX)?;
+    let func = dev.get_or_load_custom_func(&kernel.entry(), K::MODULE, kernel.ptx())?;
     let threads = u32::try_from(threads)
         .map_err(|_| candle_core::Error::msg("occupancy: too many threads"))?;
     let blocks = func
@@ -579,6 +637,7 @@ pub(crate) mod tests {
             Ty::F32In
             | Ty::F32In2
             | Ty::F16In
+            | Ty::F16InOut
             | Ty::U32In
             | Ty::BytesIn
             | Ty::F32Out
@@ -599,7 +658,7 @@ pub(crate) mod tests {
     /// no GPU, so a drifted signature is caught without one.
     pub(crate) fn assert_signature<K: Kernel>(k: &K) {
         let entry = k.entry();
-        let Some(params) = ptx_params(K::PTX, &entry) else {
+        let Some(params) = ptx_params(k.ptx(), &entry) else {
             panic!("{entry}: no such entry in the PTX");
         };
         assert_eq!(

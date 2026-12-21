@@ -20,6 +20,30 @@ pub fn activate(x: &Tensor, act: Activation) -> Result<Tensor> {
     }
 }
 
+/// The cosines and sines of one position (`head_dim / 2` of each): one row
+/// of [`rope_tables_at`], as host vectors.
+pub fn rope_row(
+    position: usize,
+    head_dim: usize,
+    base: f32,
+    scale: f32,
+    freq_factors: Option<&[f32]>,
+) -> (Vec<f32>, Vec<f32>) {
+    let half = head_dim / 2;
+    let step = base.powf(-2.0 / head_dim as f32);
+    let mut cos = Vec::with_capacity(half);
+    let mut sin = Vec::with_capacity(half);
+    let mut theta = position as f32;
+    for i in 0..half {
+        let factor = freq_factors.map_or(1.0, |f| f[i]);
+        let angle = (theta / factor) * scale;
+        cos.push(angle.cos());
+        sin.push(angle.sin());
+        theta *= step;
+    }
+    (cos, sin)
+}
+
 /// Cosines and sines for rotating the given `positions`, each of shape
 /// `(positions.len(), head_dim / 2)`. The positions need not follow each
 /// other: a batch of several sequences has a different position per row.
@@ -39,18 +63,12 @@ pub fn rope_tables_at(
 ) -> Result<(Tensor, Tensor)> {
     let n = positions.len();
     let half = head_dim / 2;
-    let step = base.powf(-2.0 / head_dim as f32);
     let mut cos = Vec::with_capacity(n * half);
     let mut sin = Vec::with_capacity(n * half);
     for &p in positions {
-        let mut theta = p as f32;
-        for i in 0..half {
-            let factor = freq_factors.map_or(1.0, |f| f[i]);
-            let angle = (theta / factor) * scale;
-            cos.push(angle.cos());
-            sin.push(angle.sin());
-            theta *= step;
-        }
+        let (c, s) = rope_row(p, head_dim, base, scale, freq_factors);
+        cos.extend(c);
+        sin.extend(s);
     }
     Ok((
         Tensor::from_vec(cos, (n, half), device)?,

@@ -62,6 +62,7 @@ pub mod gpu;
 mod kv;
 mod moe;
 mod ops;
+mod owned_util;
 mod placement;
 mod reader;
 mod sampler;
@@ -84,6 +85,9 @@ pub use cache::CacheStats;
 pub use config::{Arch, Config};
 pub use placement::{Devices, Place, Placement};
 pub use sampler::Sampler;
+#[cfg(feature = "cuda")]
+#[doc(hidden)]
+pub use weights::{owned_decode_steps, set_owned_decode};
 
 /// The longest run of prompt tokens given to our own model code in one
 /// forward pass. A longer prompt is cut into pieces of this size, which

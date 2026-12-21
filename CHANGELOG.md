@@ -18,8 +18,10 @@ stage of [docs/vision.md](docs/vision.md)).
   cache's hit rate and bytes streamed beside the RAM bar.
 - Choose the engine per model: `"backend": "candle"` in a saved intent runs
   the model on the pure-Rust candle backend instead of llama.cpp (the
-  default). For now it runs on the CPU only, from one GGUF file, with every
-  weight placed in RAM; other placements are refused with the reason.
+  default). It runs from one GGUF file, on the CPU or, built with the `cuda`
+  feature, on NVIDIA GPUs (tested on a V100); `AIE_OWNED_DECODE=1` opts a
+  Qwen 3 MoE model on one GPU into a faster decode path (CUDA graphs).
+  Placements it cannot do are refused with the reason.
   See [docs/backend-replacement.md](docs/backend-replacement.md).
 - Candle's hot-expert cache for experts streamed from disk has its own
   budget, `expert_ram_cache_bytes` in the intent (default 0, so saved intents

@@ -10,10 +10,13 @@ publish.workspace = true
 # Builds the CUDA kernels in cuda/ to PTX (needs nvcc, like candle's own
 # `cuda` feature; CUDA_COMPUTE_CAP=70 for a V100). Without it every function
 # runs its reference version, made of ordinary candle ops.
-cuda = ["candle-core/cuda", "dep:cudaforge"]
+cuda = ["candle-core/cuda", "dep:cudaforge", "dep:candle-kernels"]
 
 [dependencies]
 candle-core = "0.11"
+# candle's own PTX (norm, rope, q8_1 quantize, matvec), for the owned decode
+# path; already built for candle-core's `cuda` feature
+candle-kernels = { version = "0.11", optional = true }
 half = "2"
 
 [build-dependencies]

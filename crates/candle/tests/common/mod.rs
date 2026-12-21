@@ -352,3 +352,61 @@ pub fn candle_greedy(model: &Arc<aie_candle::Model>, prompt: &[Token], n: usize)
         stop: out.stop,
     }
 }
+
+// ---- logits compared step by step (kernels.rs, owned.rs) ----
+
+pub struct Diff {
+    pub agree: usize,
+    pub steps: usize,
+    pub worst_gap: f32,
+    pub median: f32,
+    pub max: f32,
+}
+
+impl std::fmt::Display for Diff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "top token agrees {}/{}, worst miss gap {:.3}, largest logit difference median {:.4} max {:.4}",
+            self.agree, self.steps, self.worst_gap, self.median, self.max
+        )
+    }
+}
+
+/// Step by step: does `a` pick `b`'s top token, how far below `b`'s top is
+/// a miss, and the largest difference over the vocabulary.
+pub fn compare(a: &[Vec<f32>], b: &[Vec<f32>]) -> Diff {
+    let mut agree = 0;
+    let mut worst_gap = 0.0f32;
+    let mut diffs = Vec::new();
+    for (x, y) in a.iter().zip(b) {
+        diffs.push(
+            x.iter()
+                .zip(y)
+                .map(|(p, q)| (p - q).abs())
+                .fold(0.0f32, f32::max),
+        );
+        let (tx, ty) = (argmax(x), argmax(y));
+        if tx == ty {
+            agree += 1;
+        } else {
+            worst_gap = worst_gap.max(y[ty] - y[tx]);
+        }
+    }
+    diffs.sort_by(f32::total_cmp);
+    Diff {
+        agree,
+        steps: a.len(),
+        worst_gap,
+        median: diffs[diffs.len() / 2],
+        max: *diffs.last().unwrap(),
+    }
+}
+
+pub fn argmax(v: &[f32]) -> usize {
+    v.iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i)
+        .unwrap()
+}

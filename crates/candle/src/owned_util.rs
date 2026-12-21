@@ -1,0 +1,164 @@
+//! Small, GPU-free parts of the owned decode executor, kept apart so they
+//! can be tested without a GPU (and compile, unused, without `cuda`).
+#![cfg_attr(not(feature = "cuda"), allow(dead_code))]
+
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// A map of at most `cap` entries that drops the least recently used one to
+/// make room.
+pub(crate) struct Lru<K, V> {
+    cap: usize,
+    tick: u64,
+    map: HashMap<K, (V, u64)>,
+}
+
+impl<K: Hash + Eq + Copy, V> Lru<K, V> {
+    pub(crate) fn new(cap: usize) -> Self {
+        Lru {
+            cap: cap.max(1),
+            tick: 0,
+            map: HashMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub(crate) fn contains(&self, k: &K) -> bool {
+        self.map.contains_key(k)
+    }
+
+    /// The entry, marked as just used.
+    pub(crate) fn get(&mut self, k: &K) -> Option<&V> {
+        self.tick += 1;
+        let tick = self.tick;
+        self.map.get_mut(k).map(|e| {
+            e.1 = tick;
+            &e.0
+        })
+    }
+
+    /// Add an entry (as the most recently used), dropping the least recently
+    /// used one if the map is full. Returns the key dropped, if any.
+    pub(crate) fn insert(&mut self, k: K, v: V) -> Option<K> {
+        self.tick += 1;
+        let mut dropped = None;
+        if !self.map.contains_key(&k) && self.map.len() >= self.cap {
+            let oldest = self.map.iter().min_by_key(|(_, e)| e.1).map(|(k, _)| *k);
+            if let Some(o) = oldest {
+                self.map.remove(&o);
+                dropped = Some(o);
+            }
+        }
+        self.map.insert(k, (v, self.tick));
+        dropped
+    }
+}
+
+/// `Err` when a pool row index is outside a pool of `capacity` rows (the
+/// kernel that stores through it would silently skip it).
+pub(crate) fn check_slots(
+    slots: impl IntoIterator<Item = u32>,
+    capacity: usize,
+) -> Result<(), String> {
+    for s in slots {
+        if s as usize >= capacity {
+            return Err(format!(
+                "owned decode: pool row {s} is outside the pool ({capacity} rows)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a feature is asked for: an override (0: follow the environment,
+/// 1: off, 2: on) over a value read from the environment once.
+pub(crate) struct Switch {
+    over: AtomicU8,
+    env: OnceLock<bool>,
+}
+
+impl Switch {
+    pub(crate) const fn new() -> Self {
+        Switch {
+            over: AtomicU8::new(0),
+            env: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn set(&self, on: Option<bool>) {
+        let v = match on {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        self.over.store(v, Ordering::Relaxed);
+    }
+
+    /// `read_env` runs at most once.
+    pub(crate) fn get(&self, read_env: impl FnOnce() -> bool) -> bool {
+        match self.over.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => *self.env.get_or_init(read_env),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lru_drops_the_least_recently_used() {
+        let mut l: Lru<u32, &str> = Lru::new(2);
+        assert_eq!(l.insert(1, "a"), None);
+        assert_eq!(l.insert(2, "b"), None);
+        assert_eq!(l.get(&1), Some(&"a")); // 2 is now the oldest
+        assert_eq!(l.insert(3, "c"), Some(2));
+        assert!(l.contains(&1) && l.contains(&3) && !l.contains(&2));
+        // replacing an entry drops nothing
+        assert_eq!(l.insert(3, "d"), None);
+        assert_eq!(l.len(), 2);
+        assert_eq!(l.get(&3), Some(&"d"));
+    }
+
+    #[test]
+    fn lru_cap_is_at_least_one() {
+        let mut l: Lru<u32, u32> = Lru::new(0);
+        l.insert(1, 1);
+        assert_eq!(l.insert(2, 2), Some(1));
+        assert_eq!(l.len(), 1);
+    }
+
+    #[test]
+    fn slots_outside_the_pool_are_an_error() {
+        assert!(check_slots([0, 5, 9], 10).is_ok());
+        let e = check_slots([0, 10], 10).unwrap_err();
+        assert!(e.contains("row 10"), "{e}");
+        assert!(check_slots(std::iter::empty(), 0).is_ok());
+    }
+
+    #[test]
+    fn the_environment_is_read_once_and_the_override_wins() {
+        let s = Switch::new();
+        let mut reads = 0;
+        assert!(s.get(|| {
+            reads += 1;
+            true
+        }));
+        assert!(s.get(|| panic!("read again")));
+        assert_eq!(reads, 1);
+        s.set(Some(false));
+        assert!(!s.get(|| panic!("override ignored")));
+        s.set(Some(true));
+        assert!(s.get(|| panic!("override ignored")));
+        s.set(None);
+        assert!(s.get(|| panic!("read again")));
+    }
+}
