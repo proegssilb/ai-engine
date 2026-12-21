@@ -103,6 +103,11 @@ impl SeqKv {
 struct LayerPool {
     k: Tensor,
     v: Tensor,
+    /// A second per-position row kept next to the keys and values, `(rows,
+    /// width)`, for a layer whose block caches one more thing per token (the
+    /// sparse-attention indexer's raw keys). Same rows, same blocks, so it
+    /// follows the sequence through reserve, truncate and release for free.
+    aux: Option<Tensor>,
 }
 
 /// The type the cache stores keys and values in on `device`: f16 on a GPU,
@@ -195,6 +200,7 @@ impl BlockPool {
                     Ok(LayerPool {
                         k: Tensor::zeros(shape, dtype(d), d)?,
                         v: Tensor::zeros(shape, dtype(d), d)?,
+                        aux: None,
                     })
                 })
                 .transpose()
@@ -508,6 +514,66 @@ impl BlockPool {
         }
         seq.len = seq.len.max(start + n);
         Ok(())
+    }
+
+    /// Give each layer whose entry in `widths` is non-zero an aux row of
+    /// that many values per position (see [`LayerPool`]). Call once, right
+    /// after building the pool; the layer must keep keys and values.
+    pub(crate) fn with_aux(mut self, widths: &[usize]) -> Result<BlockPool> {
+        let rows = self.n_blocks * self.block_size;
+        for (layer, &w) in self.layers.iter_mut().zip(widths) {
+            if w == 0 {
+                continue;
+            }
+            let Some(l) = layer.as_mut() else {
+                return Err(Error::msg("an aux row needs a layer that keeps keys"));
+            };
+            l.aux = Some(Tensor::zeros((rows, w), l.k.dtype(), l.k.device())?);
+        }
+        Ok(self)
+    }
+
+    /// Store `rows`, `(n, width)`, as the aux rows of positions `start..start
+    /// + n` of `seq` in `layer` (blocks reserved; the length of `seq` is not
+    ///   changed, [`write`](Self::write) of the keys does that).
+    pub(crate) fn write_aux(
+        &self,
+        layer: usize,
+        seq: &SeqKv,
+        start: usize,
+        rows: &Tensor,
+    ) -> Result<()> {
+        let aux = self.aux(layer);
+        let rows = rows.to_dtype(aux.dtype())?.contiguous()?;
+        let n = rows.dim(0)?;
+        let mut done = 0;
+        while done < n {
+            let pos = start + done;
+            let piece = (self.block_size - pos % self.block_size).min(n - done);
+            let first = self.slot(seq, pos) as usize;
+            aux.narrow(0, first, piece)?
+                .slice_set(&rows.narrow(0, done, piece)?, 0, 0)?;
+            done += piece;
+        }
+        Ok(())
+    }
+
+    /// The aux rows of the positions that `runs` ([`runs`](Self::runs))
+    /// name, `(len, width)` in f32.
+    pub(crate) fn gather_aux(&self, layer: usize, runs: &[(usize, usize)]) -> Result<Tensor> {
+        let aux = self.aux(layer);
+        let views = runs
+            .iter()
+            .map(|&(first, n)| aux.narrow(0, first, n))
+            .collect::<Result<Vec<_>>>()?;
+        Tensor::cat(&views, 0)?.to_dtype(DType::F32)
+    }
+
+    fn aux(&self, layer: usize) -> &Tensor {
+        self.kv(layer)
+            .aux
+            .as_ref()
+            .unwrap_or_else(|| panic!("layer {layer} keeps no aux rows"))
     }
 
     /// The pool row of position `pos` of `seq` (its block must be reserved).
