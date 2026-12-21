@@ -8,20 +8,20 @@
 //! of one learned dot product with the input (`ffn_gate_inp_shexp`); the
 //! block's output is the sum of the two.
 //!
-//! The router here picks with `gating` (softmax unless the file says
-//! otherwise), which the Qwen 3 blocks do not read: whoever writes the
-//! forward pass must check the routed block's `norm_topk_prob` and gating
-//! against the goldens (`moe.topk_weights`).
-
-// The weights are read once the forward pass is written (milestone 2x).
-#![allow(dead_code)]
+//! The router picks with softmax over all experts, then the top `n_used`,
+//! whose weights are renormalized to sum to 1: what the routed block
+//! (`crate::moe`) does for Qwen 3 and what transformers' `qwen4_moe` does
+//! (`norm_topk_prob` is on; there is no extra scale). Another gating
+//! function is refused when the configuration is read.
 
 use super::step::StepCx;
-use super::{Block, StateNeed, not_implemented};
-use crate::config::{Activation, ExpertGating};
+use super::{Block, StateNeed};
+use crate::config::Activation;
+use crate::ops;
 use crate::placement::Place;
 use candle_core::quantized::QMatMul;
 use candle_core::{Result, Tensor};
+use candle_nn::Module;
 use std::any::Any;
 
 pub(crate) struct MoeShared {
@@ -31,7 +31,6 @@ pub(crate) struct MoeShared {
     /// when its layer is on a GPU (hybrid). The forward pass moves the rows
     /// there and the result back; the rest of the block is on the layer's home.
     pub(crate) routed_place: Place,
-    pub(crate) gating: ExpertGating,
     pub(crate) shared_gate: QMatMul,
     pub(crate) shared_up: QMatMul,
     pub(crate) shared_down: QMatMul,
@@ -49,8 +48,23 @@ impl Block for MoeShared {
         StateNeed::None
     }
 
-    fn forward(&self, _x: &Tensor, _cx: &mut StepCx<'_, '_>) -> Result<Tensor> {
-        Err(not_implemented(self.kind()))
+    /// `x` is `(n, n_embd)` on the sublayer's place (`cx.home`).
+    fn forward(&self, x: &Tensor, cx: &mut StepCx<'_, '_>) -> Result<Tensor> {
+        // Routed experts: on the routed place, which is not the layer's home
+        // when the experts are in RAM under a GPU layer (hybrid).
+        let routed_in = cx.weights.move_to(x.clone(), cx.home, self.routed_place)?;
+        let routed = self.routed.forward(&routed_in, cx)?;
+        let routed = cx.weights.move_to(routed, self.routed_place, cx.home)?;
+
+        // Shared expert: a gated MLP that every token goes through, scaled
+        // per token by sigmoid(gate_inp . x).
+        let hidden = (ops::activate(&self.shared_gate.forward(x)?, self.act)?
+            * self.shared_up.forward(x)?)?;
+        let shared = self.shared_down.forward(&hidden)?;
+        let logit = x.matmul(&self.shared_gate_inp.unsqueeze(1)?)?; // (n, 1)
+        let shared = shared.broadcast_mul(&candle_nn::ops::sigmoid(&logit)?)?;
+
+        routed + shared
     }
 
     fn as_any(&self) -> &dyn Any {

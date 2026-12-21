@@ -168,7 +168,7 @@ impl PleConfig {
 /// | key | when absent |
 /// |---|---|
 /// | `nextn_predict_layers` | 0 |
-/// | `expert_gating_func` | softmax |
+/// | `expert_gating_func` | softmax (sigmoid is refused) |
 /// | `attention.recurrent_layers` | every layer but each `full_attention_interval`-th (4 when that is absent too) |
 /// | `attention.compress_ratios` | 0 for every layer (an error here: every sparse-attention layer needs a ratio above 1) |
 /// | `expert_feed_forward_length` | `feed_forward_length / expert_used_count` |
@@ -332,6 +332,16 @@ fn qwen4_config(
         if ratios.any(|r| r != first) {
             return Err("the sparse-attention layers must share one compress ratio".into());
         }
+        // fewer than one block of budget would leave a query that has just
+        // completed a block with nothing to read (all -inf: NaN). Neither
+        // transformers nor llama.cpp copes with it either (llama.cpp
+        // refuses the file the same way).
+        if indexer.top_k < first {
+            return Err(format!(
+                "the indexer budget (attention.indexer.top_k) {} is below the compress ratio {first}: it must hold at least one block",
+                indexer.top_k
+            ));
+        }
         if first == 1 || !indexer.top_k.is_multiple_of(first) {
             return Err(format!(
                 "compress ratio {first} must be above 1 and divide the indexer budget {}",
@@ -359,7 +369,12 @@ fn qwen4_config(
 
     let expert_gating = match g.arch_u64("expert_gating_func") {
         None | Some(1) => ExpertGating::Softmax,
-        Some(2) => ExpertGating::Sigmoid,
+        Some(2) => {
+            return Err(
+                "expert_gating_func 2 (sigmoid) isn't supported: the router only does softmax"
+                    .into(),
+            );
+        }
         Some(other) => return Err(format!("expert_gating_func {other} isn't supported")),
     };
     let n_ff_shexp = match g.arch_u64("expert_shared_feed_forward_length") {
@@ -859,6 +874,22 @@ mod tests {
         );
         let e = Config::from_gguf(&g).unwrap_err();
         assert!(e.contains("above 1"), "{e}");
+    }
+
+    #[test]
+    fn qwen4exp_refuses_a_budget_below_one_block() {
+        // top_k 2 under a ratio of 4: a query that completes a block would
+        // have nothing to attend to
+        let g = production_with(&[], vec![("attention.indexer.top_k", Value::U32(2))]);
+        let e = Config::from_gguf(&g).unwrap_err();
+        assert!(e.contains("below the compress ratio"), "{e}");
+    }
+
+    #[test]
+    fn qwen4exp_refuses_sigmoid_gating_at_load() {
+        let g = production_with(&[], vec![("expert_gating_func", Value::U32(2))]);
+        let e = Config::from_gguf(&g).unwrap_err();
+        assert!(e.contains("sigmoid"), "{e}");
     }
 
     #[test]

@@ -1,7 +1,6 @@
 //! `qwen4exp` loads (milestone 2f): the tiny model's weights are read, sized
-//! and placed, and running it fails with a clear error until the blocks are
-//! written. The blocks' math is tested against the goldens in `goldens.rs`
-//! as each one lands.
+//! and placed. The blocks' math is tested against the goldens next to each
+//! block (`qwen4_*.rs`), the whole model in `qwen4_e2e.rs`.
 
 mod common;
 #[path = "common/goldens.rs"]
@@ -136,28 +135,6 @@ fn predict_agrees_with_what_was_allocated() {
     assert_eq!(&p, m.allocated());
 }
 
-#[test]
-fn running_it_fails_with_a_clear_error() {
-    let _serial = serial();
-    let g = Goldens::load(&goldens::dir().join("tiny-qwen4.goldens.safetensors"));
-    let tokens: Vec<aie_backend::Token> = g
-        .i64("input_ids.prefill")
-        .iter()
-        .map(|&t| t as aie_backend::Token)
-        .collect();
-    let m = load();
-    let mut session = m.new_session(256);
-    for _ in 0..2 {
-        // twice: the first failure leaves the session usable
-        let e = m.forward_logits(&mut session, &tokens).unwrap_err();
-        let e = e.to_string();
-        assert!(
-            e.contains("qwen4exp") && e.contains("not implemented yet"),
-            "{e}"
-        );
-    }
-}
-
 /// The tiny model's file written again with changes: `kv` set (or added),
 /// and tensors of one value added.
 fn rewritten(name: &str, kv: Vec<(String, aie_gguf::Value)>, extra: &[&str]) -> std::path::PathBuf {
@@ -212,6 +189,25 @@ fn a_tensor_the_loader_does_not_read_is_refused() {
     }
 }
 
+/// Sigmoid expert gating is refused when the file is read, not by the first
+/// step that would run it (after earlier layers changed the state).
+#[test]
+fn sigmoid_expert_gating_is_refused_at_load() {
+    let _serial = serial();
+    let kv = vec![(
+        "qwen4exp.expert_gating_func".to_string(),
+        aie_gguf::Value::U32(2),
+    )];
+    let path = rewritten("sigmoid", kv, &[]);
+    let r = Model::load(&path, &LoadOptions::with_threads(2));
+    let _ = std::fs::remove_file(&path);
+    let e = r.err().expect("sigmoid gating loaded").to_string();
+    assert!(
+        e.contains("sigmoid") && e.contains("expert_gating_func"),
+        "{e}"
+    );
+}
+
 /// A hybrid placement (layers on a GPU, routed experts in RAM) with the
 /// GPU stood in for by the CPU: the whole sublayer, its shared expert and
 /// its hyper-connection stay on the layer's home, only the routed experts
@@ -257,7 +253,8 @@ fn a_hybrid_placement_keeps_the_shared_expert_with_its_layer() {
     assert!(a.weights[&Place::Cpu] >= exps);
 }
 
-/// Only the attention layers keep K and V.
+/// Only the attention layers keep K and V, and the sparse-attention layers
+/// also the indexer's raw keys (one aux row of `indexer.head_dim` a token).
 #[test]
 fn only_attention_layers_count_kv() {
     let _serial = serial();
@@ -266,7 +263,7 @@ fn only_attention_layers_count_kv() {
     let q = c.qwen4.as_ref().unwrap();
     let n_attn = q.recurrent.iter().filter(|r| !**r).count() as u64;
     assert!(n_attn > 0 && (n_attn as usize) < c.n_layer);
-    let per_layer = 2 * (c.n_head_kv * c.head_dim) as u64 * 4;
+    let per_layer = (2 * (c.n_head_kv * c.head_dim) + q.indexer.head_dim) as u64 * 4;
     let kv = aie_candle::kv_per_token(c, &Placement::single(Place::Cpu));
     assert_eq!(kv[&Place::Cpu], n_attn * per_layer);
     assert_eq!(m.allocated().kv_per_token, kv);

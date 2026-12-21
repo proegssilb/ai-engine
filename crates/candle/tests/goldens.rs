@@ -156,19 +156,39 @@ fn tiny_qwen3_attention_block_alone_matches_transformers() {
     }
 }
 
-/// The same hook on tiny-qwen4 while its blocks are not written: the DeltaNet
-/// block's own error comes back (and a bad layer is refused).
+/// The same hook on tiny-qwen4: every block of every layer runs (none is
+/// left unwritten) on its golden input and gives rows of the right width, and
+/// a bad layer is refused.
 #[test]
-fn tiny_qwen4_block_session_reports_unwritten_blocks() {
+fn tiny_qwen4_every_block_runs() {
     let _serial = serial();
     let dir = goldens::dir();
     let g = Goldens::load(&dir.join("tiny-qwen4.goldens.safetensors"));
     let model = Model::load(&dir.join("tiny-qwen4.gguf"), &LoadOptions::with_threads(2)).unwrap();
     let mut session = model.block_session(64).unwrap();
     let toks = tokens(&g, "input_ids.prefill");
+    let mut seen = std::collections::BTreeSet::new();
+    for (layer, kinds) in model.layer_kinds().iter().enumerate() {
+        for (sub, kind) in kinds.iter().enumerate() {
+            let input = match *kind {
+                "delta_net" | "qsa" => "attn_hc.pre",
+                "moe_shared" => "mlp_hc.pre",
+                "ple" => "in",
+                k => panic!("unknown block kind {k}"),
+            };
+            let x = g.rows(&format!("prefill.layer.{layer}.{input}"), 0, toks.len());
+            let y = session
+                .run(layer, sub, &x, &toks)
+                .unwrap_or_else(|e| panic!("layer {layer} {kind}: {e}"));
+            assert_eq!(y.dims()[0], toks.len(), "layer {layer} {kind}");
+            seen.insert(*kind);
+        }
+    }
+    assert_eq!(
+        seen.into_iter().collect::<Vec<_>>(),
+        ["delta_net", "moe_shared", "ple", "qsa"]
+    );
     let x = g.rows("prefill.layer.0.attn_hc.pre", 0, toks.len());
-    let e = session.run(0, 0, &x, &toks).unwrap_err().to_string();
-    assert!(e.contains("not implemented"), "{e}");
     assert!(session.run(99, 0, &x, &toks).is_err());
 }
 

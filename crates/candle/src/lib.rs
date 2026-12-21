@@ -539,8 +539,10 @@ impl Model {
 
     /// One step for several sequences at once: each entry of `work` is a
     /// sequence, the tokens to add to it, and whether to return the logits
-    /// after the last of them. See `Weights::forward_batch`. A failing step
-    /// may leave the sequences in an unknown state: drop them.
+    /// after the last of them. See `Weights::forward_batch`. If the step fails
+    /// after it started, the sequences are usable again: a model with KV caches
+    /// only has them at their old lengths, one with recurrent state (qwen4exp)
+    /// has them emptied (length 0), and the caller feeds their tokens again.
     ///
     /// Not a session API yet: a scheduler will own the pool and sequences.
     #[doc(hidden)]
@@ -620,6 +622,50 @@ impl Model {
             return Err(Error("blocks need the engine's own model code".into()));
         };
         w.sublayer_pre_norm(layer, sub, h).map_err(err)
+    }
+
+    /// Test hook: the hyper-connection of layer `layer`'s sublayer `sub` on
+    /// the residual streams `h`, `(rows, streams * n_embd)`: returns the
+    /// block's input `(rows, n_embd)` and the injection weights `(rows,
+    /// streams)`.
+    #[doc(hidden)]
+    pub fn hyper_pre(
+        &self,
+        layer: usize,
+        sub: usize,
+        h: &candle_core::Tensor,
+    ) -> Result<(candle_core::Tensor, candle_core::Tensor)> {
+        let Engine::Own(w) = &self.engine else {
+            return Err(Error("blocks need the engine's own model code".into()));
+        };
+        w.run_hyper_pre(layer, sub, h).map_err(err)
+    }
+
+    /// Test hook: the streams after the block of `layer`'s sublayer `sub`
+    /// added its output `y`, `(rows, n_embd)`, with `inject_w` to `h`.
+    #[doc(hidden)]
+    pub fn hyper_inject(
+        &self,
+        layer: usize,
+        sub: usize,
+        h: &candle_core::Tensor,
+        y: &candle_core::Tensor,
+        inject_w: &candle_core::Tensor,
+    ) -> Result<candle_core::Tensor> {
+        let Engine::Own(w) = &self.engine else {
+            return Err(Error("blocks need the engine's own model code".into()));
+        };
+        w.run_hyper_inject(layer, sub, h, y, inject_w).map_err(err)
+    }
+
+    /// Test hook: the head mixer (the final hyper-connection) on `h`,
+    /// `(rows, streams * n_embd)`, giving what the output matrix reads.
+    #[doc(hidden)]
+    pub fn hyper_head(&self, h: &candle_core::Tensor) -> Result<candle_core::Tensor> {
+        let Engine::Own(w) = &self.engine else {
+            return Err(Error("blocks need the engine's own model code".into()));
+        };
+        w.run_head(h).map_err(err)
     }
 
     /// Run `f` on our thread pool, if we have one.
@@ -850,6 +896,28 @@ impl BlockSession {
         self.model
             .run(|| w.run_block(pool, seq, layer, sub, x, &ids))
             .map_err(err)
+    }
+
+    /// Start (or stop) keeping the token positions that the sparse-attention
+    /// block of `layer`'s sublayer `sub` selects, for
+    /// [`last_selection`](Self::last_selection).
+    pub fn record_selection(&self, layer: usize, sub: usize, on: bool) -> Result<()> {
+        let Engine::Own(w) = &self.model.engine else {
+            return Err(Error("blocks need the engine's own model code".into()));
+        };
+        w.qsa_block(layer, sub).map_err(err)?.record_selection(on);
+        Ok(())
+    }
+
+    /// The selection of the last [`run`](Self::run) of that block, if it was
+    /// recording: `(rows, width)`, where row `r` of the flat vector lists
+    /// the positions query `r` attends to (the best blocks in score order,
+    /// then the unfinished one), `-1` where there is none.
+    pub fn last_selection(&self, layer: usize, sub: usize) -> Result<Option<(usize, Vec<i64>)>> {
+        let Engine::Own(w) = &self.model.engine else {
+            return Err(Error("blocks need the engine's own model code".into()));
+        };
+        Ok(w.qsa_block(layer, sub).map_err(err)?.last_selection())
     }
 }
 
