@@ -26,7 +26,10 @@
 //!
 //! This is a child module of `weights` (to read its private types).
 
-use super::{Arch, Device, Ffn, Layer, Place, QMatMul, Qkv, Weights};
+use super::{Arch, Device, Place, QMatMul, Weights};
+use crate::blocks::attention::{Attention, Qkv};
+use crate::blocks::moe::FusedMoeFfn;
+use crate::blocks::{Layer, Sublayer};
 use crate::kv::{BlockPool, SeqKv};
 use crate::owned_util::{Lru, Switch, check_slots};
 use aie_kernels::owned::{self, AttnPlan, AttnScratch, Graph, MoeScratch};
@@ -218,10 +221,16 @@ impl Plan {
                     && q.device().is_cuda())
         };
         for (il, l) in w.layers.iter().enumerate() {
-            if w.layers[il].ffn_place != Place::Cuda(ordinal) {
+            let Some(p) = LayerParts::of(l) else {
+                return Err(format!(
+                    "layer {il}: its blocks are not attention then fused experts"
+                ));
+            };
+            if p.ffn_sub.place != Place::Cuda(ordinal) {
                 return Err(format!("layer {il}'s experts are not on the GPU"));
             }
-            let qkv_ok = match &l.attn.qkv {
+            let (attn, m) = (p.attn, p.moe);
+            let qkv_ok = match &attn.qkv {
                 Qkv::Fused { w: qkv, .. } => quant(qkv, q_dim + 2 * kv_dim, c.n_embd),
                 Qkv::Split { wq, wk, wv } => {
                     quant(wq, q_dim, c.n_embd)
@@ -229,17 +238,14 @@ impl Plan {
                         && quant(wv, kv_dim, c.n_embd)
                 }
             };
-            if !qkv_ok || !quant(&l.attn.wo, c.n_embd, q_dim) {
+            if !qkv_ok || !quant(&attn.wo, c.n_embd, q_dim) {
                 return Err(format!(
                     "layer {il}: attention weights are not a supported quantized type"
                 ));
             }
-            if l.attn.q_norm.is_none() || l.attn.k_norm.is_none() || l.attn_post_norm.is_some() {
+            if attn.q_norm.is_none() || attn.k_norm.is_none() || p.attn_sub.post_norm.is_some() {
                 return Err(format!("layer {il}: norms are not Qwen 3's"));
             }
-            let Ffn::FusedMoe(m) = &l.ffn else {
-                return Err(format!("layer {il}: the experts are not all on one GPU"));
-            };
             if !m.norm_topk_prob
                 || !MoeScratch::supported(
                     c.n_embd,
@@ -537,10 +543,15 @@ fn record(
     let mut in_f_in = true;
     let mut cur_is_a = true;
     for (il, layer) in w.layers.iter().enumerate() {
-        let (qkv_parts, n_parts, wo) = layer_attention(layer, q_dim, kv_dim)?;
-        let Ffn::FusedMoe(m) = &layer.ffn else {
-            bail!("owned decode: layer {il} is not a fused MoE layer");
+        let Some(parts) = LayerParts::of(layer) else {
+            bail!("owned decode: layer {il} is not attention then fused experts");
         };
+        let m = parts.moe;
+        let (Some(attn_norm), Some(ffn_norm)) = (&parts.attn_sub.pre_norm, &parts.ffn_sub.pre_norm)
+        else {
+            bail!("owned decode: layer {il} has no pre-norms");
+        };
+        let (qkv_parts, n_parts, wo) = layer_attention(parts.attn, q_dim, kv_dim)?;
         let (k_pool, v_pool) = pool.layer(il);
         // the layer's input (a macro, so each use borrows only its field)
         macro_rules! hin {
@@ -559,7 +570,7 @@ fn record(
         owned::rms_norm(
             dev,
             hin!(),
-            &layer.attn_norm,
+            &attn_norm.weight,
             a.x.as_view_mut(),
             1,
             n_embd,
@@ -583,7 +594,7 @@ fn record(
                 n_embd,
             )?;
         }
-        let (Some(qn_w), Some(kn_w)) = (&layer.attn.q_norm, &layer.attn.k_norm) else {
+        let (Some(qn_w), Some(kn_w)) = (&parts.attn.q_norm, &parts.attn.k_norm) else {
             bail!("owned decode: layer {il} has no q/k norms");
         };
         owned::rms_norm(
@@ -665,7 +676,7 @@ fn record(
         owned::rms_norm(
             dev,
             a.h_mid.as_view(),
-            &layer.ffn_norm,
+            &ffn_norm.weight,
             a.x.as_view_mut(),
             1,
             n_embd,
@@ -737,19 +748,44 @@ fn record(
 }
 
 /// One matrix that writes rows `at..at + rows` of the q/k/v buffer.
+/// A layer of exactly [attention, fused experts], the shape the owned path
+/// runs, with its two sublayers and blocks.
+struct LayerParts<'a> {
+    attn_sub: &'a Sublayer,
+    attn: &'a Attention,
+    ffn_sub: &'a Sublayer,
+    moe: &'a crate::fused::FusedMoe,
+}
+
+impl<'a> LayerParts<'a> {
+    fn of(layer: &'a Layer) -> Option<Self> {
+        let [attn_sub, ffn_sub] = layer.sublayers.as_slice() else {
+            return None;
+        };
+        let attn = attn_sub.block.as_any().downcast_ref::<Attention>()?;
+        let moe = &ffn_sub.block.as_any().downcast_ref::<FusedMoeFfn>()?.moe;
+        Some(Self {
+            attn_sub,
+            attn,
+            ffn_sub,
+            moe,
+        })
+    }
+}
+
 type QkvPart<'a> = (&'a Arc<QTensor>, usize, usize);
 
 /// A layer's q/k/v matrices (one stacked matrix, or q, k and v apart: the
 /// first `n` entries are used) and its output matrix.
 fn layer_attention(
-    layer: &Layer,
+    attn: &Attention,
     q_dim: usize,
     kv_dim: usize,
 ) -> Result<([QkvPart<'_>; 3], usize, &Arc<QTensor>)> {
-    let QMatMul::QTensor(wo) = &layer.attn.wo else {
+    let QMatMul::QTensor(wo) = &attn.wo else {
         bail!("owned decode: the attention output matrix is not quantized");
     };
-    match &layer.attn.qkv {
+    match &attn.qkv {
         Qkv::Fused {
             w: QMatMul::QTensor(qkv),
             ..

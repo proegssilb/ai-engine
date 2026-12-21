@@ -1,0 +1,143 @@
+//! The building blocks of a layer.
+//!
+//! A layer is a list of [`Sublayer`]s (usually attention, then a
+//! feed-forward block). Each sublayer wraps one [`Block`] with its norms and
+//! the place it runs on, and the [`Residual`] decides how the block's output
+//! joins the hidden state. A new kind of block (a recurrent layer, a mixture
+//! of experts with shared experts) is a new file here that implements
+//! [`Block`]; the loader decides, from the model's file, which blocks each
+//! layer gets, and `Weights::forward_batch` does not change.
+
+pub(crate) mod attention;
+pub(crate) mod dense_ffn;
+pub(crate) mod moe;
+pub(crate) mod step;
+
+use crate::ops;
+use crate::placement::Place;
+use candle_core::{Result, Tensor};
+use std::any::Any;
+use step::{Phase, StepCx};
+
+/// What a block keeps from one step to the next.
+///
+/// Only the key/value cache for now. Recurrent state (a linear-attention
+/// layer's matrix per sequence) is a later addition: it will be a new
+/// variant here, and the pool that allocates the state will read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StateNeed {
+    /// Nothing: the output depends on this step's rows only.
+    None,
+    /// Keys and values of every past token, `n_kv_head` heads of `head_dim`.
+    Kv { n_kv_head: usize, head_dim: usize },
+}
+
+/// One computation of a layer: attention, a feed-forward network, ...
+///
+/// A block sees only its own input. The norm before it, the norm after it,
+/// the move to another place and the addition to the hidden state are the
+/// [`Sublayer`]'s and the [`Residual`]'s business.
+pub(crate) trait Block: Send + Sync {
+    /// A short name for logs and timing ("attention", "moe", ...).
+    fn kind(&self) -> &'static str;
+
+    /// What this block must keep between steps.
+    fn state(&self) -> StateNeed;
+
+    /// `x` is the block's input rows, `(rows, n_embd)`, already normalized
+    /// and on the block's place. Returns what gets added to the hidden state
+    /// (after the post-norm, if there is one), same shape and place as `x`.
+    fn forward(&self, x: &Tensor, cx: &mut StepCx<'_, '_>) -> Result<Tensor>;
+
+    /// For code that handles one kind of block specially (it downcasts to
+    /// the concrete struct and reads its fields).
+    fn as_any(&self) -> &dyn Any;
+}
+
+/// An RMS norm with its weight.
+pub(crate) struct RmsNorm {
+    pub(crate) weight: Tensor,
+}
+
+impl RmsNorm {
+    pub(crate) fn forward(&self, x: &Tensor, eps: f32) -> Result<Tensor> {
+        ops::rms_norm(x, &self.weight, eps)
+    }
+}
+
+/// One block with the things around it.
+pub(crate) struct Sublayer {
+    /// Applied to the hidden state to make the block's input.
+    pub(crate) pre_norm: Option<RmsNorm>,
+    pub(crate) block: Box<dyn Block>,
+    /// Applied to the block's output before it is added back (Gemma 3).
+    pub(crate) post_norm: Option<RmsNorm>,
+    /// Where the block runs. Not the layer's home for a hybrid layer
+    /// (experts in RAM, attention on a GPU): the normalized hidden state is
+    /// sent there and the result sent back.
+    pub(crate) place: Place,
+}
+
+/// One layer: its sublayers, run in order.
+pub(crate) struct Layer {
+    pub(crate) sublayers: Vec<Sublayer>,
+}
+
+impl Layer {
+    /// The first block of type `B` in this layer, if there is one. Code
+    /// that runs a layer its own way (the CUDA-only decode path) uses it to
+    /// reach the concrete block and its fields.
+    #[allow(dead_code)]
+    pub(crate) fn find<B: 'static>(&self) -> Option<&B> {
+        self.sublayers
+            .iter()
+            .find_map(|s| s.block.as_any().downcast_ref::<B>())
+    }
+}
+
+/// How a sublayer's output joins the hidden state.
+///
+/// This is the seam for residual schemes other than the plain one: a model
+/// with several residual streams (hyper-connections) will add a variant that
+/// keeps `N` streams, mixes them into the block's input and spreads the
+/// output back over them. `Weights::forward_batch` only calls
+/// [`apply`](Self::apply).
+pub(crate) enum Residual {
+    /// `h = h + post_norm(block(pre_norm(h)))`
+    Plain,
+}
+
+impl Residual {
+    /// Runs `sub` on the hidden state `h` (at the layer's home) and returns
+    /// the new hidden state, at the home too.
+    pub(crate) fn apply(
+        &self,
+        h: Tensor,
+        sub: &Sublayer,
+        cx: &mut StepCx<'_, '_>,
+    ) -> Result<Tensor> {
+        match self {
+            Residual::Plain => {
+                let w = cx.weights;
+                let eps = w.cfg.rms_eps;
+                let home = cx.home;
+                let x = match &sub.pre_norm {
+                    Some(n) => n.forward(&h, eps)?,
+                    None => h.clone(),
+                };
+                cx.timing.lap(Phase::Other, w.device(home));
+                // a hybrid layer's block is elsewhere: send the input there
+                let x = w.move_to(x, home, sub.place)?;
+                let y = sub.block.forward(&x, cx)?;
+                cx.timing
+                    .lap(Phase::of(sub.block.kind()), w.device(sub.place));
+                // ... and bring the result back to the layer's home
+                let mut y = w.move_to(y, sub.place, home)?;
+                if let Some(n) = &sub.post_norm {
+                    y = n.forward(&y, eps)?;
+                }
+                h + y
+            }
+        }
+    }
+}
