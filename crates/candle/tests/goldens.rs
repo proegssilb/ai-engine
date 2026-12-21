@@ -25,12 +25,15 @@
 //!   * the final hyper-connection mixer: `final.mix`, then `logits`
 
 mod common;
+// Not in common/mod.rs: aie-worker's tests include that file and have no candle_core.
+#[path = "common/goldens.rs"]
+mod goldens;
 
 use aie_backend::Token;
 use aie_candle::{LoadOptions, Model, ModelCode};
 use aie_gguf::{Gguf, Value};
-use common::goldens::{self, Goldens, Tol, compare, compare_logits};
 use common::serial;
+use goldens::{Goldens, Tol, compare, compare_logits};
 use std::sync::Arc;
 
 fn tokens(g: &Goldens, name: &str) -> Vec<Token> {
