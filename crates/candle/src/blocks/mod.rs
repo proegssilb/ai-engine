@@ -22,7 +22,7 @@ pub(crate) mod step;
 use crate::ops;
 use crate::placement::Place;
 use crate::recurrent::StateBuf;
-use candle_core::{Error, Result, Tensor};
+use candle_core::{Result, Tensor};
 use hyper::HyperMix;
 use std::any::Any;
 use step::{Phase, StepCx};
@@ -32,8 +32,14 @@ use step::{Phase, StepCx};
 pub(crate) enum StateNeed {
     /// Nothing: the output depends on this step's rows only.
     None,
-    /// Keys and values of every past token, `n_kv_head` heads of `head_dim`.
-    Kv { n_kv_head: usize, head_dim: usize },
+    /// Keys and values of every past token, `n_kv_head` heads of `head_dim`,
+    /// and `aux_width` more values per token in the layer's aux row (the
+    /// sparse-attention indexer's raw keys; 0 for none), stored like the keys.
+    Kv {
+        n_kv_head: usize,
+        head_dim: usize,
+        aux_width: usize,
+    },
     /// A fixed amount of state per sequence that every token updates (a
     /// linear-attention layer's matrix, a short convolution history, the
     /// last few token ids). It does not grow with the sequence and cannot be
@@ -65,15 +71,6 @@ pub(crate) trait Block: Send + Sync {
     /// For code that handles one kind of block specially (it downcasts to
     /// the concrete struct and reads its fields).
     fn as_any(&self) -> &dyn Any;
-}
-
-/// The error of a `qwen4exp` block whose weights load but whose math is not
-/// written yet. The milestone letter is not fixed by the plan yet, so it
-/// reads "2x" (TODO: name it when the milestones are cut).
-pub(crate) fn not_implemented(kind: &str) -> Error {
-    Error::msg(format!(
-        "qwen4exp {kind} block not implemented yet (milestone 2x)"
-    ))
 }
 
 /// An RMS norm with its weight.

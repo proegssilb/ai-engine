@@ -542,13 +542,14 @@ impl<'a> Loader<'a> {
 ///
 /// - Most models: attention keeps keys and values, the feed-forward nothing.
 /// - `qwen4exp`: a PLE layer's PLE block (recurrent), then the token mixer:
-///   DeltaNet (recurrent) or sparse attention (keys and values). The sparse
-///   attention's indexer cache is not counted yet (milestone 2c).
+///   DeltaNet (recurrent) or sparse attention (keys and values, plus the
+///   indexer's raw keys as an aux row of `indexer.head_dim` values a token).
 pub(crate) fn declared_state(c: &Config, il: usize) -> Vec<StateNeed> {
     let Some(q) = c.qwen4.as_ref() else {
         return vec![StateNeed::Kv {
             n_kv_head: c.n_head_kv,
             head_dim: c.head_dim,
+            aux_width: 0,
         }];
     };
     let mut needs = Vec::new();
@@ -565,6 +566,7 @@ pub(crate) fn declared_state(c: &Config, il: usize) -> Vec<StateNeed> {
         StateNeed::Kv {
             n_kv_head: c.n_head_kv,
             head_dim: c.head_dim,
+            aux_width: q.indexer.head_dim,
         }
     });
     needs
@@ -1265,6 +1267,7 @@ impl Weights {
                 if let StateNeed::Kv {
                     n_kv_head,
                     head_dim,
+                    ..
                 } = sub.block.state()
                     && (n_kv_head, head_dim) != (c.n_head_kv, c.head_dim)
                 {

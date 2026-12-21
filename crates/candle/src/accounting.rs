@@ -405,12 +405,14 @@ pub(crate) fn add_state(a: &mut Allocated, placement: &Placement, needs: &[Vec<S
                 StateNeed::Kv {
                     n_kv_head,
                     head_dim,
+                    aux_width,
                 } => {
                     let elem = match home {
                         Place::Cpu => 4,
                         Place::Cuda(_) => 2,
                     };
-                    let bytes = 2 * *n_kv_head as u64 * *head_dim as u64 * elem;
+                    let bytes =
+                        (2 * *n_kv_head as u64 * *head_dim as u64 + *aux_width as u64) * elem;
                     *a.kv_per_token.entry(home).or_insert(0) += bytes;
                 }
                 StateNeed::Recurrent { buffers } => {
@@ -499,6 +501,7 @@ mod tests {
         StateNeed::Kv {
             n_kv_head: heads,
             head_dim: dim,
+            aux_width: 0,
         }
     }
 

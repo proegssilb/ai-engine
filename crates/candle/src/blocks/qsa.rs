@@ -217,13 +217,13 @@ impl Block for Qsa {
 
     /// The keys and values, like any attention. The indexer's raw keys, one
     /// per token, live in the pool's aux rows of this layer (see
-    /// `BlockPool::with_aux`, sized by `Weights::new_pool`); no
-    /// [`StateNeed`] describes them, so memory accounting does not count
-    /// them yet.
+    /// `BlockPool::with_aux`, sized by `Weights::new_pool`); `aux_width`
+    /// declares them for memory accounting.
     fn state(&self) -> StateNeed {
         StateNeed::Kv {
             n_kv_head: self.n_kv_head,
             head_dim: self.head_dim,
+            aux_width: self.indexer.head_dim,
         }
     }
 
