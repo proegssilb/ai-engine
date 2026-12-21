@@ -18,6 +18,10 @@ pnpm-debug.log*
 *.safetensors
 # ...except small header-only test fixtures
 !/fixtures/*.gguf
+# ...and the golden-test fixtures (small; see tools/goldens)
+!/fixtures/goldens/*.gguf
+!/fixtures/goldens/*.safetensors
+/tools/goldens/work/
 /spikes/*/models/
 
 # Local state, benchmark output and logs

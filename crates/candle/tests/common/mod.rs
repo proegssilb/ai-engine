@@ -1,6 +1,8 @@
 //! Shared by the tests: tiny random models, and llama.cpp's greedy output.
 #![allow(dead_code)]
 
+pub mod goldens;
+
 use aie_backend::{Sampling, Stop, Token};
 use aie_gguf::{GgmlType, Value, write::Writer};
 use std::path::{Path, PathBuf};

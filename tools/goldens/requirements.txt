@@ -1,0 +1,16 @@
+# Dev-only: regenerates fixtures/goldens/. CI does not need any of this.
+# Python 3.13 was used. torch comes from PyPI (a CUDA build that runs fine on
+# CPU, about 5 GB installed); download.pytorch.org's CPU wheels are smaller
+# if you can reach them: `pip install torch==2.16.0 --index-url
+# https://download.pytorch.org/whl/cpu`.
+transformers==5.27.1
+torch==2.16.0
+safetensors==0.8.0
+tokenizers==0.23.3
+numpy==2.5.5
+# the vendored converter imports these. Its own requirements file pins
+# transformers 4.57.6, which has no qwen4_moe, so it is not used; the `gguf`
+# package comes from vendor/llama.cpp/gguf-py (the converter puts it on the path)
+sentencepiece==0.2.3
+protobuf==7.37.1
+PyYAML==6.0.5
