@@ -83,7 +83,7 @@ pub use accounting::{
 };
 pub use batch::{BatchOptions, Batcher};
 pub use cache::CacheStats;
-pub use config::{Arch, Config};
+pub use config::{Arch, Config, ExpertGating, IndexerConfig, PleConfig, Qwen4Config, SsmConfig};
 pub use placement::{Devices, Place, Placement};
 pub use sampler::Sampler;
 #[cfg(feature = "cuda")]
@@ -146,6 +146,8 @@ pub fn default_model_code(arch: Arch, single: bool) -> ModelCode {
         // feeds it the whole prompt at once), and decoded at 64 against 72.
         // That is the "upstream lacks what we need to compete" exception.
         Arch::Qwen3Moe => ModelCode::Own,
+        // upstream candle has no Qwen 4
+        Arch::Qwen4Exp => ModelCode::Own,
     }
 }
 
@@ -299,6 +301,12 @@ impl Model {
             placement
                 .by_tensor
                 .insert("token_embd.weight".into(), Place::Cpu);
+            // the same for qwen4exp's n-gram table (it is read from the
+            // file and the loader ignores its place; this keeps the
+            // placement honest)
+            placement
+                .by_tensor
+                .insert("per_layer_token_embd.weight".into(), Place::Cpu);
         }
         let (engine, n_vocab, alloc) = match code {
             ModelCode::Own => {
@@ -440,6 +448,17 @@ impl Model {
         }
     }
 
+    /// The kind of each block of each layer, in the order they run
+    /// (`"delta_net"`, `"qsa"`, `"moe_shared"`, ...). For tests and tools;
+    /// empty for the upstream model code.
+    #[doc(hidden)]
+    pub fn layer_kinds(&self) -> Vec<Vec<&'static str>> {
+        match &self.engine {
+            Engine::Own(w) => w.layer_kinds(),
+            Engine::Upstream(_) => Vec::new(),
+        }
+    }
+
     /// A one-line summary for status pages: architecture, layer count and
     /// engine, like llama.cpp's model description.
     pub fn description(&self) -> String {
@@ -448,6 +467,7 @@ impl Model {
             Arch::Qwen3Moe => "qwen3moe",
             Arch::Llama => "llama",
             Arch::Gemma3 => "gemma3",
+            Arch::Qwen4Exp => "qwen4exp",
         };
         format!("{arch}, {} layers, candle", self.cfg.n_layer)
     }

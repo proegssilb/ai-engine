@@ -12,6 +12,9 @@ pub enum Arch {
     Qwen3Moe,
     Llama,
     Gemma3,
+    /// Qwen 4 (Qwen4-35B-A3B): DeltaNet and sparse attention layers,
+    /// hyper-connections, routed plus shared experts, PLE. See [`Qwen4Config`].
+    Qwen4Exp,
 }
 
 /// The activation between the two halves of the feed-forward block.
@@ -63,6 +66,365 @@ pub struct Config {
     pub n_expert_used: usize,
     /// Width of one expert's feed-forward layer.
     pub n_ff_exp: usize,
+
+    /// What only `qwen4exp` has (`Some` exactly when `arch` is
+    /// [`Arch::Qwen4Exp`]).
+    ///
+    /// For this architecture `n_layer` is the number of trunk layers
+    /// (`block_count` minus the multi-token-prediction layers, as in
+    /// llama.cpp), so every loop over `0..n_layer` skips the MTP layer.
+    pub qwen4: Option<Box<Qwen4Config>>,
+}
+
+/// How the router's scores become expert weights (`expert_gating_func`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertGating {
+    Softmax,
+    Sigmoid,
+}
+
+/// DeltaNet's sizes (`qwen4exp.ssm.*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SsmConfig {
+    pub conv_kernel: usize,
+    /// Width of one key head and of one value head.
+    pub state_size: usize,
+    /// Key heads (`group_count`).
+    pub n_k_heads: usize,
+    /// Value heads (`time_step_rank`).
+    pub n_v_heads: usize,
+    /// `n_v_heads * state_size`.
+    pub inner_size: usize,
+}
+
+impl SsmConfig {
+    /// Width of the keys (and of the queries) of all key heads together.
+    pub fn key_dim(&self) -> usize {
+        self.n_k_heads * self.state_size
+    }
+
+    /// Channels the causal convolution runs over: queries, keys, values.
+    pub fn conv_dim(&self) -> usize {
+        2 * self.key_dim() + self.inner_size
+    }
+}
+
+/// The sparse-attention indexer (`qwen4exp.attention.indexer.*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexerConfig {
+    pub n_head: usize,
+    pub head_dim: usize,
+    /// Tokens kept per query.
+    pub top_k: usize,
+}
+
+/// The n-gram hash embeddings (`qwen4exp.ple.*`). Absent from the file when
+/// the model has none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PleConfig {
+    /// The layers (0-based) that add the embedding to their streams.
+    pub layers: Vec<usize>,
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub conv_kernel: usize,
+    /// The n-gram hash restarts after this token.
+    pub eos_token_id: u32,
+    /// Stands in for the positions of an image, when the file has it.
+    pub image_token_id: Option<u32>,
+    /// Width of one table row (`embedding_length_per_layer_input`).
+    pub head_dim: usize,
+    /// Hash constants, 64-bit: one per n-gram position.
+    pub layer_multipliers: Vec<u64>,
+    /// First row of each head's slice of the table, and its size. One head
+    /// per (n-gram order from 2 up) and per head of that order.
+    pub head_offsets: Vec<u64>,
+    pub head_vocab_sizes: Vec<u64>,
+}
+
+impl PleConfig {
+    /// Heads of the table: `(ngram_size - 1) * heads_per_ngram`.
+    pub fn n_heads(&self) -> usize {
+        (self.ngram_size - 1) * self.heads_per_ngram
+    }
+
+    /// Rows the head ranges address: the table must have at least this many.
+    pub fn min_rows(&self) -> u64 {
+        self.head_offsets
+            .iter()
+            .zip(&self.head_vocab_sizes)
+            .map(|(o, v)| o + v)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// Everything `qwen4exp` adds to [`Config`]; all of it comes from the file.
+///
+/// Keys the file may leave out, and what they default to (llama.cpp's
+/// `qwen4exp.cpp`, `load_arch_hparams`):
+///
+/// | key | when absent |
+/// |---|---|
+/// | `nextn_predict_layers` | 0 |
+/// | `expert_gating_func` | softmax |
+/// | `attention.recurrent_layers` | every layer but each `full_attention_interval`-th (4 when that is absent too) |
+/// | `attention.compress_ratios` | 0 for every layer |
+/// | `expert_feed_forward_length` | `feed_forward_length / expert_used_count` |
+/// | `expert_shared_feed_forward_length` | `feed_forward_length` |
+/// | `rope.dimension_count` | the head size |
+/// | `ple.*` as a group | no PLE; `ple.image_token_id` alone: none |
+///
+/// An absent key with no default (and no fallback key) is an error.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Qwen4Config {
+    /// Multi-token-prediction layers at the end of the file (`blk.<n_layer>`
+    /// onwards). The loader ignores them for now.
+    pub n_mtp_layers: usize,
+    /// Per trunk layer: DeltaNet (true) or sparse attention (false).
+    pub recurrent: Vec<bool>,
+    /// Per trunk layer: the sparse-attention block size, 0 for DeltaNet.
+    pub compress_ratios: Vec<usize>,
+    /// RoPE rotates this many of the `head_dim` channels...
+    pub rope_dim: usize,
+    /// ...in these sections (multi-axis RoPE, as in Qwen 3 VL).
+    pub rope_sections: [usize; 4],
+    pub ssm: SsmConfig,
+    /// Residual streams (`hyper_connection.count`).
+    pub hc_streams: usize,
+    /// Width of the hyper-connection's low-rank gate.
+    pub hc_low_rank: usize,
+    pub indexer: IndexerConfig,
+    pub expert_gating: ExpertGating,
+    /// Width of the shared expert's feed-forward layer.
+    pub n_ff_shexp: usize,
+    pub ple: Option<PleConfig>,
+}
+
+impl Qwen4Config {
+    /// Whether layer `il` is a PLE layer.
+    pub fn is_ple(&self, il: usize) -> bool {
+        self.ple.as_ref().is_some_and(|p| p.layers.contains(&il))
+    }
+}
+
+/// An array of non-negative integers or flags; `None` when the key is
+/// absent, `Err` when it holds anything else.
+fn uint_array(g: &Gguf, key: &str) -> Result<Option<Vec<u64>>, String> {
+    let Some(v) = g.get(key) else {
+        return Ok(None);
+    };
+    let a = v
+        .as_array()
+        .ok_or_else(|| format!("{key} is not an array"))?;
+    a.iter()
+        .map(|e| match e {
+            Value::Bool(b) => Ok(u64::from(*b)),
+            e => e
+                .as_u64()
+                .ok_or_else(|| format!("{key} holds something other than integers")),
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+/// `key` as a positive integer.
+fn positive(g: &Gguf, key: &str) -> Result<usize, String> {
+    match g.get_u64(key) {
+        Some(0) => Err(format!("{key} must be greater than zero")),
+        Some(v) => Ok(v as usize),
+        None => Err(format!("the file has no (integer) {key}")),
+    }
+}
+
+/// The `qwen4exp` part of the configuration. `n_layer` is the trunk's.
+fn qwen4_config(
+    g: &Gguf,
+    name: &str,
+    n_layer: usize,
+    n_mtp: usize,
+    head_dim: usize,
+) -> Result<Qwen4Config, String> {
+    let key = |suffix: &str| format!("{name}.{suffix}");
+    let n_all = n_layer + n_mtp;
+    let pos = |suffix: &str| positive(g, &key(suffix));
+    // a per-layer array of `n_all` entries (or just the trunk's); the trunk's part
+    let per_layer = |suffix: &str| -> Result<Option<Vec<u64>>, String> {
+        let k = key(suffix);
+        match uint_array(g, &k)? {
+            Some(a) if a.len() == n_all || a.len() == n_layer => Ok(Some(a[..n_layer].to_vec())),
+            Some(a) => Err(format!(
+                "{k} has {} entries for {n_layer} layers (+ {n_mtp} MTP)",
+                a.len()
+            )),
+            None => Ok(None),
+        }
+    };
+
+    let ssm = {
+        let state_size = pos("ssm.state_size")?;
+        let n_v_heads = pos("ssm.time_step_rank")?;
+        let c = SsmConfig {
+            conv_kernel: pos("ssm.conv_kernel")?,
+            state_size,
+            n_k_heads: pos("ssm.group_count")?,
+            n_v_heads,
+            inner_size: pos("ssm.inner_size")?,
+        };
+        if c.inner_size != n_v_heads * state_size {
+            return Err(format!(
+                "ssm.inner_size {} is not time_step_rank {n_v_heads} x state_size {state_size}",
+                c.inner_size
+            ));
+        }
+        if n_v_heads % c.n_k_heads != 0 {
+            return Err(format!(
+                "{n_v_heads} value heads over {} key heads",
+                c.n_k_heads
+            ));
+        }
+        c
+    };
+
+    let hc_streams = pos("hyper_connection.count")?;
+    if hc_streams < 2 {
+        return Err("hyper_connection.count must be greater than one".into());
+    }
+    let hc_low_rank = pos("hyper_connection.low_rank")?;
+
+    let indexer = IndexerConfig {
+        n_head: pos("attention.indexer.head_count")?,
+        head_dim: pos("attention.indexer.key_length")?,
+        top_k: pos("attention.indexer.top_k")?,
+    };
+
+    let recurrent: Vec<bool> = match per_layer("attention.recurrent_layers")? {
+        Some(a) => a.iter().map(|&b| b != 0).collect(),
+        None => {
+            let interval = match g.get_u64(&key("full_attention_interval")) {
+                Some(0) => return Err("full_attention_interval must be greater than zero".into()),
+                Some(v) => v as usize,
+                None => 4,
+            };
+            (0..n_layer).map(|il| (il + 1) % interval != 0).collect()
+        }
+    };
+    let compress_ratios: Vec<usize> = match per_layer("attention.compress_ratios")? {
+        Some(a) => a.iter().map(|&r| r as usize).collect(),
+        None => vec![0; n_layer],
+    };
+    // the attention layers' pooled keys come in one block size
+    let mut ratios = compress_ratios
+        .iter()
+        .zip(&recurrent)
+        .filter(|&(&r, &rec)| r != 0 && !rec)
+        .map(|(&r, _)| r);
+    if let Some(first) = ratios.next() {
+        if ratios.any(|r| r != first) {
+            return Err("the sparse-attention layers must share one compress ratio".into());
+        }
+        if first == 1 || !indexer.top_k.is_multiple_of(first) {
+            return Err(format!(
+                "compress ratio {first} must be above 1 and divide the indexer budget {}",
+                indexer.top_k
+            ));
+        }
+    }
+
+    let rope_sections = {
+        let k = key("rope.dimension_sections");
+        let a = uint_array(g, &k)?.ok_or_else(|| format!("the file has no {k}"))?;
+        let Some(s) = a.get(..4) else {
+            return Err(format!("{k} has {} entries, 4 are needed", a.len()));
+        };
+        [s[0] as usize, s[1] as usize, s[2] as usize, s[3] as usize]
+    };
+    let rope_dim = g
+        .arch_u64("rope.dimension_count")
+        .map_or(head_dim, |v| v as usize);
+    if rope_dim == 0 || rope_dim > head_dim {
+        return Err(format!(
+            "rope.dimension_count {rope_dim} with a head size of {head_dim}"
+        ));
+    }
+
+    let expert_gating = match g.arch_u64("expert_gating_func") {
+        None | Some(1) => ExpertGating::Softmax,
+        Some(2) => ExpertGating::Sigmoid,
+        Some(other) => return Err(format!("expert_gating_func {other} isn't supported")),
+    };
+    let n_ff_shexp = match g.arch_u64("expert_shared_feed_forward_length") {
+        Some(v) => v as usize,
+        None => g
+            .arch_u64("feed_forward_length")
+            .map(|v| v as usize)
+            .ok_or(
+                "the file has neither expert_shared_feed_forward_length nor feed_forward_length",
+            )?,
+    };
+    if n_ff_shexp == 0 {
+        return Err("the shared expert has no width".into());
+    }
+
+    let ple = match uint_array(g, &key("ple.layers"))? {
+        Some(layers) if !layers.is_empty() => {
+            if let Some(l) = layers.iter().find(|&&l| l as usize >= n_layer) {
+                return Err(format!("PLE layer {l} is out of range"));
+            }
+            let layers: Vec<usize> = layers.iter().map(|&l| l as usize).collect();
+            if let Some(l) = layers.iter().find(|&&l| !recurrent[l]) {
+                return Err(format!("PLE layer {l} is not a DeltaNet layer"));
+            }
+            let ngram_size = pos("ple.ngram_size")?;
+            if ngram_size < 2 {
+                return Err("ple.ngram_size must be at least 2".into());
+            }
+            let heads_per_ngram = pos("ple.heads_per_ngram")?;
+            let n_heads = (ngram_size - 1) * heads_per_ngram;
+            // the first `n` entries, like llama.cpp (it ignores any tail)
+            let first = |suffix: &str, n: usize| -> Result<Vec<u64>, String> {
+                let k = key(suffix);
+                let a = uint_array(g, &k)?.ok_or_else(|| format!("the file has no {k}"))?;
+                a.get(..n).map(<[u64]>::to_vec).ok_or_else(|| {
+                    format!("{k} has {} entries, at least {n} are required", a.len())
+                })
+            };
+            let head_vocab_sizes = first("ple.head_vocab_sizes", n_heads)?;
+            if head_vocab_sizes.contains(&0) {
+                return Err("a PLE head has no rows".into());
+            }
+            let eos = g
+                .arch_u64("ple.eos_token_id")
+                .ok_or("the file has no ple.eos_token_id")?;
+            Some(PleConfig {
+                layers,
+                ngram_size,
+                heads_per_ngram,
+                conv_kernel: pos("ple.conv_kernel")?,
+                eos_token_id: eos as u32,
+                image_token_id: g.arch_u64("ple.image_token_id").map(|v| v as u32),
+                head_dim: pos("embedding_length_per_layer_input")?,
+                layer_multipliers: first("ple.layer_multipliers", ngram_size)?,
+                head_offsets: first("ple.head_offsets", n_heads)?,
+                head_vocab_sizes,
+            })
+        }
+        _ => None,
+    };
+
+    Ok(Qwen4Config {
+        n_mtp_layers: n_mtp,
+        recurrent,
+        compress_ratios,
+        rope_dim,
+        rope_sections,
+        ssm,
+        hc_streams,
+        hc_low_rank,
+        indexer,
+        expert_gating,
+        n_ff_shexp,
+        ple,
+    })
 }
 
 impl Config {
@@ -88,10 +450,11 @@ impl Config {
             "qwen3moe" => Arch::Qwen3Moe,
             "llama" => Arch::Llama,
             "gemma3" => Arch::Gemma3,
+            "qwen4exp" => Arch::Qwen4Exp,
             other => {
                 return Err(format!(
                     "architecture {other:?} isn't supported by the candle backend \
-                     (only qwen3, qwen3moe, llama and gemma3)"
+                     (only qwen3, qwen3moe, qwen4exp, llama and gemma3)"
                 ));
             }
         };
@@ -110,7 +473,17 @@ impl Config {
         };
         let float = |suffix: &str| g.get(&key(suffix)).and_then(|v| v.as_f64());
 
-        let n_layer = need("block_count")?;
+        // qwen4exp counts its multi-token-prediction layers in block_count;
+        // the trunk is what the rest of the engine loops over
+        let n_mtp = if arch == Arch::Qwen4Exp {
+            g.arch_u64("nextn_predict_layers").unwrap_or(0) as usize
+        } else {
+            0
+        };
+        let n_layer = need("block_count")?
+            .checked_sub(n_mtp)
+            .filter(|&n| n > 0)
+            .ok_or_else(|| format!("{} MTP layers leave no trunk", n_mtp))?;
         let n_embd = need("embedding_length")?;
         let n_head = need("attention.head_count")?;
         // llama.cpp: head_count_kv defaults to head_count
@@ -129,8 +502,9 @@ impl Config {
             return Err("attention.value_length differs from key_length".into());
         }
         // Only whole-head rotation: llama.cpp asserts n_rot == head_dim for
-        // these architectures too.
+        // these architectures too (qwen4exp rotates part of the head).
         if let Some(r) = g.arch_u64("rope.dimension_count")
+            && arch != Arch::Qwen4Exp
             && r as usize != head_dim
         {
             return Err(format!(
@@ -182,6 +556,7 @@ impl Config {
             n_expert: 0,
             n_expert_used: 0,
             n_ff_exp: 0,
+            qwen4: None,
         };
 
         if arch == Arch::Qwen3Moe {
@@ -194,6 +569,32 @@ impl Config {
                     c.n_expert, c.n_expert_used
                 ));
             }
+        }
+
+        if arch == Arch::Qwen4Exp {
+            c.n_expert = need("expert_count")?;
+            c.n_expert_used = need("expert_used_count")?;
+            if c.n_expert_used == 0 || c.n_expert_used > c.n_expert {
+                return Err(format!(
+                    "{} experts, {} used per token",
+                    c.n_expert, c.n_expert_used
+                ));
+            }
+            // llama.cpp: without the key, the dense width split over the
+            // experts used
+            c.n_ff_exp = match g.arch_u64("expert_feed_forward_length") {
+                Some(v) => v as usize,
+                None => g
+                    .arch_u64("feed_forward_length")
+                    .map(|v| v as usize / c.n_expert_used)
+                    .ok_or(
+                        "the file has neither expert_feed_forward_length nor feed_forward_length",
+                    )?,
+            };
+            if c.n_ff_exp == 0 {
+                return Err("the experts have no width".into());
+            }
+            c.qwen4 = Some(Box::new(qwen4_config(g, name, n_layer, n_mtp, head_dim)?));
         }
 
         if arch == Arch::Gemma3 {
@@ -253,7 +654,183 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::Config;
+    use super::{Arch, Config, ExpertGating};
+    use aie_gguf::{Gguf, Value, write::Writer};
+
+    fn ints(v: &[u64]) -> Value {
+        Value::Array(10, v.iter().map(|&x| Value::U64(x)).collect())
+    }
+
+    fn flags(v: &[bool]) -> Value {
+        Value::Array(7, v.iter().map(|&x| Value::Bool(x)).collect())
+    }
+
+    /// The keys of the production file (Qwen4-35B-A3B, 40 trunk layers and
+    /// one MTP layer) at tiny sizes: 4 trunk layers and one MTP layer.
+    /// Absent, as in the production file: `expert_gating_func`,
+    /// `feed_forward_length`. Keys named in `without` are left out.
+    fn production_like(without: &[&str]) -> Gguf {
+        production_with(without, Vec::new())
+    }
+
+    /// [`production_like`] with the keys of `extra` set (or added).
+    fn production_with(without: &[&str], extra: Vec<(&str, Value)>) -> Gguf {
+        let mut w = Writer::new().str("general.architecture", "qwen4exp");
+        let mut kv: Vec<(&str, Value)> = vec![
+            ("block_count", Value::U32(5)),
+            ("nextn_predict_layers", Value::U32(1)),
+            ("embedding_length", Value::U32(32)),
+            ("attention.head_count", Value::U32(4)),
+            ("attention.head_count_kv", Value::U32(2)),
+            ("attention.key_length", Value::U32(16)),
+            ("attention.value_length", Value::U32(16)),
+            ("attention.layer_norm_rms_epsilon", Value::F32(1e-6)),
+            ("rope.dimension_count", Value::U32(4)),
+            ("rope.dimension_sections", ints(&[2, 1, 1, 0])),
+            ("rope.freq_base", Value::F32(1e7)),
+            ("full_attention_interval", Value::U32(4)),
+            (
+                "attention.recurrent_layers",
+                flags(&[true, true, true, false, false]),
+            ),
+            ("attention.compress_ratios", ints(&[0, 0, 0, 4, 4])),
+            ("attention.indexer.head_count", Value::U32(4)),
+            ("attention.indexer.key_length", Value::U32(16)),
+            ("attention.indexer.top_k", Value::U32(8)),
+            ("ssm.conv_kernel", Value::U32(4)),
+            ("ssm.state_size", Value::U32(8)),
+            ("ssm.group_count", Value::U32(2)),
+            ("ssm.time_step_rank", Value::U32(4)),
+            ("ssm.inner_size", Value::U32(32)),
+            ("expert_count", Value::U32(8)),
+            ("expert_used_count", Value::U32(2)),
+            ("expert_feed_forward_length", Value::U32(16)),
+            ("expert_shared_feed_forward_length", Value::U32(24)),
+            ("hyper_connection.count", Value::U32(4)),
+            ("hyper_connection.low_rank", Value::U32(8)),
+            ("embedding_length_per_layer_input", Value::U32(4)),
+            ("ple.layers", ints(&[1])),
+            ("ple.ngram_size", Value::U32(3)),
+            ("ple.heads_per_ngram", Value::U32(4)),
+            ("ple.conv_kernel", Value::U32(4)),
+            ("ple.eos_token_id", Value::U32(0)),
+            ("ple.image_token_id", Value::U32(509)),
+            // 45-bit constants: they must not be narrowed
+            (
+                "ple.layer_multipliers",
+                ints(&[4295158889763781, 17440218147737327, 1270917961434445]),
+            ),
+            (
+                "ple.head_offsets",
+                ints(&[0, 41, 84, 131, 184, 243, 304, 371]),
+            ),
+            (
+                "ple.head_vocab_sizes",
+                ints(&[41, 43, 47, 53, 59, 61, 67, 71]),
+            ),
+        ];
+        kv.retain(|(k, _)| !without.contains(k) && !extra.iter().any(|(e, _)| e == k));
+        kv.extend(extra);
+        for (k, v) in kv {
+            w = w.kv(format!("qwen4exp.{k}"), v);
+        }
+        let mut bytes = Vec::new();
+        w.write(&mut bytes).unwrap();
+        Gguf::from_reader(bytes.as_slice()).unwrap()
+    }
+
+    #[test]
+    fn qwen4exp_reads_the_production_keys() {
+        let c = Config::from_gguf(&production_like(&[])).unwrap();
+        assert_eq!(c.arch, Arch::Qwen4Exp);
+        // block_count counts the MTP layer, n_layer does not
+        assert_eq!((c.n_layer, c.n_embd, c.head_dim), (4, 32, 16));
+        assert_eq!((c.n_head, c.n_head_kv), (4, 2));
+        assert_eq!((c.n_expert, c.n_expert_used, c.n_ff_exp), (8, 2, 16));
+        assert_eq!(c.rope_base, 1e7);
+        let q = c.qwen4.as_ref().unwrap();
+        assert_eq!(q.n_mtp_layers, 1);
+        // per-layer arrays hold the MTP layer's entry too: cut to the trunk
+        assert_eq!(q.recurrent, [true, true, true, false]);
+        assert_eq!(q.compress_ratios, [0, 0, 0, 4]);
+        assert_eq!((q.rope_dim, q.rope_sections), (4, [2, 1, 1, 0]));
+        assert_eq!(
+            (
+                q.ssm.conv_kernel,
+                q.ssm.state_size,
+                q.ssm.n_k_heads,
+                q.ssm.n_v_heads
+            ),
+            (4, 8, 2, 4)
+        );
+        assert_eq!((q.ssm.key_dim(), q.ssm.conv_dim()), (16, 64));
+        assert_eq!((q.hc_streams, q.hc_low_rank), (4, 8));
+        assert_eq!(
+            (q.indexer.n_head, q.indexer.head_dim, q.indexer.top_k),
+            (4, 16, 8)
+        );
+        assert_eq!(q.n_ff_shexp, 24);
+        // not in the file: the architecture's default
+        assert_eq!(q.expert_gating, ExpertGating::Softmax);
+        let p = q.ple.as_ref().unwrap();
+        assert_eq!(p.layers, [1]);
+        assert!(q.is_ple(1) && !q.is_ple(0));
+        assert_eq!((p.ngram_size, p.heads_per_ngram, p.n_heads()), (3, 4, 8));
+        assert_eq!((p.conv_kernel, p.head_dim), (4, 4));
+        assert_eq!((p.eos_token_id, p.image_token_id), (0, Some(509)));
+        assert_eq!(p.layer_multipliers[0], 4295158889763781);
+        assert_eq!(p.min_rows(), 442);
+    }
+
+    #[test]
+    fn qwen4exp_defaults_for_absent_keys() {
+        // no width for the experts anywhere: refused, not guessed
+        let g = production_like(&["expert_feed_forward_length"]);
+        let e = Config::from_gguf(&g).unwrap_err();
+        assert!(e.contains("feed_forward_length"), "{e}");
+
+        // the dense width gives the expert widths
+        let g = production_with(
+            &[
+                "nextn_predict_layers",
+                "attention.recurrent_layers",
+                "attention.compress_ratios",
+                "full_attention_interval",
+                "expert_feed_forward_length",
+                "expert_shared_feed_forward_length",
+                "ple.image_token_id",
+                "rope.dimension_count",
+            ],
+            vec![
+                ("feed_forward_length", Value::U32(48)),
+                ("block_count", Value::U32(4)),
+            ],
+        );
+        let c = Config::from_gguf(&g).unwrap();
+        let q = c.qwen4.as_ref().unwrap();
+        assert_eq!(c.n_layer, 4);
+        assert_eq!(q.n_mtp_layers, 0);
+        // every fourth layer is attention
+        assert_eq!(q.recurrent, [true, true, true, false]);
+        assert_eq!(q.compress_ratios, [0; 4]);
+        // 48 over the 2 experts used; the shared expert takes the whole 48
+        assert_eq!((c.n_ff_exp, q.n_ff_shexp), (24, 48));
+        // the whole head rotates
+        assert_eq!(q.rope_dim, c.head_dim);
+        assert_eq!(q.ple.as_ref().unwrap().image_token_id, None);
+    }
+
+    #[test]
+    fn qwen4exp_refuses_what_it_cannot_run() {
+        let e = Config::from_gguf(&production_like(&["hyper_connection.count"])).unwrap_err();
+        assert!(e.contains("hyper_connection.count"), "{e}");
+        let e = Config::from_gguf(&production_like(&["ssm.state_size"])).unwrap_err();
+        assert!(e.contains("ssm.state_size"), "{e}");
+        // a PLE layer must be a DeltaNet one: layer 3 is attention
+        let g = production_with(&[], vec![("ple.layers", ints(&[3]))]);
+        let e = Config::from_gguf(&g).unwrap_err();
+        assert!(e.contains("not a DeltaNet layer"), "{e}");
+    }
 
     #[test]
     fn swa_pattern_follows_llama_cpp() {

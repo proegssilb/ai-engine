@@ -298,7 +298,10 @@ fn another_architecture_is_refused_with_the_reason() {
         .err()
         .expect("refused");
     assert!(
-        err.0.contains("\"mamba\"") && err.0.contains("qwen3, qwen3moe, llama and gemma3"),
+        err.0.contains("\"mamba\"")
+            && err
+                .0
+                .contains("qwen3, qwen3moe, qwen4exp, llama and gemma3"),
         "{err}"
     );
 }

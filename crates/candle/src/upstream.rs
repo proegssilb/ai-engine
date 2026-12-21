@@ -54,6 +54,9 @@ impl Upstream {
             Arch::Gemma3 => Upstream::Gemma3(quantized_gemma3::ModelWeights::from_gguf(
                 content, r, device,
             )?),
+            Arch::Qwen4Exp => {
+                bail!("candle-transformers has no Qwen 4: use ModelCode::Own")
+            }
             Arch::Qwen3Moe => {
                 if device.is_cpu() {
                     bail!(

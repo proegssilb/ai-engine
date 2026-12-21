@@ -9,13 +9,19 @@
 //! layer gets, and `Weights::forward_batch` does not change.
 
 pub(crate) mod attention;
+pub(crate) mod delta_net;
 pub(crate) mod dense_ffn;
+pub(crate) mod hyper;
 pub(crate) mod moe;
+pub(crate) mod moe_shared;
+pub(crate) mod ple;
+pub(crate) mod qsa;
 pub(crate) mod step;
 
 use crate::ops;
 use crate::placement::Place;
-use candle_core::{Result, Tensor};
+use candle_core::{Error, Result, Tensor};
+use hyper::HyperMix;
 use std::any::Any;
 use step::{Phase, StepCx};
 
@@ -54,6 +60,15 @@ pub(crate) trait Block: Send + Sync {
     fn as_any(&self) -> &dyn Any;
 }
 
+/// The error of a `qwen4exp` block whose weights load but whose math is not
+/// written yet. The milestone letter is not fixed by the plan yet, so it
+/// reads "2x" (TODO: name it when the milestones are cut).
+pub(crate) fn not_implemented(kind: &str) -> Error {
+    Error::msg(format!(
+        "qwen4exp {kind} block not implemented yet (milestone 2x)"
+    ))
+}
+
 /// An RMS norm with its weight.
 pub(crate) struct RmsNorm {
     pub(crate) weight: Tensor,
@@ -72,6 +87,12 @@ pub(crate) struct Sublayer {
     pub(crate) block: Box<dyn Block>,
     /// Applied to the block's output before it is added back (Gemma 3).
     pub(crate) post_norm: Option<RmsNorm>,
+    /// The hyper-connection around the block (`qwen4exp`): its norm and
+    /// gates make the block's input from the residual streams and say how
+    /// the output is spread back over them. Then `pre_norm` and `post_norm`
+    /// are `None`, and [`Residual::Hyper`] does the work.
+    #[allow(dead_code)] // `Residual::Hyper` will read it (milestone 2x)
+    pub(crate) hyper: Option<HyperMix>,
     /// Where the block runs. Not the layer's home for a hybrid layer
     /// (experts in RAM, attention on a GPU): the normalized hidden state is
     /// sent there and the result sent back.
@@ -98,16 +119,44 @@ impl Layer {
 /// How a sublayer's output joins the hidden state.
 ///
 /// This is the seam for residual schemes other than the plain one: a model
-/// with several residual streams (hyper-connections) will add a variant that
-/// keeps `N` streams, mixes them into the block's input and spreads the
-/// output back over them. `Weights::forward_batch` only calls
+/// with several residual streams (hyper-connections) keeps `N` streams,
+/// mixes them into the block's input and spreads the output back over them.
+/// `Weights::forward_batch` only calls [`start`](Self::start) and
 /// [`apply`](Self::apply).
 pub(crate) enum Residual {
     /// `h = h + post_norm(block(pre_norm(h)))`
     Plain,
+    /// `qwen4exp`: `streams` residual streams, `(rows, streams * n_embd)`,
+    /// stream-major. Each sublayer's [`HyperMix`] makes the block's input
+    /// and the weights that add its output to each stream; a sublayer
+    /// without one (PLE) adds its output to the streams as it is.
+    /// Not implemented yet: both methods fail with a clear error.
+    Hyper {
+        #[allow(dead_code)] // read by the forward pass (milestone 2x)
+        streams: usize,
+    },
 }
 
 impl Residual {
+    /// Fails if this residual scheme can't run yet. Called before a step
+    /// takes any resource, so the error leaves nothing to undo.
+    pub(crate) fn check(&self) -> Result<()> {
+        match self {
+            Residual::Plain => Ok(()),
+            Residual::Hyper { .. } => Err(not_implemented("hyper_connection")),
+        }
+    }
+
+    /// The hidden state a layer stack starts from, made from the embeddings
+    /// `h`, `(rows, n_embd)`.
+    pub(crate) fn start(&self, h: Tensor) -> Result<Tensor> {
+        match self {
+            Residual::Plain => Ok(h),
+            // TODO(milestone 2x): `streams` copies of the embedding, side by side
+            Residual::Hyper { .. } => Err(not_implemented("hyper_connection")),
+        }
+    }
+
     /// Runs `sub` on the hidden state `h` (at the layer's home) and returns
     /// the new hidden state, at the home too.
     pub(crate) fn apply(
@@ -137,6 +186,11 @@ impl Residual {
                     y = n.forward(&y, eps)?;
                 }
                 h + y
+            }
+            Residual::Hyper { .. } => {
+                // TODO(milestone 2x): sub.hyper.mix(h) -> block -> sub.hyper.spread
+                let _ = (h, sub, cx);
+                Err(not_implemented("hyper_connection"))
             }
         }
     }
