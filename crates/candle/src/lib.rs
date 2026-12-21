@@ -82,7 +82,7 @@ use std::time::Instant;
 pub use accounting::{
     Allocated, disk_scratch_bytes, expert_cache_bytes, kv_per_token, predict, scratch_bytes,
 };
-pub use batch::{BatchOptions, Batcher};
+pub use batch::{BatchOptions, Batcher, max_retained, max_state_seqs};
 pub use cache::CacheStats;
 pub use config::{Arch, Config};
 pub use placement::{Devices, Place, Placement};
@@ -195,6 +195,11 @@ pub struct LoadOptions {
     /// Counts to start from, `[layer][expert]` (a routing profile's). A
     /// table of another shape is ignored.
     pub usage_seed: Option<Vec<Vec<f32>>>,
+    /// For tests of recurrent state: give every layer of our own model code
+    /// a block that keeps a little state per sequence and changes nothing
+    /// else. [`predict`] does not know of it.
+    #[doc(hidden)]
+    pub state_probe: bool,
 }
 
 /// How a mixture-of-experts layer runs on the CPU. Chosen when loading,
@@ -223,6 +228,7 @@ impl Default for LoadOptions {
             reader_threads: 2,
             usage_halflife: usage::DEFAULT_HALFLIFE,
             usage_seed: None,
+            state_probe: false,
         }
     }
 }
@@ -318,6 +324,7 @@ impl Model {
                         halflife: opts.usage_halflife,
                         seed: opts.usage_seed.as_deref(),
                     },
+                    opts.state_probe,
                 )
                 .map_err(|e| at(&e))?;
                 let n = w.n_vocab();
@@ -381,6 +388,15 @@ impl Model {
             tokenizer,
             pool,
         }))
+    }
+
+    /// Whether the layers keep recurrent state per sequence (and so a
+    /// sequence can only go back to a snapshot). Never for upstream's code.
+    pub(crate) fn has_recurrent_state(&self) -> bool {
+        match &self.engine {
+            Engine::Own(w) => w.has_recurrent_state(),
+            Engine::Upstream(_) => false,
+        }
     }
 
     /// Whose model code this model runs.
@@ -714,6 +730,11 @@ impl BatchPool {
         self.pool.reusable_len(&seq.0, n)
     }
 
+    /// Whether the model keeps recurrent state (see [`Model::has_recurrent_state`]).
+    pub(crate) fn has_state(&self) -> bool {
+        self.pool.has_state()
+    }
+
     /// Keep a copy of the recurrent state of `seq` for `truncate` to go
     /// back to (nothing for a model without any).
     pub(crate) fn snapshot(&mut self, seq: &mut BatchSeq) -> Result<()> {
@@ -868,10 +889,21 @@ impl aie_backend::Session for Session {
         let model = self.model.clone();
         let mut sampler = Sampler::new(sampling);
         let t0 = Instant::now();
-        let mut logits = model.forward_chunks(self, &prompt[reused..])?;
-        // the end of the prompt is where the next prompt that starts the
-        // same can go back to
-        self.snapshot()?;
+        let mut logits = if model.has_recurrent_state() {
+            // The snapshot is taken one token before the end of the prompt:
+            // that is the longest start a later prompt can reuse (it never
+            // reuses the last token, which is run for its logits). So the
+            // last token is a step of its own. (A model without recurrent
+            // state keeps its one prefill: it needs no snapshot.)
+            let split = prompt.len() - 1;
+            if reused < split {
+                model.forward_chunks(self, &prompt[reused..split])?;
+            }
+            self.snapshot()?;
+            model.forward_chunks(self, &prompt[split..])?
+        } else {
+            model.forward_chunks(self, &prompt[reused..])?
+        };
         let prefill = t0.elapsed();
 
         let t1 = Instant::now();

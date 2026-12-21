@@ -42,6 +42,24 @@
 //! which is run again for its logits) and prefills the rest. When a request
 //! needs blocks, the retained sequences are given up oldest first.
 //!
+//! # Recurrent state
+//!
+//! A model with recurrent layers (see [`crate::recurrent`]) also keeps state
+//! for each sequence, and a snapshot of it, in memory that is allocated when
+//! the sequence first runs. KV blocks are bounded by the pool; the state is
+//! bounded by a count: at most [`max_state_seqs`] sequences are alive, which
+//! is `max_batch` running ones plus `max_batch` retained ones
+//! ([`max_retained`]). Admission needs no extra check, because a request that
+//! runs takes the place of a running slot, and retaining a sequence past the
+//! cap gives up the oldest retained ones first. The worker's memory report
+//! counts exactly that many sequences (`Allocated::recurrent_pool_bytes`), so
+//! the GPU cannot run out of state memory halfway through a step. A model
+//! without recurrent state has no cap on retained sequences, as before.
+//!
+//! Its snapshot is taken one token before the end of the prompt, which is the
+//! longest start a later prompt can reuse; so the last prompt token is a step
+//! of its own.
+//!
 //! # Timing
 //!
 //! Requests share steps, so what one request cost cannot be told apart. A
@@ -136,6 +154,19 @@ impl Shared {
     }
 }
 
+/// How many finished sequences a batcher with recurrent state retains:
+/// `max_batch` of them.
+pub fn max_retained(max_batch: usize) -> usize {
+    max_batch
+}
+
+/// The most sequences that hold recurrent state (and a snapshot of it) at
+/// once in a batcher of `max_batch`: the running ones and the retained ones.
+/// The memory report counts this many (`Allocated::recurrent_pool_bytes`).
+pub fn max_state_seqs(max_batch: usize) -> usize {
+    max_batch.saturating_add(max_retained(max_batch))
+}
+
 fn blocks_for(tokens: usize) -> usize {
     tokens.div_ceil(BLOCK_SIZE)
 }
@@ -171,6 +202,7 @@ impl Model {
         let mut sched = Scheduler {
             model: self.clone(),
             shared: shared.clone(),
+            has_state: pool.has_state(),
             pool,
             waiting: VecDeque::new(),
             running: Vec::new(),
@@ -320,6 +352,8 @@ struct Scheduler {
     model: Arc<Model>,
     shared: Arc<Shared>,
     pool: BatchPool,
+    /// The model keeps recurrent state (see the module docs).
+    has_state: bool,
     waiting: VecDeque<Request>,
     /// In the order of admission, so the first prefilling one is the oldest.
     running: Vec<Active>,
@@ -479,6 +513,11 @@ impl Scheduler {
                 self.pool.release(&mut e.seq);
             }
             self.pool.reserve(&mut seq, worst_len(&r, n_ctx))?;
+            if lcp + 1 == r.prompt.len() {
+                // only the last prompt token is left: the state is already
+                // where a snapshot is wanted (the last step cannot take it)
+                self.pool.snapshot(&mut seq)?;
+            }
             self.running.push(Active {
                 sampler: Sampler::new(&r.sampling),
                 max_tokens: r.max_tokens,
@@ -513,6 +552,7 @@ impl Scheduler {
             .saturating_sub(n_decoding)
             .max(1);
         let mut prefill_taken = false;
+        let has_state = self.has_state;
         self.running
             .iter()
             .map(|a| match a.phase {
@@ -523,7 +563,14 @@ impl Scheduler {
                 // only the oldest prefilling request gets a chunk
                 Phase::Prefill { next } if !prefill_taken => {
                     prefill_taken = true;
-                    let end = (next + room).min(a.prompt.len());
+                    // a model with recurrent state stops one token short of
+                    // the prompt's end, for a snapshot (see `step`)
+                    let stop = if has_state && next + 1 < a.prompt.len() {
+                        a.prompt.len() - 1
+                    } else {
+                        a.prompt.len()
+                    };
+                    let end = (next + room).min(stop);
                     Some(Feed {
                         tokens: a.prompt[next..end].to_vec(),
                         want_logits: end == a.prompt.len(),
@@ -564,10 +611,12 @@ impl Scheduler {
         let mut stops: Vec<Option<Stop>> = vec![None; self.running.len()];
         for ((a, f), stop) in self.running.iter_mut().zip(&feeds).zip(&mut stops) {
             let Some(f) = f else { continue };
-            // the end of the prompt: where a later prompt that starts the
-            // same can go back to (a model with recurrent state; else nothing)
-            if let Phase::Prefill { next } = a.phase
-                && next + f.tokens.len() == a.prompt.len()
+            // one token before the end of the prompt: the longest start a
+            // later prompt can go back to, as it never reuses the last token
+            // (a model with recurrent state; else nothing)
+            if self.has_state
+                && let Phase::Prefill { next } = a.phase
+                && next + f.tokens.len() + 1 == a.prompt.len()
             {
                 self.pool.snapshot(&mut a.seq)?;
             }
@@ -608,6 +657,17 @@ impl Scheduler {
             };
             if let Some(mut old) = self.retained.insert(key, entry) {
                 self.pool.release(&mut old.seq);
+            }
+            // each retained sequence holds state and a snapshot: keep few
+            while self.has_state && self.retained.len() > max_retained(self.shared.opts.max_batch) {
+                let oldest = self
+                    .retained
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_used)
+                    .map(|(k, _)| *k)
+                    .expect("not empty");
+                let mut e = self.retained.remove(&oldest).expect("just found");
+                self.pool.release(&mut e.seq);
             }
         }
         done(Ok(Generation {

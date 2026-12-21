@@ -11,6 +11,7 @@
 pub(crate) mod attention;
 pub(crate) mod dense_ffn;
 pub(crate) mod moe;
+pub(crate) mod probe;
 pub(crate) mod step;
 
 use crate::ops;
@@ -34,7 +35,7 @@ pub(crate) enum StateNeed {
     /// [`crate::recurrent`]). Each buffer is zero at the start of a sequence.
     /// The block reads and writes them with `StepCx::state_get` and
     /// `StepCx::state_set`.
-    #[cfg_attr(not(test), allow(dead_code))] // no block uses it yet
+    #[cfg_attr(not(test), allow(dead_code))] // only the test probe uses it yet
     Recurrent { buffers: Vec<StateBuf> },
 }
 

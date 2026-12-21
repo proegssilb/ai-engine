@@ -131,7 +131,8 @@ pub struct BlockPool {
     /// Free block ids. The last one is handed out first, so a block that was
     /// just given back (and is likely still in a cache) is reused first.
     free: Vec<BlockId>,
-    layers: Vec<LayerPool>,
+    /// Index = layer; `None` for a layer that keeps no keys and values.
+    layers: Vec<Option<LayerPool>>,
     /// What recurrent state each layer keeps per sequence (empty for a
     /// model that has none).
     state_layout: StateLayout,
@@ -141,6 +142,7 @@ pub struct BlockPool {
 }
 
 impl BlockPool {
+    #[cfg_attr(not(test), allow(dead_code))] // the model builds its pools with `with_kv_layers`
     /// A pool of `n_blocks` blocks, with one layer on each of `devices`.
     /// Storage is [`storage_dtype`] of the layer's device (f16 on a GPU, f32
     /// on the CPU); what is read back for candle's operations is f32 again.
@@ -151,6 +153,20 @@ impl BlockPool {
         n_kv_head: usize,
         head_dim: usize,
         devices: &[&Device],
+    ) -> Result<BlockPool> {
+        let devices: Vec<Option<&Device>> = devices.iter().map(|d| Some(*d)).collect();
+        Self::with_kv_layers(n_blocks, block_size, n_kv_head, head_dim, &devices)
+    }
+
+    /// Like [`new`](Self::new), but a layer whose entry is `None` keeps no
+    /// keys and values (its block keeps recurrent state, or nothing): it gets
+    /// no storage, and must never be written or read.
+    pub(crate) fn with_kv_layers(
+        n_blocks: usize,
+        block_size: usize,
+        n_kv_head: usize,
+        head_dim: usize,
+        devices: &[Option<&Device>],
     ) -> Result<BlockPool> {
         Self::with_dtype(
             n_blocks,
@@ -168,17 +184,20 @@ impl BlockPool {
         block_size: usize,
         n_kv_head: usize,
         head_dim: usize,
-        devices: &[&Device],
+        devices: &[Option<&Device>],
         dtype: impl Fn(&Device) -> DType,
     ) -> Result<BlockPool> {
         let shape = (n_blocks * block_size, n_kv_head, head_dim);
         let layers = devices
             .iter()
             .map(|d| {
-                Ok(LayerPool {
-                    k: Tensor::zeros(shape, dtype(d), d)?,
-                    v: Tensor::zeros(shape, dtype(d), d)?,
+                d.map(|d| {
+                    Ok(LayerPool {
+                        k: Tensor::zeros(shape, dtype(d), d)?,
+                        v: Tensor::zeros(shape, dtype(d), d)?,
+                    })
                 })
+                .transpose()
             })
             .collect::<Result<_>>()?;
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -217,6 +236,15 @@ impl BlockPool {
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    /// The storage of `layer`'s keys and values. Asking for a layer that
+    /// keeps none is a bug of the caller (a block that did not declare a KV
+    /// need).
+    fn kv(&self, layer: usize) -> &LayerPool {
+        self.layers[layer]
+            .as_ref()
+            .unwrap_or_else(|| panic!("layer {layer} keeps no keys and values"))
     }
 
     /// How many positions the pool holds in all (rows of each layer).
@@ -453,7 +481,7 @@ impl BlockPool {
         if seq.blocks.len() * self.block_size < start + n {
             return Err(Error::msg("write past the reserved blocks"));
         }
-        let pool = &self.layers[layer];
+        let pool = self.kv(layer);
         // (1, heads, n, d) -> (n, heads, d)
         // (the cast to the storage type happens once here, on the new rows)
         let rows = |t: &Tensor| {
@@ -534,7 +562,7 @@ impl BlockPool {
     /// heads first (and, on a GPU, widens f16 to f32). This copies the sequence's positions for every layer at
     /// every step; a kernel that reads blocks in place would avoid that.
     pub fn gather(&self, layer: usize, runs: &[(usize, usize)]) -> Result<(Tensor, Tensor)> {
-        let pool = &self.layers[layer];
+        let pool = self.kv(layer);
         let one = |t: &Tensor| -> Result<Tensor> {
             // (rows, heads, d) -> (heads, rows, d)
             let views = runs
@@ -591,7 +619,7 @@ impl BlockPool {
     /// `index` is [`row_index`](Self::row_index). The lengths of the sequences
     /// are not changed; see [`mark_written`](Self::mark_written).
     pub fn write_rows(&self, layer: usize, index: &Tensor, k: &Tensor, v: &Tensor) -> Result<()> {
-        let pool = &self.layers[layer];
+        let pool = self.kv(layer);
         pool.k.scatter_set(index, &k.to_dtype(pool.k.dtype())?, 0)?;
         pool.v.scatter_set(index, &v.to_dtype(pool.v.dtype())?, 0)
     }
@@ -606,7 +634,7 @@ impl BlockPool {
     /// head_dim)` each, in [`storage_dtype`] (not necessarily f32), for
     /// kernels that read the pool in place.
     pub fn layer(&self, layer: usize) -> (&Tensor, &Tensor) {
-        let pool = &self.layers[layer];
+        let pool = self.kv(layer);
         (&pool.k, &pool.v)
     }
 
@@ -619,7 +647,7 @@ impl BlockPool {
         index: &Tensor,
         seqs: usize,
     ) -> Result<(Tensor, Tensor)> {
-        let pool = &self.layers[layer];
+        let pool = self.kv(layer);
         let one = |t: &Tensor| -> Result<Tensor> {
             let (_, heads, dim) = t.dims3()?;
             let max_len = index.dim(0)? / seqs;
@@ -662,7 +690,36 @@ mod tests {
 
     /// A pool that stores f16, as on a GPU, made on the CPU.
     fn pool_f16(n_blocks: usize) -> BlockPool {
-        BlockPool::with_dtype(n_blocks, B, HEADS, DIM, &[&Device::Cpu], |_| DType::F16).unwrap()
+        BlockPool::with_dtype(n_blocks, B, HEADS, DIM, &[Some(&Device::Cpu)], |_| {
+            DType::F16
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_layer_that_keeps_no_kv_has_no_storage() {
+        let cpu = Device::Cpu;
+        let mut p =
+            BlockPool::with_kv_layers(3, B, HEADS, DIM, &[Some(&cpu), None, Some(&cpu)]).unwrap();
+        assert!(p.layers[1].is_none());
+        let mut s = SeqKv::new();
+        p.reserve(&mut s, 5).unwrap();
+        // the layers that have a cache work, whatever is between them
+        for il in [0, 2] {
+            p.write(il, &mut s, 0, &values(il, 5), &values(il, 5))
+                .unwrap();
+            let (k, _) = p.gather(il, &p.runs(&s, 5)).unwrap();
+            assert_eq!(k.dims(), &[1, HEADS, 5, DIM]);
+        }
+        assert_eq!(p.layer(2).0.dims(), &[3 * B, HEADS, DIM]);
+    }
+
+    #[test]
+    #[should_panic(expected = "keeps no keys and values")]
+    fn reading_the_kv_of_a_layer_without_one_is_a_bug() {
+        let cpu = Device::Cpu;
+        let p = BlockPool::with_kv_layers(1, B, HEADS, DIM, &[None, Some(&cpu)]).unwrap();
+        p.layer(0);
     }
 
     #[test]
