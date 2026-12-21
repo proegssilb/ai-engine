@@ -29,6 +29,12 @@ use std::fs::File;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(feature = "cuda")]
+#[path = "owned.rs"]
+mod owned;
+#[cfg(feature = "cuda")]
+pub use owned::{owned_decode_steps, set_owned_decode};
+
 /// One file of the model, opened for reading tensors.
 struct OpenShard {
     file: Arc<File>,
@@ -489,6 +495,9 @@ pub struct Weights {
     expert_cache: Arc<DiskCache>,
     /// Which experts the router picked, for the cache and the profile.
     usage: Option<Arc<Usage>>,
+    /// The owned GPU decode path (`AIE_OWNED_DECODE=1`).
+    #[cfg(feature = "cuda")]
+    owned: owned::Owned,
 }
 
 /// What loading one layer needs besides the files: the model's settings and
@@ -761,6 +770,16 @@ fn moe_block(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Box<dyn Block>
     })
 }
 
+/// The device gate, one for the whole process. The owned path captures CUDA
+/// graphs, and a capture can record, or be invalidated by, GPU work another
+/// thread queues meanwhile (on the same stream, or on a stream that
+/// synchronizes with it), from this model or another one in the process.
+/// So every forward pass on the candle path, and every pool made, holds
+/// this shared, and an owned step holds it exclusive: nothing else of ours
+/// runs on a GPU while one is captured or replayed. Lock order: this gate,
+/// then the owned state's mutex.
+pub(crate) static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 impl Weights {
     pub fn load(
         shards: &[Shard],
@@ -917,6 +936,8 @@ impl Weights {
             transfers: AtomicUsize::new(0),
             expert_cache,
             usage,
+            #[cfg(feature = "cuda")]
+            owned: owned::Owned::new(),
         })
     }
 
@@ -970,6 +991,15 @@ impl Weights {
         t.to_device(self.device(to))
     }
 
+    /// The rows of the output matrix (the logits it makes).
+    #[cfg(feature = "cuda")]
+    fn output_rows(&self) -> usize {
+        match &self.output {
+            QMatMul::QTensor(q) => q.shape().dims().first().copied().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
     /// How many tokens the vocabulary of the weights has.
     pub fn n_vocab(&self) -> usize {
         self.tok_embd.shape().dims()[0]
@@ -978,6 +1008,7 @@ impl Weights {
     /// A pool of `n_blocks` blocks of KV cache, with each layer's part on
     /// the layer's own device. All of it is allocated now.
     pub fn new_pool(&self, n_blocks: usize) -> Result<BlockPool> {
+        let _gate = GATE.read().unwrap_or_else(|e| e.into_inner());
         let devices: Vec<&Device> = self.homes.iter().map(|p| self.device(*p)).collect();
         BlockPool::new(
             n_blocks,
@@ -1239,6 +1270,20 @@ impl Weights {
                 return Err(e.into());
             }
         }
+        // one sequence adding one token, on a GPU that holds the whole model:
+        // the owned decode path, when it is on
+        #[cfg(feature = "cuda")]
+        if let [one] = work
+            && let [token] = one.tokens
+            && let Some(out) = self
+                .owned
+                .try_step(self, pool, one.kv, *token, one.want_logits)?
+        {
+            return Ok(vec![out]);
+        }
+        // the candle path: shared with other forward passes, never with an
+        // owned step (which captures on the same stream)
+        let _gate = GATE.read().unwrap_or_else(|e| e.into_inner());
         let mut timing = StepTiming::new();
         let tokens: Vec<u32> = work.iter().flat_map(|w| w.tokens.iter().copied()).collect();
         let mut h = self.embed(&tokens)?;

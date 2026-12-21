@@ -20,6 +20,8 @@ mod ptx {
     include!(concat!(env!("OUT_DIR"), "/ptx.rs"));
 }
 
+pub mod owned;
+
 /// Error unless `ok`; the message names the kernel and what was wrong.
 fn require(ok: bool, what: &str) -> Result<()> {
     if ok {
@@ -137,7 +139,7 @@ pub(crate) fn topk_softmax(logits: &Tensor, k: usize, normalize: bool) -> Result
         block_dim: (128, 1, 1),
         shared_mem_bytes: 0,
     };
-    let args = [
+    let mut args = [
         Arg::InF32(src),
         Arg::OutU32(out_len),
         Arg::OutF32(out_len),
@@ -146,7 +148,7 @@ pub(crate) fn topk_softmax(logits: &Tensor, k: usize, normalize: bool) -> Result
         Arg::I32(k as i32),
         Arg::I32(i32::from(normalize)),
     ];
-    let [ids, weights] = take(launch(&dev, &TopkSoftmax, &args, cfg)?)?;
+    let [ids, weights] = take(launch(&dev, &TopkSoftmax, &mut args, cfg)?)?;
     drop(storage);
 
     let wrap = |s: CudaStorage| {
@@ -516,14 +518,14 @@ pub(crate) fn moe_ffn(
     let [xq] = take(launch(
         &dev,
         &Quantize,
-        &[Arg::InF32(x), Arg::OutBytes(xq_bytes), Arg::I32(width_i)],
+        &mut [Arg::InF32(x), Arg::OutBytes(xq_bytes), Arg::I32(width_i)],
         quant_cfg(tokens_u, width)?,
     )?)?;
     // 2: gate, up -> act
     let [act] = take(launch(
         &dev,
         &GateUp(gate_q),
-        &[
+        &mut [
             Arg::InWeights(gate),
             Arg::InWeights(up),
             xq.as_arg(),
@@ -540,14 +542,14 @@ pub(crate) fn moe_ffn(
     let [actq] = take(launch(
         &dev,
         &Quantize,
-        &[act.as_arg(), Arg::OutBytes(actq_bytes), Arg::I32(ff_i)],
+        &mut [act.as_arg(), Arg::OutBytes(actq_bytes), Arg::I32(ff_i)],
         quant_cfg(pairs_u, ff)?,
     )?)?;
     // 4: down, weighted sum -> out
     let [out] = take(launch(
         &dev,
         &Down(down_q),
-        &[
+        &mut [
             Arg::InWeights(down),
             actq.as_arg(),
             Arg::InU32(id()),
@@ -949,7 +951,7 @@ fn moe_prefill_chunk(
     let [xq] = take(launch(
         &dev,
         &Quantize,
-        &[
+        &mut [
             Arg::InF32(x.slice(x_at..x_at + tokens * width)),
             Arg::OutBytes(product(&[tokens, width / Q8_1_BLOCK, Q8_1_BLOCK_BYTES])?),
             Arg::I32(width_i),
@@ -960,7 +962,7 @@ fn moe_prefill_chunk(
     let [act] = take(launch(
         &dev,
         &GateUpTiled(gate_q),
-        &[
+        &mut [
             Arg::InWeights(gate),
             Arg::InWeights(up),
             xq.as_arg(),
@@ -979,7 +981,7 @@ fn moe_prefill_chunk(
     let [actq] = take(launch(
         &dev,
         &Quantize,
-        &[
+        &mut [
             act.as_arg(),
             Arg::OutBytes(product(&[n_slots, ff / Q8_1_BLOCK, Q8_1_BLOCK_BYTES])?),
             Arg::I32(ff_i),
@@ -990,7 +992,7 @@ fn moe_prefill_chunk(
     let [rows] = take(launch(
         &dev,
         &DownTiled(down_q),
-        &[
+        &mut [
             Arg::InWeights(down),
             actq.as_arg(),
             Arg::InU32(tile_exp_b.as_view()),
@@ -1008,7 +1010,7 @@ fn moe_prefill_chunk(
     let [out] = take(launch(
         &dev,
         &SumPairs,
-        &[
+        &mut [
             rows.as_arg(),
             Arg::InU32(pair_slot_b.as_view()),
             Arg::OutF32(product(&[tokens, width])?),
@@ -1584,7 +1586,7 @@ fn moe_prefill_mmq_chunk(
     let [xq] = take(launch(
         &dev,
         &MmqQuantizeX(gate_t.layout),
-        &[
+        &mut [
             Arg::InF32(x.slice(x_at..x_at + tokens * width)),
             Arg::InU32(sorted_b.as_view()),
             Arg::OutBytes(mmq_y_bytes(width, ne1)?),
@@ -1601,7 +1603,7 @@ fn moe_prefill_mmq_chunk(
         let [o] = take(launch(
             &dev,
             &MmqTile { ty: gate_t, mmq_x },
-            &[
+            &mut [
                 Arg::InWeights(w),
                 xq.as_arg(),
                 Arg::InU32(sorted_b.as_view()),
@@ -1622,7 +1624,7 @@ fn moe_prefill_mmq_chunk(
     let [row_scale] = take(launch(
         &dev,
         &MmqRowScale,
-        &[
+        &mut [
             gu[0].as_arg(),
             gu[1].as_arg(),
             Arg::OutF32(pairs),
@@ -1638,7 +1640,7 @@ fn moe_prefill_mmq_chunk(
     let [actq] = take(launch(
         &dev,
         &MmqSiluQuantize(down_t.layout),
-        &[
+        &mut [
             gu[0].as_arg(),
             gu[1].as_arg(),
             row_scale.as_arg(),
@@ -1654,7 +1656,7 @@ fn moe_prefill_mmq_chunk(
     let [rows] = take(launch(
         &dev,
         &MmqTile { ty: down_t, mmq_x },
-        &[
+        &mut [
             Arg::InWeights(down),
             actq.as_arg(),
             Arg::InU32(sorted_b.as_view()),
@@ -1672,7 +1674,7 @@ fn moe_prefill_mmq_chunk(
     let [out] = take(launch(
         &dev,
         &MmqSum,
-        &[
+        &mut [
             rows.as_arg(),
             Arg::InF32(wt.slice(wt_at..wt_at + pairs)),
             row_scale.as_arg(),
@@ -2079,6 +2081,58 @@ fn decode_parallel_blocks(
     best.clamp(2, key_tiles.max(2))
 }
 
+/// The arguments of [`DecodeTile`] after its pointers (index 9 on), for
+/// `seqs` sequences padded to `total_pad` keys.
+pub(crate) fn decode_tile_scalars(
+    scale: f32,
+    dim: usize,
+    n_head: usize,
+    n_kv: usize,
+    seqs: usize,
+    total_pad: usize,
+) -> Result<Vec<Arg<'static>>> {
+    let msg = |w: &str| candle_core::Error::msg(format!("decode_attention: {w} too large"));
+    let to_i32 = |x: usize, w: &str| i32::try_from(x).map_err(|_| msg(w));
+    let half_d = to_i32(dim / 2, "dim")?;
+    let kv_head = to_i32(total_pad * (dim / 2), "max_len")?;
+    let kv_seq = i64::try_from(n_kv * total_pad * (dim / 2)).map_err(|_| msg("context"))?;
+    let q_row = to_i32(n_head * (dim / 2), "q")?;
+    let total_i = to_i32(total_pad, "max_len")?;
+    let seqs_i = to_i32(seqs, "seqs")?;
+    Ok(vec![
+        Arg::F32(scale),
+        Arg::F32(0.0),
+        Arg::F32(0.0),
+        Arg::F32(0.0),
+        Arg::U32(0),
+        Arg::F32(0.0),
+        Arg::I32(to_i32(dim, "dim")?),
+        Arg::Fastdiv(1),
+        Arg::I32(to_i32(n_head, "n_head")?),
+        Arg::I32(seqs_i),
+        Arg::I32(q_row),
+        Arg::I32(half_d),
+        Arg::I32(q_row),
+        Arg::I32(to_i32(dim, "dim")?),
+        Arg::I32(total_i),
+        Arg::I32(to_i32(n_kv, "n_kv")?),
+        Arg::I32(seqs_i),
+        Arg::I32(half_d),
+        Arg::I32(kv_head),
+        Arg::I64(kv_seq),
+        Arg::I32(half_d),
+        Arg::I32(kv_head),
+        Arg::I64(kv_seq),
+        Arg::I32(1),
+        Arg::I32(1),
+        Arg::I32(seqs_i),
+        Arg::I32(total_i),
+        Arg::I64(0),
+        Arg::I64(i64::from(total_i)),
+        Arg::NullBias,
+    ])
+}
+
 /// `cuda/decode_attention.cu`. The caller ([`crate::decode_attention`]) has
 /// checked shapes and types; the limits the kernels rely on are checked
 /// again here.
@@ -2163,7 +2217,7 @@ pub(crate) fn decode_attention(
     let [k16, v16, mask] = take(launch(
         &dev,
         &DecodeGather,
-        &[
+        &mut [
             Arg::InF16(kv),
             Arg::InF16(vv),
             Arg::InU32(rv),
@@ -2192,7 +2246,7 @@ pub(crate) fn decode_attention(
     let [kv_max] = take(launch(
         &dev,
         &DecodeKvMax,
-        &[
+        &mut [
             mask.as_arg(),
             Arg::OutU32(seqs),
             Arg::I32(to_i32(total_pad / FATTN_KV_PAD, "max_len")?),
@@ -2227,56 +2281,23 @@ pub(crate) fn decode_attention(
         .filter(|z| *z <= 65_535)
         .ok_or_else(|| msg("seqs"))?;
 
-    let half_d = to_i32(dim / 2, "dim")?;
-    let kv_head = to_i32(total_pad * (dim / 2), "max_len")?;
-    let kv_seq = i64::try_from(n_kv * total_pad * (dim / 2)).map_err(|_| msg("context"))?;
-    let q_row = to_i32(n_head * (dim / 2), "q")?;
-    let total_i = to_i32(total_pad, "max_len")?;
-    let seqs_i = to_i32(seqs, "seqs")?;
+    let scalars = decode_tile_scalars(scale, dim, n_head, n_kv, seqs, total_pad)?;
+    let mut tile_args = vec![
+        Arg::InF32(qv),
+        k16.as_arg(),
+        v16.as_arg(),
+        mask.as_arg(),
+        Arg::Null,
+        kv_max.as_arg(),
+        Arg::Null,
+        Arg::OutF32(seqs * n_head * parallel_blocks * dim),
+        Arg::OutF32(seqs * n_head * parallel_blocks * 2),
+    ];
+    tile_args.extend(scalars);
     let [parts, meta] = take(launch(
         &dev,
         &tile,
-        &[
-            Arg::InF32(qv),
-            k16.as_arg(),
-            v16.as_arg(),
-            mask.as_arg(),
-            Arg::Null,
-            kv_max.as_arg(),
-            Arg::Null,
-            Arg::OutF32(seqs * n_head * parallel_blocks * dim),
-            Arg::OutF32(seqs * n_head * parallel_blocks * 2),
-            Arg::F32(scale),
-            Arg::F32(0.0),
-            Arg::F32(0.0),
-            Arg::F32(0.0),
-            Arg::U32(0),
-            Arg::F32(0.0),
-            Arg::I32(to_i32(dim, "dim")?),
-            Arg::Fastdiv(1),
-            Arg::I32(to_i32(n_head, "n_head")?),
-            Arg::I32(seqs_i),
-            Arg::I32(q_row),
-            Arg::I32(half_d),
-            Arg::I32(q_row),
-            Arg::I32(to_i32(dim, "dim")?),
-            Arg::I32(total_i),
-            Arg::I32(to_i32(n_kv, "n_kv")?),
-            Arg::I32(seqs_i),
-            Arg::I32(half_d),
-            Arg::I32(kv_head),
-            Arg::I64(kv_seq),
-            Arg::I32(half_d),
-            Arg::I32(kv_head),
-            Arg::I64(kv_seq),
-            Arg::I32(1),
-            Arg::I32(1),
-            Arg::I32(seqs_i),
-            Arg::I32(total_i),
-            Arg::I64(0),
-            Arg::I64(i64::from(total_i)),
-            Arg::NullBias,
-        ],
+        &mut tile_args,
         LaunchConfig {
             grid_dim: (1, parallel_u, tiles_z_u),
             block_dim: (32, DECODE_WARPS as u32, 1),
@@ -2287,7 +2308,7 @@ pub(crate) fn decode_attention(
     let [out] = take(launch(
         &dev,
         &DecodeCombine { dim },
-        &[
+        &mut [
             parts.as_arg(),
             meta.as_arg(),
             Arg::OutF32(out_len),
@@ -2743,7 +2764,7 @@ pub(crate) fn prefill_attention(
         let [out] = take(launch(
             &dev,
             &FattnToF16,
-            &[
+            &mut [
                 Arg::InF32(view),
                 Arg::OutBytes(pad_out * 2),
                 Arg::I32(to_i32(n_kv, "n_kv")?),
@@ -2762,7 +2783,7 @@ pub(crate) fn prefill_attention(
     let [mask] = take(launch(
         &dev,
         &FattnMask,
-        &[
+        &mut [
             Arg::OutBytes(mask_elems * 2),
             Arg::I32(to_i32(n, "n")?),
             Arg::I32(to_i32(n_pad, "n")?),
@@ -2786,7 +2807,7 @@ pub(crate) fn prefill_attention(
     let [kv_max] = take(launch(
         &dev,
         &FattnKvMax,
-        &[
+        &mut [
             mask.as_arg(),
             Arg::OutU32(tiles_x),
             Arg::I32(to_i32(total_pad / FATTN_KV_PAD, "total")?),
@@ -2807,7 +2828,7 @@ pub(crate) fn prefill_attention(
     let [out] = take(launch(
         &dev,
         &FattnMma { dim },
-        &[
+        &mut [
             Arg::InF32(q_view),
             k16.as_arg(),
             v16.as_arg(),
@@ -2993,7 +3014,7 @@ mod tests {
             launch(
                 &dev,
                 &Quantize,
-                &[
+                &mut [
                     Arg::InF32(x.as_view()),
                     Arg::OutBytes(out),
                     Arg::I32(cols as i32),
@@ -3029,7 +3050,7 @@ mod tests {
             launch(
                 &dev,
                 &Down(quant),
-                &[
+                &mut [
                     Arg::InBytes(big.slice(off..off + 2048)),
                     Arg::InBytes(big.slice(2048..4096)),
                     Arg::InU32(ids.as_view()),

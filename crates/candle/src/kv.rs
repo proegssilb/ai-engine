@@ -113,6 +113,12 @@ pub fn storage_dtype(device: &Device) -> DType {
 
 /// The blocks of every layer, and which of them are free.
 pub struct BlockPool {
+    /// Tells pools apart (the owned decode path records graphs that point
+    /// into one pool's memory).
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    id: u64,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    n_blocks: usize,
     block_size: usize,
     /// Free block ids. The last one is handed out first, so a block that was
     /// just given back (and is likely still in a cache) is reused first.
@@ -161,12 +167,27 @@ impl BlockPool {
                 })
             })
             .collect::<Result<_>>()?;
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Ok(BlockPool {
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            n_blocks,
             block_size,
             // reversed, so that block 0 is handed out first
             free: (0..n_blocks as BlockId).rev().collect(),
             layers,
         })
+    }
+
+    /// A number no other pool of this process has.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// How many positions the pool holds in all (rows of each layer).
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn capacity(&self) -> usize {
+        self.n_blocks * self.block_size
     }
 
     /// How many blocks hold `n` positions.
@@ -264,6 +285,22 @@ impl BlockPool {
         }
         seq.len = seq.len.max(start + n);
         Ok(())
+    }
+
+    /// The pool row of position `pos` of `seq` (its block must be reserved).
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn slot_of(&self, seq: &SeqKv, pos: usize) -> u32 {
+        self.slot(seq, pos)
+    }
+
+    /// The pool rows of the first `len` positions of `seq`, followed by
+    /// zeros up to `padded` entries: [`gather_index`](Self::gather_index) for
+    /// one sequence, as a host vector.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn gather_slots(&self, seq: &SeqKv, len: usize, padded: usize) -> Vec<u32> {
+        let mut data: Vec<u32> = (0..len).map(|p| self.slot(seq, p)).collect();
+        data.resize(padded.max(len), 0);
+        data
     }
 
     /// The pool row of position `pos` of `seq`.

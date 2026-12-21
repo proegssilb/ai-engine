@@ -194,6 +194,48 @@ Where the first implementation refined the design above:
 
 How each placement promise in the UI is held and checked (weights, RAM tier, disk tier, host socket): [reference/placement-guarantees.md](reference/placement-guarantees.md).
 
+## The owned GPU decode path (spike)
+
+`AIE_OWNED_DECODE=1` runs the decode step of a Qwen 3 MoE model on one GPU
+(batch of one sequence, every layer and expert resident) as a fixed list of
+launches into buffers allocated once, recorded into a CUDA graph and replayed
+per token (`crates/candle/src/owned.rs`, launches in `aie_kernels::owned`).
+Candle's path for the same token is about 1,540 launches that each allocate
+an output, six host uploads and no graph; the owned path is about 1,110
+launches (23 per layer, 3 for the head), two uploads, one replay and one
+read-back of the logits. Everything else (prefill, batches, other models,
+anything the gate refuses) takes the candle path unchanged, and the KV pool
+and sequence bookkeeping are shared, so a sequence may switch between the
+two mid-way. It logs once to stderr whether it is on and, if not, why.
+
+Per token the host dequantizes the embedding row (as before), computes the
+rotation row, and uploads `[embedding | cos | sin]` and `[slot, len, rows]`
+into fixed device slots. Nothing a kernel takes by value changes from token
+to token: the attention kernels' grid, strides and `max_len` belong to the
+256-key bucket (a graph per bucket, captured lazily after one eager step has
+loaded every module), and the length, the pool rows and the new token's slot
+are read from device memory.
+
+What it reuses and what is new:
+
+- **candle's PTX, reused through our `Kernel` trait, not copied**:
+  `rmsnorm_f32`, `rope_f32`, `quantize_q8_1`, `mul_mat_vec_{q8_0,q4_K,q5_K,q6_K}_q8_1_cuda1`
+  (the quantized matvec candle's own `QMatMul` runs through FFI; the PTX
+  version is the same CUDA code, so the numbers may differ at rounding level).
+- **cudarc, safe API**: `CudaSlice::alloc_zeros`, `memcpy_htod`,
+  `CudaStream::begin_capture` / `end_capture` / `CudaGraph::launch`.
+- **our earlier kernels, as they were**: top-k softmax routing, the `moe_ffn`
+  quantize / gate-up / down launches, the decode attention (gather, kv_max,
+  llama.cpp's `flash_attn_tile`, combine).
+- **new, in `crates/kernels/cuda/owned_decode.cu`**: residual add, the router's
+  f32 matrix-vector product (replaces a cuBLAS call), and one kernel that
+  rounds q to f16 and appends the new f16 k and v to the pool at a slot read
+  from the device.
+- **duplicated work the spike does not remove**: the attention gather copies the
+  whole cache into padded buffers in every layer, and the q/k norms and
+  rotations are separate launches. The step is launch-bound no more, but it
+  is not yet a lean decode kernel set.
+
 ## Unsafe code
 
 `unsafe` is allowed in three crates only:
@@ -201,7 +243,7 @@ How each placement promise in the UI is held and checked (weights, RAM tier, dis
 - **`aie-sys`** wraps the raw Linux calls the workspace needs (`statvfs`, `kill`, `getuid`, `getrlimit`, `sched_setaffinity`, `mbind`, `mincore`, `mmap`, `mlock`, and the like) behind safe functions. Mappings are an owned `AnonMap` that unmaps on drop; the only `unsafe fn` is `AnonMap::from_raw`, for taking back a mapping handed to llama.cpp. It denies `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`.
 - **`aie-llama`** is the llama.cpp boundary: the bindgen bindings, the C++ shim, and the ggml buffer type implemented in Rust.
 
-- **`aie-kernels`** holds our own fused CUDA kernels for the candle backend (CUDA C in `crates/kernels/cuda/`, compiled to PTX with the `cuda` feature). Its `unsafe` is confined to one generic launch helper (`launch.rs`: the uninitialised output allocation and the launch, run only after every buffer is checked against the kernel's stated extents) plus one short `unsafe impl` per kernel (`cuda.rs`) stating why its CUDA code stays inside those extents. Each public function is safe, checks the limits its kernel relies on, and has a reference version in plain candle ops that the tests compare against (`AIE_CANDLE_KERNELS=0` uses the reference everywhere). Chosen over upstreaming to candle (2026-12-15) to close the GPU gap with llama.cpp without waiting on upstream.
+- **`aie-kernels`** holds our own fused CUDA kernels for the candle backend (CUDA C in `crates/kernels/cuda/`, compiled to PTX with the `cuda` feature). Its `unsafe` is confined to one generic launch helper (`launch.rs`: the uninitialised output allocation and the launch, run only after every buffer is checked against the kernel's stated extents) plus one short `unsafe impl` per kernel (`cuda.rs`) stating why its CUDA code stays inside those extents. Each public function is safe, checks the limits its kernel relies on, and has a reference version in plain candle ops that the tests compare against (`AIE_CANDLE_KERNELS=0` uses the reference everywhere). Chosen over upstreaming to candle (2026-12-15) to close the GPU gap with llama.cpp without waiting on upstream. The owned decode path adds output variants of the launch helper that write into caller-owned buffers (`Arg::Into*`, no allocation), one partially written f16 pool argument (`Arg::InOutF16`, for the KV pool a tensor owns), and `unsafe impl Send for Graph`; CUDA graph capture itself is cudarc's safe API.
 
 Every `unsafe` block states in a `// SAFETY:` comment why it is sound: which invariant holds and what guarantees it. "Calls a C function" is not a reason. (`aie-llama` is being brought up to this standard; `aie-sys` already meets it.)
 

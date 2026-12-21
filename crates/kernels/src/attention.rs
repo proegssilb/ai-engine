@@ -208,6 +208,7 @@ mod tests {
 
     #[test]
     fn the_kernel_matches_plain_rust() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(gpu) = Device::new_cuda(0) else {
             eprintln!("no CUDA device: skipped");
             return;
@@ -282,6 +283,7 @@ mod tests {
 
     #[test]
     fn the_decode_kernel_declines_what_it_does_not_take() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(gpu) = Device::new_cuda(0) else {
             return;
         };
@@ -361,6 +363,7 @@ mod tests {
 
     #[test]
     fn the_prefill_kernel_matches_plain_rust() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(gpu) = Device::new_cuda(0) else {
             eprintln!("no CUDA device: skipped");
             return;
@@ -413,6 +416,7 @@ mod tests {
 
     #[test]
     fn the_prefill_kernel_reads_a_strided_query() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(gpu) = Device::new_cuda(0) else {
             return;
         };
@@ -453,6 +457,7 @@ mod tests {
 
     #[test]
     fn the_prefill_kernel_declines_what_it_does_not_take() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(gpu) = Device::new_cuda(0) else {
             return;
         };
@@ -486,6 +491,7 @@ mod tests {
 
     #[test]
     fn bad_rows_are_skipped_not_read() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(gpu) = Device::new_cuda(0) else {
             return;
         };

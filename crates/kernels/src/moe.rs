@@ -137,6 +137,7 @@ mod tests {
 
     #[test]
     fn the_kernels_match_plain_rust() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(gpu) = Device::new_cuda(0) else {
             eprintln!("no CUDA device: skipped");
             return;
@@ -203,6 +204,7 @@ mod tests {
 
     #[test]
     fn other_inputs_are_declined() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(gpu) = Device::new_cuda(0) else {
             return;
         };
@@ -237,6 +239,7 @@ mod tests {
 
     #[test]
     fn the_prefill_kernels_match_plain_rust() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(gpu) = Device::new_cuda(0) else {
             eprintln!("no CUDA device: skipped");
             return;
@@ -358,6 +361,7 @@ mod tests {
     /// fill part of a tile or several, and skewed experts.
     #[test]
     fn the_mmq_kernels_match_plain_rust() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(gpu) = Device::new_cuda(0) else {
             eprintln!("no CUDA device: skipped");
             return;
@@ -488,6 +492,7 @@ mod tests {
 
     #[test]
     fn prefill_declines_other_inputs() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(gpu) = Device::new_cuda(0) else {
             return;
         };
