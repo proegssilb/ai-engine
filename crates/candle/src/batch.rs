@@ -446,6 +446,8 @@ impl Scheduler {
             let (lcp, own_tail) = match self.retained.get(&r.cache_key) {
                 Some(e) => {
                     let lcp = common_prefix(&e.tokens, &r.prompt).min(r.prompt.len() - 1);
+                    // a sequence with recurrent state goes back to a snapshot
+                    let lcp = self.pool.reusable_len(&e.seq, lcp);
                     (lcp, e.seq.n_blocks().saturating_sub(blocks_for(lcp)))
                 }
                 None => (0, 0),
@@ -562,6 +564,13 @@ impl Scheduler {
         let mut stops: Vec<Option<Stop>> = vec![None; self.running.len()];
         for ((a, f), stop) in self.running.iter_mut().zip(&feeds).zip(&mut stops) {
             let Some(f) = f else { continue };
+            // the end of the prompt: where a later prompt that starts the
+            // same can go back to (a model with recurrent state; else nothing)
+            if let Phase::Prefill { next } = a.phase
+                && next + f.tokens.len() == a.prompt.len()
+            {
+                self.pool.snapshot(&mut a.seq)?;
+            }
             let l = logits.next().expect("one result per sequence");
             *stop = a.advance(&self.model, f.tokens.len(), l, took, n_ctx)?;
         }

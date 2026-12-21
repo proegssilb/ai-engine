@@ -3,7 +3,7 @@
 
 use crate::kv::BlockPool;
 use crate::weights::{SeqWork, Weights};
-use candle_core::{Device, Tensor};
+use candle_core::{Device, Result, Tensor};
 
 /// Everything a block may use during one step, for one layer.
 ///
@@ -29,6 +29,27 @@ pub(crate) struct StepCx<'a, 'w> {
     pub(crate) tables: &'a Tables,
     /// The step's clock (the `AIE_CANDLE_STEP_TIMING` log).
     pub(crate) timing: &'a mut StepTiming,
+}
+
+impl StepCx<'_, '_> {
+    /// A copy of this layer's state buffer `name` for sequence `seq` of the
+    /// batch (its index in `work`), flat `(elems,)`, on the layer's home. A
+    /// block that declared `StateNeed::Recurrent` reads it, works out the
+    /// new state from the sequence's rows (`spans[seq]`), and stores it
+    /// with [`state_set`](Self::state_set). It is the state before this
+    /// step's tokens (zeros for a new sequence).
+    #[allow(dead_code)] // the first recurrent block will use it
+    pub(crate) fn state_get(&self, seq: usize, name: &str) -> Result<Tensor> {
+        self.pool.state_get(&*self.work[seq].kv, self.il, name)
+    }
+
+    /// Replace this layer's state buffer `name` for sequence `seq` with
+    /// `value` (same number of elements; any shape or place).
+    #[allow(dead_code)] // the first recurrent block will use it
+    pub(crate) fn state_set(&self, seq: usize, name: &str, value: &Tensor) -> Result<()> {
+        self.pool
+            .state_set(&*self.work[seq].kv, self.il, name, value)
+    }
 }
 
 /// What one sequence of a batch needs on one place: its mask, and its

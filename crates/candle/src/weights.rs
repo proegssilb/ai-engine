@@ -17,6 +17,7 @@ use crate::moe::{ChunkedMat, DiskCache, GpuStack, Moe, StackSource, split_expert
 use crate::ops;
 use crate::placement::{Devices, Place, Placement};
 use crate::reader::{AdvisedFile, ReaderPool, Threaded};
+use crate::recurrent::{StateBuf, StateLayout};
 use crate::usage::Usage;
 use aie_gguf::{Shard, TensorInfo};
 use candle_core::quantized::{
@@ -454,6 +455,18 @@ impl<'a> Loader<'a> {
         let v = self.f32_of(t, Place::Cpu)?.to_vec1::<f32>()?;
         Ok(v)
     }
+}
+
+/// The recurrent state buffers of all the blocks of `layer`.
+fn state_buffers(layer: &Layer) -> Vec<StateBuf> {
+    layer
+        .sublayers
+        .iter()
+        .flat_map(|s| match s.block.state() {
+            StateNeed::Recurrent { buffers } => buffers,
+            _ => Vec::new(),
+        })
+        .collect()
 }
 
 /// One sequence's part of a batch step: its cache, the tokens to add to it,
@@ -920,6 +933,12 @@ impl Weights {
         }
         let mut alloc = l.alloc;
         alloc.kv_per_token = accounting::kv_per_token(c, placement);
+        for (il, layer) in layers.iter().enumerate() {
+            let bytes: u64 = state_buffers(layer).iter().map(StateBuf::bytes).sum();
+            if bytes > 0 {
+                *alloc.recurrent_per_seq.entry(homes[il]).or_insert(0) += bytes;
+            }
+        }
         Ok(Weights {
             cfg,
             devices: places,
@@ -1010,13 +1029,18 @@ impl Weights {
     pub fn new_pool(&self, n_blocks: usize) -> Result<BlockPool> {
         let _gate = GATE.read().unwrap_or_else(|e| e.into_inner());
         let devices: Vec<&Device> = self.homes.iter().map(|p| self.device(*p)).collect();
-        BlockPool::new(
+        let pool = BlockPool::new(
             n_blocks,
             BLOCK_SIZE,
             self.cfg.n_head_kv,
             self.cfg.head_dim,
             &devices,
-        )
+        )?;
+        let layout = StateLayout {
+            buffers: self.layers.iter().map(state_buffers).collect(),
+            devices: devices.iter().map(|d| (*d).clone()).collect(),
+        };
+        Ok(pool.with_state(layout))
     }
 
     /// Embeddings of `tokens`, `(n, n_embd)` f32, on the embeddings' place.
@@ -1270,10 +1294,15 @@ impl Weights {
                 return Err(e.into());
             }
         }
+        for w in work.iter_mut() {
+            pool.ensure_state(w.kv)?;
+        }
         // one sequence adding one token, on a GPU that holds the whole model:
         // the owned decode path, when it is on
         #[cfg(feature = "cuda")]
-        if let [one] = work
+        // (it knows nothing of recurrent state)
+        if !pool.has_state()
+            && let [one] = work
             && let [token] = one.tokens
             && let Some(out) = self
                 .owned
@@ -1319,6 +1348,12 @@ impl Weights {
             for sub in &layer.sublayers {
                 h = self.residual.apply(h, sub, &mut cx)?;
             }
+        }
+
+        // the lengths, and the recurrent state, are now at the end of the
+        // new tokens
+        for (w, span) in work.iter_mut().zip(&spans) {
+            pool.finish_step(w.kv, span.start + span.n);
         }
 
         // the last row of every sequence that wants logits

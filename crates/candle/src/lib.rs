@@ -66,6 +66,7 @@ mod ops;
 mod owned_util;
 mod placement;
 mod reader;
+mod recurrent;
 mod sampler;
 mod upstream;
 pub mod usage;
@@ -700,9 +701,23 @@ impl BatchPool {
         self.pool.reserve(&mut seq.0, n).map_err(err)
     }
 
-    /// Roll `seq` back to its first `n` positions.
-    pub fn truncate(&mut self, seq: &mut BatchSeq, n: usize) {
-        self.pool.truncate(&mut seq.0, n);
+    /// Roll `seq` back to its first `n` positions. Returns how many it
+    /// kept: for a model with recurrent state, the length of its snapshot
+    /// (or 0), which may be less than `n`; the tokens after it must be fed
+    /// again.
+    pub fn truncate(&mut self, seq: &mut BatchSeq, n: usize) -> usize {
+        self.pool.truncate(&mut seq.0, n)
+    }
+
+    /// How many positions `truncate(seq, n)` would keep.
+    pub(crate) fn reusable_len(&self, seq: &BatchSeq, n: usize) -> usize {
+        self.pool.reusable_len(&seq.0, n)
+    }
+
+    /// Keep a copy of the recurrent state of `seq` for `truncate` to go
+    /// back to (nothing for a model without any).
+    pub(crate) fn snapshot(&mut self, seq: &mut BatchSeq) -> Result<()> {
+        self.pool.snapshot(&mut seq.0).map_err(err)
     }
 }
 
@@ -758,19 +773,23 @@ impl Session {
 
     /// Keep the first `n` cached tokens and drop the rest. Only our own
     /// code can cut at any `n`; for upstream models `n` is 0 or everything.
-    fn keep(&mut self, n: usize) {
+    ///
+    /// A model with recurrent state can only go back to a snapshot, so
+    /// less than `n` may be kept. Returns how many tokens are kept.
+    fn keep(&mut self, n: usize) -> usize {
         if n > 0 && n >= self.cached.len() {
-            return;
+            return self.cached.len();
         }
         debug_assert!(n == 0 || !self.is_upstream());
-        self.cached.truncate(n);
+        let mut n = n;
         if let Some(pool) = &mut self.pool {
             if n == 0 {
                 pool.release(&mut self.seq);
             } else {
-                pool.truncate(&mut self.seq, n);
+                n = pool.truncate(&mut self.seq, n);
             }
         }
+        self.cached.truncate(n);
         if n == 0 {
             self.single_steps = false;
             if let Some(up) = &mut self.up
@@ -779,6 +798,16 @@ impl Session {
                 // no way to clear it: a new copy is made on the next run
                 self.up = None;
             }
+        }
+        n
+    }
+
+    /// Keep a copy of the recurrent state as it is now, for `keep` to go
+    /// back to (nothing for a model without any).
+    fn snapshot(&mut self) -> Result<()> {
+        match &mut self.pool {
+            Some(pool) => pool.snapshot(&mut self.seq).map_err(err),
+            None => Ok(()),
         }
     }
 
@@ -833,12 +862,16 @@ impl aie_backend::Session for Session {
             // least the last prompt token is run again, for its logits.
             shared.min(prompt.len() - 1)
         };
-        self.keep(reused);
+        // a model with recurrent state may keep less than asked
+        let reused = self.keep(reused);
 
         let model = self.model.clone();
         let mut sampler = Sampler::new(sampling);
         let t0 = Instant::now();
         let mut logits = model.forward_chunks(self, &prompt[reused..])?;
+        // the end of the prompt is where the next prompt that starts the
+        // same can go back to
+        self.snapshot()?;
         let prefill = t0.elapsed();
 
         let t1 = Instant::now();

@@ -48,6 +48,11 @@ pub struct Allocated {
     /// Bytes of KV cache for each token of context (keys and values of the
     /// layers homed there).
     pub kv_per_token: BTreeMap<Place, u64>,
+    /// Bytes of recurrent state of one sequence (one copy), on the place of
+    /// the layers that keep it. Empty for a model without such layers. Unlike
+    /// the KV cache it does not depend on the context, only on how many
+    /// sequences run: see [`recurrent_pool_bytes`](Self::recurrent_pool_bytes).
+    pub recurrent_per_seq: BTreeMap<Place, u64>,
     /// Bytes of weights that stay in the GGUF files (streamed experts). They
     /// are not in `weights`: no RAM or GPU memory is held for them.
     pub disk: u64,
@@ -100,12 +105,22 @@ impl Allocated {
             .collect()
     }
 
+    /// Bytes of recurrent state per place for `n_seqs` sequences, each with
+    /// its state and one snapshot of it (two copies).
+    pub fn recurrent_pool_bytes(&self, n_seqs: u64) -> BTreeMap<Place, u64> {
+        self.recurrent_per_seq
+            .iter()
+            .map(|(p, b)| (*p, 2 * b * n_seqs))
+            .collect()
+    }
+
     /// Every place that holds anything.
     pub fn places(&self) -> Vec<Place> {
         let mut v: Vec<Place> = self
             .weights
             .keys()
             .chain(self.kv_per_token.keys())
+            .chain(self.recurrent_per_seq.keys())
             .copied()
             .collect();
         v.sort_unstable();

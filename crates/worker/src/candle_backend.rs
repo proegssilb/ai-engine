@@ -312,6 +312,8 @@ fn memory_rows(
     gpu_mem: impl Fn(usize) -> Option<(u64, u64)>,
 ) -> Vec<aie_llama::fit::Measured> {
     let kv = a.kv_pool_bytes(n_ctx);
+    // recurrent state of one sequence and its snapshot (none for most models)
+    let recurrent = a.recurrent_pool_bytes(1);
     a.places()
         .into_iter()
         .map(|place| {
@@ -331,7 +333,8 @@ fn memory_rows(
                 total,
                 free,
                 model: a.weights.get(&place).copied().unwrap_or(0),
-                context: kv.get(&place).copied().unwrap_or(0),
+                context: kv.get(&place).copied().unwrap_or(0)
+                    + recurrent.get(&place).copied().unwrap_or(0),
                 compute,
             }
         })
