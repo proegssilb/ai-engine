@@ -36,6 +36,11 @@ use tokenizers::{PreTokenizerWrapper, SplitDelimiterBehavior};
 /// spelled out.
 const QWEN2_SPLIT: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+/// Qwen 3.5's pre-tokenizer (`LLAMA_VOCAB_PRE_TYPE_QWEN35`), which llama.cpp
+/// also uses for Qwen 4: Qwen 2's, except that combining marks (`\p{M}`) stay
+/// in the run of letters.
+const QWEN35_SPLIT: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
 /// The pre-tokenizer for a `tokenizer.ggml.pre` value: the regexes llama.cpp
 /// splits text with before BPE, applied in order (llama.cpp's
 /// `regex_exprs`). One entry per family: adding a family is adding its
@@ -49,6 +54,13 @@ fn pre_tokenizer(pre: &str) -> Option<PreTok> {
     };
     match pre {
         "qwen2" | "deepseek-r1-qwen" => Some(plain(&[QWEN2_SPLIT])),
+        "qwen35" => Some(plain(&[QWEN35_SPLIT])),
+        // Qwen 3.5's split, but llama.cpp also turns on `ignore_merges`
+        "qwen4" => Some(PreTok {
+            splits: &[QWEN35_SPLIT],
+            ignore_merges: true,
+            add_bos: false,
+        }),
         "gpt-2" => Some(plain(&[GPT2_SPLIT])),
         // digits one by one, then GPT-2's split
         "smollm" => Some(plain(&[r"\p{N}", GPT2_SPLIT])),
@@ -84,8 +96,8 @@ const LLAMA3_SPLIT: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|
 const GPT2_SPLIT: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)";
 
 /// The pre-tokenizer names [`pre_tokenizer`] knows, for error messages.
-const KNOWN_PRE: &str =
-    "\"qwen2\", \"deepseek-r1-qwen\", \"gpt-2\", \"smollm\", \"llama-bpe\" (and its aliases)";
+const KNOWN_PRE: &str = "\"qwen2\", \"deepseek-r1-qwen\", \"qwen35\", \"qwen4\", \"gpt-2\", \"smollm\", \
+     \"llama-bpe\" (and its aliases)";
 
 /// SentencePiece's stand-in for a space ("▁", U+2581).
 const SPM_SPACE: &str = "\u{2581}";
@@ -975,6 +987,7 @@ mod tests {
     use super::*;
 
     use aie_gguf::write::Writer;
+    use tokenizers::{OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer};
 
     /// A tiny byte-level vocabulary: the given tokens (text, type), merges,
     /// and the Qwen settings.
@@ -1003,6 +1016,58 @@ mod tests {
         let mut bytes = Vec::new();
         w.write(&mut bytes).unwrap();
         Gguf::from_reader(&bytes[..]).unwrap()
+    }
+
+    /// The pieces a pre-tokenizer's regexes cut `text` into.
+    fn split(pre: &str, text: &str) -> Vec<String> {
+        let mut s = PreTokenizedString::from(text);
+        for re in pre_tokenizer(pre).unwrap().splits {
+            Split::new(
+                SplitPattern::Regex((*re).into()),
+                SplitDelimiterBehavior::Isolated,
+                false,
+            )
+            .unwrap()
+            .pre_tokenize(&mut s)
+            .unwrap();
+        }
+        s.get_splits(OffsetReferential::Original, OffsetType::Byte)
+            .into_iter()
+            .map(|(piece, _, _)| piece.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn qwen35_and_qwen4_split_as_llama_cpp() {
+        let cases: &[(&str, &[&str])] = &[
+            // digits one by one; a space before one stands alone
+            ("abc123 45", &["abc", "1", "2", "3", " ", "4", "5"]),
+            // contractions, in either case
+            (
+                "I'm sure they'LL can't",
+                &["I", "'m", " sure", " they", "'LL", " can", "'t"],
+            ),
+            // CJK is letters; a punctuation mark leads the letters after it
+            ("你好，世界！v2", &["你好", "，世界", "！v", "2"]),
+            (
+                "Hello, world!!  (x_y)",
+                &["Hello", ",", " world", "!!", " ", " (", "x", "_y", ")"],
+            ),
+            // newlines, and runs of spaces
+            (
+                "a  \n\n  b   \r\nc   ",
+                &["a", "  \n\n", " ", " b", "   \r\n", "c", "   "],
+            ),
+            // combining marks stay with their letters (Qwen 2 splits them off)
+            ("cafe\u{301} नमस्ते", &["cafe\u{301}", " नमस्ते"]),
+        ];
+        for pre in ["qwen35", "qwen4"] {
+            for (text, want) in cases {
+                assert_eq!(split(pre, text), *want, "{pre}: {text:?}");
+            }
+        }
+        assert!(!pre_tokenizer("qwen35").unwrap().ignore_merges);
+        assert!(pre_tokenizer("qwen4").unwrap().ignore_merges);
     }
 
     #[test]
