@@ -1,0 +1,120 @@
+# Golden outputs for the Qwen4 port
+
+Dev-only tooling. It builds tiny random models, runs them through Hugging Face
+transformers (the reference implementation), and saves per-layer outputs. The
+results are committed under `fixtures/goldens/`, so CI and the Rust tests need
+no Python. Run `regenerate.sh` only when the models or the set of captured
+tensors change.
+
+Nothing here is C++: the goldens come from transformers, not from a new
+llama.cpp tool. llama.cpp is used only for its converter
+(`vendor/llama.cpp/convert_hf_to_gguf.py`), to make the GGUFs.
+
+## Files
+
+| File | What it does |
+|---|---|
+| `requirements.txt` | pinned Python packages (transformers 5.27.1, torch 2.16.0, ...) |
+| `make_tiny.py` | builds `tiny-qwen3` and `tiny-qwen4` as HF checkpoints, seeded, plus a toy 512-token byte-level BPE tokenizer |
+| `convert_tiny.py` | runs the vendored converter (f32) with one patch: it declares the BPE pre-tokenizer `qwen2`, since the converter identifies it by a hash of a probe text that a toy vocabulary can't match |
+| `dump_goldens.py` | runs transformers on fixed token ids and writes the goldens |
+| `regenerate.sh` | all of the above, into `fixtures/goldens/` (default venv `~/.cache/aie-goldens-venv`, override with `GOLDENS_VENV`) |
+
+Output, all under `fixtures/goldens/`: `tiny-qwen3.gguf` (572 KB),
+`tiny-qwen4.gguf` (601 KB), `tiny-qwen3.goldens.safetensors` (227 KB),
+`tiny-qwen4.goldens.safetensors` (772 KB). The GGUFs are byte-for-byte
+reproducible; the safetensors hold the same numbers every run, but the header's
+metadata order may vary.
+
+## The models
+
+`tiny-qwen3`: Qwen 3, 2 layers, hidden 64, 4 query heads, 2 KV heads, head dim
+16. An architecture our engine runs today.
+
+`tiny-qwen4`: `Qwen4MoeForConditionalGeneration` (model_type `qwen4_moe`) text
+model, converted to the `qwen4exp` architecture. Hidden 32, 4 layers: 3
+DeltaNet and 1 full attention (`full_attention_interval` 4), 4 query heads and
+2 KV heads of dim 16 (a quarter rotated, M-RoPE sections [2,1,1]), DeltaNet
+with 2 key and 4 value heads of dim 8 (conv kernel 4), hyper-connections with 4
+streams and low rank 8, 8 experts with top 2 plus a shared expert (ff 16),
+PLE at layer 1 (0-based; HF `ple_layer_ids=[2]`) with 3-grams, 4 heads per
+n-gram order and a dilated conv of kernel 4, and the QSA indexer with 4 heads
+of dim 16, compress ratio 4 and budget 8 tokens.
+
+Choices and workarounds:
+
+* The 44-token prefill is far above the indexer budget of 8, so sparse
+  selection is really exercised (the last query keeps 2 of 11 groups).
+* **No MTP layer.** transformers ignores `mtp.*`, so there are no goldens for
+  it, and the converter is run with `--no-mtp`. The production GGUF has one.
+* A tiny **vision tower** (1 block) is in the HF checkpoint, because the
+  config class builds a full-size one otherwise. The text-only conversion
+  drops it; it is not in the GGUF.
+* **`output_gate_type="sigmoid"`.** llama.cpp's `qwen4exp` graph gates the
+  DeltaNet output norm with a sigmoid, always, and the converter has no key for
+  it. transformers defaults to `hidden_act` (silu) when the config leaves it
+  unset. With the default the two disagree by ~1 in the logits; with sigmoid
+  they agree. Check the real checkpoint's config sets it.
+* The indexer score is a sum of ReLUs, so rows can hold several exact zeros;
+  if the selection's cut-off falls inside them, torch and ggml keep different
+  groups. `dump_goldens.py` fails if the gap at any cut-off is under 1e-3
+  (smallest in the committed file: 1.7e-2). If you change the models and it
+  fails, change `SEED` or the indexer head count in `make_tiny.py`.
+* The converter's own requirements pin transformers 4.57.6, which has no
+  `qwen4_moe`; it works with 5.27.1. Python 3.13.
+
+## What is in a golden file
+
+Everything is float32 unless noted, batch dimension dropped, first dimension
+the token axis (`T` = 44 for `prefill.`, 1 for each `decode.<step>.`, steps
+0-3; decode steps run on the model's own cache, one token each). `H` is the
+hidden size, `W` = hc_count * H (the four residual streams, stream-major).
+
+Both models:
+
+| Name | Shape | Meaning |
+|---|---|---|
+| `input_ids.prefill`, `input_ids.decode` | int64 [44], [4] | the token ids (an end-of-text id sits at position 20 so PLE's n-gram hash has a boundary) |
+| `prefill.logits`, `decode.<s>.logits` | [T, vocab] | final logits at every position |
+| `prefill.embed.out`, ... | [T, H] | embedding lookup |
+| `<p>layer.<i>.in`, `<p>layer.<i>.out` | tiny-qwen3 [T, H]; tiny-qwen4 [T, W] | decoder layer input and output (for Qwen4 the full multi-stream residual) |
+| `<p>layer.<i>.mixer.out` | [T, H] | token mixer output: attention, or DeltaNet / QSA attention for Qwen4 |
+| `config.*` | int64 | the HF config facts the GGUF must agree with (layer indices 0-based) |
+
+`<p>` is `prefill.` or `decode.<s>.`.
+
+tiny-qwen3 only: `<p>layer.<i>.mlp.out` [T, H] and `<p>final.norm` [T, H]
+(after the last RMSNorm, before `lm_head`).
+
+tiny-qwen4 only:
+
+| Name | Shape | Meaning |
+|---|---|---|
+| `<p>layer.<i>.attn_hc.in` | [T, W] | residual streams entering the attention-side hyper-connection (layer input plus PLE, at the PLE layer) |
+| `<p>layer.<i>.attn_hc.pre` | [T, H] | the hyper-connection's mixed input: what the mixer reads |
+| `<p>layer.<i>.attn_hc.inject_w` | [T, 4] | the 4 injection weights, `2*sigmoid(...)`, that scale the mixer output onto each stream |
+| `<p>layer.<i>.mlp_hc.in`, `.pre`, `.inject_w` | same | the same for the MoE side |
+| `<p>layer.<i>.moe.out` | [T, H] | MoE block output: routed experts plus gated shared expert |
+| `<p>layer.<i>.moe.experts.out` | [T, H] | routed experts alone |
+| `<p>layer.<i>.moe.shared.raw` | [T, H] | shared expert output before its gate |
+| `<p>layer.<i>.moe.shared.gate_logit` | [T, 1] | shared expert gate, before the sigmoid |
+| `<p>layer.<i>.moe.router_logits` | [T, 8] | router logits |
+| `<p>layer.<i>.moe.topk_weights`, `.topk_idx` | [T, 2], int64 | normalised top-k weights and expert ids |
+| `<p>layer.<i>.state.recurrent` | [4, 8, 8] | DeltaNet recurrent state after this step (DeltaNet layers) |
+| `<p>layer.<i>.state.conv` | [64, 4] | DeltaNet conv state after this step |
+| `<p>layer.<i>.indexer.topk` | int64 [T, 11] | token positions the indexer selected for each query: 8 from the budget (2 groups of 4), then 3 for the unfinished group; -1 where there is none (full-attention layers) |
+| `<p>layer.<i>.ple.ngram_emb` | [T, H] | the hashed n-gram embedding (PLE layer) |
+| `<p>layer.<i>.ple.out` | [T, W] | what PLE adds to the streams (PLE layer) |
+| `<p>final.mix` | [T, H] | final head hyper-connection mixer output, input of `lm_head` |
+
+The hook that produces the order inside a layer: PLE contribution is added to
+the streams, then `attn_hc` mixes, the mixer runs, its output is injected back
+(`out = streams + mixer_out * inject_w`), then `mlp_hc` and the MoE the same
+way.
+
+## Checks
+
+transformers' cached prefill-plus-decode logits are compared with an uncached
+run of the whole sequence while dumping (they agree to 2e-6), and the Rust
+tests check the fixture's shape and the GGUF metadata against the `config.*`
+entries. See `crates/candle/tests/goldens.rs`.
