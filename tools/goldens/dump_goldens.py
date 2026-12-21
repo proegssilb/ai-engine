@@ -20,14 +20,30 @@ import transformers
 
 N_PREFILL = 44
 N_DECODE = 4
-IDS_SEED = 4242
+# 4242 (the previous seed) makes the cached and uncached runs disagree once the
+# vision ids are excluded (an indexer near-tie); 1 has a top-k gap of 6.4e-2.
+IDS_SEED = 1
 
 
-def token_ids(vocab: int, eos: int) -> torch.Tensor:
-    """The fixed test sequence: random ids, with an end-of-text id in the
-    middle of the prefill so the n-gram hash has a boundary to reset on."""
+def special_ids(config) -> set[int]:
+    """Every id that is not an ordinary text token: the leading specials of
+    the toy tokenizer (0..2) and any vision id the config carries."""
+    out = set(range(3))
+    for key in ("image_token_id", "video_token_id", "vision_start_token_id", "vision_end_token_id"):
+        v = getattr(config, key, None)
+        if v is not None:
+            out.add(int(v))
+    return out
+
+
+def token_ids(vocab: int, eos: int, excluded: set[int]) -> torch.Tensor:
+    """The fixed test sequence: random ordinary text ids (never a special or
+    vision id), with an end-of-text id in the middle of the prefill so the
+    n-gram hash has a boundary to reset on."""
+    allowed = torch.tensor([i for i in range(vocab) if i not in excluded and i != eos])
     gen = torch.Generator().manual_seed(IDS_SEED)
-    ids = torch.randint(3, vocab, (N_PREFILL + N_DECODE,), generator=gen)
+    pick = torch.randint(0, len(allowed), (N_PREFILL + N_DECODE,), generator=gen)
+    ids = allowed[pick]
     ids[20] = eos
     return ids
 
@@ -217,12 +233,14 @@ def main() -> None:
         model = transformers.Qwen3ForCausalLM.from_pretrained(src, dtype=torch.float32, attn_implementation="eager")
         eos = model.config.eos_token_id
         vocab = model.config.vocab_size
+        excluded = special_ids(model.config)
     else:
         model = transformers.Qwen4MoeForConditionalGeneration.from_pretrained(
             src, dtype=torch.float32, attn_implementation="eager"
         )
         eos = model.config.text_config.eos_token_id
         vocab = model.config.text_config.vocab_size
+        excluded = special_ids(model.config)
     model.eval()
 
     rec = Recorder()
@@ -232,7 +250,10 @@ def main() -> None:
 
         seen = guard_indexer_ties(m4)
     text = (hook_qwen3 if kind == "qwen3" else hook_qwen4)(model, rec)
-    ids = token_ids(vocab, eos)
+    ids = token_ids(vocab, eos, excluded)
+    bad = sorted(set(ids.tolist()) & (excluded - {eos}))
+    assert not bad, f"special/vision ids in the input ids: {bad}"
+    assert (ids == eos).nonzero().flatten().tolist() == [20], "eos must appear only at position 20"
 
     with torch.no_grad():
         # reference without a cache: the cached runs must agree with it
