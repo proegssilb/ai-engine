@@ -588,6 +588,40 @@ impl Model {
         Ok(out)
     }
 
+    /// Test hook for developing blocks one at a time: a pool and per-block
+    /// sequences for [`BlockSession::run`]. Room for `n_ctx` positions per
+    /// block. Only our own model code has blocks.
+    #[doc(hidden)]
+    pub fn block_session(self: &Arc<Self>, n_ctx: usize) -> Result<BlockSession> {
+        let Engine::Own(w) = &self.engine else {
+            return Err(Error("blocks need the engine's own model code".into()));
+        };
+        let n_blocks: usize = w.layer_kinds().iter().map(Vec::len).sum();
+        Ok(BlockSession {
+            model: self.clone(),
+            pool: w
+                .new_pool((n_ctx.div_ceil(kv::BLOCK_SIZE) + 1) * n_blocks.max(1))
+                .map_err(err)?,
+            seqs: std::collections::BTreeMap::new(),
+        })
+    }
+
+    /// Test hook: the norm before layer `layer`'s sublayer `sub`'s block
+    /// applied to `h`, `(rows, n_embd)` (the block's input in a plain
+    /// residual model; a no-op where the block has no such norm).
+    #[doc(hidden)]
+    pub fn sublayer_pre_norm(
+        &self,
+        layer: usize,
+        sub: usize,
+        h: &candle_core::Tensor,
+    ) -> Result<candle_core::Tensor> {
+        let Engine::Own(w) = &self.engine else {
+            return Err(Error("blocks need the engine's own model code".into()));
+        };
+        w.sublayer_pre_norm(layer, sub, h).map_err(err)
+    }
+
     /// Run `f` on our thread pool, if we have one.
     fn run<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
         match &self.pool {
@@ -767,6 +801,55 @@ impl BatchPool {
     /// back to (nothing for a model without any).
     pub(crate) fn snapshot(&mut self, seq: &mut BatchSeq) -> Result<()> {
         self.pool.snapshot(&mut seq.0).map_err(err)
+    }
+}
+
+/// Test hook (see [`Model::block_session`]): runs single blocks of a layer,
+/// each (layer, sublayer) with its own sequence, so its KV cache, recurrent
+/// state and positions continue from one [`run`](Self::run) to the next.
+///
+/// ```ignore
+/// let mut s = model.block_session(64)?;
+/// let pre = s.run(layer, sub, &prefill_in, &prefill_tokens)?; // (44, n_embd)
+/// let d0 = s.run(layer, sub, &decode0_in, &[decode_tokens[0]])?; // position 44
+/// ```
+#[doc(hidden)]
+pub struct BlockSession {
+    model: Arc<Model>,
+    pool: kv::BlockPool,
+    seqs: std::collections::BTreeMap<(usize, usize), kv::SeqKv>,
+}
+
+impl BlockSession {
+    /// Run `layer`'s sublayer `sub` block alone, exactly its `Block::forward`
+    /// (not the norms, not the residual), on `x`, `(tokens.len(), n_embd)`:
+    /// the block's input rows for the new `tokens` (their ids matter to PLE),
+    /// at the positions after those of earlier calls for the same
+    /// (layer, sublayer). Returns the block's output, f32, same shape. A
+    /// block that is not written yet returns its error.
+    pub fn run(
+        &mut self,
+        layer: usize,
+        sub: usize,
+        x: &candle_core::Tensor,
+        tokens: &[Token],
+    ) -> Result<candle_core::Tensor> {
+        let Engine::Own(w) = &self.model.engine else {
+            return Err(Error("blocks need the engine's own model code".into()));
+        };
+        let n_vocab = self.model.tokenizer.n_vocab();
+        let mut ids = Vec::with_capacity(tokens.len());
+        for &t in tokens {
+            match u32::try_from(t) {
+                Ok(id) if (id as usize) < n_vocab => ids.push(id),
+                _ => return Err(Error(format!("token {t} is outside the vocabulary"))),
+            }
+        }
+        let seq = self.seqs.entry((layer, sub)).or_default();
+        let pool = &mut self.pool;
+        self.model
+            .run(|| w.run_block(pool, seq, layer, sub, x, &ids))
+            .map_err(err)
     }
 }
 

@@ -1782,6 +1782,83 @@ impl Weights {
     }
 }
 
+impl Weights {
+    /// Test hook: run `layer`'s sublayer `sub` block alone on `x`, the rows
+    /// `(tokens.len(), n_embd)` of its (already normalized) input, as
+    /// `forward_batch` would for one sequence: the same tables, spans and
+    /// `StepCx`, with positions starting at `seq.len()`. No norm, no residual,
+    /// no logits. The sequence grows by `tokens.len()` (and keeps its KV and
+    /// recurrent state) on success. `x` and the result are on the CPU.
+    pub(crate) fn run_block(
+        &self,
+        pool: &mut BlockPool,
+        seq: &mut SeqKv,
+        layer: usize,
+        sub: usize,
+        x: &Tensor,
+        tokens: &[u32],
+    ) -> Result<Tensor> {
+        let Some(l) = self.layers.get(layer) else {
+            bail!("no layer {layer}");
+        };
+        let Some(sublayer) = l.sublayers.get(sub) else {
+            bail!("layer {layer} has no sublayer {sub}");
+        };
+        let n = tokens.len();
+        if n == 0 {
+            bail!("no tokens");
+        }
+        if x.dims().len() != 2 || x.dim(0)? != n {
+            bail!(
+                "x must have one row per token ({n}), has shape {:?}",
+                x.dims()
+            );
+        }
+        let start = seq.len();
+        pool.reserve(seq, start + n)?;
+        pool.ensure_state(seq)?;
+        let _gate = GATE.read().unwrap_or_else(|e| e.into_inner());
+        let home = self.homes[layer];
+        let mut work = [SeqWork {
+            kv: seq,
+            tokens,
+            want_logits: false,
+        }];
+        let spans = [Span { start, row: 0, n }];
+        let tables = self.tables(home, &spans, &work, pool)?;
+        let mut timing = StepTiming::new();
+        let mut cx = StepCx {
+            weights: self,
+            il: layer,
+            home,
+            pool: &mut *pool,
+            work: &mut work,
+            spans: &spans,
+            tables: &tables,
+            timing: &mut timing,
+        };
+        let x = self.move_to(x.to_dtype(DType::F32)?, Place::Cpu, sublayer.place)?;
+        let y = sublayer.block.forward(&x, &mut cx)?;
+        let y = self
+            .move_to(y, sublayer.place, Place::Cpu)?
+            .to_dtype(DType::F32)?;
+        pool.finish_step(&mut *work[0].kv, start + n);
+        Ok(y)
+    }
+
+    /// Test hook: the norm that comes before `layer`'s sublayer `sub`'s block
+    /// (none for a hyper-connection layer: then `h` is returned as it is).
+    pub(crate) fn sublayer_pre_norm(&self, layer: usize, sub: usize, h: &Tensor) -> Result<Tensor> {
+        let Some(s) = self.layers.get(layer).and_then(|l| l.sublayers.get(sub)) else {
+            bail!("no sublayer {sub} in layer {layer}");
+        };
+        match &s.pre_norm {
+            Some(n) => n.forward(h, self.cfg.rms_eps),
+            None => Ok(h.clone()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

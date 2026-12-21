@@ -120,6 +120,58 @@ fn qwen3_end_to_end(code: Option<ModelCode>, tol: Tol) {
     );
 }
 
+/// The block test hook (`Model::block_session`) on an implemented block:
+/// tiny-qwen3's layer 0 attention, alone, fed the golden hidden state through
+/// the layer's own pre-norm (`Model::sublayer_pre_norm`; the goldens hold the
+/// layer input, not the normed one), prefill then the decode steps on the
+/// same session, against `layer.0.mixer.out`.
+#[test]
+fn tiny_qwen3_attention_block_alone_matches_transformers() {
+    let _serial = serial();
+    let dir = goldens::dir();
+    let g = Goldens::load(&dir.join("tiny-qwen3.goldens.safetensors"));
+    let opts = LoadOptions {
+        model_code: Some(ModelCode::Own),
+        ..LoadOptions::with_threads(2)
+    };
+    let model = Model::load(&dir.join("tiny-qwen3.gguf"), &opts).unwrap();
+    let mut session = model.block_session(64).unwrap();
+    let prefill = tokens(&g, "input_ids.prefill");
+    let decode = tokens(&g, "input_ids.decode");
+    let mut run = |prefix: &str, toks: &[Token]| {
+        let h = g.rows(&format!("{prefix}layer.0.in"), 0, toks.len());
+        let x = model.sublayer_pre_norm(0, 0, &h).unwrap();
+        let y = session.run(0, 0, &x, toks).unwrap();
+        let ours: Vec<f32> = y.flatten_all().unwrap().to_vec1().unwrap();
+        compare(
+            &format!("tiny-qwen3 {prefix}layer 0 attention block"),
+            &ours,
+            &g.f32(&format!("{prefix}layer.0.mixer.out")),
+            TOL_OWN,
+        );
+    };
+    run("prefill.", &prefill);
+    for (s, &t) in decode.iter().enumerate() {
+        run(&format!("decode.{s}."), &[t]);
+    }
+}
+
+/// The same hook on tiny-qwen4 while its blocks are not written: the DeltaNet
+/// block's own error comes back (and a bad layer is refused).
+#[test]
+fn tiny_qwen4_block_session_reports_unwritten_blocks() {
+    let _serial = serial();
+    let dir = goldens::dir();
+    let g = Goldens::load(&dir.join("tiny-qwen4.goldens.safetensors"));
+    let model = Model::load(&dir.join("tiny-qwen4.gguf"), &LoadOptions::with_threads(2)).unwrap();
+    let mut session = model.block_session(64).unwrap();
+    let toks = tokens(&g, "input_ids.prefill");
+    let x = g.rows("prefill.layer.0.attn_hc.pre", 0, toks.len());
+    let e = session.run(0, 0, &x, &toks).unwrap_err().to_string();
+    assert!(e.contains("not implemented"), "{e}");
+    assert!(session.run(99, 0, &x, &toks).is_err());
+}
+
 #[test]
 fn tiny_qwen3_upstream_code_matches_transformers() {
     qwen3_end_to_end(Some(ModelCode::Upstream), TOL_UPSTREAM);
