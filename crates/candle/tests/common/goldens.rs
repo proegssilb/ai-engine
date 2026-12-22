@@ -159,6 +159,12 @@ pub fn compare_logits(
     row_len: usize,
     tol: Tol,
 ) -> Report {
+    for (whose, logits) in [("ours", ours), ("expected", golden)] {
+        assert!(
+            logits.iter().all(|x| x.is_finite()),
+            "{name}: non-finite logits ({whose})"
+        );
+    }
     let mut r = report(name, ours, golden, tol);
     let (mut agree, mut rows) = (0, 0);
     for (o, g) in ours.chunks(row_len).zip(golden.chunks(row_len)) {

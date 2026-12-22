@@ -79,6 +79,7 @@ fn check_teacher_forced(kind: Kind, vocab: &str) {
         let mut logits = model.forward_logits(&mut session, &prompt).unwrap();
         let (mut misses, mut worst) = (0, 0f32);
         for (i, &t) in want.tokens.iter().enumerate() {
+            common::assert_finite(&format!("{kind:?}/{vocab}, step {i}"), &logits);
             let top = logits
                 .iter()
                 .enumerate()

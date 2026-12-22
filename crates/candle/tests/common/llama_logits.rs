@@ -139,6 +139,7 @@ impl Llama {
                 }
             };
             tokens.push(t);
+            crate::common::assert_finite("llama.cpp's logits", &next);
             logits.push(next);
             if tokens.len() == n {
                 break;
