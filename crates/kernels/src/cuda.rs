@@ -1709,8 +1709,18 @@ fn decode_nbatch_fa(dim: usize) -> Option<usize> {
     match dim {
         64 => Some(128),
         128 => Some(64),
+        // only the owned path launches this one (QSA's heads)
+        256 => Some(64),
         _ => None,
     }
+}
+
+/// Whether the decode attention kernels themselves take this shape. Wider
+/// than [`fattn_supported`], which is also about the prefill kernels: they
+/// have no head size 256, so candle's path (`decode_attention_supported`)
+/// does not use it either.
+pub(crate) fn decode_fattn_supported(n_head: usize, n_kv: usize, dim: usize) -> bool {
+    n_kv > 0 && n_head.is_multiple_of(FATTN_COLS2 * n_kv) && decode_nbatch_fa(dim).is_some()
 }
 
 /// `aie_fattn_gather_f16(k, v, rows, lens, k_out, v_out, mask, n_kv, d,
@@ -1832,7 +1842,7 @@ struct DecodeTile {
 }
 
 // SAFETY: `cuda/fattn/fattn-tile.cuh`, `flash_attn_tile` for head size D =
-// `dim` (64 or 128), 1 query x 8 heads per tile, `seqs` sequences, no sinks,
+// `dim` (64, 128 or 256), 1 query x 8 heads per tile, `seqs` sequences, no sinks,
 // no KV rows, no bias, no soft cap, not sparse. Parameter names are
 // llama.cpp's. `extents` checks: ne00 = ne10 = D; ne01 = 1 (the `Fastdiv`
 // divisor, so the query column is always 0); ne02 = n_head heads, ne12 = n_kv
@@ -2952,6 +2962,8 @@ mod tests {
             check(&DecodeTile { dim });
             check(&DecodeCombine { dim });
         }
+        check(&DecodeTile { dim: 256 });
+        check(&DecodeCombine { dim: 256 });
     }
 
     /// `nbytes_shared_total` of llama.cpp's `ggml_cuda_flash_attn_ext_mma_f16_case`

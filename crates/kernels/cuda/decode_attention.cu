@@ -9,7 +9,7 @@
 // What is here is ours:
 //   - instantiations of llama.cpp's `flash_attn_tile` (fattn-tile.cuh),
 //     `flash_attn_combine_results` and `flash_attn_mask_to_KV_max`
-//     (fattn-common.cuh) for head sizes 64 and 128, 1 query x 8 query heads
+//     (fattn-common.cuh) for head sizes 64, 128 and 256 (QSA), 1 query x 8 query heads
 //     per tile (what `launch_fattn_tile_switch_ncols1` picks for one query
 //     token, GQA ratio a multiple of 8). They are `static` templates, so
 //     their PTX entry names are mangled; the Rust side finds them by the
@@ -30,7 +30,7 @@
 //          [seqs, n_head, parallel_blocks]
 //   out    [seqs, n_head, d] f32 (that is, [seqs, n_head * d])
 //
-// Limits the Rust launch checks (cuda.rs `Decode*`): d is 64 or 128;
+// Limits the Rust launch checks (cuda.rs `Decode*`): d is 64, 128 or 256;
 // n_head / n_kv a multiple of 8; block (32, 8, 1) for the tile kernel (what
 // its configuration says for 8 columns).
 
@@ -54,6 +54,7 @@
 
 AIE_FATTN_INSTANCE(64);
 AIE_FATTN_INSTANCE(128);
+AIE_FATTN_INSTANCE(256);
 
 template __global__ void flash_attn_mask_to_KV_max<1>(const half2 *, int *, const int, const int64_t,
                                                       const int64_t);
@@ -65,6 +66,9 @@ static_assert(ggml_cuda_fattn_tile_get_config_nvidia_fp16(64, 64, 8) ==
 static_assert(ggml_cuda_fattn_tile_get_config_nvidia_fp16(128, 128, 8) ==
                   ((256 << 0) | (2 << 10) | (64 << 14) | (64 << 23)),
               "fattn tile config for head size 128 changed");
+static_assert(ggml_cuda_fattn_tile_get_config_nvidia_fp16(256, 256, 8) ==
+                  ((256 << 0) | (2 << 10) | (64 << 14) | (64 << 23)),
+              "fattn tile config for head size 256 changed");
 
 // ---- inputs -------------------------------------------------------------
 

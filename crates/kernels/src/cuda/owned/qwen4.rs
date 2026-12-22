@@ -356,12 +356,13 @@ fn op_code(op: Op) -> (i32, f32) {
         Op::MulSigmoid => (3, 0.0),
         Op::AddMulSigmoid => (4, 0.0),
         Op::SoftplusScale => (5, 0.0),
+        Op::MulSignedSqrtGate(s) => (6, s),
     }
 }
 
 // SAFETY: `cuda/elementwise.cu`, `aie_elementwise_f32`. Thread i < n (1-D, the
-// grid covers n, checked) reads a[i]; b[i] only for ops 2 to 5; c[0] for op 4
-// and c[i] for op 5; and writes out[i] (0 for an op code it doesn't know,
+// grid covers n, checked) reads a[i]; b[i] only for ops 2 to 5; c[0] for ops 4
+// and 6 and c[i] for op 5; and writes out[i] (0 for an op code it doesn't know,
 // which is refused here anyway): the extents below, all of `out`.
 unsafe impl Kernel for Elementwise {
     const MODULE: &'static str = "aie_elementwise";
@@ -388,6 +389,7 @@ unsafe impl Kernel for Elementwise {
             2 | 3 => (n, 0),
             4 => (n, 1),
             5 => (n, n),
+            6 => (0, 1),
             _ => bail!("kernel launch: elementwise: unknown op {op}"),
         };
         Ok(vec![n, b, c, n])
@@ -938,7 +940,8 @@ pub(crate) mod tensor {
     }
 
     pub(crate) fn elementwise(op: Op, a: &Tensor, b: Option<&Tensor>, c: Option<&Tensor>) -> Fused {
-        let b = if op.inputs() >= 2 { b } else { Some(a) };
+        let reads_b = op.inputs() >= 2 && !matches!(op, Op::MulSignedSqrtGate(_));
+        let b = if reads_b { b } else { Some(a) };
         let c = if op.inputs() >= 3 { c } else { Some(a) };
         let (Some(b), Some(c)) = (b, c) else {
             return Ok(None);
@@ -947,9 +950,9 @@ pub(crate) mod tensor {
             return Ok(None);
         };
         let n = a.elem_count();
-        let sizes_ok = (op.inputs() < 2 || b.elem_count() == n)
+        let sizes_ok = (!reads_b || b.elem_count() == n)
             && match op {
-                Op::AddMulSigmoid => c.elem_count() == 1,
+                Op::AddMulSigmoid | Op::MulSignedSqrtGate(_) => c.elem_count() == 1,
                 Op::SoftplusScale => c.elem_count() == n,
                 _ => true,
             };

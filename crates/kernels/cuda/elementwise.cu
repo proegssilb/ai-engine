@@ -8,8 +8,10 @@
 //   3  a * sigmoid(b)
 //   4  a + b * sigmoid(c[0])          (the shared expert's gated add)
 //   5  softplus(a + b) * c            (DeltaNet's log-decay)
+//   6  a * sigmoid(sign(z) sqrt(max(|z|, 1e-6))), z = c[0] * s, sign(0) = 0
+//                                      (PLE's gate)
 //
-// Limits the Rust launch checks: n > 0, op < 6; a 1-D grid of 1-D blocks
+// Limits the Rust launch checks: n > 0, op < 7; a 1-D grid of 1-D blocks
 // covering n.
 
 #include <math.h>
@@ -41,6 +43,12 @@ extern "C" __global__ void aie_elementwise_f32(const float * a, const float * b,
         const float z = x + b[i];
         // max(z, 0) + log(1 + exp(-|z|)): no overflow for large z
         y = (fmaxf(z, 0.0f) + log1pf(expf(-fabsf(z)))) * c[i];
+        break;
+    }
+    case 6: {
+        const float z = c[0] * s;
+        const float sign = z > 0.0f ? 1.0f : (z < 0.0f ? -1.0f : 0.0f);
+        y = x * aie_sigmoid(sign * sqrtf(fmaxf(fabsf(z), 1e-6f)));
         break;
     }
     }

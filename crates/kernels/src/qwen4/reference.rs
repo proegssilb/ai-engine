@@ -190,6 +190,12 @@ pub fn elementwise(op: Op, a: &Tensor, b: Option<&Tensor>, c: Option<&Tensor>) -
             let gate = sigmoid(&need(c)?)?.flatten_all()?.to_vec1::<f32>()?[0];
             a + (need(b)? * f64::from(gate))?
         }
+        Op::MulSignedSqrtGate(s) => {
+            let z = (need(c)?.flatten_all()? * f64::from(s))?;
+            let sign = (z.gt(0f32)?.to_dtype(DType::F32)? - z.lt(0f32)?.to_dtype(DType::F32)?)?;
+            let gate = sigmoid(&(z.abs()?.clamp(1e-6, f64::INFINITY)?.sqrt()? * sign)?)?;
+            a * f64::from(gate.to_vec1::<f32>()?[0])
+        }
         Op::SoftplusScale => {
             let z = (a + need(b)?)?;
             let soft = (z.relu()? + (z.abs()?.neg()?.exp()? + 1.0)?.log()?)?;

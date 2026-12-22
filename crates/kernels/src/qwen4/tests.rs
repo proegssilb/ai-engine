@@ -259,8 +259,10 @@ mod gpu {
                 Op::MulSigmoid,
                 Op::AddMulSigmoid,
                 Op::SoftplusScale,
+                Op::MulSignedSqrtGate(0.25),
             ] {
-                let c = if op == Op::AddMulSigmoid { &one } else { &c };
+                let scalar = matches!(op, Op::AddMulSigmoid | Op::MulSignedSqrtGate(_));
+                let c = if scalar { &one } else { &c };
                 let b = (op.inputs() >= 2).then_some(&b);
                 let c = (op.inputs() >= 3).then_some(c);
                 let got = elementwise(op, &a, b, c).unwrap().unwrap();

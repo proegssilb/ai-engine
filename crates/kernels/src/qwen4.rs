@@ -78,6 +78,9 @@ pub enum Op {
     AddMulSigmoid,
     /// `softplus(a + b) * c`
     SoftplusScale,
+    /// `a * sigmoid(sign(z) * sqrt(max(|z|, 1e-6)))` with `z = c * s`, `c`
+    /// one value and `sign(0) = 0`: PLE's gate from a stream's dot product
+    MulSignedSqrtGate(f32),
 }
 
 impl Op {
@@ -86,7 +89,7 @@ impl Op {
         match self {
             Op::SiluScaled(_) | Op::SigmoidScaled(_) => 1,
             Op::SiluMul | Op::MulSigmoid => 2,
-            Op::AddMulSigmoid | Op::SoftplusScale => 3,
+            Op::AddMulSigmoid | Op::SoftplusScale | Op::MulSignedSqrtGate(_) => 3,
         }
     }
 }
