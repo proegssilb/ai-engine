@@ -21,6 +21,7 @@ use crate::fused::FusedMoe;
 use crate::kv::{BLOCK_SIZE, BlockPool, SeqKv};
 use crate::moe::{ChunkedMat, DiskCache, GpuStack, Moe, StackSource, split_experts};
 use crate::ops;
+use crate::owned_steps;
 use crate::placement::{Devices, Place, Placement};
 use crate::reader::{AdvisedFile, ReaderPool, Threaded};
 use crate::recurrent::{StateBuf, StateLayout};
@@ -1401,6 +1402,20 @@ impl Weights {
             .collect()
     }
 
+    /// What the owned decode path would launch for one token (see
+    /// [`owned_steps`](crate::owned_steps)).
+    pub(crate) fn owned_decode_launches(&self) -> std::result::Result<Vec<String>, String> {
+        let steps = owned_steps::steps(&self.layers)?;
+        Ok(owned_steps::program(&steps, self.cfg.n_layer)
+            .iter()
+            .flat_map(|p| {
+                p.op.launches()
+                    .iter()
+                    .map(move |k| format!("{}.{} {k}", p.layer, p.sub))
+            })
+            .collect())
+    }
+
     /// The place each layer's sublayers run on.
     pub fn sublayer_places(&self) -> Vec<Vec<Place>> {
         self.layers
@@ -1827,11 +1842,10 @@ impl Weights {
             pool.ensure_state(w.kv)?;
         }
         // one sequence adding one token, on a GPU that holds the whole model:
-        // the owned decode path, when it is on
+        // the owned decode path, when it is on (it turns itself off for a
+        // model with a block it has no step for, and says so)
         #[cfg(feature = "cuda")]
-        // (it knows nothing of recurrent state)
-        if !pool.has_state()
-            && let [one] = work
+        if let [one] = work
             && let [token] = one.tokens
             && let Some(out) = self
                 .owned
