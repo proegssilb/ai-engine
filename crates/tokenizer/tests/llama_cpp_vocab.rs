@@ -75,6 +75,11 @@ fn qwen2_matches_llama_cpps_expected_tokens() {
     matches_expected("qwen2", false);
 }
 
+#[test]
+fn qwen35_matches_llama_cpps_expected_tokens() {
+    matches_expected("qwen35", false);
+}
+
 /// GPT-2's split, which SmolLM's pre-tokenizer runs after splitting digits.
 #[test]
 fn gpt2_matches_llama_cpps_expected_tokens() {
