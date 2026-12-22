@@ -19,7 +19,9 @@
 //!
 //! Active only when `AIE_OWNED_DECODE=1`, on one GPU with every layer and
 //! expert resident, for batches of one sequence adding one token, and for
-//! a Qwen 3 MoE model; every other step is the candle path, unchanged. The
+//! a Qwen 3 MoE model; every other step is the candle path, unchanged. What
+//! is launched, and in which order, is `crate::owned_steps`' list; a model
+//! with a block that has no step there is off, with the reason printed. The
 //! KV pool and the sequence's bookkeeping stay the source of truth: this
 //! path writes the new key and value into the same pool rows (so a step can
 //! be candle's after one of ours and the other way round).
@@ -27,10 +29,12 @@
 //! This is a child module of `weights` (to read its private types).
 
 use super::{Arch, Device, Place, QMatMul, Weights};
+use crate::blocks::Sublayer;
 use crate::blocks::attention::{Attention, Qkv};
 use crate::blocks::moe::FusedMoeFfn;
-use crate::blocks::{Layer, Sublayer};
+use crate::fused::FusedMoe;
 use crate::kv::{BlockPool, SeqKv};
+use crate::owned_steps::{self, Op, Planned, Resid, StepKind};
 use crate::owned_util::{Lru, Switch, check_slots};
 use aie_kernels::owned::{self, AttnPlan, AttnScratch, Graph, MoeScratch};
 use candle_core::cuda::cudarc::driver::CudaSlice;
@@ -172,12 +176,16 @@ impl Owned {
 struct Plan {
     dev: CudaDevice,
     ordinal: usize,
+    /// The whole step, in launch order.
+    program: Vec<Planned>,
 }
 
 impl Plan {
     /// `Err(reason)` when the owned path cannot run this model.
     fn check(w: &Weights) -> std::result::Result<Plan, String> {
         let c = &w.cfg;
+        // first, so that a model with other blocks says which
+        let steps = owned_steps::steps(&w.layers)?;
         if c.arch != Arch::Qwen3Moe {
             return Err("the model is not qwen3moe".into());
         }
@@ -220,53 +228,62 @@ impl Plan {
                     && cols.is_multiple_of(256)
                     && q.device().is_cuda())
         };
-        for (il, l) in w.layers.iter().enumerate() {
-            let Some(p) = LayerParts::of(l) else {
-                return Err(format!(
-                    "layer {il}: its blocks are not attention then fused experts"
-                ));
-            };
-            if p.ffn_sub.place != Place::Cuda(ordinal) {
-                return Err(format!("layer {il}'s experts are not on the GPU"));
-            }
-            let (attn, m) = (p.attn, p.moe);
-            let qkv_ok = match &attn.qkv {
-                Qkv::Fused { w: qkv, .. } => quant(qkv, q_dim + 2 * kv_dim, c.n_embd),
-                Qkv::Split { wq, wk, wv } => {
-                    quant(wq, q_dim, c.n_embd)
-                        && quant(wk, kv_dim, c.n_embd)
-                        && quant(wv, kv_dim, c.n_embd)
+        for &owned_steps::Step {
+            layer: il,
+            sub,
+            kind,
+        } in &steps
+        {
+            let sublayer = &w.layers[il].sublayers[sub];
+            match kind {
+                StepKind::Attention { .. } => {
+                    let attn = attention(sublayer)?;
+                    let qkv_ok = match &attn.qkv {
+                        Qkv::Fused { w: qkv, .. } => quant(qkv, q_dim + 2 * kv_dim, c.n_embd),
+                        Qkv::Split { wq, wk, wv } => {
+                            quant(wq, q_dim, c.n_embd)
+                                && quant(wk, kv_dim, c.n_embd)
+                                && quant(wv, kv_dim, c.n_embd)
+                        }
+                    };
+                    if !qkv_ok || !quant(&attn.wo, c.n_embd, q_dim) {
+                        return Err(format!(
+                            "layer {il}: attention weights are not a supported quantized type"
+                        ));
+                    }
                 }
-            };
-            if !qkv_ok || !quant(&attn.wo, c.n_embd, q_dim) {
-                return Err(format!(
-                    "layer {il}: attention weights are not a supported quantized type"
-                ));
-            }
-            if attn.q_norm.is_none() || attn.k_norm.is_none() || p.attn_sub.post_norm.is_some() {
-                return Err(format!("layer {il}: norms are not Qwen 3's"));
-            }
-            if !m.norm_topk_prob
-                || !MoeScratch::supported(
-                    c.n_embd,
-                    c.n_ff_exp,
-                    c.n_expert,
-                    m.num_experts_per_tok,
-                    m.gate.weight(),
-                    &m.gate_experts,
-                    &m.up_experts,
-                    &m.down_experts,
-                )
-            {
-                return Err(format!("layer {il}: the experts' types or shapes"));
+                StepKind::Moe => {
+                    if sublayer.place != Place::Cuda(ordinal) {
+                        return Err(format!("layer {il}'s experts are not on the GPU"));
+                    }
+                    let m = experts(sublayer)?;
+                    if !m.norm_topk_prob
+                        || !MoeScratch::supported(
+                            c.n_embd,
+                            c.n_ff_exp,
+                            c.n_expert,
+                            m.num_experts_per_tok,
+                            m.gate.weight(),
+                            &m.gate_experts,
+                            &m.up_experts,
+                            &m.down_experts,
+                        )
+                    {
+                        return Err(format!("layer {il}: the experts' types or shapes"));
+                    }
+                }
             }
         }
         if !quant(&w.output, w.output_rows(), c.n_embd) {
             return Err("the output head is not a supported quantized type".into());
         }
+        if w.output_norm.is_none() {
+            return Err("the model has no output norm".into());
+        }
         Ok(Plan {
             dev: dev.clone(),
             ordinal,
+            program: owned_steps::program(&steps, c.n_layer),
         })
     }
 }
@@ -396,6 +413,11 @@ impl Exec {
     /// Whether this step (the token at position `start` of a sequence in
     /// `pool`) can run on the owned path; says why once when it cannot.
     fn accepts(&mut self, w: &Weights, pool: &BlockPool, start: usize) -> bool {
+        // recurrent state has no owned step yet (and such a model is off
+        // before it gets here)
+        if pool.has_state() {
+            return false;
+        }
         if start + 1 > self.arena.max_pad {
             let max = self.arena.max_pad;
             self.note((0, "context"), || {
@@ -466,7 +488,7 @@ impl Exec {
         if self.capture_failures < MAX_CAPTURE_FAILURES && self.warm {
             if !self.graphs.contains(&key) {
                 let plan = arena.attn_scratch.plan(&dev, keys)?;
-                let recorded = owned::capture(&dev, || record(w, pool, arena, &dev, &plan));
+                let recorded = owned::capture(&dev, || record(w, pool, arena, &self.plan, &plan));
                 match recorded {
                     Ok(g) => {
                         self.graphs.insert(key, (g, plan));
@@ -489,11 +511,11 @@ impl Exec {
                 g.launch()?;
             } else {
                 let plan = arena.attn_scratch.plan(&dev, keys)?;
-                record(w, pool, arena, &dev, &plan)?;
+                record(w, pool, arena, &self.plan, &plan)?;
             }
         } else {
             let plan = arena.attn_scratch.plan(&dev, keys)?;
-            record(w, pool, arena, &dev, &plan)?;
+            record(w, pool, arena, &self.plan, &plan)?;
             self.warm = true;
         }
         if want_logits {
@@ -525,290 +547,271 @@ fn check_pool(w: &Weights, plan: &Plan, pool: &BlockPool) -> std::result::Result
     Ok(())
 }
 
-/// The whole step as launches into the arena. Allocates nothing, copies
-/// nothing and waits for nothing, so it can be captured.
+/// The whole step as launches into the arena: `plan.program`, op by op.
+/// Allocates nothing on the GPU, copies nothing and waits for nothing, so it
+/// can be captured.
 fn record(
     w: &Weights,
     pool: &BlockPool,
     a: &mut Arena,
-    dev: &CudaDevice,
-    plan: &AttnPlan,
+    plan: &Plan,
+    attn_plan: &AttnPlan,
 ) -> Result<()> {
+    let dev = &plan.dev;
     let c = &w.cfg;
     let (n_embd, hd) = (c.n_embd, c.head_dim);
     let (q_dim, kv_dim) = (c.n_head * hd, c.n_head_kv * hd);
-    let scale = c.attn_scale;
-    // the residual stream starts as the embedding in the input buffer
-    // (`f_in[..n_embd]`), then alternates between `h_a` and `h_b`
-    let mut in_f_in = true;
-    let mut cur_is_a = true;
-    for (il, layer) in w.layers.iter().enumerate() {
-        let Some(parts) = LayerParts::of(layer) else {
-            bail!("owned decode: layer {il} is not attention then fused experts");
+    for &Planned { layer: il, sub, op } in &plan.program {
+        // the sublayer whose weights the op reads (the head ops have none)
+        let sublayer = || -> Result<&Sublayer> {
+            w.layers
+                .get(il)
+                .and_then(|l| l.sublayers.get(sub))
+                .ok_or_else(|| {
+                    candle_core::Error::msg(format!("owned decode: no sublayer {il}.{sub}"))
+                })
         };
-        let m = parts.moe;
-        let (Some(attn_norm), Some(ffn_norm)) = (&parts.attn_sub.pre_norm, &parts.ffn_sub.pre_norm)
-        else {
-            bail!("owned decode: layer {il} has no pre-norms");
+        let attn = || attention(sublayer()?).map_err(candle_core::Error::msg);
+        let pre_norm = || -> Result<&Tensor> {
+            match &sublayer()?.pre_norm {
+                Some(n) => Ok(&n.weight),
+                None => bail!("owned decode: layer {il} has no pre-norms"),
+            }
         };
-        let (qkv_parts, n_parts, wo) = layer_attention(parts.attn, q_dim, kv_dim)?;
-        let (k_pool, v_pool) = pool.layer(il);
-        // the layer's input (a macro, so each use borrows only its field)
-        macro_rules! hin {
-            () => {
-                if in_f_in {
-                    a.f_in.slice(0..n_embd)
-                } else if cur_is_a {
-                    a.h_a.as_view()
-                } else {
-                    a.h_b.as_view()
+        // a layer's input (a macro, so each use borrows only its field)
+        macro_rules! stream {
+            ($at:expr) => {
+                match $at {
+                    Resid::Embd => a.f_in.slice(0..n_embd),
+                    Resid::A => a.h_a.as_view(),
+                    Resid::B => a.h_b.as_view(),
                 }
             };
         }
-
-        // attention
-        owned::rms_norm(
-            dev,
-            hin!(),
-            &attn_norm.weight,
-            a.x.as_view_mut(),
-            1,
-            n_embd,
-            c.rms_eps,
-        )?;
-        owned::quantize_q8_1(
-            dev,
-            a.x.as_view(),
-            a.xq.slice_mut(0..owned::q8_1_bytes(n_embd)),
-            n_embd,
-        )?;
-        // one matvec for stacked q/k/v, three for separate ones, each
-        // writing its rows of `qkv` (the activations are quantized once)
-        for &(wt, at, rows) in &qkv_parts[..n_parts] {
-            owned::matvec_q8_1(
+        match op {
+            Op::AttnNorm { input } => owned::rms_norm(
                 dev,
-                wt,
-                a.xq.slice(0..owned::q8_1_bytes(n_embd)),
-                a.qkv.slice_mut(at..at + rows),
-                rows,
+                stream!(input),
+                pre_norm()?,
+                a.x.as_view_mut(),
+                1,
                 n_embd,
-            )?;
-        }
-        let (Some(qn_w), Some(kn_w)) = (&parts.attn.q_norm, &parts.attn.k_norm) else {
-            bail!("owned decode: layer {il} has no q/k norms");
-        };
-        owned::rms_norm(
-            dev,
-            a.qkv.slice(0..q_dim),
-            qn_w,
-            a.qn.as_view_mut(),
-            c.n_head,
-            hd,
-            c.rms_eps,
-        )?;
-        owned::rms_norm(
-            dev,
-            a.qkv.slice(q_dim..q_dim + kv_dim),
-            kn_w,
-            a.kn.as_view_mut(),
-            c.n_head_kv,
-            hd,
-            c.rms_eps,
-        )?;
-        let cos = a.f_in.slice(n_embd..n_embd + hd / 2);
-        let sin = a.f_in.slice(n_embd + hd / 2..n_embd + hd);
-        owned::rope(
-            dev,
-            a.qn.as_view(),
-            cos.slice(..),
-            sin.slice(..),
-            a.qr.as_view_mut(),
-            c.n_head,
-            hd,
-        )?;
-        owned::rope(
-            dev,
-            a.kn.as_view(),
-            cos,
-            sin,
-            a.kr.as_view_mut(),
-            c.n_head_kv,
-            hd,
-        )?;
-        owned::qkv_store(
-            dev,
-            a.qr.as_view(),
-            a.kr.as_view(),
-            a.qkv.slice(q_dim + kv_dim..q_dim + 2 * kv_dim),
-            a.u_in.slice(0..1),
-            k_pool,
-            v_pool,
-            a.q16.as_view_mut(),
-        )?;
-        a.attn_scratch.attend(
-            dev,
-            plan,
-            a.q16.as_view(),
-            k_pool,
-            v_pool,
-            a.u_in.slice(2..2 + plan.total_pad),
-            a.u_in.slice(1..2),
-            scale,
-            a.attn.as_view_mut(),
-        )?;
-        owned::quantize_q8_1(
-            dev,
-            a.attn.as_view(),
-            a.xq.slice_mut(0..owned::q8_1_bytes(q_dim)),
-            q_dim,
-        )?;
-        owned::matvec_q8_1(
-            dev,
-            wo,
-            a.xq.slice(0..owned::q8_1_bytes(q_dim)),
-            a.o.as_view_mut(),
-            n_embd,
-            q_dim,
-        )?;
-        owned::add(dev, hin!(), a.o.as_view(), a.h_mid.as_view_mut())?;
-
-        // the experts
-        owned::rms_norm(
-            dev,
-            a.h_mid.as_view(),
-            &ffn_norm.weight,
-            a.x.as_view_mut(),
-            1,
-            n_embd,
-            c.rms_eps,
-        )?;
-        a.moe.forward(
-            dev,
-            a.x.as_view(),
-            m.gate.weight(),
-            &m.gate_experts,
-            &m.up_experts,
-            &m.down_experts,
-            a.moe_out.as_view_mut(),
-        )?;
-        // the layer's output goes to the buffer that is not its input (the
-        // embedding's buffer is read-only here, so the first goes to `h_a`)
-        let to_a = in_f_in || !cur_is_a;
-        if to_a {
-            owned::add(
+                c.rms_eps,
+            )?,
+            Op::QuantizeInput | Op::QuantizeHead => owned::quantize_q8_1(
+                dev,
+                a.x.as_view(),
+                a.xq.slice_mut(0..owned::q8_1_bytes(n_embd)),
+                n_embd,
+            )?,
+            // one matvec for stacked q/k/v, three for separate ones, each
+            // writing its rows of `qkv` (the activations are quantized once)
+            Op::QkvMatvec { part } => {
+                let (wt, at, rows) = qkv_part(attn()?, part, q_dim, kv_dim)?;
+                owned::matvec_q8_1(
+                    dev,
+                    wt,
+                    a.xq.slice(0..owned::q8_1_bytes(n_embd)),
+                    a.qkv.slice_mut(at..at + rows),
+                    rows,
+                    n_embd,
+                )?;
+            }
+            Op::QNorm => {
+                let Some(qn_w) = &attn()?.q_norm else {
+                    bail!("owned decode: layer {il} has no q norm");
+                };
+                owned::rms_norm(
+                    dev,
+                    a.qkv.slice(0..q_dim),
+                    qn_w,
+                    a.qn.as_view_mut(),
+                    c.n_head,
+                    hd,
+                    c.rms_eps,
+                )?;
+            }
+            Op::KNorm => {
+                let Some(kn_w) = &attn()?.k_norm else {
+                    bail!("owned decode: layer {il} has no k norm");
+                };
+                owned::rms_norm(
+                    dev,
+                    a.qkv.slice(q_dim..q_dim + kv_dim),
+                    kn_w,
+                    a.kn.as_view_mut(),
+                    c.n_head_kv,
+                    hd,
+                    c.rms_eps,
+                )?;
+            }
+            Op::RopeQ => owned::rope(
+                dev,
+                a.qn.as_view(),
+                a.f_in.slice(n_embd..n_embd + hd / 2),
+                a.f_in.slice(n_embd + hd / 2..n_embd + hd),
+                a.qr.as_view_mut(),
+                c.n_head,
+                hd,
+            )?,
+            Op::RopeK => owned::rope(
+                dev,
+                a.kn.as_view(),
+                a.f_in.slice(n_embd..n_embd + hd / 2),
+                a.f_in.slice(n_embd + hd / 2..n_embd + hd),
+                a.kr.as_view_mut(),
+                c.n_head_kv,
+                hd,
+            )?,
+            Op::QkvStore => {
+                let (k_pool, v_pool) = pool.layer(il);
+                owned::qkv_store(
+                    dev,
+                    a.qr.as_view(),
+                    a.kr.as_view(),
+                    a.qkv.slice(q_dim + kv_dim..q_dim + 2 * kv_dim),
+                    a.u_in.slice(0..1),
+                    k_pool,
+                    v_pool,
+                    a.q16.as_view_mut(),
+                )?;
+            }
+            Op::Attend => {
+                let (k_pool, v_pool) = pool.layer(il);
+                a.attn_scratch.attend(
+                    dev,
+                    attn_plan,
+                    a.q16.as_view(),
+                    k_pool,
+                    v_pool,
+                    a.u_in.slice(2..2 + attn_plan.total_pad),
+                    a.u_in.slice(1..2),
+                    c.attn_scale,
+                    a.attn.as_view_mut(),
+                )?;
+            }
+            Op::QuantizeAttn => owned::quantize_q8_1(
+                dev,
+                a.attn.as_view(),
+                a.xq.slice_mut(0..owned::q8_1_bytes(q_dim)),
+                q_dim,
+            )?,
+            Op::OutputMatvec => {
+                let QMatMul::QTensor(wo) = &attn()?.wo else {
+                    bail!("owned decode: the attention output matrix is not quantized");
+                };
+                owned::matvec_q8_1(
+                    dev,
+                    wo,
+                    a.xq.slice(0..owned::q8_1_bytes(q_dim)),
+                    a.o.as_view_mut(),
+                    n_embd,
+                    q_dim,
+                )?;
+            }
+            Op::AttnAdd { input } => {
+                owned::add(dev, stream!(input), a.o.as_view(), a.h_mid.as_view_mut())?;
+            }
+            Op::FfnNorm => owned::rms_norm(
                 dev,
                 a.h_mid.as_view(),
-                a.moe_out.as_view(),
-                a.h_a.as_view_mut(),
-            )?;
-        } else {
-            owned::add(
-                dev,
-                a.h_mid.as_view(),
-                a.moe_out.as_view(),
-                a.h_b.as_view_mut(),
-            )?;
+                pre_norm()?,
+                a.x.as_view_mut(),
+                1,
+                n_embd,
+                c.rms_eps,
+            )?,
+            Op::Experts => {
+                let m = experts(sublayer()?).map_err(candle_core::Error::msg)?;
+                a.moe.forward(
+                    dev,
+                    a.x.as_view(),
+                    m.gate.weight(),
+                    &m.gate_experts,
+                    &m.up_experts,
+                    &m.down_experts,
+                    a.moe_out.as_view_mut(),
+                )?;
+            }
+            // the layer's output goes to the buffer that is not its input
+            // (the embedding's buffer is read-only here)
+            Op::FfnAdd { output } => {
+                let out = match output {
+                    Resid::A => a.h_a.as_view_mut(),
+                    Resid::B => a.h_b.as_view_mut(),
+                    Resid::Embd => bail!("owned decode: a layer cannot write the input buffer"),
+                };
+                owned::add(dev, a.h_mid.as_view(), a.moe_out.as_view(), out)?;
+            }
+            Op::FinalNorm { input } => {
+                let Some(output_norm) = &w.output_norm else {
+                    bail!("owned decode: the model has no output norm");
+                };
+                owned::rms_norm(
+                    dev,
+                    stream!(input),
+                    output_norm,
+                    a.x.as_view_mut(),
+                    1,
+                    n_embd,
+                    c.rms_eps,
+                )?;
+            }
+            Op::HeadMatvec => {
+                let QMatMul::QTensor(out_w) = &w.output else {
+                    bail!("owned decode: the output head is not quantized");
+                };
+                owned::matvec_q8_1(
+                    dev,
+                    out_w,
+                    a.xq.slice(0..owned::q8_1_bytes(n_embd)),
+                    a.logits.as_view_mut(),
+                    w.output_rows(),
+                    n_embd,
+                )?;
+            }
         }
-        in_f_in = false;
-        cur_is_a = to_a;
     }
-
-    // the output head
-    let Some(output_norm) = &w.output_norm else {
-        bail!("owned decode: the model has no output norm");
-    };
-    let last = if cur_is_a {
-        a.h_a.as_view()
-    } else {
-        a.h_b.as_view()
-    };
-    owned::rms_norm(
-        dev,
-        last,
-        output_norm,
-        a.x.as_view_mut(),
-        1,
-        n_embd,
-        c.rms_eps,
-    )?;
-    owned::quantize_q8_1(
-        dev,
-        a.x.as_view(),
-        a.xq.slice_mut(0..owned::q8_1_bytes(n_embd)),
-        n_embd,
-    )?;
-    let QMatMul::QTensor(out_w) = &w.output else {
-        bail!("owned decode: the output head is not quantized");
-    };
-    owned::matvec_q8_1(
-        dev,
-        out_w,
-        a.xq.slice(0..owned::q8_1_bytes(n_embd)),
-        a.logits.as_view_mut(),
-        w.output_rows(),
-        n_embd,
-    )
+    Ok(())
 }
 
-/// One matrix that writes rows `at..at + rows` of the q/k/v buffer.
-/// A layer of exactly [attention, fused experts], the shape the owned path
-/// runs, with its two sublayers and blocks.
-struct LayerParts<'a> {
-    attn_sub: &'a Sublayer,
-    attn: &'a Attention,
-    ffn_sub: &'a Sublayer,
-    moe: &'a crate::fused::FusedMoe,
+/// The attention block of a sublayer planned as attention.
+fn attention(sublayer: &Sublayer) -> std::result::Result<&Attention, String> {
+    sublayer
+        .block
+        .as_any()
+        .downcast_ref::<Attention>()
+        .ok_or_else(|| format!("owned decode unsupported: {}", sublayer.block.kind()))
 }
 
-impl<'a> LayerParts<'a> {
-    fn of(layer: &'a Layer) -> Option<Self> {
-        let [attn_sub, ffn_sub] = layer.sublayers.as_slice() else {
-            return None;
-        };
-        let attn = attn_sub.block.as_any().downcast_ref::<Attention>()?;
-        let moe = &ffn_sub.block.as_any().downcast_ref::<FusedMoeFfn>()?.moe;
-        Some(Self {
-            attn_sub,
-            attn,
-            ffn_sub,
-            moe,
-        })
-    }
+/// The experts of a sublayer planned as experts, as the kernels read them
+/// (the fused block: the experts are on a GPU).
+fn experts(sublayer: &Sublayer) -> std::result::Result<&FusedMoe, String> {
+    sublayer
+        .block
+        .as_any()
+        .downcast_ref::<FusedMoeFfn>()
+        .map(|b| &b.moe)
+        .ok_or_else(|| format!("owned decode unsupported: {}", sublayer.block.kind()))
 }
 
-type QkvPart<'a> = (&'a Arc<QTensor>, usize, usize);
-
-/// A layer's q/k/v matrices (one stacked matrix, or q, k and v apart: the
-/// first `n` entries are used) and its output matrix.
-fn layer_attention(
+/// Matrix `part` of a layer's q/k/v (the one stacked matrix, or q, k and v
+/// apart), with the rows `at..at + rows` of the q/k/v buffer it writes.
+fn qkv_part(
     attn: &Attention,
+    part: usize,
     q_dim: usize,
     kv_dim: usize,
-) -> Result<([QkvPart<'_>; 3], usize, &Arc<QTensor>)> {
-    let QMatMul::QTensor(wo) = &attn.wo else {
-        bail!("owned decode: the attention output matrix is not quantized");
+) -> Result<(&Arc<QTensor>, usize, usize)> {
+    let (m, at, rows) = match (&attn.qkv, part) {
+        (Qkv::Fused { w, .. }, 0) => (w, 0, q_dim + 2 * kv_dim),
+        (Qkv::Split { wq, .. }, 0) => (wq, 0, q_dim),
+        (Qkv::Split { wk, .. }, 1) => (wk, q_dim, kv_dim),
+        (Qkv::Split { wv, .. }, 2) => (wv, q_dim + kv_dim, kv_dim),
+        _ => bail!("owned decode: there is no q/k/v matrix {part}"),
     };
-    match &attn.qkv {
-        Qkv::Fused {
-            w: QMatMul::QTensor(qkv),
-            ..
-        } => {
-            let all = (qkv, 0, q_dim + 2 * kv_dim);
-            Ok(([all, all, all], 1, wo))
-        }
-        Qkv::Split {
-            wq: QMatMul::QTensor(wq),
-            wk: QMatMul::QTensor(wk),
-            wv: QMatMul::QTensor(wv),
-        } => Ok((
-            [
-                (wq, 0, q_dim),
-                (wk, q_dim, kv_dim),
-                (wv, q_dim + kv_dim, kv_dim),
-            ],
-            3,
-            wo,
-        )),
-        _ => bail!("owned decode: the q/k/v matrices are not quantized"),
-    }
+    let QMatMul::QTensor(q) = m else {
+        bail!("owned decode: the q/k/v matrices are not quantized");
+    };
+    Ok((q, at, rows))
 }

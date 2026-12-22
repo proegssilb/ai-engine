@@ -1,0 +1,48 @@
+// The elementwise steps of the owned decode path, one kernel with an op code.
+// Ours. `s` is a scalar of the op; `b` and `c` are read only by the ops that
+// name them.
+//
+//   0  silu(a * s)
+//   1  sigmoid(a * s)
+//   2  silu(a) * b
+//   3  a * sigmoid(b)
+//   4  a + b * sigmoid(c[0])          (the shared expert's gated add)
+//   5  softplus(a + b) * c            (DeltaNet's log-decay)
+//
+// Limits the Rust launch checks: n > 0, op < 6; a 1-D grid of 1-D blocks
+// covering n.
+
+#include <math.h>
+
+static __device__ __forceinline__ float aie_sigmoid(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+static __device__ __forceinline__ float aie_silu(float x) {
+    return x * aie_sigmoid(x);
+}
+
+extern "C" __global__ void aie_elementwise_f32(const float * a, const float * b, const float * c,
+                                               float * out, const int n, const int op,
+                                               const float s) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    const float x = a[i];
+    float y = 0.0f;
+    switch (op) {
+    case 0: y = aie_silu(x * s); break;
+    case 1: y = aie_sigmoid(x * s); break;
+    case 2: y = aie_silu(x) * b[i]; break;
+    case 3: y = x * aie_sigmoid(b[i]); break;
+    case 4: y = x + b[i] * aie_sigmoid(c[0]); break;
+    case 5: {
+        const float z = x + b[i];
+        // max(z, 0) + log(1 + exp(-|z|)): no overflow for large z
+        y = (fmaxf(z, 0.0f) + log1pf(expf(-fabsf(z)))) * c[i];
+        break;
+    }
+    }
+    out[i] = y;
+}

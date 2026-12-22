@@ -17,7 +17,7 @@
 //!   elements the kernel says this launch may touch before it does either.
 //!   (It also raises a function's dynamic shared memory limit, and can zero
 //!   an output buffer, both through safe calls.)
-//! - `cuda.rs` has one short `unsafe impl Kernel` per kernel, saying in plain
+//! - `cuda.rs` (with the modules under `cuda/`) has one short `unsafe impl Kernel` per kernel, saying in plain
 //!   words why its CUDA code stays inside those numbers and writes every
 //!   output element. These are the claims to review when a `.cu` file
 //!   changes.
@@ -36,6 +36,7 @@ pub use cuda::owned;
 #[cfg(feature = "cuda")]
 mod launch;
 mod moe;
+pub mod qwen4;
 mod routing;
 
 pub use attention::{decode_attention, decode_attention_supported, prefill_attention};

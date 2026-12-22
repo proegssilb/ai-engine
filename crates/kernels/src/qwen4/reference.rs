@@ -1,0 +1,203 @@
+//! The same steps in candle ops and plain Rust: what the kernels are tested
+//! against, and what a caller runs when a kernel says `None`. State is not
+//! changed in place: the new state is returned.
+
+use super::Op;
+use candle_core::{DType, Result, Tensor, bail};
+
+/// [`super::hc_pre`].
+pub fn hc_pre(xn: &Tensor, gate: &Tensor, scale: f32) -> Result<Tensor> {
+    let gate = sigmoid(&gate.reshape(xn.shape())?)?;
+    (xn * gate)?.sum(1)? * f64::from(scale)
+}
+
+/// [`super::hc_post`].
+pub fn hc_post(
+    y: &Tensor,
+    residual: &Tensor,
+    inject: &Tensor,
+    gate_in: f32,
+    gate_out: f32,
+) -> Result<Tensor> {
+    let (rows, wide) = residual.dims2()?;
+    let w = (sigmoid(&(inject * f64::from(gate_in))?)? * f64::from(gate_out))?;
+    let add = y
+        .unsqueeze(1)?
+        .broadcast_mul(&w.unsqueeze(2)?)?
+        .reshape((rows, wide))?;
+    residual + add
+}
+
+/// [`super::gdn`]: returns the read and the new state.
+pub fn gdn(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    state: &Tensor,
+    scale: f32,
+) -> Result<(Tensor, Tensor)> {
+    let (nk, d) = k.dims2()?;
+    let (nv, _) = v.dims2()?;
+    if nk == 0 || nv % nk != 0 {
+        bail!("gdn: {nv} value heads over {nk} key heads");
+    }
+    // value head h uses key head h % nk
+    let tile = |t: &Tensor| Tensor::cat(&vec![t; nv / nk], 0);
+    let (q, k) = (tile(q)?, tile(k)?);
+    let keep = g.exp()?.reshape((nv, 1, 1))?;
+    let m = state.reshape((nv, d, d))?;
+    // M is (value, key): M k sums over the last axis
+    let mk = m.broadcast_mul(&k.unsqueeze(1)?)?.sum(2)?;
+    let delta =
+        (v - mk.broadcast_mul(&keep.reshape((nv, 1))?)?)?.broadcast_mul(&beta.reshape((nv, 1))?)?;
+    let m = (m.broadcast_mul(&keep)? + delta.unsqueeze(2)?.broadcast_mul(&k.unsqueeze(1)?)?)?;
+    let out = (m.broadcast_mul(&q.unsqueeze(1)?)?.sum(2)? * f64::from(scale))?;
+    Ok((out, m.reshape(state.shape())?))
+}
+
+/// [`super::conv_step`]: returns the output and the new history.
+pub fn conv_step(
+    x: &Tensor,
+    weights: &Tensor,
+    history: &Tensor,
+    dilation: usize,
+    silu: bool,
+) -> Result<(Tensor, Tensor)> {
+    let (channels, kernel) = weights.dims2()?;
+    let rows = (kernel - 1) * dilation;
+    let history2 = history.reshape((rows, channels))?;
+    let padded = Tensor::cat(&[&history2, &x.reshape((1, channels))?], 0)?;
+    let mut out = Tensor::zeros(channels, DType::F32, x.device())?;
+    for t in 0..kernel {
+        let past = padded.narrow(0, t * dilation, 1)?.reshape(channels)?;
+        let tap = weights.narrow(1, t, 1)?.reshape(channels)?;
+        out = (out + (past * tap)?)?;
+    }
+    if silu {
+        out = (&out * sigmoid(&out)?)?;
+    }
+    let next = padded
+        .narrow(0, 1, rows)?
+        .contiguous()?
+        .reshape(history.shape())?;
+    Ok((out, next))
+}
+
+/// [`super::rope_partial`].
+pub fn rope_partial(
+    x: &Tensor,
+    positions: &Tensor,
+    rope_dim: usize,
+    base: f32,
+    scale: f32,
+) -> Result<Tensor> {
+    let (tokens, heads, d) = x.dims3()?;
+    let positions: Vec<u32> = positions.to_vec1()?;
+    let mut data: Vec<f32> = x.flatten_all()?.to_vec1()?;
+    if positions.len() != tokens {
+        bail!(
+            "rope_partial: {} positions, {tokens} tokens",
+            positions.len()
+        );
+    }
+    let half = rope_dim / 2;
+    for (i, head) in data.chunks_mut(d).enumerate() {
+        rotate(&mut head[..2 * half], positions[i / heads], base, scale);
+    }
+    Tensor::from_vec(data, (tokens, heads, d), x.device())
+}
+
+/// Rotate all of `x`, halves paired, to `position`.
+fn rotate(x: &mut [f32], position: u32, base: f32, scale: f32) {
+    let half = x.len() / 2;
+    let step = f64::from(base).powf(-2.0 / x.len() as f64);
+    for j in 0..half {
+        let angle = (f64::from(position) * step.powi(j as i32) * f64::from(scale)) as f32;
+        let (sin, cos) = angle.sin_cos();
+        let (a, b) = (x[j], x[j + half]);
+        x[j] = a * cos - b * sin;
+        x[j + half] = a * sin + b * cos;
+    }
+}
+
+/// [`super::index_store`]: returns the new `aux` and `pooled`, F32 copies of
+/// F16 values.
+#[allow(clippy::too_many_arguments)]
+pub fn index_store(
+    key: &Tensor,
+    step: &Tensor,
+    norm: &Tensor,
+    aux: &Tensor,
+    pooled: &Tensor,
+    ratio: usize,
+    rope_dim: usize,
+    base: f32,
+    scale: f32,
+    eps: f32,
+) -> Result<(Tensor, Tensor)> {
+    let round = |t: &Tensor| t.to_dtype(DType::F16)?.to_dtype(DType::F32);
+    let (aux_rows, d) = aux.dims2()?;
+    let (pooled_rows, _) = pooled.dims2()?;
+    let step: Vec<u32> = step.to_vec1()?;
+    let norm: Vec<f32> = norm.to_vec1()?;
+    let mut new_aux: Vec<Vec<f32>> = round(aux)?.to_vec2()?;
+    let mut new_pooled: Vec<Vec<f32>> = round(pooled)?.to_vec2()?;
+    let slot = step[0] as usize;
+    let raw: Vec<f32> = round(key)?.flatten_all()?.to_vec1()?;
+    if slot < aux_rows {
+        new_aux[slot].clone_from(&raw);
+    }
+    let row = step[1] as usize;
+    if row < pooled_rows {
+        let mut mean = vec![0f32; d];
+        for &at in &step[3..3 + ratio] {
+            let values = if at == step[0] {
+                &raw
+            } else if (at as usize) < aux_rows {
+                &new_aux[at as usize]
+            } else {
+                continue;
+            };
+            for (m, v) in mean.iter_mut().zip(values) {
+                *m += v;
+            }
+        }
+        mean.iter_mut().for_each(|m| *m /= ratio as f32);
+        let inv = 1.0 / (mean.iter().map(|m| m * m).sum::<f32>() / d as f32 + eps).sqrt();
+        let mut out: Vec<f32> = mean.iter().zip(&norm).map(|(m, w)| m * inv * w).collect();
+        rotate(&mut out[..rope_dim], step[2], base, scale);
+        new_pooled[row] = round(&Tensor::from_vec(out, d, key.device())?)?.to_vec1()?;
+    }
+    let tensor = |v: Vec<Vec<f32>>, rows| Tensor::from_vec(v.concat(), (rows, d), key.device());
+    Ok((tensor(new_aux, aux_rows)?, tensor(new_pooled, pooled_rows)?))
+}
+
+/// [`super::elementwise`].
+pub fn elementwise(op: Op, a: &Tensor, b: Option<&Tensor>, c: Option<&Tensor>) -> Result<Tensor> {
+    let need = |t: Option<&Tensor>| match t {
+        Some(t) => Ok(t.clone()),
+        None => bail!("elementwise: {op:?} reads {} inputs", op.inputs()),
+    };
+    let silu = |x: &Tensor| x * sigmoid(x)?;
+    match op {
+        Op::SiluScaled(s) => silu(&(a * f64::from(s))?),
+        Op::SigmoidScaled(s) => sigmoid(&(a * f64::from(s))?),
+        Op::SiluMul => silu(a)? * need(b)?,
+        Op::MulSigmoid => a * sigmoid(&need(b)?)?,
+        Op::AddMulSigmoid => {
+            let gate = sigmoid(&need(c)?)?.flatten_all()?.to_vec1::<f32>()?[0];
+            a + (need(b)? * f64::from(gate))?
+        }
+        Op::SoftplusScale => {
+            let z = (a + need(b)?)?;
+            let soft = (z.relu()? + (z.abs()?.neg()?.exp()? + 1.0)?.log()?)?;
+            soft * need(c)?
+        }
+    }
+}
+
+fn sigmoid(x: &Tensor) -> Result<Tensor> {
+    (x.neg()?.exp()? + 1.0)?.recip()
+}

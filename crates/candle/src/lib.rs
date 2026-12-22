@@ -63,6 +63,7 @@ pub mod gpu;
 mod kv;
 mod moe;
 mod ops;
+mod owned_steps;
 mod owned_util;
 mod placement;
 mod reader;
@@ -473,6 +474,18 @@ impl Model {
         match &self.engine {
             Engine::Own(w) => w.layer_kinds(),
             Engine::Upstream(_) => Vec::new(),
+        }
+    }
+
+    /// The launches of one token on the owned GPU decode path, one string
+    /// per launch (`layer.sublayer kernel`), or why the model's blocks have
+    /// no owned step (our own code only). Shapes, types and places are
+    /// checked later, on the GPU.
+    #[doc(hidden)]
+    pub fn owned_decode_launches(&self) -> std::result::Result<Vec<String>, String> {
+        match &self.engine {
+            Engine::Own(w) => w.owned_decode_launches(),
+            Engine::Upstream(_) => Err("the upstream model code has no owned path".into()),
         }
     }
 
