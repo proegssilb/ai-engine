@@ -62,6 +62,7 @@ mod fused;
 pub mod gpu;
 mod kv;
 mod moe;
+mod nudge;
 mod ops;
 mod owned_steps;
 mod owned_util;
@@ -258,9 +259,9 @@ pub struct RoutingUsage {
 }
 
 enum Engine {
-    Own(weights::Weights),
+    Own(Box<weights::Weights>),
     /// A model with an empty cache that sessions copy.
-    Upstream(upstream::Upstream),
+    Upstream(Box<upstream::Upstream>),
 }
 
 /// A loaded model: weights and vocabulary, shared by all sessions.
@@ -338,7 +339,7 @@ impl Model {
                 .map_err(|e| at(&e))?;
                 let n = w.n_vocab();
                 let alloc = w.allocated().clone();
-                (Engine::Own(w), n, alloc)
+                (Engine::Own(Box::new(w)), n, alloc)
             }
             ModelCode::Upstream => {
                 if !placement.on_disk.is_empty()
@@ -369,7 +370,11 @@ impl Model {
                     .and_then(|t| t.dims.get(1).copied())
                     .ok_or_else(|| at(&"no token_embd.weight"))? as usize;
                 // upstream does its own loading: this is the prediction
-                (Engine::Upstream(m), n, predict(&cfg, &shards, &placement))
+                (
+                    Engine::Upstream(Box::new(m)),
+                    n,
+                    predict(&cfg, &shards, &placement),
+                )
             }
         };
         if tokenizer.n_vocab() > n_vocab {
@@ -440,6 +445,19 @@ impl Model {
         match &self.engine {
             Engine::Own(w) => w.routing_usage(),
             Engine::Upstream(_) => None,
+        }
+    }
+
+    /// Test hook: with a `seed` other than 0, move every element of every
+    /// block's input (after its norm or hyper-connection mix) by exactly one
+    /// ulp, up or down as the seed says, on candle's path of our own model
+    /// code. The tests of the owned decode path, which ignores this, use it
+    /// to see how far rounding alone moves the reference's logits. 0 (the
+    /// default) is off and changes nothing.
+    #[doc(hidden)]
+    pub fn set_input_nudge(&self, seed: u64) {
+        if let Engine::Own(w) = &self.engine {
+            w.set_input_nudge(seed);
         }
     }
 

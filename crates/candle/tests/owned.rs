@@ -4,13 +4,13 @@
 //! `real_models.rs`); otherwise it does nothing.
 //!
 //! The model generates greedily on candle's path; then the prompt and those
-//! tokens are fed one at a time with the owned path and with candle's ops
-//! alone (our kernels off, the reference of `kernels.rs`), and the logits
-//! compared under the rule `kernels.rs` uses: the owned path
-//! sums in a different order than candle's (the router, the quantized
-//! matvecs), so it may route a near tie differently; it must stay within a
-//! small multiple of what a rounding-sized nudge of the reference's router
-//! logits moves them, and miss the top token only on near ties.
+//! tokens are fed one at a time with the owned path, with candle's ops alone
+//! (our kernels off, the reference of `kernels.rs`), and with that reference
+//! nudged by one ulp at every block input. The owned path may miss the
+//! reference's top token only at steps where a nudged run misses it too: see
+//! `common/nudge.rs` for the rule and why. `AIE_NUDGE_VARIANTS` sets the
+//! number of nudged runs (3). All prompts of a model are run and printed
+//! before anything fails.
 //!
 //! Every token after the prompt is a decode step of the owned path. The
 //! first runs launch by launch; the later ones replay one graph per 256-key
@@ -19,10 +19,13 @@
 #![cfg(feature = "cuda")]
 
 mod common;
+#[path = "common/nudge.rs"]
+mod nudge;
 
 use aie_backend::Model as _;
 use aie_candle::{LoadOptions, Model, Place, Placement, owned_decode_steps, set_owned_decode};
 use common::{candle_greedy, compare, serial};
+use nudge::{judge, nudged_runs};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -80,7 +83,7 @@ fn owned_decode_matches_candle_on_real_models() {
             eprintln!("{}: not qwen3moe or qwen4exp, skipped", path.display());
             continue;
         }
-        let (mut steps, mut owned_misses, mut nudge_misses) = (0, 0, 0);
+        let mut failures = Vec::new();
         for text in PROMPTS {
             let prompt = model.tokenize(text, true).unwrap();
             set_owned_decode(Some(false));
@@ -90,13 +93,11 @@ fn owned_decode_matches_candle_on_real_models() {
             }
             // candle's path with our kernels (the path the owned one replaces)
             let kernels = forced(&model, &prompt, &tokens);
-            // the reference and the rounding floor are candle ops alone, as in
-            // tests/kernels.rs: the nudge only acts with the kernels off
+            // the reference and its nudged runs are candle ops alone, as in
+            // tests/kernels.rs
             aie_kernels::set_enabled(false);
             let reference = forced(&model, &prompt, &tokens);
-            aie_kernels::set_reference_nudge(true);
-            let nudged = forced(&model, &prompt, &tokens);
-            aie_kernels::set_reference_nudge(false);
+            let nudged = nudged_runs(&model, || forced(&model, &prompt, &tokens));
             aie_kernels::set_enabled(true);
             set_owned_decode(Some(true));
             let ran_before = owned_decode_steps();
@@ -108,42 +109,24 @@ fn owned_decode_matches_candle_on_real_models() {
                 path.display()
             );
 
-            let diff = compare(&owned, &reference);
-            let noise = compare(&nudged, &reference);
-            let kernels_diff = compare(&kernels, &reference);
+            let verdict = judge(&owned, &reference, &nudged);
             eprintln!(
-                "{} {text:?}\n  owned vs reference: {diff}\n  candle+kernels vs reference: {kernels_diff}\n  nudged reference vs reference: {noise}",
-                path.display()
+                "{} {text:?}\n{}  candle+kernels vs reference: {}",
+                path.display(),
+                verdict.table("owned vs reference"),
+                compare(&kernels, &reference)
             );
             assert!(
-                noise.median > 0.0,
-                "the nudge changed nothing, so there is no rounding floor to compare with"
+                nudged.iter().any(|n| compare(n, &reference).max > 0.0),
+                "the nudge changed nothing, so it says nothing about rounding"
             );
-            steps += diff.steps;
-            owned_misses += diff.steps - diff.agree;
-            nudge_misses += noise.steps - noise.agree;
-            assert!(
-                diff.worst_gap < 0.5,
-                "a miss {} logits below the top is not a near tie",
-                diff.worst_gap
-            );
-            let bar = (3.0 * noise.median).max(0.05);
-            assert!(
-                diff.median <= bar,
-                "typical logit difference {} is more than rounding ({} for a nudge)",
-                diff.median,
-                noise.median
-            );
+            failures.extend(verdict.failures.iter().map(|f| format!("{text:?}: {f}")));
         }
-        eprintln!(
-            "{}: top token missed on {owned_misses} of {steps} steps (nudge: {nudge_misses})",
-            path.display()
-        );
-        let allowed = (3 * nudge_misses + 4).min(steps / 32);
         assert!(
-            owned_misses <= allowed,
-            "the owned path missed the top token on {owned_misses} of {steps} steps \
-             (allowed {allowed}; a rounding-sized nudge missed {nudge_misses})"
+            failures.is_empty(),
+            "{}:\n{}",
+            path.display(),
+            failures.join("\n")
         );
     }
 }

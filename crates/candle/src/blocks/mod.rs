@@ -184,6 +184,7 @@ impl Residual {
                     None => h.clone(),
                 };
                 cx.timing.lap(Phase::Other, w.device(home));
+                let x = w.nudged_input(x, cx.il, sub.block.kind(), cx.spans[0].start)?;
                 // a hybrid layer's block is elsewhere: send the input there
                 let x = w.move_to(x, home, sub.place)?;
                 let y = sub.block.forward(&x, cx)?;
@@ -207,6 +208,7 @@ impl Residual {
                     None => (h.clone(), None),
                 };
                 cx.timing.lap(Phase::Other, w.device(home));
+                let x = w.nudged_input(x, cx.il, sub.block.kind(), cx.spans[0].start)?;
                 let x = w.move_to(x, home, sub.place)?;
                 let y = sub.block.forward(&x, cx)?;
                 cx.timing

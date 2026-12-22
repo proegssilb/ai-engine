@@ -3,12 +3,15 @@
 //! narrow for the GPU kernels): recurrent state, PLE, hyper-connections and
 //! sparse attention, well past the length where its indexer starts dropping
 //! blocks, so that the steps choose blocks on the GPU. On the CPU the model
-//! is only checked to load and to have an owned step for every block.
+//! is only checked to load and to have an owned step for every block, and
+//! the rule the owned path is judged by (`common/nudge.rs`) is tested.
 //! Real models are compared by `owned.rs`.
 
 mod common;
 #[path = "common/goldens.rs"]
 mod goldens;
+#[path = "common/nudge.rs"]
+mod nudge;
 
 use aie_candle::{LoadOptions, Model, ModelCode};
 use aie_gguf::{GgmlType, Gguf, Value, write::Writer};
@@ -254,11 +257,105 @@ fn the_synthetic_model_stays_finite_for_its_whole_context() {
     }
 }
 
+/// The nudge changes the logits a little, the same way for the same seed,
+/// and nothing once it is off.
+#[test]
+fn a_nudge_moves_the_logits_and_off_is_off() {
+    let _serial = serial();
+    let path = synthetic(false);
+    let _remove = Remove(path.clone());
+    let model = load(&path, LoadOptions::with_threads(2));
+    let run = || {
+        let mut s = model.new_session(64);
+        let prompt: Vec<_> = (0..6).map(token).collect();
+        let mut out = vec![model.forward_logits(&mut s, &prompt).unwrap()];
+        for i in 6..12 {
+            out.push(model.forward_logits(&mut s, &[token(i)]).unwrap());
+        }
+        out
+    };
+    let plain = run();
+    model.set_input_nudge(1);
+    let (one, again) = (run(), run());
+    model.set_input_nudge(2);
+    let two = run();
+    model.set_input_nudge(0);
+    assert_eq!(run(), plain);
+    assert_eq!(one, again);
+    assert_ne!(one, plain);
+    assert_ne!(one, two);
+    let diff = common::compare(&one, &plain);
+    assert!(diff.max < 0.01, "one ulp moved a logit by {}", diff.max);
+}
+
+/// The rule of `common/nudge.rs` on made-up logits of two tokens.
+mod rule {
+    use super::nudge::judge;
+
+    /// One row per step: the reference picks token 0, and a `true` picks 1.
+    fn run(misses: &[bool]) -> Vec<Vec<f32>> {
+        misses
+            .iter()
+            .map(|&m| {
+                if m {
+                    vec![0.99, 1.01]
+                } else {
+                    vec![1.01, 0.99]
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_miss_that_a_nudge_shares_passes() {
+        let reference = run(&[false; 4]);
+        let nudged = [run(&[false; 4]), run(&[false, true, false, false])];
+        let v = judge(&run(&[false, true, false, false]), &reference, &nudged);
+        assert!(v.failures.is_empty(), "{:?}", v.failures);
+        assert_eq!(v.misses.len(), 1);
+        assert_eq!(v.misses[0].1, [2]);
+    }
+
+    #[test]
+    fn a_miss_that_no_nudge_shares_fails_whatever_its_gap() {
+        let reference = run(&[false; 4]);
+        let nudged = [run(&[false, true, false, false])];
+        let v = judge(&run(&[false, false, true, false]), &reference, &nudged);
+        assert!(v.misses[0].0.gap < 0.05);
+        assert_eq!(v.failures.len(), 1, "{:?}", v.failures);
+        assert!(v.failures[0].starts_with("step 2:"), "{:?}", v.failures);
+    }
+
+    #[test]
+    fn the_median_difference_is_bounded() {
+        let reference = run(&[false; 3]);
+        let far: Vec<_> = reference.iter().map(|r| vec![r[0] + 0.06, r[1]]).collect();
+        let v = judge(&far, &reference, std::slice::from_ref(&reference));
+        assert_eq!(v.failures.len(), 1, "{:?}", v.failures);
+        // nudged runs that move as far raise the bar
+        let v = judge(&far, &reference, std::slice::from_ref(&far));
+        assert!(v.failures.is_empty(), "{:?}", v.failures);
+    }
+
+    #[test]
+    fn a_logit_that_is_not_finite_fails() {
+        let reference = run(&[false; 3]);
+        let mut bad = reference.clone();
+        bad[1][0] = f32::NAN;
+        let good = std::slice::from_ref(&reference);
+        assert!(!judge(&bad, &reference, good).failures.is_empty());
+        assert!(!judge(&reference, &bad, good).failures.is_empty());
+        let bad_nudge = std::slice::from_ref(&bad);
+        assert!(!judge(&reference, &reference, bad_nudge).failures.is_empty());
+    }
+}
+
 #[cfg(feature = "cuda")]
 mod gpu {
     use super::*;
     use aie_candle::{Place, Placement, owned_decode_steps, set_owned_decode};
     use common::compare;
+    use nudge::{judge, nudged_runs};
 
     const PROMPT: usize = 8;
     /// Well past the length at which every block is kept (`TOP_K` keys and
@@ -309,9 +406,7 @@ mod gpu {
         let kernels = forced(&model, |_| false);
         aie_kernels::set_enabled(false);
         let reference = forced(&model, |_| false);
-        aie_kernels::set_reference_nudge(true);
-        let nudged = forced(&model, |_| false);
-        aie_kernels::set_reference_nudge(false);
+        let nudged = nudged_runs(&model, || forced(&model, |_| false));
         aie_kernels::set_enabled(true);
 
         // the owned path takes every step
@@ -328,23 +423,20 @@ mod gpu {
         let turns = forced(&model, |keys| (keys / 3) % 2 == 0);
         assert!(owned_decode_steps() > before, "no owned step in turns");
 
-        let noise = compare(&nudged, &reference);
         eprintln!(
-            "candle+kernels vs reference: {}\nnudged reference vs reference: {noise}",
+            "candle+kernels vs reference: {}",
             compare(&kernels, &reference)
         );
-        let kernels = compare(&kernels, &reference);
+        assert!(
+            nudged.iter().any(|n| compare(n, &reference).max > 0.0),
+            "the nudge changed nothing, so it says nothing about rounding"
+        );
+        let mut failures = Vec::new();
         for (name, got) in [("owned", owned), ("taking turns", turns)] {
-            let diff = compare(&got, &reference);
-            eprintln!("{name} vs reference: {diff}");
-            // no worse than a small multiple of candle's own kernels or of a
-            // rounding-sized nudge of the reference
-            let bar = (3.0 * noise.median.max(kernels.median)).max(0.05);
-            assert!(diff.median <= bar, "{name}: median {} > {bar}", diff.median);
-            assert!(diff.worst_gap < 0.5, "{name}: a miss that is no near tie");
-            let missed = diff.steps - diff.agree;
-            let allowed = 3 * (noise.steps - noise.agree).max(kernels.steps - kernels.agree) + 4;
-            assert!(missed <= allowed, "{name}: {missed} top tokens missed");
+            let verdict = judge(&got, &reference, &nudged);
+            eprintln!("{}", verdict.table(&format!("{name} vs reference")));
+            failures.extend(verdict.failures.iter().map(|f| format!("{name}: {f}")));
         }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

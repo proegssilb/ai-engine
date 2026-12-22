@@ -20,6 +20,7 @@ use crate::config::{Arch, Config};
 use crate::fused::FusedMoe;
 use crate::kv::{BLOCK_SIZE, BlockPool, SeqKv};
 use crate::moe::{ChunkedMat, DiskCache, GpuStack, Moe, StackSource, split_experts};
+use crate::nudge;
 use crate::ops;
 use crate::owned_steps;
 use crate::placement::{Devices, Place, Placement};
@@ -33,7 +34,7 @@ use candle_nn::{Linear, Module};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(feature = "cuda")]
 #[path = "owned.rs"]
@@ -686,6 +687,8 @@ pub struct Weights {
     alloc: Allocated,
     /// How many times a tensor crossed from one place to another.
     transfers: AtomicUsize,
+    /// Test hook: the seed of [`Weights::nudged_input`]; 0 is off.
+    input_nudge: AtomicU64,
     /// The hot-expert cache of the experts on disk.
     expert_cache: Arc<DiskCache>,
     /// Which experts the router picked, for the cache and the profile.
@@ -1388,9 +1391,31 @@ impl Weights {
             transfers: AtomicUsize::new(0),
             expert_cache,
             usage,
+            input_nudge: AtomicU64::new(0),
             #[cfg(feature = "cuda")]
             owned: owned::Owned::new(),
         })
+    }
+
+    /// Test hook: see [`Model::set_input_nudge`](crate::Model::set_input_nudge).
+    pub(crate) fn set_input_nudge(&self, seed: u64) {
+        self.input_nudge.store(seed, Ordering::Relaxed);
+    }
+
+    /// `x`, the input of the `kind` block of layer `il` for the rows from
+    /// position `start`, as it is, or for a test with every element moved by
+    /// one ulp (see [`nudge`](crate::nudge)).
+    pub(crate) fn nudged_input(
+        &self,
+        x: Tensor,
+        il: usize,
+        kind: &str,
+        start: usize,
+    ) -> Result<Tensor> {
+        match self.input_nudge.load(Ordering::Relaxed) {
+            0 => Ok(x),
+            seed => nudge::one_ulp(&x, nudge::key(seed, il, kind, start)),
+        }
     }
 
     /// The kind of each block of each layer (see [`Block::kind`]).
