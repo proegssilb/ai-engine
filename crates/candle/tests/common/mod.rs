@@ -384,6 +384,8 @@ pub fn compare(a: &[Vec<f32>], b: &[Vec<f32>]) -> Diff {
             x.iter()
                 .zip(y)
                 .map(|(p, q)| (p - q).abs())
+                // f32::max would drop a NaN
+                .map(|d| if d.is_nan() { f32::INFINITY } else { d })
                 .fold(0.0f32, f32::max),
         );
         let (tx, ty) = (argmax(x), argmax(y));

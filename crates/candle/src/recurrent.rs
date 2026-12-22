@@ -36,6 +36,17 @@
 use candle_core::{DType, Device, Error, Result, Tensor};
 use std::sync::{Arc, Mutex, PoisonError};
 
+/// The device gate, shared (see `weights::GATE`), for the GPU work done here
+/// between forward passes: an owned step of another sequence may be capturing
+/// a graph, which would record it and replay it at every token. Callers of
+/// [`StateSlabs::take`], [`SeqState::copy`] and [`SeqState::restore`] must
+/// not hold the gate already.
+fn gate() -> std::sync::RwLockReadGuard<'static, ()> {
+    crate::weights::GATE
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
 /// What a state buffer holds, and where.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StateDType {
@@ -156,6 +167,7 @@ impl StateSlabs {
 
     /// Take a slot and zero it: the state of a sequence of length 0.
     pub(crate) fn take(&self) -> Result<SeqState> {
+        let _gate = gate();
         let slot = self
             .free
             .lock()
@@ -249,6 +261,7 @@ impl SeqState {
 
     /// A deep copy of the state as it is now.
     pub(crate) fn copy(&self) -> Result<Snapshot> {
+        let _gate = gate();
         let copy = |b: &Buf| -> Result<Buf> {
             Ok(match b {
                 // (candle's `copy` of a view would copy the whole slab)
@@ -269,6 +282,7 @@ impl SeqState {
 
     /// Write `snap` back into the sequence's slot.
     pub(crate) fn restore(&mut self, snap: Snapshot) -> Result<()> {
+        let _gate = gate();
         for (layer, saved) in self.bufs.iter_mut().zip(snap.bufs) {
             for (buf, saved) in layer.iter_mut().zip(saved) {
                 match (buf, saved) {
