@@ -347,7 +347,7 @@ impl Qsa {
             };
             let (k_pool, v_pool) = pool.layer(il);
             outs.push(ran(aie_kernels::decode_attention(
-                &q.narrow(0, row, 1)?.flatten_from(1)?.contiguous()?,
+                &q.narrow(0, row, 1)?.contiguous()?,
                 k_pool,
                 v_pool,
                 &rows,
