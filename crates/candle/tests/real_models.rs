@@ -87,13 +87,13 @@ struct Misses {
 
 fn misses(logits: &[Vec<f32>], tokens: &[Token]) -> Misses {
     let mut m = Misses::default();
-    for (l, &t) in logits.iter().zip(tokens) {
+    for (step, (l, &t)) in logits.iter().zip(tokens).enumerate() {
+        common::assert_finite(&format!("step {step}"), l);
         let top = argmax(l);
         if top != t as usize {
             let gap = l[top] - l[t as usize];
             m.count += 1;
-            // f32::max would drop a NaN
-            m.widest = m.widest.max(if gap.is_nan() { f32::INFINITY } else { gap });
+            m.widest = m.widest.max(gap);
         }
     }
     m

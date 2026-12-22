@@ -373,19 +373,32 @@ impl std::fmt::Display for Diff {
     }
 }
 
+/// Panics if a logit is NaN or infinite. Such a row has no top token and no
+/// distance to another row, so no comparison of it means anything.
+pub fn assert_finite(what: &str, logits: &[f32]) {
+    if let Some(at) = logits.iter().position(|x| !x.is_finite()) {
+        let bad = logits.iter().filter(|x| !x.is_finite()).count();
+        panic!(
+            "{what}: {bad} of {} logits are not finite (first at {at}: {})",
+            logits.len(),
+            logits[at]
+        );
+    }
+}
+
 /// Step by step: does `a` pick `b`'s top token, how far below `b`'s top is
 /// a miss, and the largest difference over the vocabulary.
 pub fn compare(a: &[Vec<f32>], b: &[Vec<f32>]) -> Diff {
     let mut agree = 0;
     let mut worst_gap = 0.0f32;
     let mut diffs = Vec::new();
-    for (x, y) in a.iter().zip(b) {
+    for (step, (x, y)) in a.iter().zip(b).enumerate() {
+        assert_finite(&format!("step {step}, the logits compared"), x);
+        assert_finite(&format!("step {step}, the logits compared against"), y);
         diffs.push(
             x.iter()
                 .zip(y)
                 .map(|(p, q)| (p - q).abs())
-                // f32::max would drop a NaN
-                .map(|d| if d.is_nan() { f32::INFINITY } else { d })
                 .fold(0.0f32, f32::max),
         );
         let (tx, ty) = (argmax(x), argmax(y));

@@ -32,6 +32,8 @@ const INDEX_HEADS: usize = 2;
 const INDEX_KEY: usize = 32;
 const RATIO: usize = 4;
 const TOP_K: usize = 280;
+/// The longest context the model takes.
+const CONTEXT: usize = 1024;
 const EXPERTS: usize = 8;
 const FF: usize = 64;
 const PLE_HEAD: usize = 16;
@@ -133,8 +135,9 @@ fn shape(name: &str) -> (Vec<usize>, bool, Option<f32>) {
     }
 }
 
-/// The golden tiny model's file with the sizes above and made-up weights.
-fn synthetic() -> PathBuf {
+/// The golden tiny model's file with the sizes above and made-up weights,
+/// the large matrices in Q8_0 if `quantized` (the GPU kernels need that).
+fn synthetic(quantized: bool) -> PathBuf {
     let src = goldens::dir().join("tiny-qwen4.gguf");
     let g = Gguf::open_header(&src).unwrap();
     let u = |v: usize| Value::U32(v as u32);
@@ -161,6 +164,7 @@ fn synthetic() -> PathBuf {
         ("attention.indexer.head_count", u(INDEX_HEADS)),
         ("attention.indexer.key_length", u(INDEX_KEY)),
         ("attention.indexer.top_k", u(TOP_K)),
+        ("context_length", u(CONTEXT)),
         ("ple.heads_per_ngram", u(2)),
         ("embedding_length_per_layer_input", u(PLE_HEAD)),
         ("ple.head_offsets", ints(&[0, 41, 84, 131])),
@@ -176,11 +180,19 @@ fn synthetic() -> PathBuf {
     for t in &g.tensors {
         let (dims, quant, scale) = shape(&t.name);
         let n: usize = dims.iter().product();
-        let values: Vec<f32> = match scale {
+        let mut values: Vec<f32> = match scale {
             Some(s) => (0..n).map(|_| rng.next(s)).collect(),
             None => vec![1.0; n],
         };
-        let (ty, data) = if quant {
+        // The decay is `exp(softplus(..) * a)`. In a real model `a` is
+        // `-exp(A_log)`, so the recurrent state fades; with a positive `a`
+        // it grows until it overflows. The range is `make_tiny.py`'s.
+        if t.name.ends_with("ssm_a") {
+            for v in &mut values {
+                *v = -0.5 * 16f32.powf((*v + 1.0) / 2.0);
+            }
+        }
+        let (ty, data) = if quant && quantized {
             (GgmlType(8), q8_0_bytes(&values))
         } else {
             (GgmlType::F32, f32_bytes(&values))
@@ -209,7 +221,7 @@ fn token(i: usize) -> aie_backend::Token {
 #[test]
 fn the_synthetic_model_loads_and_has_a_step_for_every_block() {
     let _serial = serial();
-    let path = synthetic();
+    let path = synthetic(true);
     let _remove = Remove(path.clone());
     let model = load(&path, LoadOptions::with_threads(2));
     let launches = model
@@ -226,7 +238,24 @@ fn the_synthetic_model_loads_and_has_a_step_for_every_block() {
     let prompt: Vec<_> = (0..6).map(token).collect();
     for tokens in [&prompt[..], &[token(6)], &[token(7)]] {
         let logits = model.forward_logits(&mut s, tokens).unwrap();
-        assert!(logits.iter().all(|x| x.is_finite()));
+        common::assert_finite("the synthetic model", &logits);
+    }
+}
+
+/// The model the GPU test compares on stays finite for its whole context, well
+/// past the length at which the indexer drops blocks. All in f32: candle's
+/// quantized product on the CPU turns a NaN in its input into a number, so
+/// with Q8_0 weights a recurrent state gone NaN does not reach the logits.
+#[test]
+fn the_synthetic_model_stays_finite_for_its_whole_context() {
+    let _serial = serial();
+    let path = synthetic(false);
+    let _remove = Remove(path.clone());
+    let model = load(&path, LoadOptions::with_threads(2));
+    let mut s = model.new_session(CONTEXT as u32);
+    for i in 0..CONTEXT {
+        let logits = model.forward_logits(&mut s, &[token(i)]).unwrap();
+        common::assert_finite(&format!("{} keys", i + 1), &logits);
     }
 }
 
@@ -276,7 +305,7 @@ mod gpu {
             eprintln!("no CUDA device: skipped");
             return;
         }
-        let path = synthetic();
+        let path = synthetic(true);
         let _remove = Remove(path.clone());
         let model = load_gpu(&path);
 
