@@ -11,12 +11,13 @@
 //!
 //! | tensor | bytes held | where |
 //! |---|---|---|
-//! | weight matrix, embeddings, experts | its size in the file | its place |
+//! | weight matrix, embeddings, experts | its size in the file (IQ4_NL embeddings: 2 bytes a value, as F16) | its place |
 //! | norm weight | `elements * 4` (it is turned into f32) | its place |
 //! | router (`ffn_gate_inp`) | `elements * 4`; on the CPU twice: the tensor and a plain `Vec<f32>` copy for one-token steps | its place (and the copy, if the place is the CPU) |
 //! | `rope_freqs.weight` (Llama) | `elements * 4`, as a `Vec<f32>` | the CPU |
 //! | PLE n-gram table (`qwen4exp`) | its size in the file, in [`Allocated::table_disk`]: never loaded, read row by row | the file |
-//! | the output head of a tied model on another place than the embeddings | the embedding matrix again | the output place |
+//! | the output head of a tied model, float embeddings (F32, F16, BF16, IQ4_NL) | `elements * 4`, candle's f32 copy | the output place |
+//! | the output head of a tied model, quantized embeddings on another place than the head | the embedding matrix again | the output place |
 //!
 //! Routed-expert stacks on disk ([`Placement::on_disk`]) are counted in
 //! [`Allocated::disk`], not in any place: the file holds them. A layer split
@@ -44,7 +45,7 @@ use crate::blocks::StateNeed;
 use crate::config::{Arch, Config};
 use crate::kv::BLOCK_SIZE;
 use crate::placement::{Place, Placement};
-use aie_gguf::{Shard, TensorInfo};
+use aie_gguf::{GgmlType, Shard, TensorInfo};
 use std::collections::BTreeMap;
 
 /// What a model holds, per place.
@@ -320,7 +321,7 @@ pub(crate) fn f32_bytes(t: &TensorInfo) -> u64 {
 pub fn predict(cfg: &Config, shards: &[Shard], placement: &Placement) -> Allocated {
     let mut a = Allocated::default();
     let mut tied = true;
-    let mut embd_bytes = 0;
+    let mut embd = None;
     for t in shards.iter().flat_map(|s| &s.gguf.tensors) {
         let Some(role) = role(cfg, &t.name) else {
             continue;
@@ -352,7 +353,7 @@ pub fn predict(cfg: &Config, shards: &[Shard], placement: &Placement) -> Allocat
                 );
                 a.add_cold(layer, per_expert, n_cold.min(cfg.n_expert));
             }
-            Role::Matrix => a.add_weights(place, t.size),
+            Role::Matrix => a.add_weights(place, loaded_bytes(t)),
             Role::Norm => a.add_weights(place, f32_bytes(t)),
             Role::Router => {
                 // only the CPU's one-job experts keep a plain host copy
@@ -366,19 +367,32 @@ pub fn predict(cfg: &Config, shards: &[Shard], placement: &Placement) -> Allocat
         }
         match t.name.as_str() {
             "output.weight" => tied = false,
-            "token_embd.weight" => embd_bytes = t.size,
+            "token_embd.weight" => embd = Some(t),
             _ => {}
         }
     }
-    // A tied model projects with the embedding matrix. Where the output
-    // head is not on the embeddings' place, the loader reads it a second time.
+    // A tied model projects with the embedding matrix. candle turns a float
+    // one into an f32 tensor for that, held besides the embeddings. A
+    // quantized one is shared, or read a second time where the output head is
+    // on another place than the embeddings.
     let out = placement.of(if cfg.arch == Arch::Qwen4Exp {
         "output_hc_norm.weight"
     } else {
         "output_norm.weight"
     });
-    if tied && out != placement.of("token_embd.weight") {
-        a.add_weights(out, embd_bytes);
+    if let Some(t) = embd.filter(|_| tied) {
+        // IQ4_NL is loaded as F16, so it is a float matrix too
+        let float = [
+            GgmlType::F32,
+            GgmlType::F16,
+            GgmlType::BF16,
+            GgmlType::IQ4_NL,
+        ];
+        if float.contains(&t.ty) {
+            a.add_weights(out, f32_bytes(t));
+        } else if out != placement.of("token_embd.weight") {
+            a.add_weights(out, t.size);
+        }
     }
     // what the layers' blocks would declare, as the loader finds when it
     // builds them (a test checks the two agree)
@@ -386,6 +400,16 @@ pub fn predict(cfg: &Config, shards: &[Shard], placement: &Placement) -> Allocat
     a.kv_per_token = state.kv_per_token;
     a.recurrent_per_seq = state.recurrent_per_seq;
     a
+}
+
+/// Bytes a matrix takes once loaded: its size in the file, except an IQ4_NL
+/// embedding matrix, which the loader turns into F16.
+fn loaded_bytes(t: &TensorInfo) -> u64 {
+    if t.name == "token_embd.weight" && t.ty == GgmlType::IQ4_NL {
+        2 * t.elements()
+    } else {
+        t.size
+    }
 }
 
 /// Count what the layers keep between steps, from what their blocks declare

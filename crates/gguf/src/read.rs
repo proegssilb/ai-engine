@@ -66,7 +66,7 @@ pub(crate) fn open(path: &Path, check_len: bool) -> Result<Gguf, Error> {
     let file = File::open(path)?;
     let len = file.metadata()?.len();
     let g = parse(BufReader::with_capacity(1 << 20, file))?;
-    let needed = g.data_offset + g.data_size();
+    let needed = g.data_offset.saturating_add(g.data_size());
     if check_len && len < needed {
         return Err(Error::Truncated {
             needed,
@@ -233,8 +233,9 @@ pub(crate) fn parse(r: impl Read) -> Result<Gguf, Error> {
             ));
         }
         expected = t
-            .offset
-            .checked_add(pad(t.size, alignment))
+            .size
+            .checked_next_multiple_of(alignment)
+            .and_then(|padded| t.offset.checked_add(padded))
             .ok_or_else(|| Error::Malformed(format!("tensor {:?} offset overflows", t.name)))?;
     }
 

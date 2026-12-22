@@ -8,7 +8,7 @@ use crate::blocks::dense_ffn::DenseFfn;
 use crate::blocks::hyper::{HyperHead, HyperMix};
 use crate::blocks::moe::{FusedMoeFfn, MoeFfn};
 use crate::blocks::moe_shared::MoeShared;
-use crate::blocks::ple::{Ple, PleTable};
+use crate::blocks::ple::{IQ4_NL_BYTES, IQ4_NL_VALUES, Ple, PleTable, RowType, dequantize_iq4_nl};
 use crate::blocks::probe::StateProbe;
 use crate::blocks::qsa::{Indexer, Qsa};
 use crate::blocks::step::{
@@ -25,10 +25,8 @@ use crate::placement::{Devices, Place, Placement};
 use crate::reader::{AdvisedFile, ReaderPool, Threaded};
 use crate::recurrent::{StateBuf, StateLayout};
 use crate::usage::Usage;
-use aie_gguf::{Shard, TensorInfo};
-use candle_core::quantized::{
-    GgmlDType, QMatMul, QTensor, ggml_file::qtensor_from_ggml, gguf_file,
-};
+use aie_gguf::{GgmlType, Shard, TensorInfo};
+use candle_core::quantized::{GgmlDType, QMatMul, QTensor, ggml_file::qtensor_from_ggml};
 use candle_core::{DType, Device, Error, Result, Tensor, bail};
 use candle_nn::{Linear, Module};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -42,20 +40,16 @@ mod owned;
 #[cfg(feature = "cuda")]
 pub use owned::{owned_decode_steps, set_owned_decode};
 
-/// One file of the model, opened for reading tensors.
-struct OpenShard {
-    file: Arc<File>,
-    content: gguf_file::Content,
-}
-
 /// Reads tensors from the model's files, by name, onto the place the
 /// placement gives them, and counts what it allocates.
 ///
 /// A model may be split over several files; each has its own tensor table
-/// and data offset (read by candle into a `Content`), and `index` says
-/// which file a tensor is in.
+/// and data offset (in its `aie_gguf` header), and `index` says which file a
+/// tensor is in. candle's own GGUF reader is not used: it refuses a whole
+/// file over one tensor of a type it lacks, such as IQ4_NL.
 struct Loader<'a> {
-    files: Vec<OpenShard>,
+    /// The files of `shards`, opened, in the same order.
+    files: Vec<Arc<File>>,
     shards: &'a [Shard],
     /// Tensor name -> index of the file that has it.
     index: HashMap<&'a str, usize>,
@@ -101,9 +95,40 @@ fn counted(moe: Moe, il: usize, usage: &Option<Arc<Usage>>) -> Moe {
     }
 }
 
-/// The bytes of one expert and of a whole stack `(experts, rows, cols)` of
-/// `dtype`. A row must be whole blocks (else expert `e` is no byte range),
-/// and nothing may overflow: the read path must not be able to panic.
+/// A tensor's dimensions as candle lists them: rows first (a GGUF table
+/// lists the innermost first).
+fn dims_of(info: &TensorInfo) -> Vec<usize> {
+    info.dims.iter().rev().map(|&d| d as usize).collect()
+}
+
+/// candle's name for the type of `info`, if it has one. IQ4_NL is handled
+/// apart, and only for the embeddings and the n-gram table.
+fn candle_type(info: &TensorInfo) -> Result<GgmlDType> {
+    Ok(match info.ty.0 {
+        0 => GgmlDType::F32,
+        1 => GgmlDType::F16,
+        2 => GgmlDType::Q4_0,
+        3 => GgmlDType::Q4_1,
+        6 => GgmlDType::Q5_0,
+        7 => GgmlDType::Q5_1,
+        8 => GgmlDType::Q8_0,
+        9 => GgmlDType::Q8_1,
+        10 => GgmlDType::Q2K,
+        11 => GgmlDType::Q3K,
+        12 => GgmlDType::Q4K,
+        13 => GgmlDType::Q5K,
+        14 => GgmlDType::Q6K,
+        15 => GgmlDType::Q8K,
+        30 => GgmlDType::BF16,
+        _ => bail!(
+            "tensor {:?} is {}: this engine cannot run that type here (IQ4_NL is \
+             supported for token_embd.weight and per_layer_token_embd.weight only)",
+            info.name,
+            info.ty
+        ),
+    })
+}
+
 /// The layer in `blk.<n>.…` (0 for any other name).
 fn layer_of(name: &str) -> usize {
     name.strip_prefix("blk.")
@@ -112,6 +137,9 @@ fn layer_of(name: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// The bytes of one expert and of a whole stack `(experts, rows, cols)` of
+/// `dtype`. A row must be whole blocks (else expert `e` is no byte range),
+/// and nothing may overflow: the read path must not be able to panic.
 fn stack_sizes(
     dtype: candle_core::quantized::GgmlDType,
     [n_expert, rows, cols]: [usize; 3],
@@ -149,13 +177,9 @@ impl<'a> Loader<'a> {
                     );
                 }
             }
-            let mut file = File::open(&shard.path)
+            let file = File::open(&shard.path)
                 .map_err(|e| Error::msg(format!("{}: {e}", shard.path.display())))?;
-            let content = gguf_file::Content::read(&mut file)?;
-            files.push(OpenShard {
-                file: Arc::new(file),
-                content,
-            });
+            files.push(Arc::new(file));
         }
         Ok(Loader {
             files,
@@ -177,16 +201,89 @@ impl<'a> Loader<'a> {
         self.shards[i].gguf.tensor(name)
     }
 
-    /// The tensor as stored (quantized or not), on `place`. Counts nothing:
-    /// the caller knows what it keeps of it.
-    fn read_at(&mut self, name: &str, place: Place) -> Result<QTensor> {
+    /// The file that has `name`, and its entry in that file's table.
+    fn entry(&self, name: &str) -> Result<(usize, &'a TensorInfo)> {
         let Some(&i) = self.index.get(name) else {
             bail!("the file has no tensor {name:?}");
         };
+        let shards = self.shards;
+        let Some(info) = shards[i].gguf.tensor(name) else {
+            bail!("{}: no tensor {name:?}", shards[i].path.display());
+        };
+        Ok((i, info))
+    }
+
+    /// Where the bytes of `info`, a tensor of file `i`, are: offset and size,
+    /// checked against the length of the file as it is now.
+    fn byte_range(&self, i: usize, info: &TensorInfo) -> Result<(u64, u64)> {
+        let path = self.shards[i].path.display();
+        let name = &info.name;
+        let offset = self.shards[i].gguf.file_offset(info);
+        let end = offset.checked_add(info.size).ok_or_else(|| {
+            Error::msg(format!("{path}: tensor {name:?} is too large to address"))
+        })?;
+        let file_len = self.files[i]
+            .metadata()
+            .map_err(|e| Error::msg(format!("{path}: {e}")))?
+            .len();
+        if end > file_len {
+            bail!(
+                "{path}: tensor {name:?} ends at byte {end}, past the end of the file ({file_len} bytes)"
+            );
+        }
+        Ok((offset, info.size))
+    }
+
+    /// The bytes of `info`, a tensor of file `i`, as stored.
+    fn read_bytes(&self, i: usize, info: &TensorInfo) -> Result<Vec<u8>> {
+        let (offset, size) = self.byte_range(i, info)?;
+        let mut bytes = vec![0u8; size as usize];
+        std::os::unix::fs::FileExt::read_exact_at(&*self.files[i], &mut bytes, offset).map_err(
+            |e| {
+                Error::msg(format!(
+                    "{}: {}: {e}",
+                    self.shards[i].path.display(),
+                    info.name
+                ))
+            },
+        )?;
+        Ok(bytes)
+    }
+
+    /// The tensor as stored (quantized or not), on `place`. Counts nothing:
+    /// the caller knows what it keeps of it. A type candle lacks is refused.
+    fn read_at(&mut self, name: &str, place: Place) -> Result<QTensor> {
+        let (i, info) = self.entry(name)?;
+        let dtype = candle_type(info)?;
         let device = self.devices.get(place)?;
-        let f = &mut self.files[i];
-        let mut reader: &File = &f.file;
-        f.content.tensor(&mut reader, name, &device)
+        let bytes = self.read_bytes(i, info)?;
+        qtensor_from_ggml(dtype, &bytes, dims_of(info), &device)
+    }
+
+    /// The embedding matrix `name` on `place`, as stored, except that IQ4_NL
+    /// (which candle lacks, and which only rows are ever read from here) is
+    /// decoded to F16 now. Counts nothing.
+    fn embeddings(&mut self, name: &str, place: Place) -> Result<QTensor> {
+        let (i, info) = self.entry(name)?;
+        if info.ty != GgmlType::IQ4_NL {
+            return self.read_at(name, place);
+        }
+        let device = self.devices.get(place)?;
+        let f16 = {
+            let bytes = self.read_bytes(i, info)?;
+            // block by block, so that the f32 values are never all in memory
+            let mut f16 = Vec::with_capacity(bytes.len() / IQ4_NL_BYTES * IQ4_NL_VALUES * 2);
+            let mut block = Vec::with_capacity(IQ4_NL_VALUES);
+            for b in bytes.as_chunks::<IQ4_NL_BYTES>().0 {
+                block.clear();
+                dequantize_iq4_nl(b, &mut block)?;
+                for &v in &block {
+                    f16.extend(half::f16::from_f32(v).to_le_bytes());
+                }
+            }
+            f16
+        };
+        qtensor_from_ggml(GgmlDType::F16, &f16, dims_of(info), &device)
     }
 
     /// An experts stack `(experts, rows, cols)` that stays in its file: where
@@ -291,43 +388,18 @@ impl<'a> Loader<'a> {
     /// against the file's table and length. Nothing is read or counted. The
     /// source reads the file plainly; see [`streaming`](Self::streaming).
     fn stack_source(&mut self, name: &str, dims: [usize; 3]) -> Result<(StackSource, usize)> {
-        let Some(&i) = self.index.get(name) else {
-            bail!("the file has no tensor {name:?}");
-        };
-        let f = &self.files[i];
+        let (i, info) = self.entry(name)?;
         let path = self.shards[i].path.display();
-        let Some(info) = f.content.tensor_infos.get(name) else {
-            bail!("{path}: no tensor {name:?}");
-        };
-        if info.shape.dims() != dims {
-            bail!(
-                "tensor {name:?} is {:?}, expected {dims:?}",
-                info.shape.dims()
-            );
+        if dims_of(info) != dims {
+            bail!("tensor {name:?} is {:?}, expected {dims:?}", dims_of(info));
         }
-        let dtype = info.ggml_dtype;
+        let dtype = candle_type(info)?;
         let [n_expert, rows, cols] = dims;
         let (_, stack_bytes) =
             stack_sizes(dtype, dims).map_err(|e| Error::msg(format!("{path}: {name:?}: {e}")))?;
-        let too_big = || Error::msg(format!("{path}: tensor {name:?} is too large to address"));
-        let offset = f
-            .content
-            .tensor_data_offset
-            .checked_add(info.offset)
-            .ok_or_else(too_big)?;
-        let end = offset.checked_add(stack_bytes as u64).ok_or_else(too_big)?;
-        let file_len = f
-            .file
-            .metadata()
-            .map_err(|e| Error::msg(format!("{path}: {e}")))?
-            .len();
-        if end > file_len {
-            bail!(
-                "{path}: tensor {name:?} ends at byte {end}, past the end of the file ({file_len} bytes)"
-            );
-        }
+        let (offset, _) = self.byte_range(i, info)?;
         let source = StackSource {
-            source: f.file.clone(),
+            source: self.files[i].clone(),
             label: format!("{path}: {name}"),
             offset,
             dtype,
@@ -341,7 +413,7 @@ impl<'a> Loader<'a> {
     /// `stack` with reads for streaming: on the reader threads, with the
     /// page cache advised away, when the model has such options.
     fn streaming(&self, mut stack: StackSource, name: &str) -> StackSource {
-        let file = self.index.get(name).map(|i| self.files[*i].file.clone());
+        let file = self.index.get(name).map(|i| self.files[*i].clone());
         if let (Some(d), Some(file)) = (&self.disk, file) {
             stack.source = Arc::new(Threaded {
                 inner: Arc::new(AdvisedFile {
@@ -468,46 +540,26 @@ impl<'a> Loader<'a> {
     /// the place the placement gives the tensor does not matter: it is never
     /// on a device.
     fn table_on_disk(&mut self, name: &str, min_rows: u64) -> Result<PleTable> {
-        let Some(&i) = self.index.get(name) else {
-            bail!("the file has no tensor {name:?}");
-        };
-        let f = &self.files[i];
+        let (i, info) = self.entry(name)?;
         let path = self.shards[i].path.display();
-        let Some(info) = f.content.tensor_infos.get(name) else {
-            bail!("{path}: no tensor {name:?}");
-        };
-        let &[n_rows, width] = info.shape.dims() else {
+        let &[n_rows, width] = &dims_of(info)[..] else {
             bail!(
                 "{path}: tensor {name:?} is {:?}, not a table",
-                info.shape.dims()
+                dims_of(info)
             );
         };
         if (n_rows as u64) < min_rows {
             bail!("{path}: tensor {name:?} has {n_rows} rows, its heads address {min_rows}");
         }
-        let dtype = info.ggml_dtype;
-        let (_, bytes) = stack_sizes(dtype, [1, n_rows, width])
-            .map_err(|e| Error::msg(format!("{path}: {name:?}: {e}")))?;
-        let too_big = || Error::msg(format!("{path}: tensor {name:?} is too large to address"));
-        let offset = f
-            .content
-            .tensor_data_offset
-            .checked_add(info.offset)
-            .ok_or_else(too_big)?;
-        let end = offset.checked_add(bytes as u64).ok_or_else(too_big)?;
-        let file_len = f
-            .file
-            .metadata()
-            .map_err(|e| Error::msg(format!("{path}: {e}")))?
-            .len();
-        if end > file_len {
-            bail!(
-                "{path}: tensor {name:?} ends at byte {end}, past the end of the file ({file_len} bytes)"
-            );
-        }
+        let dtype = if info.ty == GgmlType::IQ4_NL {
+            RowType::Iq4Nl
+        } else {
+            RowType::Candle(candle_type(info)?)
+        };
+        let (offset, bytes) = self.byte_range(i, info)?;
         let label = format!("{path}: {name}");
-        let file = f.file.clone();
-        self.alloc.add_table_disk(bytes as u64);
+        let file = self.files[i].clone();
+        self.alloc.add_table_disk(bytes);
         Ok(PleTable {
             file,
             label,
@@ -1198,7 +1250,7 @@ impl Weights {
                 drop_page_cache: disk.drop_page_cache,
             });
         }
-        let tok_embd = l.read_at("token_embd.weight", embd_place)?;
+        let tok_embd = l.embeddings("token_embd.weight", embd_place)?;
         l.alloc
             .add_weights(embd_place, tok_embd.storage_size_in_bytes() as u64);
         let tok_embd = Arc::new(tok_embd);
@@ -1220,15 +1272,29 @@ impl Weights {
         };
         let output = if l.has("output.weight") {
             l.matmul("output.weight", n_vocab, c.n_embd)?
-        } else if out_place == embd_place {
-            QMatMul::from_arc(tok_embd.clone())?
         } else {
-            // tied, but the output head is on another place than the
-            // embeddings: it needs a copy of the matrix of its own
-            let copy = l.read_at("token_embd.weight", out_place)?;
-            l.alloc
-                .add_weights(out_place, copy.storage_size_in_bytes() as u64);
-            QMatMul::from_arc(Arc::new(copy))?
+            // tied: the embedding matrix again, read a second time when the
+            // output head is on another place than the embeddings
+            let matrix = if out_place == embd_place {
+                tok_embd.clone()
+            } else {
+                Arc::new(l.embeddings("token_embd.weight", out_place)?)
+            };
+            let copy_bytes = matrix.storage_size_in_bytes() as u64;
+            let output = QMatMul::from_arc(matrix)?;
+            match &output {
+                // candle turns a float matrix (IQ4_NL is F16 by now) into a
+                // tensor of its own to multiply by it
+                QMatMul::Tensor(t) | QMatMul::TensorF16(t) => l.alloc.add_weights(
+                    out_place,
+                    (t.elem_count() * t.dtype().size_in_bytes()) as u64,
+                ),
+                QMatMul::QTensor(_) if out_place != embd_place => {
+                    l.alloc.add_weights(out_place, copy_bytes)
+                }
+                QMatMul::QTensor(_) => {}
+            }
+            output
         };
         let rope_freqs = if c.arch == Arch::Llama && l.has("rope_freqs.weight") {
             Some(l.host_f32("rope_freqs.weight", &[c.head_dim / 2])?)

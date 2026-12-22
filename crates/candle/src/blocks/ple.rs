@@ -50,6 +50,24 @@ use std::any::Any;
 use std::fs::File;
 use std::sync::Arc;
 
+/// How the rows of the table are stored: a type candle has, or IQ4_NL, which
+/// it lacks and [`dequantize_iq4_nl`] decodes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RowType {
+    Candle(GgmlDType),
+    Iq4Nl,
+}
+
+impl RowType {
+    /// (values per block, bytes per block).
+    fn block(self) -> (usize, usize) {
+        match self {
+            RowType::Candle(t) => (t.block_size().max(1), t.type_size()),
+            RowType::Iq4Nl => (IQ4_NL_VALUES, IQ4_NL_BYTES),
+        }
+    }
+}
+
 /// Rows of the n-gram table, read from the file when needed.
 pub(crate) struct PleTable {
     pub(crate) file: Arc<File>,
@@ -57,7 +75,7 @@ pub(crate) struct PleTable {
     pub(crate) label: String,
     /// Absolute offset of the first byte of the table in the file.
     pub(crate) offset: u64,
-    pub(crate) dtype: GgmlDType,
+    pub(crate) dtype: RowType,
     pub(crate) n_rows: usize,
     /// Values per row.
     pub(crate) width: usize,
@@ -66,7 +84,8 @@ pub(crate) struct PleTable {
 impl PleTable {
     /// Bytes of one row (a row is whole blocks: checked when it was opened).
     pub(crate) fn row_bytes(&self) -> usize {
-        self.width / self.dtype.block_size().max(1) * self.dtype.type_size()
+        let (values, bytes) = self.dtype.block();
+        self.width / values * bytes
     }
 
     /// The stored bytes of row `row` (not decoded) into `buf`, which must be
@@ -91,16 +110,25 @@ impl PleTable {
 
 impl PleTable {
     /// The rows `rows`, decoded to f32 on `device`: `(rows.len(), width)`.
-    /// Types: F32, F16, BF16 and every quantization candle has (Q5_0 is the
-    /// production table's). Reads one row at a time with [`read_row`](Self::read_row).
+    /// Types: F32, F16, BF16, IQ4_NL and every quantization candle has. Reads one row at a time with [`read_row`](Self::read_row).
     pub(crate) fn read_rows(&self, rows: &[usize], device: &Device) -> Result<Tensor> {
         let rb = self.row_bytes();
         let mut raw = vec![0u8; rows.len() * rb];
         for (&row, buf) in rows.iter().zip(raw.chunks_exact_mut(rb)) {
             self.read_row(row, buf)?;
         }
-        let q = qtensor_from_ggml(self.dtype, &raw, vec![rows.len(), self.width], &Device::Cpu)?;
-        q.dequantize(&Device::Cpu)?.to_device(device)
+        let shape = (rows.len(), self.width);
+        match self.dtype {
+            RowType::Candle(t) => {
+                let q = qtensor_from_ggml(t, &raw, vec![shape.0, shape.1], &Device::Cpu)?;
+                q.dequantize(&Device::Cpu)?.to_device(device)
+            }
+            RowType::Iq4Nl => {
+                let mut values = Vec::with_capacity(shape.0 * shape.1);
+                dequantize_iq4_nl(&raw, &mut values)?;
+                Tensor::from_vec(values, shape, device)
+            }
+        }
     }
 }
 
@@ -336,31 +364,32 @@ pub(crate) fn hash_rows(p: &PleConfig, ids: &[u32], g: usize) -> Vec<usize> {
     rows
 }
 
+/// Values and bytes of one IQ4_NL block.
+pub(crate) const IQ4_NL_VALUES: usize = 32;
+pub(crate) const IQ4_NL_BYTES: usize = 18;
+
+/// The values a 4-bit IQ4_NL index stands for (ggml's `kvalues_iq4nl`).
+const IQ4_NL_KVALUES: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
 /// IQ4_NL (candle has no such type): 32 values per 18-byte block, an f16
 /// scale and 16 bytes of two 4-bit indices into a table of 16 non-linear
 /// values. Low nibbles are values 0..16 of the block, high nibbles 16..32
-/// (ggml-quants.c `dequantize_row_iq4_nl`).
-#[allow(dead_code)] // the loader cannot open an IQ4_NL file yet (candle's reader refuses the type)
+/// (ggml-quants.c `dequantize_row_iq4_nl`). Appends to `out`.
 pub(crate) fn dequantize_iq4_nl(bytes: &[u8], out: &mut Vec<f32>) -> Result<()> {
-    const KVALUES: [i8; 16] = [
-        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
-    ];
-    if !bytes.len().is_multiple_of(18) {
+    if !bytes.len().is_multiple_of(IQ4_NL_BYTES) {
         bail!("IQ4_NL data of {} bytes is not whole blocks", bytes.len());
     }
-    for b in bytes.as_chunks::<18>().0 {
+    for b in bytes.as_chunks::<IQ4_NL_BYTES>().0 {
         let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
-        let (lo, hi): (Vec<_>, Vec<_>) = b[2..]
-            .iter()
-            .map(|&q| {
-                (
-                    d * f32::from(KVALUES[usize::from(q & 15)]),
-                    d * f32::from(KVALUES[usize::from(q >> 4)]),
-                )
-            })
-            .unzip();
-        out.extend(lo);
-        out.extend(hi);
+        let mut values = [0f32; IQ4_NL_VALUES];
+        let (lo, hi) = values.split_at_mut(IQ4_NL_VALUES / 2);
+        for ((&q, lo), hi) in b[2..].iter().zip(lo).zip(hi) {
+            *lo = d * f32::from(IQ4_NL_KVALUES[usize::from(q & 15)]);
+            *hi = d * f32::from(IQ4_NL_KVALUES[usize::from(q >> 4)]);
+        }
+        out.extend(values);
     }
     Ok(())
 }
@@ -398,7 +427,7 @@ mod tests {
             file: Arc::new(File::open(&path).unwrap()),
             label: "test".into(),
             offset: 5,
-            dtype: GgmlDType::F32,
+            dtype: RowType::Candle(GgmlDType::F32),
             n_rows: 3,
             width: 4,
         };
@@ -467,6 +496,36 @@ mod tests {
         assert!(dequantize_iq4_nl(&block[..17], &mut out).is_err());
     }
 
+    /// A table of IQ4_NL rows: 18 bytes per 32 values, rows read by index.
+    #[test]
+    fn iq4_nl_rows_are_read_and_decoded() {
+        let path = std::env::temp_dir().join(format!("aie-ple-iq4-{}", std::process::id()));
+        // 3 rows of 64 values (2 blocks): in row r every index is r, scale 1
+        let mut bytes = Vec::new();
+        for r in 0..3u8 {
+            for _ in 0..2 {
+                bytes.extend(0x3C00u16.to_le_bytes());
+                bytes.extend([r * 0x11; 16]);
+            }
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let table = PleTable {
+            file: Arc::new(File::open(&path).unwrap()),
+            label: "test".into(),
+            offset: 0,
+            dtype: RowType::Iq4Nl,
+            n_rows: 3,
+            width: 64,
+        };
+        assert_eq!(table.row_bytes(), 36);
+        let t = table.read_rows(&[2, 0], &Device::Cpu).unwrap();
+        assert_eq!(t.dims(), [2, 64]);
+        let v: Vec<Vec<f32>> = t.to_vec2().unwrap();
+        assert_eq!(v, [vec![-83.0; 64], vec![-127.0; 64]]);
+        assert!(table.read_rows(&[3], &Device::Cpu).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn f16_decodes() {
         assert_eq!(f16_to_f32(0x3800), 0.5);
@@ -503,7 +562,7 @@ mod tests {
                 file: Arc::new(File::open(&path).unwrap()),
                 label: "test".into(),
                 offset: 0,
-                dtype,
+                dtype: RowType::Candle(dtype),
                 n_rows: 1,
                 width,
             };
