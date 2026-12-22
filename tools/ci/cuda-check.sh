@@ -19,7 +19,8 @@ dir=$(realpath -m "${CUDA_CHECK_DIR:-target/cuda-toolkit}")
 root=$dir/root
 channel=https://conda.anaconda.org/nvidia/label/cuda-12.4.1/linux-64
 
-# 12.4 accepts the runner's gcc 13 and still targets the V100 (compute_70).
+# 12.4 targets the V100 (compute_70). It needs gcc 13 or older: set
+# NVCC_CCBIN=g++-13 where the default is newer.
 pins='8342cc8ca1d82923bf46ee42f6f61e53b7b0f16cc5189573259ab9a655b78997  cuda-nvcc-12.4.131-0.tar.bz2
 1cd8b5e46d89bef1c618fc58e7540dd113eee2e5d409554795d808b4fe6e2e2c  cuda-cudart-dev-12.4.127-0.tar.bz2
 0818bede93df28b2ab7993b591f73f6e00a680145011a4a4ad8c3fb10f0c9df2  cuda-cccl-12.4.127-0.tar.bz2'
