@@ -39,9 +39,6 @@ const PLE_HEAD: usize = 16;
 const PLE_SIZES: [u64; 4] = [41, 43, 47, 53];
 const VOCAB: usize = 512;
 
-/// The longest context the test feeds.
-const CONTEXT: usize = 1024;
-
 struct Rng(u64);
 
 impl Rng {
