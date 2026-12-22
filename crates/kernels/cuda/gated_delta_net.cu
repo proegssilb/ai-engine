@@ -10,6 +10,9 @@
 // buffer, as in ggml's replay path (each thread reads and writes only its own
 // elements); one extern "C" entry point per head size.
 //
+// Every multiply-add is written as fmaf, or as __fmul_rn where it is not
+// fused: see the crate docs, "FMA".
+//
 // Layouts (ggml's):
 //   q, k    [n_k_heads, S_v] f32: already scaled to length 1
 //   v       [n_v_heads, S_v] f32
@@ -97,20 +100,20 @@ static __device__ __forceinline__ void aie_gdn_body(
     float kv_shard = 0.0f;
 #pragma unroll
     for (int r = 0; r < rows_per_lane; r++) {
-        kv_shard += s_shard[r] * k_reg[r];
+        kv_shard = fmaf(s_shard[r], k_reg[r], kv_shard);
     }
     float kv_col = aie_segment_sum<lanes_per_col>(kv_shard);
 
     // delta[col] = (v[col] - g * kv[col]) * beta
-    float delta_col = (v_t[col] - g_val * kv_col) * beta_val;
+    float delta_col = __fmul_rn(fmaf(-g_val, kv_col, v_t[col]), beta_val);
 
     // fused: S[i][col] = g * S[i][col] + k[i] * delta[col]
     // attn[col] = (S^T @ q)[col] = sum_i S[i][col] * q[i]
     float attn_partial = 0.0f;
 #pragma unroll
     for (int r = 0; r < rows_per_lane; r++) {
-        s_shard[r]  = g_val * s_shard[r] + k_reg[r] * delta_col;
-        attn_partial += s_shard[r] * q_reg[r];
+        s_shard[r]   = fmaf(g_val, s_shard[r], __fmul_rn(k_reg[r], delta_col));
+        attn_partial = fmaf(s_shard[r], q_reg[r], attn_partial);
     }
 
     float attn_col = aie_segment_sum<lanes_per_col>(attn_partial);

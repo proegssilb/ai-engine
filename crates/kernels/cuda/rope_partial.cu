@@ -6,10 +6,11 @@
 // Copyright (c) 2023-2026 The ggml authors (text in NOTICE.llama).
 //
 // Changes: f32 in and out, contiguous [tokens, heads, head_dim]; no offset,
-// YaRN, frequency factors or set_rows fusion (cos and sin of
-// freq_scale * pos * theta_scale^j, as rope_yarn with ext_factor = 0 and
-// attn_factor = 1); extern "C" entry point. The positions are read from
-// device memory, so a recorded launch can be replayed.
+// YaRN, frequency factors or set_rows fusion; extern "C" entry point. The
+// cosines and sines are not computed here: they are read from device memory,
+// one row of n_dims / 2 values per token, which the host made in f64 (the one
+// rotation table of both decode paths), so a recorded launch can be replayed.
+// No fused multiply-add: see the crate docs, "FMA".
 //
 // Limits the Rust launch checks (cuda/owned/qwen4.rs): head_dim and n_dims
 // even, n_dims <= head_dim; block (1, 256); grid (tokens * heads,
@@ -24,9 +25,8 @@ extern "C" __global__ void aie_rope_partial_f32(const float *    x,
                                                 const int        heads,
                                                 const int        tokens,
                                                 const int        n_dims,
-                                                const uint32_t * pos,
-                                                const float      freq_scale,
-                                                const float      theta_scale) {
+                                                const float *    cos_row,   // [tokens, n_dims / 2]
+                                                const float *    sin_row) { // [tokens, n_dims / 2]
     const int i0 = 2*(blockDim.y*blockIdx.y + threadIdx.y);
 
     if (i0 >= head_dim) {
@@ -48,14 +48,12 @@ extern "C" __global__ void aie_rope_partial_f32(const float *    x,
         return;
     }
 
-    const float theta_base = pos[i2]*powf(theta_scale, i0/2.0f);
-    const float theta      = freq_scale * theta_base;
-    const float cos_theta  = cosf(theta);
-    const float sin_theta  = sinf(theta);
+    const float cos_theta = cos_row[i2 * (n_dims / 2) + i0 / 2];
+    const float sin_theta = sin_row[i2 * (n_dims / 2) + i0 / 2];
 
     const float x0 = x[idst + 0];
     const float x1 = x[idst + n_dims/2];
 
-    dst[idst + 0]          = x0 * cos_theta - x1 * sin_theta;
-    dst[idst + n_dims / 2] = x0 * sin_theta + x1 * cos_theta;
+    dst[idst + 0]          = __fsub_rn(__fmul_rn(x0, cos_theta), __fmul_rn(x1, sin_theta));
+    dst[idst + n_dims / 2] = __fadd_rn(__fmul_rn(x0, sin_theta), __fmul_rn(x1, cos_theta));
 }

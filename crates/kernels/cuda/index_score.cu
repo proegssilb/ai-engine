@@ -47,7 +47,7 @@ extern "C" __global__ void aie_index_score(const float * q,       // [heads, d]
                 const float * qh = q + (int64_t) h * d;
                 float s = 0.0f;
                 for (int i = lane; i < d; i += 32) {
-                    s += qh[i] * __half2float(k[i]);
+                    s = fmaf(qh[i], __half2float(k[i]), s);
                 }
 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) {

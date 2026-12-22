@@ -19,7 +19,9 @@
 //! decode attention then gathers: candle's choice, the positions in the
 //! order its mask reads them.
 //!
-//! **What candle's path still does:** prefill and batches.
+//! **What candle's path still does:** prefill and batches. Its decode steps
+//! launch the same kernels as these ops, so both give the same bits on one
+//! GPU and build (see aie-kernels' crate docs).
 
 use super::{Arena, AttnPlanOpt, Ctx, Weights};
 use crate::blocks::Sublayer;
@@ -170,8 +172,8 @@ pub(super) struct QsaDims {
     pub(super) ratio: usize,
     key_len: usize,
     /// The values the head's and the indexer's keys rotate.
-    rot: usize,
-    index_rot: usize,
+    pub(super) rot: usize,
+    pub(super) index_rot: usize,
     /// The indexer's query heads.
     index_heads: usize,
     /// The blocks the indexer keeps.
@@ -185,6 +187,13 @@ impl QsaDims {
     /// longest choice.
     pub(super) fn attend_pad(&self) -> usize {
         self.dense_keys.next_multiple_of(super::BUCKET)
+    }
+
+    /// The values of a step's rotation rows: cos and sin of the position
+    /// for the head's keys, the same for the indexer's, and the indexer's of
+    /// the first position of the block the step completes.
+    pub(super) fn rope_len(&self) -> usize {
+        self.rot + 2 * self.index_rot
     }
 
     /// Whether a step of the bucket of `total_pad` keys chooses blocks.
@@ -217,10 +226,10 @@ impl Model {
         self.streams * n_embd
     }
 
-    /// The `u32` upload before the pool rows: `[slot, len, position]` and the
-    /// indexer's step `[slot, pooled row, first position, block slots...]`.
+    /// The `u32` upload before the pool rows: `[slot, len]` and the
+    /// indexer's step `[slot, pooled row, block slots...]`.
     pub(super) fn u_head(&self) -> usize {
-        3 + 3 + self.qsa.map_or(0, |q| q.ratio)
+        2 + 2 + self.qsa.map_or(0, |q| q.ratio)
     }
 }
 
@@ -376,6 +385,7 @@ pub(super) fn check(
                 if qsa.is_some_and(|d| {
                     (d.ratio, d.key_len, d.index_heads, d.dense_keys)
                         != (ratio, ix.head_dim, dims.index_heads, dims.dense_keys)
+                        || (d.rot, d.index_rot) != (dims.rot, dims.index_rot)
                 }) {
                     return Err(at("another sparse-attention shape".into()));
                 }
@@ -997,6 +1007,9 @@ pub(super) fn record_op(
         }
         Op::RopePartialQ | Op::RopePartialK => {
             let q = m.qsa.ok_or_else(missing)?;
+            // the head's rows of the rotation upload come first
+            let at = wide + m.ple_layers.len() * n;
+            let half = q.rot / 2;
             let (input, out, heads) = if op == Op::RopePartialQ {
                 (qn.as_view(), qr.as_view_mut(), c.n_head)
             } else {
@@ -1005,14 +1018,13 @@ pub(super) fn record_op(
             owned::rope_partial(
                 dev,
                 input,
-                u_in.slice(2..3),
+                f_in.slice(at..at + half),
+                f_in.slice(at + half..at + 2 * half),
                 out,
                 1,
                 heads,
                 hd,
                 q.rot,
-                c.rope_base,
-                c.rope_scale,
             )?;
         }
         Op::QsaStore => {
@@ -1035,18 +1047,20 @@ pub(super) fn record_op(
             else {
                 bail!("owned decode: layer {il} has no indexer caches");
             };
+            // the block's first position, the last rows of the upload
+            let at = wide + m.ple_layers.len() * n + q.rot + q.index_rot;
+            let half = q.index_rot / 2;
             owned::with_f32(&a.indexer.k_norm, |norm| {
                 owned::index_store(
                     dev,
                     b.raw_k.as_view(),
-                    u_in.slice(3..6 + q.ratio),
+                    u_in.slice(2..4 + q.ratio),
                     norm,
                     aux,
                     pooled,
                     q.ratio,
-                    q.index_rot,
-                    c.rope_base,
-                    c.rope_scale,
+                    f_in.slice(at..at + half),
+                    f_in.slice(at + half..at + 2 * half),
                     c.rms_eps,
                 )
             })?;
@@ -1066,17 +1080,18 @@ pub(super) fn record_op(
         }
         Op::RopePartialIndexQ => {
             let q = m.qsa.ok_or_else(missing)?;
+            let at = wide + m.ple_layers.len() * n + q.rot;
+            let half = q.index_rot / 2;
             owned::rope_partial(
                 dev,
                 b.iqn.as_view(),
-                u_in.slice(2..3),
+                f_in.slice(at..at + half),
+                f_in.slice(at + half..at + 2 * half),
                 b.iqr.as_view_mut(),
                 1,
                 q.index_heads,
                 q.key_len,
                 q.index_rot,
-                c.rope_base,
-                c.rope_scale,
             )?;
         }
         Op::IndexScore => {

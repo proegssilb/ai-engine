@@ -221,11 +221,17 @@ mod gpu {
             (700, 1, 6, 4),
         ] {
             let x = rand((tokens, heads, d), 1, &dev);
-            let pos: Vec<u32> = (0..tokens).map(|i| (i * 11 + 3) as u32).collect();
-            let pos = Tensor::from_vec(pos, tokens, &dev).unwrap();
-            let got = rope_partial(&x, &pos, rot, 1e4, 1.0).unwrap().unwrap();
-            let want = reference::rope_partial(&x, &pos, rot, 1e4, 1.0).unwrap();
-            same(&got, &want, 1e-3);
+            let angles: Vec<f32> = (0..tokens * rot / 2)
+                .map(|i| (i % 97) as f32 * 0.1)
+                .collect();
+            let table = |f: fn(f32) -> f32| {
+                let v: Vec<f32> = angles.iter().map(|&a| f(a)).collect();
+                Tensor::from_vec(v, (tokens, rot / 2), &dev).unwrap()
+            };
+            let (cos, sin) = (table(f32::cos), table(f32::sin));
+            let got = rope_partial(&x, &cos, &sin, rot).unwrap().unwrap();
+            let want = reference::rope_partial(&x, &cos, &sin, rot).unwrap();
+            same(&got, &want, 1e-5);
         }
     }
 
@@ -241,21 +247,22 @@ mod gpu {
             let key = rand(d, 3, &dev);
             let norm = rand(d, 4, &dev);
             let slot = 20u32;
+            let angle = |i: usize| i as f32 * 0.3;
+            let cos = Tensor::from_iter((0..rot / 2).map(|i| angle(i).cos()), &dev).unwrap();
+            let sin = Tensor::from_iter((0..rot / 2).map(|i| angle(i).sin()), &dev).unwrap();
             let block: Vec<u32> = (0..ratio as u32).map(|i| slot - i).collect();
             // a completed block, then no block
             for row in [3u32, u32::MAX] {
-                let mut step = vec![slot, row, 4096];
+                let mut step = vec![slot, row];
                 step.extend(&block);
-                let step = Tensor::from_vec(step, 3 + ratio, &dev).unwrap();
+                let step = Tensor::from_vec(step, 2 + ratio, &dev).unwrap();
                 let (want_aux, want_pooled) = reference::index_store(
-                    &key, &step, &norm, &aux, &pooled, ratio, rot, 1e4, 1.0, 1e-6,
+                    &key, &step, &norm, &aux, &pooled, ratio, &cos, &sin, 1e-6,
                 )
                 .unwrap();
-                index_store(
-                    &key, &step, &norm, &aux, &pooled, ratio, rot, 1e4, 1.0, 1e-6,
-                )
-                .unwrap()
-                .unwrap();
+                index_store(&key, &step, &norm, &aux, &pooled, ratio, &cos, &sin, 1e-6)
+                    .unwrap()
+                    .unwrap();
                 same(&aux.to_dtype(DType::F32).unwrap(), &want_aux, 0.0);
                 same(&pooled.to_dtype(DType::F32).unwrap(), &want_pooled, 2e-3);
             }

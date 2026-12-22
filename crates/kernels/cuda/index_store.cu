@@ -11,9 +11,12 @@
 // step, read from device memory (so a recorded launch can be replayed):
 //   [0] the token's pool slot
 //   [1] the pooled row of the block it completes; >= pooled_rows for none
-//   [2] the position of that block's first token
-//   [3 .. 3 + ratio] the pool slots of the block's tokens
+//   [2 .. 2 + ratio] the pool slots of the block's tokens
 // A slot or row outside its cache writes nothing and reads as zero.
+//
+// cos_row and sin_row (n_dims / 2 values each) are the rotation of the
+// position of that block's first token, made in f64 on the host. Multiply-adds
+// are fmaf, or __fmul_rn where not fused: see the crate docs, "FMA".
 //
 // Limits the Rust launch checks: 0 < d <= 1024; n_dims even, 2..=d; one block
 // of d rounded up to 32 threads.
@@ -25,14 +28,14 @@
 #define AIE_INDEX_MAX 1024
 
 extern "C" __global__ void aie_index_store(const float * k,       // [d]
-                                           const unsigned * step, // [3 + ratio]
+                                           const unsigned * step, // [2 + ratio]
                                            const float * w,       // [d]
                                            half * aux,            // [aux_rows, d]
                                            half * pooled,         // [pooled_rows, d]
                                            const int d, const int ratio, const int n_dims,
                                            const unsigned aux_rows, const unsigned pooled_rows,
-                                           const float eps, const float freq_scale,
-                                           const float theta_scale) {
+                                           const float eps, const float * cos_row,
+                                           const float * sin_row) {
     __shared__ float mean[AIE_INDEX_MAX];
     __shared__ float inv_rms;
 
@@ -54,7 +57,7 @@ extern "C" __global__ void aie_index_store(const float * k,       // [d]
     if (j < d) {
         float sum = 0.0f;
         for (int r = 0; r < ratio; r++) {
-            const unsigned at = step[3 + r];
+            const unsigned at = step[2 + r];
             // this token's row is being written by this launch: use the value
             if (at == slot) {
                 sum += raw;
@@ -68,7 +71,7 @@ extern "C" __global__ void aie_index_store(const float * k,       // [d]
     if (j == 0) {
         float sq = 0.0f;
         for (int i = 0; i < d; i++) {
-            sq += mean[i] * mean[i];
+            sq = fmaf(mean[i], mean[i], sq);
         }
         inv_rms = rsqrtf(sq / (float) d + eps);
     }
@@ -80,14 +83,14 @@ extern "C" __global__ void aie_index_store(const float * k,       // [d]
     if (j < n_dims) {
         const int half_dims = n_dims / 2;
         const int i = j < half_dims ? j : j - half_dims;
-        const float theta = freq_scale * (step[2] * powf(theta_scale, (float) i));
-        const float c = cosf(theta);
-        const float s = sinf(theta);
-        const float x0 = mean[i] * inv_rms * w[i];
-        const float x1 = mean[i + half_dims] * inv_rms * w[i + half_dims];
-        out = j < half_dims ? x0 * c - x1 * s : x0 * s + x1 * c;
+        const float c = cos_row[i];
+        const float s = sin_row[i];
+        const float x0 = __fmul_rn(__fmul_rn(mean[i], inv_rms), w[i]);
+        const float x1 = __fmul_rn(__fmul_rn(mean[i + half_dims], inv_rms), w[i + half_dims]);
+        out = j < half_dims ? __fsub_rn(__fmul_rn(x0, c), __fmul_rn(x1, s))
+                            : __fadd_rn(__fmul_rn(x0, s), __fmul_rn(x1, c));
     } else {
-        out = mean[j] * inv_rms * w[j];
+        out = __fmul_rn(__fmul_rn(mean[j], inv_rms), w[j]);
     }
     pooled[(int64_t) row * d + j] = __float2half(out);
 }

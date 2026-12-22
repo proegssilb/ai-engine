@@ -9,7 +9,7 @@
 //! bucket and replays it.
 //!
 //! Per token, the host does: dequantize the embedding row (as the candle
-//! path), compute the rotation row, upload `[embedding | cos | sin]` and
+//! path), compute the rotation rows, upload `[embedding | cos | sin]` and
 //! `[slot, len, rows...]` into fixed device slots (two copies), replay the
 //! graph and read the logits back (one copy). The kernels see nothing that
 //! changes by value from token to token: the position's data are in the
@@ -42,6 +42,7 @@ use crate::blocks::ple::{Ple, ngram_rows};
 use crate::fused::FusedMoe;
 use crate::kv::{BlockPool, SeqKv};
 use crate::owned_steps::{self, Op, Planned, Resid, StepKind};
+use crate::owned_util::BUCKET;
 use crate::owned_util::{Lru, Switch, check_slots};
 use aie_kernels::owned::{self, AttnPlan, AttnScratch, Graph, MoeScratch};
 use candle_core::cuda::cudarc::driver::CudaSlice;
@@ -53,7 +54,6 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Keys per bucket (the attention kernels' padding).
-const BUCKET: usize = 256;
 /// The longest context the buffers are made for unless `AIE_OWNED_MAX_CTX`
 /// says otherwise (for `qwen4exp`: unless the model's file or that says
 /// otherwise); longer sequences run on candle's path.
@@ -321,7 +321,7 @@ struct Arena {
     /// Residual stream, in and out of each layer (layers alternate).
     h_a: CudaSlice<f32>,
     h_b: CudaSlice<f32>,
-    /// Inputs, uploaded per token: `[embedding | cos | sin]` and
+    /// Inputs, uploaded per token: `[embedding | PLE rows | rotation rows]` and
     /// `[slot, len, rows...]`.
     f_in: CudaSlice<f32>,
     u_in: CudaSlice<u32>,
@@ -376,13 +376,18 @@ impl Arena {
         let width = plan.q4.as_ref().map_or(c.n_embd, |q| q.wide(c.n_embd));
         let ples = plan.q4.as_ref().map_or(0, |q| q.ple_layers.len());
         let u_head = plan.q4.as_ref().map_or(2, |q| q.u_head());
+        // the rotation rows of the upload: see `Exec::run`
+        let rope_len = match plan.q4.as_ref().map(|q| q.qsa) {
+            None => c.head_dim,
+            Some(qsa) => qsa.map_or(0, |q| q.rope_len()),
+        };
         let (q_dim, kv_dim) = (c.n_head * c.head_dim, c.n_head_kv * c.head_dim);
         let rows = w.output_rows();
         let f = |n: usize| dev.alloc_zeros::<f32>(n).map_err(e);
         Ok(Arena {
             h_a: f(width)?,
             h_b: f(width)?,
-            f_in: f(width + ples * c.n_embd + c.head_dim)?,
+            f_in: f(width + ples * c.n_embd + rope_len)?,
             u_in: dev.alloc_zeros::<u32>(u_head + max_pad).map_err(e)?,
             x: f(c.n_embd)?,
             xq: dev
@@ -534,8 +539,8 @@ impl Exec {
         };
         let key = (pool.id(), total_pad, pool.state_slot(kv).unwrap_or(0));
 
-        // inputs: [embedding | PLE rows | cos | sin] and
-        // [slot, len, (position, indexer step), rows...]
+        // inputs: [embedding | PLE rows | cos and sin rows] and
+        // [slot, len, (indexer step), rows...]
         let embd = w.embed(&[token])?.flatten_all()?.to_vec1::<f32>()?;
         // every stream starts as the embedding
         let streams = self
@@ -556,9 +561,25 @@ impl Exec {
             let emb = ple.table.read_rows(&rows, &Device::Cpu)?;
             f_host.extend(emb.flatten_all()?.to_vec1::<f32>()?);
         }
-        let (cos, sin) = crate::ops::rope_row(start, c.head_dim, c.rope_base, c.rope_scale, None);
-        f_host.extend(cos);
-        f_host.extend(sin);
+        // the rotation rows, `rope_row`'s of the candle path
+        let mut row = |position: usize, dim: usize| {
+            let (cos, sin) = crate::ops::rope_row(position, dim, c.rope_base, c.rope_scale, None);
+            f_host.extend(cos);
+            f_host.extend(sin);
+        };
+        match self.plan.q4.as_ref().map(|q| q.qsa) {
+            None => row(start, c.head_dim),
+            // QSA: the head's keys, the indexer's queries, and the indexer's
+            // key of the block this token completes, at its first position
+            Some(Some(q)) => {
+                let complete = (start + 1).is_multiple_of(q.ratio);
+                let first = if complete { start + 1 - q.ratio } else { 0 };
+                row(start, q.rot);
+                row(start, q.index_rot);
+                row(first, q.index_rot);
+            }
+            Some(None) => {}
+        }
 
         let slot = pool.slot_of(kv, start);
         self.rows_host.clear();
@@ -567,18 +588,15 @@ impl Exec {
         // the pool rows the step writes or reads
         let mut touched = vec![slot];
         if let Some(q) = &self.plan.q4 {
-            let position = u32::try_from(start)
-                .map_err(|_| candle_core::Error::msg("owned decode: the context is too long"))?;
-            self.rows_host.push(position);
-            // the indexer's step: [slot, pooled row, first position, the
-            // block's slots]; a block is pooled by the token completing it
+            // the indexer's step: [slot, pooled row, the block's slots]; a
+            // block is pooled by the token completing it
             self.rows_host.push(slot);
             let ratio = q.qsa.map_or(0, |d| d.ratio);
             let complete = ratio > 0 && keys.is_multiple_of(ratio);
             let mut block = vec![slot; ratio];
-            let (mut row, mut first) = (u32::MAX, 0);
+            let mut row = u32::MAX;
             if complete {
-                first = keys - ratio;
+                let first = keys - ratio;
                 for (i, b) in block.iter_mut().enumerate() {
                     *b = pool.slot_of(kv, first + i);
                 }
@@ -595,7 +613,6 @@ impl Exec {
                 }
             }
             self.rows_host.push(row);
-            self.rows_host.push(first as u32);
             self.rows_host.extend(block);
         }
         if attention {
@@ -630,7 +647,7 @@ impl Exec {
         let attn_plan = |a: &Arena| -> Result<Option<AttnPlan>> {
             a.attn_scratch
                 .as_ref()
-                .map(|s| s.plan(&dev, attend_keys))
+                .map(|s| s.plan(attend_keys))
                 .transpose()
         };
         if self.capture_failures < MAX_CAPTURE_FAILURES && self.warm {

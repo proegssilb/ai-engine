@@ -233,8 +233,7 @@ unsafe impl Kernel for ConvStep {
 
 // ---- partial rotation ------------------------------------------------------------
 
-/// `aie_rope_partial_f32(x, dst, head_dim, heads, tokens, n_dims, pos,
-/// freq_scale, theta_scale)`.
+/// `aie_rope_partial_f32(x, dst, head_dim, heads, tokens, n_dims, cos, sin)`.
 struct RopePartial;
 
 // SAFETY: `cuda/rope_partial.cu`, `aie_rope_partial_f32`. Block (1, 256) and
@@ -244,8 +243,9 @@ struct RopePartial;
 // idst + i0 / 2 = row * head_dim + i0 and the next one (head_dim is even, so
 // below (row + 1) * head_dim); for i0 < n_dims it reads and writes idst and
 // idst + n_dims / 2, both inside the row. Over all threads these are each
-// value of each row once (n_dims even). It reads pos[row / heads], below
-// tokens.
+// value of each row once (n_dims even). It reads cos and sin at
+// (row / heads) * n_dims / 2 + i0 / 2 (i0 < n_dims), with row / heads below
+// tokens: below tokens * n_dims / 2.
 unsafe impl Kernel for RopePartial {
     const MODULE: &'static str = "aie_rope_partial";
     const PTX: &'static str = ptx::ROPE_PARTIAL;
@@ -256,9 +256,8 @@ unsafe impl Kernel for RopePartial {
         Ty::I32,
         Ty::I32,
         Ty::I32,
-        Ty::U32In,
-        Ty::F32,
-        Ty::F32,
+        Ty::F32In,
+        Ty::F32In,
     ];
 
     fn entry(&self) -> String {
@@ -281,20 +280,21 @@ unsafe impl Kernel for RopePartial {
             "rope_partial: the grid or block is wrong",
         )?;
         let n = product(&[rows, d])?;
-        Ok(vec![n, n, tokens])
+        let table = product(&[tokens, n_dims / 2])?;
+        Ok(vec![n, n, table, table])
     }
 }
 
 // ---- the indexer cache ---------------------------------------------------------------
 
 /// `aie_index_store(k, step, w, aux, pooled, d, ratio, n_dims, aux_rows,
-/// pooled_rows, eps, freq_scale, theta_scale)`.
+/// pooled_rows, eps, cos, sin)`.
 struct IndexStore;
 
 // SAFETY: `cuda/index_store.cu`, `aie_index_store`. One block of d rounded up
 // to 32 threads, at most 1024 (checked; d <= 1024, the size of its static
-// shared array). Thread j < d reads k[j], w[i] for i < d and step[0..3 +
-// ratio]; writes aux[slot * d + j] only for slot < aux_rows, reads aux[at * d
+// shared array). Thread j < d reads k[j], w[i] for i < d, step[0..2 +
+// ratio] and, for j < n_dims, cos and sin below n_dims / 2; writes aux[slot * d + j] only for slot < aux_rows, reads aux[at * d
 // + j] only for at < aux_rows, and writes pooled[row * d + j] only for row <
 // pooled_rows, whatever `step` holds. Every thread of the block reads the
 // same step[1] before the first barrier, so all or none reach the barriers.
@@ -314,8 +314,8 @@ unsafe impl Kernel for IndexStore {
         Ty::U32,
         Ty::U32,
         Ty::F32,
-        Ty::F32,
-        Ty::F32,
+        Ty::F32In,
+        Ty::F32In,
     ];
 
     fn entry(&self) -> String {
@@ -335,10 +335,12 @@ unsafe impl Kernel for IndexStore {
         )?;
         Ok(vec![
             d,
-            3 + ratio,
+            2 + ratio,
             d,
             product(&[aux_rows, d])?,
             product(&[pooled_rows, d])?,
+            n_dims / 2,
+            n_dims / 2,
         ])
     }
 }
@@ -681,20 +683,19 @@ pub fn conv_step(
     })
 }
 
-/// [`crate::qwen4::rope_partial`] into `out`; `positions` has one value per
-/// token.
+/// [`crate::qwen4::rope_partial`] into `out`; `cos` and `sin` have `rope_dim
+/// / 2` values per token.
 #[allow(clippy::too_many_arguments)]
 pub fn rope_partial(
     dev: &CudaDevice,
     x: CudaView<f32>,
-    positions: CudaView<u32>,
+    cos: CudaView<f32>,
+    sin: CudaView<f32>,
     out: CudaViewMut<f32>,
     tokens: usize,
     heads: usize,
     head_dim: usize,
     rope_dim: usize,
-    base: f32,
-    scale: f32,
 ) -> Result<()> {
     if !rope_partial_supported(head_dim, rope_dim) {
         bail!("rope_partial: unsupported sizes");
@@ -718,9 +719,8 @@ pub fn rope_partial(
             Arg::I32(to_i32(heads, "heads")?),
             Arg::I32(to_i32(tokens, "tokens")?),
             Arg::I32(to_i32(rope_dim, "rope_dim")?),
-            Arg::InU32(positions),
-            Arg::F32(scale),
-            Arg::F32(base.powf(-2.0 / rope_dim as f32)),
+            Arg::InF32(cos),
+            Arg::InF32(sin),
         ],
         cfg,
     )?;
@@ -737,11 +737,14 @@ pub fn index_store(
     aux: &Tensor,
     pooled: &Tensor,
     ratio: usize,
-    rope_dim: usize,
-    base: f32,
-    scale: f32,
+    cos: CudaView<f32>,
+    sin: CudaView<f32>,
     eps: f32,
 ) -> Result<()> {
+    let rope_dim = 2 * cos.len();
+    if sin.len() != cos.len() {
+        bail!("index_store: cos and sin differ in length");
+    }
     let (aux_rows, d) = aux.dims2()?;
     let (pooled_rows, d2) = pooled.dims2()?;
     if d2 != d || !index_store_supported(d, ratio, rope_dim) {
@@ -769,8 +772,8 @@ pub fn index_store(
                     Arg::U32(to_u32(aux_rows, "pool")?),
                     Arg::U32(to_u32(pooled_rows, "pool")?),
                     Arg::F32(eps),
-                    Arg::F32(scale),
-                    Arg::F32(base.powf(-2.0 / rope_dim as f32)),
+                    Arg::InF32(cos),
+                    Arg::InF32(sin),
                 ],
                 cfg,
             )?;
@@ -907,6 +910,7 @@ pub(crate) mod tensor {
     use super::*;
     use candle_core::cuda::cudarc::driver::CudaSlice;
     use candle_core::op::BackpropOp;
+    use candle_core::quantized::{QMatMul, QTensor};
     use candle_core::{CudaStorage, Shape, Storage};
     use qwen4::Fused;
 
@@ -1069,34 +1073,86 @@ pub(crate) mod tensor {
         Ok(Some(out))
     }
 
-    pub(crate) fn rope_partial(
-        x: &Tensor,
-        positions: &Tensor,
-        rope_dim: usize,
-        base: f32,
-        scale: f32,
-    ) -> Fused {
-        let (Some(dev), Ok((tokens, heads, d))) = (device(&[x], DType::F32), x.dims3()) else {
+    pub(crate) fn rope_partial(x: &Tensor, cos: &Tensor, sin: &Tensor, rope_dim: usize) -> Fused {
+        let (Some(dev), Ok((tokens, heads, d))) = (device(&[x, cos, sin], DType::F32), x.dims3())
+        else {
             return Ok(None);
         };
+        let table = tokens * (rope_dim / 2);
         if x.elem_count() == 0
             || !rope_partial_supported(d, rope_dim)
-            || positions.dtype() != DType::U32
-            || !positions.is_contiguous()
-            || !positions.device().same_device(x.device())
-            || positions.dims() != [tokens]
+            || cos.elem_count() != table
+            || sin.elem_count() != table
         {
             return Ok(None);
         }
-        let (storage, layout) = positions.storage_and_layout();
-        let Storage::Cuda(c) = &*storage else {
-            return Ok(None);
-        };
-        let start = layout.start_offset();
-        let pos = c.as_cuda_slice::<u32>()?.slice(start..start + tokens);
         let out = output(&dev, (tokens, heads, d), |out| {
             with_f32(x, |x| {
-                super::rope_partial(&dev, x, pos, out, tokens, heads, d, rope_dim, base, scale)
+                with_f32(cos, |cos| {
+                    with_f32(sin, |sin| {
+                        super::rope_partial(&dev, x, cos, sin, out, tokens, heads, d, rope_dim)
+                    })
+                })
+            })
+        })?;
+        Ok(Some(out))
+    }
+
+    /// `out[r] = w * x[r]` for each of the rows of `x`, one launch (two for a
+    /// quantized `w`: the row's q8_1 form first) per row: the launches of the
+    /// owned path, so the same bits.
+    pub(crate) fn matvec(w: &QMatMul, x: &Tensor) -> Fused {
+        let (Some(dev), Ok((rows, cols))) = (device(&[x], DType::F32), x.dims2()) else {
+            return Ok(None);
+        };
+        enum Weights<'a> {
+            Quantized(&'a QTensor),
+            F32(Tensor),
+        }
+        let (weights, n) = match w {
+            QMatMul::QTensor(q) => {
+                let Ok((n, c)) = q.shape().dims2() else {
+                    return Ok(None);
+                };
+                if c != cols
+                    || !super::super::matvec_supported(q.dtype())
+                    || !cols.is_multiple_of(q.dtype().block_size())
+                    || !q.device().same_device(x.device())
+                {
+                    return Ok(None);
+                }
+                (Weights::Quantized(q), n)
+            }
+            QMatMul::Tensor(t) | QMatMul::TensorF16(t) => {
+                let Ok((n, c)) = t.dims2() else {
+                    return Ok(None);
+                };
+                if c != cols || !t.device().same_device(x.device()) {
+                    return Ok(None);
+                }
+                (Weights::F32(t.to_dtype(DType::F32)?.contiguous()?), n)
+            }
+        };
+        if rows == 0 || n == 0 || cols == 0 {
+            return Ok(None);
+        }
+        let mut xq: CudaSlice<u8> = dev.alloc_zeros(super::super::q8_1_bytes(cols))?;
+        let out = output(&dev, (rows, n), |mut out| {
+            with_f32(x, |x| {
+                for r in 0..rows {
+                    let row = x.slice(r * cols..(r + 1) * cols);
+                    let to = out.slice_mut(r * n..(r + 1) * n);
+                    match &weights {
+                        Weights::Quantized(q) => {
+                            super::super::quantize_q8_1(&dev, row, xq.slice_mut(..), cols)?;
+                            super::super::matvec_q8_1(&dev, q, xq.as_view(), to, n, cols)?;
+                        }
+                        Weights::F32(w) => {
+                            super::super::matvec_f32(&dev, w, row, to, n, cols)?;
+                        }
+                    }
+                }
+                Ok(())
             })
         })?;
         Ok(Some(out))
@@ -1237,26 +1293,27 @@ pub(crate) mod tensor {
         aux: &Tensor,
         pooled: &Tensor,
         ratio: usize,
-        rope_dim: usize,
-        base: f32,
-        scale: f32,
+        cos: &Tensor,
+        sin: &Tensor,
         eps: f32,
     ) -> Fused<()> {
         let (Some(dev), Some(_), Ok((_, d)), Ok((_, d2))) = (
-            device(&[key, norm], DType::F32),
+            device(&[key, norm, cos, sin], DType::F32),
             device(&[aux, pooled], DType::F16),
             aux.dims2(),
             pooled.dims2(),
         ) else {
             return Ok(None);
         };
+        let rope_dim = 2 * cos.elem_count();
         if d2 != d
+            || sin.elem_count() != cos.elem_count()
             || !index_store_supported(d, ratio, rope_dim)
             || key.elem_count() != d
             || norm.elem_count() != d
             || step.dtype() != DType::U32
             || !step.is_contiguous()
-            || step.elem_count() != 3 + ratio
+            || step.elem_count() != 2 + ratio
             || !step.device().same_device(key.device())
             || !aux.device().same_device(key.device())
         {
@@ -1267,12 +1324,14 @@ pub(crate) mod tensor {
             return Ok(None);
         };
         let start = layout.start_offset();
-        let step = c.as_cuda_slice::<u32>()?.slice(start..start + 3 + ratio);
+        let step = c.as_cuda_slice::<u32>()?.slice(start..start + 2 + ratio);
         with_f32(key, |key| {
             with_f32(norm, |norm| {
-                super::index_store(
-                    &dev, key, step, norm, aux, pooled, ratio, rope_dim, base, scale, eps,
-                )
+                with_f32(cos, |cos| {
+                    with_f32(sin, |sin| {
+                        super::index_store(&dev, key, step, norm, aux, pooled, ratio, cos, sin, eps)
+                    })
+                })
             })
         })?;
         Ok(Some(()))

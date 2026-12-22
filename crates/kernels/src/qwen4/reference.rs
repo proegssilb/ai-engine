@@ -86,39 +86,36 @@ pub fn conv_step(
 }
 
 /// [`super::rope_partial`].
-pub fn rope_partial(
-    x: &Tensor,
-    positions: &Tensor,
-    rope_dim: usize,
-    base: f32,
-    scale: f32,
-) -> Result<Tensor> {
+pub fn rope_partial(x: &Tensor, cos: &Tensor, sin: &Tensor, rope_dim: usize) -> Result<Tensor> {
     let (tokens, heads, d) = x.dims3()?;
-    let positions: Vec<u32> = positions.to_vec1()?;
-    let mut data: Vec<f32> = x.flatten_all()?.to_vec1()?;
-    if positions.len() != tokens {
+    let half = rope_dim / 2;
+    let cos: Vec<f32> = cos.flatten_all()?.to_vec1()?;
+    let sin: Vec<f32> = sin.flatten_all()?.to_vec1()?;
+    if cos.len() != tokens * half || sin.len() != cos.len() {
         bail!(
-            "rope_partial: {} positions, {tokens} tokens",
-            positions.len()
+            "rope_partial: {} cosines, {tokens} tokens of {half}",
+            cos.len()
         );
     }
-    let half = rope_dim / 2;
+    let mut data: Vec<f32> = x.flatten_all()?.to_vec1()?;
     for (i, head) in data.chunks_mut(d).enumerate() {
-        rotate(&mut head[..2 * half], positions[i / heads], base, scale);
+        let at = (i / heads) * half;
+        rotate(
+            &mut head[..2 * half],
+            &cos[at..at + half],
+            &sin[at..at + half],
+        );
     }
     Tensor::from_vec(data, (tokens, heads, d), x.device())
 }
 
-/// Rotate all of `x`, halves paired, to `position`.
-fn rotate(x: &mut [f32], position: u32, base: f32, scale: f32) {
+/// Rotate all of `x`, halves paired, by the table row `cos`, `sin`.
+fn rotate(x: &mut [f32], cos: &[f32], sin: &[f32]) {
     let half = x.len() / 2;
-    let step = f64::from(base).powf(-2.0 / x.len() as f64);
     for j in 0..half {
-        let angle = (f64::from(position) * step.powi(j as i32) * f64::from(scale)) as f32;
-        let (sin, cos) = angle.sin_cos();
         let (a, b) = (x[j], x[j + half]);
-        x[j] = a * cos - b * sin;
-        x[j + half] = a * sin + b * cos;
+        x[j] = a * cos[j] - b * sin[j];
+        x[j + half] = a * sin[j] + b * cos[j];
     }
 }
 
@@ -132,9 +129,8 @@ pub fn index_store(
     aux: &Tensor,
     pooled: &Tensor,
     ratio: usize,
-    rope_dim: usize,
-    base: f32,
-    scale: f32,
+    cos: &Tensor,
+    sin: &Tensor,
     eps: f32,
 ) -> Result<(Tensor, Tensor)> {
     let round = |t: &Tensor| t.to_dtype(DType::F16)?.to_dtype(DType::F32);
@@ -142,6 +138,8 @@ pub fn index_store(
     let (pooled_rows, _) = pooled.dims2()?;
     let step: Vec<u32> = step.to_vec1()?;
     let norm: Vec<f32> = norm.to_vec1()?;
+    let cos: Vec<f32> = cos.to_vec1()?;
+    let sin: Vec<f32> = sin.to_vec1()?;
     let mut new_aux: Vec<Vec<f32>> = round(aux)?.to_vec2()?;
     let mut new_pooled: Vec<Vec<f32>> = round(pooled)?.to_vec2()?;
     let slot = step[0] as usize;
@@ -152,7 +150,7 @@ pub fn index_store(
     let row = step[1] as usize;
     if row < pooled_rows {
         let mut mean = vec![0f32; d];
-        for &at in &step[3..3 + ratio] {
+        for &at in &step[2..2 + ratio] {
             let values = if at == step[0] {
                 &raw
             } else if (at as usize) < aux_rows {
@@ -167,7 +165,7 @@ pub fn index_store(
         mean.iter_mut().for_each(|m| *m /= ratio as f32);
         let inv = 1.0 / (mean.iter().map(|m| m * m).sum::<f32>() / d as f32 + eps).sqrt();
         let mut out: Vec<f32> = mean.iter().zip(&norm).map(|(m, w)| m * inv * w).collect();
-        rotate(&mut out[..rope_dim], step[2], base, scale);
+        rotate(&mut out[..2 * cos.len()], &cos, &sin);
         new_pooled[row] = round(&Tensor::from_vec(out, d, key.device())?)?.to_vec1()?;
     }
     let tensor = |v: Vec<Vec<f32>>, rows| Tensor::from_vec(v.concat(), (rows, d), key.device());

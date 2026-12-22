@@ -29,9 +29,7 @@ use super::{
     decode_fattn_supported, decode_parallel_blocks, decode_tile_scalars, fattn_device_ok,
     moe_quant, ptx, require,
 };
-use crate::launch::{
-    Arg, Kernel, Ty, block, grid, int, launch, max_blocks_per_sm, multiprocessor_count, product,
-};
+use crate::launch::{Arg, Kernel, Ty, block, grid, int, launch, product};
 use candle_core::cuda::CudaDevice;
 use candle_core::cuda::WrapErr;
 use candle_core::cuda::cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
@@ -831,29 +829,16 @@ impl AttnScratch {
     }
 
     /// The plan of the bucket of `keys` keys (its `total_pad` is `keys`
-    /// rounded up to a multiple of 256). Asks the driver about occupancy, so
-    /// call it before capturing a graph, not while capturing.
-    pub fn plan(&self, dev: &CudaDevice, keys: usize) -> Result<AttnPlan> {
+    /// rounded up to a multiple of 256).
+    pub fn plan(&self, keys: usize) -> Result<AttnPlan> {
         let total_pad = keys.max(1).next_multiple_of(FATTN_KV_PAD);
         if total_pad > self.max_pad {
             bail!("owned attention: {keys} keys is more than the buffers hold");
         }
-        let (warps, nbatch) = decode_config(self.dim, self.f16).expect("checked in new");
-        let tile = DecodeTile {
-            dim: self.dim,
-            f16: self.f16,
-        };
-        let max_blocks = max_blocks_per_sm(dev, &tile, 32 * warps)?;
-        let n_sm = multiprocessor_count(dev)?;
-        let parallel_blocks = decode_parallel_blocks(
-            max_blocks.max(1),
-            n_sm.max(1),
-            self.n_head / super::FATTN_COLS2,
-            total_pad / nbatch,
-        );
+        let (_, nbatch) = decode_config(self.dim, self.f16).expect("checked in new");
         Ok(AttnPlan {
             total_pad,
-            parallel_blocks,
+            parallel_blocks: decode_parallel_blocks(total_pad / nbatch),
         })
     }
 

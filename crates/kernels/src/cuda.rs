@@ -5,10 +5,7 @@
 
 #![allow(unsafe_code)]
 
-use crate::launch::{
-    Arg, Kernel, Ty, block, divisor, grid, int, launch, max_blocks_per_sm, multiprocessor_count,
-    product, take,
-};
+use crate::launch::{Arg, Kernel, Ty, block, divisor, grid, int, launch, product, take};
 use candle_core::backend::BackendStorage;
 use candle_core::cuda::CudaDevice;
 use candle_core::cuda::cudarc::driver::LaunchConfig;
@@ -1724,10 +1721,9 @@ fn decode_config(dim: usize, f16: bool) -> Option<(usize, usize)> {
     }
 }
 
-/// Whether the decode attention kernels themselves take this shape. Wider
-/// than [`fattn_supported`], which is also about the prefill kernels: they
-/// have no head size 256, so candle's path (`decode_attention_supported`)
-/// does not use it either.
+/// Whether the decode attention kernels take this shape. Wider than
+/// [`fattn_supported`], which is also about the prefill kernels: they have no
+/// head size 256.
 pub(crate) fn decode_fattn_supported(n_head: usize, n_kv: usize, dim: usize) -> bool {
     n_kv > 0 && n_head.is_multiple_of(FATTN_COLS2 * n_kv) && decode_config(dim, true).is_some()
 }
@@ -2094,32 +2090,18 @@ unsafe impl Kernel for DecodeCombine {
     }
 }
 
-/// llama.cpp's choice of how many blocks share one output tile's keys (`launch_fattn`,
-/// without stream-k): the occupancy limit, capped by the number of key
-/// tiles, then raised while that fills the waves of blocks better. At least
-/// 2, because the combine step is always run.
-fn decode_parallel_blocks(
-    max_blocks_per_sm: usize,
-    n_sm: usize,
-    n_tiles: usize,
-    key_tiles: usize,
-) -> usize {
-    let per_wave = n_sm * max_blocks_per_sm;
-    let first = max_blocks_per_sm.min(key_tiles);
-    let (mut best, mut waves_best, mut efficiency_best) = (first, 0, 0);
-    for test in first..=key_tiles {
-        let total = n_tiles * test;
-        let waves = total.div_ceil(per_wave);
-        let efficiency = 100 * total / (waves * per_wave);
-        if efficiency_best >= 95 && waves > waves_best {
-            break;
-        }
-        if efficiency > efficiency_best {
-            (waves_best, efficiency_best, best) = (waves, efficiency, test);
-        }
-    }
-    best.clamp(2, key_tiles.max(2))
+/// How many blocks share the keys of one output tile. The partial sums are
+/// added in an order this sets, so the bits of the output depend on it: it is
+/// a function of the number of key tiles (the key bucket) alone, never of the
+/// device's occupancy or multiprocessor count or of how many sequences run
+/// together. One block per key tile, at most [`MAX_PARALLEL_BLOCKS`], and at
+/// least 2, because the combine step is always run.
+pub(crate) fn decode_parallel_blocks(key_tiles: usize) -> usize {
+    key_tiles.clamp(2, MAX_PARALLEL_BLOCKS)
 }
+
+/// The most blocks of [`decode_parallel_blocks`].
+const MAX_PARALLEL_BLOCKS: usize = 32;
 
 /// The arguments of [`DecodeTile`] after its pointers (index 9 on), for
 /// `seqs` sequences padded to `total_pad` keys.
@@ -2301,18 +2283,9 @@ pub(crate) fn decode_attention(
         },
     )?)?;
 
-    // llama.cpp's launch_fattn: how many blocks share the keys of a tile
     let tile = DecodeTile { dim, f16 };
-    let threads = 32 * warps;
-    let max_blocks = max_blocks_per_sm(&dev, &tile, threads)?;
-    let n_sm = multiprocessor_count(&dev)?;
     let tiles_z = (n_head / FATTN_COLS2) * seqs;
-    let parallel_blocks = decode_parallel_blocks(
-        max_blocks.max(1),
-        n_sm.max(1),
-        tiles_z,
-        total_pad / nbatch_fa,
-    );
+    let parallel_blocks = decode_parallel_blocks(total_pad / nbatch_fa);
     let parallel_u = u32::try_from(parallel_blocks)
         .ok()
         .filter(|p| *p <= 65_535)
@@ -3015,18 +2988,12 @@ mod tests {
         assert_eq!(fattn_shared_bytes(96), None);
     }
 
-    /// The block counts of llama.cpp's `launch_fattn` for the shapes of one
-    /// decoding sequence (Qwen3-30B-A3B: 32 heads, 4 kv heads) on 80 SMs.
+    /// The split of one tile's keys depends on the key tiles alone.
     #[test]
-    fn parallel_blocks_follow_llama_cpp() {
-        // 4 tiles, 2 blocks per SM: 160 blocks per wave. 4 * 40 fills it
-        // exactly, but only 65 key tiles exist
-        assert_eq!(decode_parallel_blocks(2, 80, 4, 65), 40);
-        assert_eq!(decode_parallel_blocks(2, 80, 4, 4), 4);
-        // never fewer than two (the combine step always runs)
-        assert_eq!(decode_parallel_blocks(1, 80, 4, 2), 2);
-        // many tiles already fill the waves: no more blocks than the occupancy
-        assert_eq!(decode_parallel_blocks(2, 80, 4096, 4), 2);
+    fn parallel_blocks_follow_the_key_bucket() {
+        assert_eq!(decode_parallel_blocks(1), 2);
+        assert_eq!(decode_parallel_blocks(4), 4);
+        assert_eq!(decode_parallel_blocks(65), 32);
     }
 
     #[test]

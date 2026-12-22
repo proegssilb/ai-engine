@@ -33,7 +33,7 @@ extern "C" __global__ void aie_owned_matvec_f32(const float *__restrict__ w,
     const float *wr = w + (int64_t) row * cols;
     float sum = 0.0f;
     for (int c = threadIdx.x; c < cols; c += 32) {
-        sum += wr[c] * x[c];
+        sum = fmaf(wr[c], x[c], sum);
     }
 #pragma unroll
     for (int m = 16; m > 0; m >>= 1) {

@@ -76,6 +76,10 @@ pub(crate) fn check_slots(
     Ok(())
 }
 
+/// Decode attention's keys are padded to a multiple of this: the step's
+/// bucket. The decode kernels' sums depend on it.
+pub(crate) const BUCKET: usize = 256;
+
 /// The most keys (the new one included) for which QSA's indexer keeps every
 /// token, so that sparse attention is dense attention: a query sees the
 /// `keys / ratio` complete blocks, keeps the best `top_k / ratio` of them and

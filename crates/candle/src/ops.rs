@@ -2,6 +2,8 @@
 //! embeddings, attention, activations.
 
 use crate::config::Activation;
+use candle_core::Module;
+use candle_core::quantized::QMatMul;
 use candle_core::{DType, Device, Result, Tensor};
 
 /// RMS normalization over the last axis, times the weight `w`:
@@ -9,6 +11,42 @@ use candle_core::{DType, Device, Result, Tensor};
 pub fn rms_norm(x: &Tensor, w: &Tensor, eps: f32) -> Result<Tensor> {
     // candle's fused kernel needs a contiguous input
     candle_nn::ops::rms_norm(&x.contiguous()?, w, eps)
+}
+
+/// Whether a step's ops go to our kernels, the ones the owned decode path
+/// launches. Only for a decode step (every sequence adds one token), on a
+/// GPU with the kernels on. That is the bit-exact reference of the owned
+/// path: same GPU, same build, same PTX. Without it (kernels off, CPU,
+/// prefill) the ops are candle's own: a check of the math, not of the bits.
+pub(crate) fn on_kernels(decode: bool, x: &Tensor) -> bool {
+    decode && x.device().is_cuda() && aie_kernels::enabled()
+}
+
+/// `w * x[r]` for each row of `x`, `(rows, cols)`. With `kernels`, by the
+/// owned path's launches (see `aie_kernels::qwen4::matvec`) instead of
+/// candle's matmul or cuBLAS; candle's for the matrices they don't take.
+pub(crate) fn matvec(w: &QMatMul, x: &Tensor, kernels: bool) -> Result<Tensor> {
+    if kernels && let Some(y) = aie_kernels::qwen4::matvec(w, &x.contiguous()?)? {
+        return Ok(y);
+    }
+    w.forward(x)
+}
+
+/// `act(gate) * up`, the inner product of a gated feed-forward block; with
+/// `kernels`, SiLU is the kernel's (one launch, as the owned path).
+pub(crate) fn gated(gate: &Tensor, up: &Tensor, act: Activation, kernels: bool) -> Result<Tensor> {
+    if kernels
+        && matches!(act, Activation::Silu)
+        && let Some(y) = aie_kernels::qwen4::elementwise(
+            aie_kernels::qwen4::Op::SiluMul,
+            &gate.contiguous()?,
+            Some(&up.contiguous()?),
+            None,
+        )?
+    {
+        return Ok(y);
+    }
+    activate(gate, act)? * up
 }
 
 /// The activation of the feed-forward gate.
@@ -30,16 +68,14 @@ pub fn rope_row(
     freq_factors: Option<&[f32]>,
 ) -> (Vec<f32>, Vec<f32>) {
     let half = head_dim / 2;
-    let step = base.powf(-2.0 / head_dim as f32);
     let mut cos = Vec::with_capacity(half);
     let mut sin = Vec::with_capacity(half);
-    let mut theta = position as f32;
     for i in 0..half {
-        let factor = freq_factors.map_or(1.0, |f| f[i]);
-        let angle = (theta / factor) * scale;
-        cos.push(angle.cos());
-        sin.push(angle.sin());
-        theta *= step;
+        let freq = f64::from(base).powf(-2.0 * i as f64 / head_dim as f64);
+        let factor = freq_factors.map_or(1.0, |f| f64::from(f[i]));
+        let angle = position as f64 * freq / factor * f64::from(scale);
+        cos.push(angle.cos() as f32);
+        sin.push(angle.sin() as f32);
     }
     (cos, sin)
 }
@@ -48,11 +84,12 @@ pub fn rope_row(
 /// `(positions.len(), head_dim / 2)`. The positions need not follow each
 /// other: a batch of several sequences has a different position per row.
 ///
-/// This follows ggml's RoPE (`ggml_rope_cache_init`) step for step: the
-/// angle of pair `i` at position `p` is `p * scale * base^(-2i/head_dim)`,
-/// found by multiplying a running value by `base^(-2/head_dim)` in f32, and
-/// divided by the model's per-pair frequency factor when it has one
-/// (Llama 3's `rope_freqs.weight`).
+/// The angle of pair `i` at position `p` is `p * scale * base^(-2i/head_dim)`,
+/// divided by the model's per-pair frequency factor when it has one (Llama
+/// 3's `rope_freqs.weight`). Computed in f64 (ggml multiplies a running f32,
+/// which drifts with `i`), then rounded once. This is the only place the
+/// angles are made: the candle path, the owned decode path and the rotation
+/// kernels all read these numbers.
 pub fn rope_tables_at(
     positions: &[usize],
     head_dim: usize,

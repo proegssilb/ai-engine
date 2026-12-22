@@ -569,23 +569,6 @@ pub(crate) fn launch<K: Kernel>(
     Ok(outs)
 }
 
-/// How many blocks of `threads` threads (and no dynamic shared memory) of
-/// `kernel` the device runs at once on one multiprocessor: what llama.cpp's
-/// `launch_fattn` asks `cudaOccupancyMaxActiveBlocksPerMultiprocessor`.
-pub(crate) fn max_blocks_per_sm<K: Kernel>(
-    dev: &CudaDevice,
-    kernel: &K,
-    threads: usize,
-) -> Result<usize> {
-    let func = dev.get_or_load_custom_func(&kernel.entry(), kernel.module(), kernel.ptx())?;
-    let threads = u32::try_from(threads)
-        .map_err(|_| candle_core::Error::msg("occupancy: too many threads"))?;
-    let blocks = func
-        .occupancy_max_active_blocks_per_multiprocessor(threads, 0, None)
-        .w()?;
-    Ok(blocks as usize)
-}
-
 /// The number of multiprocessors of the device.
 pub(crate) fn multiprocessor_count(dev: &CudaDevice) -> Result<usize> {
     let n = dev

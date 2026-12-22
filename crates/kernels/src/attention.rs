@@ -67,6 +67,24 @@ pub fn decode_attention_supported(
     false
 }
 
+/// Whether [`decode_attention`] takes heads of this shape on this device:
+/// wider than [`decode_attention_supported`], which is also about the prefill
+/// kernels (those have no head size 256, the decode kernels do).
+pub fn decode_attention_takes(
+    device: &candle_core::Device,
+    n_head: usize,
+    n_kv: usize,
+    dim: usize,
+) -> bool {
+    #[cfg(feature = "cuda")]
+    if crate::enabled() {
+        return crate::cuda::fattn_device_ok(device)
+            && crate::cuda::decode_fattn_supported(n_head, n_kv, dim);
+    }
+    let _ = (device, n_head, n_kv, dim);
+    false
+}
+
 /// Attention of `n` queries over a causal prefix, on llama.cpp's
 /// tensor-core flash attention (prefill; the keys and values are made
 /// contiguous by the caller's gather, then converted to F16 for the kernel).
@@ -135,7 +153,7 @@ fn supported(
     let (Ok((seqs, n_head, dim)), Ok((slots, n_kv, dk))) = (q.dims3(), k.dims3()) else {
         return false;
     };
-    crate::cuda::fattn_supported(n_head, n_kv, dim)
+    crate::cuda::decode_fattn_supported(n_head, n_kv, dim)
         && crate::cuda::fattn_device_ok(q.device())
         && dk == dim
         && v.dims3().ok() == Some((slots, n_kv, dim))
