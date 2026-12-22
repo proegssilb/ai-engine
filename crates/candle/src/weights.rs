@@ -10,7 +10,7 @@ use crate::blocks::moe::{FusedMoeFfn, MoeFfn};
 use crate::blocks::moe_shared::MoeShared;
 use crate::blocks::ple::{IQ4_NL_BYTES, IQ4_NL_VALUES, Ple, PleTable, RowType, dequantize_iq4_nl};
 use crate::blocks::probe::StateProbe;
-use crate::blocks::qsa::{Indexer, Qsa};
+use crate::blocks::qsa::{self, Indexer, Qsa};
 use crate::blocks::step::{
     DecodeGroup, DecodeTables, Phase, SeqTables, Span, StepCx, StepTiming, Tables,
 };
@@ -618,7 +618,7 @@ pub(crate) fn declared_state(c: &Config, il: usize) -> Vec<StateNeed> {
         StateNeed::Kv {
             n_kv_head: c.n_head_kv,
             head_dim: c.head_dim,
-            aux_width: q.indexer.head_dim,
+            aux_width: qsa::aux_width(q.indexer.head_dim, q.compress_ratios[il]),
         }
     });
     needs
@@ -1479,8 +1479,9 @@ impl Weights {
     }
 
     /// A pool of `n_blocks` blocks of KV cache, with each layer's part on
-    /// the layer's own device. All of it is allocated now.
-    pub fn new_pool(&self, n_blocks: usize) -> Result<BlockPool> {
+    /// the layer's own device, and recurrent state for up to `state_seqs`
+    /// sequences. All of it is allocated now.
+    pub fn new_pool(&self, n_blocks: usize, state_seqs: usize) -> Result<BlockPool> {
         let _gate = GATE.read().unwrap_or_else(|e| e.into_inner());
         let devices: Vec<&Device> = self.homes.iter().map(|p| self.device(*p)).collect();
         // only the layers with a block that declares a KV need get storage
@@ -1506,13 +1507,21 @@ impl Weights {
             buffers: self.layers.iter().map(state_buffers).collect(),
             devices: devices.iter().map(|d| (*d).clone()).collect(),
         };
-        // a sparse-attention layer also caches one indexer key per position
+        // a sparse-attention layer also caches one indexer key per position,
+        // and the pooled key of each complete block
         let aux: Vec<usize> = self
             .layers
             .iter()
             .map(|l| l.find::<Qsa>().map_or(0, |q| q.indexer.head_dim))
             .collect();
-        Ok(pool.with_aux(&aux)?.with_state(layout))
+        let ratios: Vec<usize> = self
+            .layers
+            .iter()
+            .map(|l| l.find::<Qsa>().map_or(0, |q| q.compress_ratio))
+            .collect();
+        pool.with_aux(&aux)?
+            .with_pooled(&ratios)?
+            .with_state(layout, state_seqs)
     }
 
     /// Test hook: the QSA block of `layer`'s sublayer `sub`.
@@ -1771,6 +1780,15 @@ impl Weights {
         }
         if spans.is_empty() {
             return Ok(Vec::new());
+        }
+        if pool.has_state() {
+            let new = work.iter().filter(|w| !w.kv.has_state()).count();
+            if new > pool.free_state_slots() {
+                bail!(
+                    "no room for the recurrent state of {new} more sequences ({} free)",
+                    pool.free_state_slots()
+                );
+            }
         }
         // all the room is taken before any work is done; if one sequence
         // does not fit, the others give back what they took

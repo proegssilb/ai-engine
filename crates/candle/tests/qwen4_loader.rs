@@ -254,7 +254,8 @@ fn a_hybrid_placement_keeps_the_shared_expert_with_its_layer() {
 }
 
 /// Only the attention layers keep K and V, and the sparse-attention layers
-/// also the indexer's raw keys (one aux row of `indexer.head_dim` a token).
+/// also the indexer's raw keys (one aux row of `indexer.head_dim` a token)
+/// and pooled keys (one such row per block of `compress_ratio` tokens).
 #[test]
 fn only_attention_layers_count_kv() {
     let _serial = serial();
@@ -263,7 +264,10 @@ fn only_attention_layers_count_kv() {
     let q = c.qwen4.as_ref().unwrap();
     let n_attn = q.recurrent.iter().filter(|r| !**r).count() as u64;
     assert!(n_attn > 0 && (n_attn as usize) < c.n_layer);
-    let per_layer = (2 * (c.n_head_kv * c.head_dim) + q.indexer.head_dim) as u64 * 4;
+    let ratio = q.compress_ratios[q.recurrent.iter().position(|r| !r).unwrap()];
+    assert_eq!(16 % ratio, 0, "the tiny model's blocks divide the pool's");
+    let indexer = q.indexer.head_dim + q.indexer.head_dim.div_ceil(ratio);
+    let per_layer = (2 * (c.n_head_kv * c.head_dim) + indexer) as u64 * 4;
     let kv = aie_candle::kv_per_token(c, &Placement::single(Place::Cpu));
     assert_eq!(kv[&Place::Cpu], n_attn * per_layer);
     assert_eq!(m.allocated().kv_per_token, kv);

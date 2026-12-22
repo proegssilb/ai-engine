@@ -16,6 +16,7 @@
 
 use super::step::StepCx;
 use super::{Block, StateNeed};
+use crate::kv::{BLOCK_SIZE, pooled_stride};
 use crate::ops;
 use candle_core::quantized::QMatMul;
 use candle_core::{Device, Result, Tensor};
@@ -106,35 +107,23 @@ impl Qsa {
         }
     }
 
-    /// The indexer's pooled keys of the complete blocks among the first
-    /// `total` tokens of a sequence, `(total / ratio, key_length)`, or
-    /// `None` when there is no complete block yet.
-    ///
-    /// `raw` holds every token's raw key, `(total, key_length)`. A block's
-    /// key is the mean of its raw keys, normed, then rotated to the
-    /// position of the block's first token, and rounded to f16: llama.cpp
-    /// keeps the pooled keys (like the raw ones) in an f16 cache. This is recomputed from the raw
-    /// keys at every step, which costs O(total * key_length) per layer
-    /// and step; caching the pooled keys too would make a decode step O(1)
-    /// but needs a second cache row per block.
-    fn pooled_keys(&self, raw: &Tensor, total: usize) -> Result<Option<Tensor>> {
+    /// The indexer's pooled keys of some complete blocks, `(n, key_length)`,
+    /// from their tokens' raw keys, `(n * ratio, key_length)`; `first` is
+    /// the first block's number. A block's key is the mean of its raw keys,
+    /// normed, then rotated to the position of the block's first token, and
+    /// rounded to f16: llama.cpp keeps the pooled keys (like the raw ones) in
+    /// an f16 cache. So does the pool, and a block is pooled once, by the
+    /// step that completes it.
+    fn pool_keys(&self, raw: &Tensor, first: usize) -> Result<Tensor> {
         let ratio = self.compress_ratio;
-        let n_blocks = total / ratio;
-        if n_blocks == 0 {
-            return Ok(None);
-        }
+        let n_blocks = raw.dim(0)? / ratio;
         let ix = &self.indexer;
-        let mean = (raw
-            .narrow(0, 0, n_blocks * ratio)?
-            .reshape((n_blocks, ratio, ix.head_dim))?
-            .sum(1)?
-            / ratio as f64)?;
+        let mean = (raw.reshape((n_blocks, ratio, ix.head_dim))?.sum(1)? / ratio as f64)?;
         let normed = ops::rms_norm(&mean, &ix.k_norm, self.rms_eps)?;
-        let firsts: Vec<usize> = (0..n_blocks).map(|b| b * ratio).collect();
+        let firsts: Vec<usize> = (first..first + n_blocks).map(|b| b * ratio).collect();
         // (n_blocks, d) -> (1, 1, n_blocks, d)
         let rotated = self.rotate(&normed.reshape((1, 1, n_blocks, ix.head_dim))?, &firsts)?;
-        let pooled = rotated.reshape((n_blocks, ix.head_dim))?;
-        Ok(Some(ops::round_f16(&pooled)?))
+        ops::round_f16(&rotated.reshape((n_blocks, ix.head_dim))?)
     }
 
     /// The positions each of `n` queries (the first at position `start`)
@@ -205,6 +194,12 @@ impl Qsa {
     }
 }
 
+/// Cached indexer values per token: the raw key, and its share of the pooled
+/// keys (one row for every `ratio` pool rows, see `kv::pooled_stride`).
+pub(crate) fn aux_width(key_length: usize, ratio: usize) -> usize {
+    key_length + key_length.div_ceil(pooled_stride(BLOCK_SIZE, ratio))
+}
+
 /// An additive mask `(n, total)`: 0 at the positions each row of `sel`
 /// (`(n, width)`, -1 for none) lists, minus infinity elsewhere.
 fn selection_mask(sel: &[i64], width: usize, total: usize, device: &Device) -> Result<Tensor> {
@@ -224,14 +219,15 @@ impl Block for Qsa {
     }
 
     /// The keys and values, like any attention. The indexer's raw keys, one
-    /// per token, live in the pool's aux rows of this layer (see
-    /// `BlockPool::with_aux`, sized by `Weights::new_pool`); `aux_width`
-    /// declares them for memory accounting.
+    /// per token, live in the pool's aux rows of this layer, and their means,
+    /// one per block, in its pooled rows (see `BlockPool::with_aux` and
+    /// `with_pooled`, sized by `Weights::new_pool`); `aux_width` declares both
+    /// for memory accounting.
     fn state(&self) -> StateNeed {
         StateNeed::Kv {
             n_kv_head: self.n_kv_head,
             head_dim: self.head_dim,
-            aux_width: self.indexer.head_dim,
+            aux_width: aux_width(self.indexer.head_dim, self.compress_ratio),
         }
     }
 
@@ -290,9 +286,23 @@ impl Block for Qsa {
             cx.pool.write_aux(il, w.kv, start, &part(&raw_k, 0)?)?;
             let runs = cx.pool.runs(w.kv, total);
             let (k_all, v_all) = cx.pool.gather(il, &runs)?;
-            let raw_all = cx.pool.gather_aux(il, &runs)?;
 
-            let pooled = self.pooled_keys(&raw_all, total)?;
+            // pool the blocks these tokens complete, then read them all
+            let ratio = self.compress_ratio;
+            let (done, complete) = (start / ratio, total / ratio);
+            if complete > done {
+                let raw = cx
+                    .pool
+                    .gather_aux_range(il, w.kv, done * ratio, complete * ratio)?;
+                let new = self.pool_keys(&raw, done)?;
+                for b in done..complete {
+                    let row = new.narrow(0, b - done, 1)?;
+                    cx.pool.write_pooled(il, w.kv, (b + 1) * ratio - 1, &row)?;
+                }
+            }
+            let pooled = (complete > 0)
+                .then(|| cx.pool.gather_pooled(il, w.kv, ratio, complete))
+                .transpose()?;
             // (n, heads, d) -> (1, heads, n, d) to rotate, and back
             let iqs = part(&iq, 0)?.transpose(0, 1)?.unsqueeze(0)?.contiguous()?;
             let iqs = self

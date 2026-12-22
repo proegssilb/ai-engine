@@ -11,10 +11,13 @@
 //!
 //! - The [`StateLayout`] says which layers have state and what buffers they
 //!   have (their [`StateBuf`]s). It is fixed when the pool is made.
-//! - Each sequence ([`SeqKv`](crate::kv::SeqKv)) owns a [`SeqState`]: for
-//!   each layer, one zero-filled tensor per buffer, on that layer's device.
-//!   It is made when the sequence first runs and dropped when the sequence is
-//!   released.
+//! - The pool holds one **slab** per buffer, `(slots, elems)` on the layer's
+//!   device, allocated when the pool is made and never moved ([`StateSlabs`]).
+//!   Host buffers (token ids) are kept per sequence in host memory.
+//! - Each sequence ([`SeqKv`](crate::kv::SeqKv)) owns a [`SeqState`]: one
+//!   slot, the same in every slab, and views of its rows. The slot is taken
+//!   (and zeroed) when the sequence first runs, and freed when the state is
+//!   dropped.
 //! - A sequence may also hold one **snapshot**: a copy of all its state at
 //!   some length. It is the only way back.
 //!
@@ -30,27 +33,23 @@
 //! Not supported (yet): several snapshots per sequence, and sharing one
 //! snapshot between sequences (prefix sharing for state).
 
-// No block keeps recurrent state yet; the first one will use all of this.
-#![cfg_attr(not(test), allow(dead_code))]
+use candle_core::{DType, Device, Error, Result, Tensor};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use candle_core::{DType, Device, Result, Tensor};
-
-/// The number type of a state buffer. Only `f32` for now.
+/// What a state buffer holds, and where.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StateDType {
+    /// `f32` on the layer's device.
     F32,
+    /// `u32` (token ids) in host memory: code on the host reads them at every
+    /// step, which from a GPU would mean waiting for it.
+    HostU32,
 }
 
 impl StateDType {
     pub(crate) fn bytes(self) -> u64 {
         match self {
-            StateDType::F32 => 4,
-        }
-    }
-
-    fn candle(self) -> DType {
-        match self {
-            StateDType::F32 => DType::F32,
+            StateDType::F32 | StateDType::HostU32 => 4,
         }
     }
 }
@@ -73,6 +72,15 @@ impl StateBuf {
             name,
             elems,
             dtype: StateDType::F32,
+        }
+    }
+
+    /// A buffer of `elems` token ids, kept on the host.
+    pub(crate) fn host_u32(name: &'static str, elems: usize) -> StateBuf {
+        StateBuf {
+            name,
+            elems,
+            dtype: StateDType::HostU32,
         }
     }
 
@@ -99,27 +107,124 @@ impl StateLayout {
     pub(crate) fn seq_bytes(&self) -> u64 {
         self.buffers.iter().flatten().map(StateBuf::bytes).sum()
     }
+}
 
-    /// Zero-filled tensors for one sequence: `[layer][buffer]`, each of
-    /// shape `(elems,)` on the layer's device.
-    pub(crate) fn zeros(&self) -> Result<Vec<Vec<Tensor>>> {
-        self.buffers
+/// The pool's storage for the state of up to a fixed number of sequences.
+#[derive(Default)]
+pub(crate) struct StateSlabs {
+    pub(crate) layout: StateLayout,
+    /// `[layer][buffer]`: `(slots, elems)` f32; `None` for a host buffer.
+    slabs: Vec<Vec<Option<Tensor>>>,
+    /// Slots no sequence holds.
+    free: Arc<Mutex<Vec<usize>>>,
+}
+
+impl StateSlabs {
+    /// Allocate the slabs of `layout` for `slots` sequences.
+    pub(crate) fn new(layout: StateLayout, slots: usize) -> Result<StateSlabs> {
+        let slots = if layout.is_empty() { 0 } else { slots };
+        let slabs = layout
+            .buffers
             .iter()
-            .zip(&self.devices)
+            .zip(&layout.devices)
             .map(|(bufs, device)| {
                 bufs.iter()
-                    .map(|b| Tensor::zeros(b.elems, b.dtype.candle(), device))
-                    .collect()
+                    .map(|b| match b.dtype {
+                        StateDType::F32 if slots > 0 => {
+                            Tensor::zeros((slots, b.elems), DType::F32, device).map(Some)
+                        }
+                        _ => Ok(None),
+                    })
+                    .collect::<Result<Vec<_>>>()
             })
-            .collect()
+            .collect::<Result<_>>()?;
+        Ok(StateSlabs {
+            layout,
+            slabs,
+            // reversed, so that slot 0 is handed out first
+            free: Arc::new(Mutex::new((0..slots).rev().collect())),
+        })
     }
+
+    /// How many more sequences can hold state.
+    pub(crate) fn free_slots(&self) -> usize {
+        self.free
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Take a slot and zero it: the state of a sequence of length 0.
+    pub(crate) fn take(&self) -> Result<SeqState> {
+        let slot = self
+            .free
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .ok_or_else(|| Error::msg("no free slot for recurrent state"))?;
+        // from here on, an error gives the slot back
+        let slot = Slot {
+            index: slot,
+            free: self.free.clone(),
+        };
+        let bufs = self
+            .layout
+            .buffers
+            .iter()
+            .zip(&self.slabs)
+            .map(|(bufs, slabs)| {
+                bufs.iter()
+                    .zip(slabs)
+                    .map(|(b, slab)| match slab {
+                        Some(slab) => {
+                            let view = slab.narrow(0, slot.index, 1)?.reshape(b.elems)?;
+                            view.slice_set(&view.zeros_like()?, 0, 0)?;
+                            Ok(Buf::Device(view))
+                        }
+                        None => Ok(Buf::Host(vec![0; b.elems])),
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<_>>()?;
+        Ok(SeqState {
+            len: 0,
+            bufs,
+            snapshot: None,
+            _slot: slot,
+        })
+    }
+}
+
+/// A sequence's claim on one slot of the slabs; dropping it frees the slot.
+#[derive(Debug)]
+struct Slot {
+    index: usize,
+    free: Arc<Mutex<Vec<usize>>>,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.free
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(self.index);
+    }
+}
+
+/// One buffer of one sequence.
+#[derive(Debug)]
+pub(crate) enum Buf {
+    /// Flat `(elems,)`: in a [`SeqState`], a view of the sequence's slot; in
+    /// a [`Snapshot`], a copy of its own.
+    Device(Tensor),
+    Host(Vec<u32>),
 }
 
 /// A copy of a sequence's state when it had `len` positions.
 #[derive(Debug)]
 pub(crate) struct Snapshot {
     pub(crate) len: usize,
-    pub(crate) bufs: Vec<Vec<Tensor>>,
+    bufs: Vec<Vec<Buf>>,
 }
 
 /// One sequence's recurrent state.
@@ -128,17 +233,48 @@ pub(crate) struct SeqState {
     /// How many positions the state has absorbed. Always the sequence's
     /// length, between steps.
     pub(crate) len: usize,
-    /// `[layer][buffer]`, as in [`StateLayout::zeros`].
-    pub(crate) bufs: Vec<Vec<Tensor>>,
+    /// `[layer][buffer]`, as in the [`StateLayout`].
+    pub(crate) bufs: Vec<Vec<Buf>>,
     /// The way back; never longer than `len`.
     pub(crate) snapshot: Option<Snapshot>,
+    _slot: Slot,
 }
 
-/// A deep copy of `bufs` (candle's `clone` would share the memory).
-pub(crate) fn copy_bufs(bufs: &[Vec<Tensor>]) -> Result<Vec<Vec<Tensor>>> {
-    bufs.iter()
-        .map(|layer| layer.iter().map(Tensor::copy).collect())
-        .collect()
+impl SeqState {
+    /// A deep copy of the state as it is now.
+    pub(crate) fn copy(&self) -> Result<Snapshot> {
+        let copy = |b: &Buf| -> Result<Buf> {
+            Ok(match b {
+                // (candle's `copy` of a view would copy the whole slab)
+                Buf::Device(t) => Buf::Device(t.force_contiguous()?),
+                Buf::Host(ids) => Buf::Host(ids.clone()),
+            })
+        };
+        let bufs = self
+            .bufs
+            .iter()
+            .map(|layer| layer.iter().map(copy).collect::<Result<Vec<_>>>())
+            .collect::<Result<_>>()?;
+        Ok(Snapshot {
+            len: self.len,
+            bufs,
+        })
+    }
+
+    /// Write `snap` back into the sequence's slot.
+    pub(crate) fn restore(&mut self, snap: Snapshot) -> Result<()> {
+        for (layer, saved) in self.bufs.iter_mut().zip(snap.bufs) {
+            for (buf, saved) in layer.iter_mut().zip(saved) {
+                match (buf, saved) {
+                    (Buf::Device(view), Buf::Device(t)) => view.slice_set(&t, 0, 0)?,
+                    (Buf::Host(ids), Buf::Host(saved)) => *ids = saved,
+                    _ => return Err(Error::msg("a snapshot of another layout")),
+                }
+            }
+        }
+        self.len = snap.len;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -168,7 +304,8 @@ mod tests {
         };
         BlockPool::new(8, BLOCK_SIZE, 1, 1, &[&cpu, &cpu])
             .unwrap()
-            .with_state(layout)
+            .with_state(layout, 4)
+            .unwrap()
     }
 
     /// The toy block, as `StepCx::state_get` and `state_set` would drive it:
@@ -322,6 +459,60 @@ mod tests {
         assert_eq!(pool.state_bytes_in_use(), 0);
         // a released sequence starts again from zero
         assert_eq!(toy_step(&mut pool, &mut [(&mut a, vec![2.0])]), [[2.0]]);
+    }
+
+    #[test]
+    fn slots_are_bounded_reused_zeroed_and_not_shared() {
+        let mut pool = pool(); // 4 slots
+        let mut seqs: Vec<SeqKv> = (0..4).map(|_| SeqKv::new()).collect();
+        for (i, s) in seqs.iter_mut().enumerate() {
+            toy_step(&mut pool, &mut [(s, vec![(i + 1) as f32])]);
+        }
+        assert_eq!(pool.free_state_slots(), 0);
+        let mut extra = SeqKv::new();
+        assert!(pool.ensure_state(&mut extra).is_err());
+
+        // a snapshot needs no slot, and going back to it touches only its own
+        pool.snapshot(&mut seqs[1]).unwrap();
+        toy_step(&mut pool, &mut [(&mut seqs[1], vec![100.0])]);
+        assert_eq!(pool.truncate(&mut seqs[1], 1), 1);
+        let sums: Vec<f32> = seqs.iter().map(|s| sum_of(&pool, s)).collect();
+        assert_eq!(sums, [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(pool.free_state_slots(), 0);
+
+        // a released slot comes back zeroed, for the next sequence
+        pool.release(&mut seqs[2]);
+        assert_eq!(toy_step(&mut pool, &mut [(&mut extra, vec![7.0])]), [[7.0]]);
+        // and so does the slot of a sequence dropped without a release
+        drop(seqs.pop());
+        assert_eq!(pool.free_state_slots(), 1);
+    }
+
+    #[test]
+    fn host_ids_follow_snapshot_and_restore() {
+        let cpu = Device::Cpu;
+        let layout = StateLayout {
+            buffers: vec![vec![StateBuf::host_u32("ids", 2)]],
+            devices: vec![cpu.clone()],
+        };
+        let mut pool = BlockPool::new(2, BLOCK_SIZE, 1, 1, &[&cpu])
+            .unwrap()
+            .with_state(layout, 1)
+            .unwrap();
+        let mut a = SeqKv::new();
+        pool.ensure_state(&mut a).unwrap();
+        pool.set_state_ids(&mut a, 0, "ids", &[1, 2]).unwrap();
+        pool.finish_step(&mut a, 2);
+        pool.snapshot(&mut a).unwrap();
+        pool.set_state_ids(&mut a, 0, "ids", &[3, 4]).unwrap();
+        pool.finish_step(&mut a, 4);
+        assert_eq!(pool.truncate(&mut a, 3), 2);
+        assert_eq!(pool.state_ids(&a, 0, "ids").unwrap(), [1, 2]);
+        assert!(pool.state_get(&a, 0, "ids").is_err());
+        assert!(pool.set_state_ids(&mut a, 0, "ids", &[1]).is_err());
+        pool.release(&mut a);
+        pool.ensure_state(&mut a).unwrap();
+        assert_eq!(pool.state_ids(&a, 0, "ids").unwrap(), [0, 0]);
     }
 
     #[test]

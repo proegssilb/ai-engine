@@ -38,17 +38,25 @@ impl StepCx<'_, '_> {
     /// new state from the sequence's rows (`spans[seq]`), and stores it
     /// with [`state_set`](Self::state_set). It is the state before this
     /// step's tokens (zeros for a new sequence).
-    #[allow(dead_code)] // the first recurrent block will use it
     pub(crate) fn state_get(&self, seq: usize, name: &str) -> Result<Tensor> {
         self.pool.state_get(&*self.work[seq].kv, self.il, name)
     }
 
     /// Replace this layer's state buffer `name` for sequence `seq` with
     /// `value` (same number of elements; any shape or place).
-    #[allow(dead_code)] // the first recurrent block will use it
     pub(crate) fn state_set(&self, seq: usize, name: &str, value: &Tensor) -> Result<()> {
         self.pool
             .state_set(&*self.work[seq].kv, self.il, name, value)
+    }
+
+    /// Like [`state_get`](Self::state_get) for a buffer kept on the host.
+    pub(crate) fn state_ids(&self, seq: usize, name: &str) -> Result<&[u32]> {
+        self.pool.state_ids(&*self.work[seq].kv, self.il, name)
+    }
+
+    pub(crate) fn set_state_ids(&mut self, seq: usize, name: &str, ids: &[u32]) -> Result<()> {
+        self.pool
+            .set_state_ids(&mut *self.work[seq].kv, self.il, name, ids)
     }
 }
 

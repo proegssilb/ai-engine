@@ -34,7 +34,8 @@ pub(crate) enum StateNeed {
     None,
     /// Keys and values of every past token, `n_kv_head` heads of `head_dim`,
     /// and `aux_width` more values per token in the layer's aux row (the
-    /// sparse-attention indexer's raw keys; 0 for none), stored like the keys.
+    /// sparse-attention indexer's raw keys and its share of the pooled keys;
+    /// 0 for none), stored like the keys.
     Kv {
         n_kv_head: usize,
         head_dim: usize,
