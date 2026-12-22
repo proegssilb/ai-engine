@@ -1,0 +1,36 @@
+The kernels below are copied or adapted from llama.cpp
+(https://github.com/ggml-org/llama.cpp), commit
+74e7f44650e264c311e777cd894e24f9847dc050, ggml/src/ggml-cuda/. Each file's
+header says what was changed.
+
+  hyper.cu             dsv4-hc.cu (dsv4_hc_pre_f32, dsv4_hc_post_f32)
+  gated_delta_net.cu   gated_delta_net.cu (gated_delta_net_cuda), with
+                       warp_reduce_sum from common.cuh
+  rope_partial.cu      rope.cu (rope_neox)
+  index_store.cu       the rotation of rope.cu; the rest is ours
+
+conv_step.cu and elementwise.cu are ours.
+
+llama.cpp license text:
+
+MIT License
+
+Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

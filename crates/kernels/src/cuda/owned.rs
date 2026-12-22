@@ -20,6 +20,9 @@
 //!   matrix-vector product, and the f16 rounding of the queries together with
 //!   the append of the new key and value to the KV pool.
 
+mod qwen4;
+pub use qwen4::*;
+
 use super::{
     DECODE_WARPS, DecodeCombine, DecodeGather, DecodeKvMax, DecodeTile, Down, FATTN_KV_PAD, GateUp,
     MoeQuant, Q8_1_BLOCK, Q8_1_BLOCK_BYTES, Quantize, TopkSoftmax, decode_nbatch_fa,

@@ -1,0 +1,189 @@
+//! The fused steps of `qwen4exp`: hyper-connection mixes, the gated delta
+//! rule and its convolution, the partial rotation and the indexer cache of
+//! QSA, and a few elementwise ops. All `F32` unless said otherwise, one
+//! launch each on a CUDA device.
+//!
+//! Each function returns `Ok(None)` when it has not done the work (the
+//! kernels are off, the crate was built without `cuda`, or the inputs are
+//! outside the limits it lists): the caller then does it with candle ops, as
+//! [`reference`] does. Nothing has been written in that case.
+//!
+//! Inputs must be contiguous and on one device. State tensors (the delta
+//! rule's matrix, a convolution's history, the indexer caches) are **updated
+//! in place**; they may be views into a larger buffer. The launches into
+//! caller-owned buffers, for a recorded step, are in [`crate::owned`].
+
+use candle_core::{Result, Tensor};
+
+/// The head sizes [`gdn`] has a kernel for.
+pub const GDN_HEAD_DIMS: [usize; 4] = [16, 32, 64, 128];
+/// The most value heads [`gdn`] takes.
+pub const GDN_MAX_HEADS: usize = 1024;
+/// The most taps and the largest dilation [`conv_step`] takes.
+pub const CONV_MAX_KERNEL: usize = 16;
+/// See [`CONV_MAX_KERNEL`].
+pub const CONV_MAX_DILATION: usize = 16;
+/// The most streams of [`hc_pre`] and [`hc_post`].
+pub const HC_MAX_STREAMS: usize = 64;
+/// The largest head of [`rope_partial`] and key of [`index_store`].
+pub const ROPE_MAX_HEAD_DIM: usize = 1024;
+/// The most tokens per pooled block of [`index_store`].
+pub const INDEX_MAX_RATIO: usize = 256;
+
+/// Whether [`gdn`] takes heads of these sizes.
+pub fn gdn_supported(n_k_heads: usize, n_v_heads: usize, head_dim: usize) -> bool {
+    GDN_HEAD_DIMS.contains(&head_dim)
+        && n_k_heads > 0
+        && (1..=GDN_MAX_HEADS).contains(&n_v_heads)
+        && n_v_heads.is_multiple_of(n_k_heads)
+}
+
+/// Whether [`conv_step`] takes this convolution.
+pub fn conv_step_supported(channels: usize, kernel: usize, dilation: usize) -> bool {
+    channels > 0
+        && channels <= 1 << 24
+        && (2..=CONV_MAX_KERNEL).contains(&kernel)
+        && (1..=CONV_MAX_DILATION).contains(&dilation)
+}
+
+/// Whether [`rope_partial`] takes these.
+pub fn rope_partial_supported(head_dim: usize, rope_dim: usize) -> bool {
+    head_dim.is_multiple_of(2)
+        && rope_dim.is_multiple_of(2)
+        && rope_dim >= 2
+        && rope_dim <= head_dim
+        && head_dim <= ROPE_MAX_HEAD_DIM
+}
+
+/// Whether [`index_store`] takes these.
+pub fn index_store_supported(key_length: usize, ratio: usize, rope_dim: usize) -> bool {
+    key_length <= ROPE_MAX_HEAD_DIM
+        && rope_dim.is_multiple_of(2)
+        && (2..=key_length).contains(&rope_dim)
+        && (1..=INDEX_MAX_RATIO).contains(&ratio)
+}
+
+/// An elementwise step; see [`elementwise`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Op {
+    /// `silu(a * s)`
+    SiluScaled(f32),
+    /// `sigmoid(a * s)`
+    SigmoidScaled(f32),
+    /// `silu(a) * b`
+    SiluMul,
+    /// `a * sigmoid(b)`
+    MulSigmoid,
+    /// `a + b * sigmoid(c)`, `c` one value
+    AddMulSigmoid,
+    /// `softplus(a + b) * c`
+    SoftplusScale,
+}
+
+impl Op {
+    /// How many of `a`, `b`, `c` the op reads.
+    pub fn inputs(self) -> usize {
+        match self {
+            Op::SiluScaled(_) | Op::SigmoidScaled(_) => 1,
+            Op::SiluMul | Op::MulSigmoid => 2,
+            Op::AddMulSigmoid | Op::SoftplusScale => 3,
+        }
+    }
+}
+
+/// What a fused step gives, or `None` when it was not run.
+pub type Fused<T = Tensor> = Result<Option<T>>;
+
+macro_rules! fused {
+    ($(#[$doc:meta])* $name:ident ($($arg:ident: $ty:ty),*) -> $out:ty) => {
+        $(#[$doc])*
+        #[allow(clippy::too_many_arguments)]
+        pub fn $name($($arg: $ty),*) -> Fused<$out> {
+            #[cfg(feature = "cuda")]
+            if crate::enabled() {
+                return crate::cuda::owned::tensor::$name($($arg),*);
+            }
+            let _ = ($($arg),*);
+            Ok(None)
+        }
+    };
+}
+
+fused! {
+    /// The hyper-connection's mix before a sublayer:
+    /// `out[t] = scale * sum_h xn[t, h] * sigmoid(gate[t, h])`.
+    ///
+    /// `xn` is the normed streams `(rows, streams, n_embd)`, `gate` the "up"
+    /// projection `(rows, streams * n_embd)` before its sigmoid; `out`
+    /// `(rows, n_embd)`. Up to [`HC_MAX_STREAMS`] streams.
+    hc_pre(xn: &Tensor, gate: &Tensor, scale: f32) -> Tensor
+}
+
+fused! {
+    /// The injection after a sublayer: `out[t, h] = residual[t, h] + y[t] *
+    /// gate_out * sigmoid(gate_in * inject[t, h])`.
+    ///
+    /// `y` `(rows, n_embd)`, `residual` `(rows, streams * n_embd)`, `inject`
+    /// `(rows, streams)`, raw: `qwen4exp` passes `gate_in = 1 / streams`,
+    /// `gate_out = 2`. Up to [`HC_MAX_STREAMS`] streams.
+    hc_post(y: &Tensor, residual: &Tensor, inject: &Tensor, gate_in: f32, gate_out: f32) -> Tensor
+}
+
+fused! {
+    /// One token of the gated delta rule for one sequence; returns
+    /// `(n_v_heads, d)`, the read `M q * scale`, and updates `state`.
+    ///
+    /// `q`, `k` `(n_k_heads, d)`, already of length 1 (`scale` is where the
+    /// `1/sqrt(d)` goes); `v` `(n_v_heads, d)`; `g` `(n_v_heads)`, the log of
+    /// the decay; `beta` `(n_v_heads)`, after its sigmoid. Value head `h`
+    /// uses key head `h % n_k_heads`.
+    ///
+    /// **`state` is `(n_v_heads, d, d)` in ggml's order: value axis before
+    /// key axis** (`M = S^T`), so `M[h][v][k]`. See [`gdn_supported`] for the
+    /// limits.
+    gdn(q: &Tensor, k: &Tensor, v: &Tensor, g: &Tensor, beta: &Tensor, state: &Tensor, scale: f32) -> Tensor
+}
+
+fused! {
+    /// One token of a causal depthwise convolution: returns `(channels)`
+    /// (through silu when `silu`) and shifts `history`.
+    ///
+    /// `x` `(channels)`, `weights` `(channels, kernel)`, the last tap being
+    /// "now"; `history` `((kernel - 1) * dilation, channels)`, oldest row
+    /// first. See [`conv_step_supported`].
+    conv_step(x: &Tensor, weights: &Tensor, history: &Tensor, dilation: usize, silu: bool) -> Tensor
+}
+
+fused! {
+    /// Rotate the first `rope_dim` values of each head of `x`, `(tokens,
+    /// heads, head_dim)`, pairing `j` with `j + rope_dim / 2`, by the angle
+    /// `position * scale * base^(-2j / rope_dim)`; the rest is copied.
+    /// `positions` is `(tokens)`, `U32`. See [`rope_partial_supported`].
+    rope_partial(x: &Tensor, positions: &Tensor, rope_dim: usize, base: f32, scale: f32) -> Tensor
+}
+
+fused! {
+    /// The indexer's cache for one new token: its raw key `key`
+    /// (`(key_length)`) goes, rounded to f16, to row `step[0]` of `aux`
+    /// (`(rows, key_length)`, F16). When `step[1]` is a row of `pooled`
+    /// (`(pooled_rows, key_length)`, F16), that row gets the pooled key of
+    /// the block this token completes: the mean of the `aux` rows `step[3..3
+    /// + ratio]` (the block's tokens, this one among them), RMS-normed times
+    /// `norm`, rotated like [`rope_partial`] to position `step[2]`, rounded to
+    /// f16. `step` is `U32` of `3 + ratio` values; a `step[1]` past the end
+    /// (`u32::MAX`) means no block is complete. See
+    /// [`index_store_supported`].
+    index_store(key: &Tensor, step: &Tensor, norm: &Tensor, aux: &Tensor, pooled: &Tensor, ratio: usize, rope_dim: usize, base: f32, scale: f32, eps: f32) -> ()
+}
+
+fused! {
+    /// The elementwise [`Op`] on `n` values: `a`, and `b` and `c` as the op
+    /// reads them (`None` for the ones it doesn't). The result has `a`'s
+    /// shape.
+    elementwise(op: Op, a: &Tensor, b: Option<&Tensor>, c: Option<&Tensor>) -> Tensor
+}
+
+pub mod reference;
+
+#[cfg(test)]
+mod tests;
