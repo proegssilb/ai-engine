@@ -1,5 +1,5 @@
 //! The owned GPU decode path (`owned.rs`, graph replay of one token's step)
-//! against candle's own path, on a real Qwen 3 MoE model on the first GPU.
+//! against candle's own path, on real Qwen 3 MoE and `qwen4exp` models on the first GPU.
 //! Needs the `cuda` feature, a GPU and `AIE_CANDLE_TEST_MODELS` (see
 //! `real_models.rs`); otherwise it does nothing.
 //!
@@ -74,9 +74,10 @@ fn owned_decode_matches_candle_on_real_models() {
     }
     for path in std::env::split_paths(&list) {
         let model = load(&path);
-        // only Qwen 3 MoE models have an owned path
-        if !model.description().starts_with("qwen3moe") {
-            eprintln!("{}: not qwen3moe, skipped", path.display());
+        // only these architectures have an owned path
+        let arch = model.description();
+        if !arch.starts_with("qwen3moe") && !arch.starts_with("qwen4exp") {
+            eprintln!("{}: not qwen3moe or qwen4exp, skipped", path.display());
             continue;
         }
         let (mut steps, mut owned_misses, mut nudge_misses) = (0, 0, 0);

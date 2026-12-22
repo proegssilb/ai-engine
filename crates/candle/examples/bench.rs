@@ -434,6 +434,9 @@ fn main() {
     let n = a.rounds.max(1) as f64;
     println!(" mean  {:>13.1}  {:>12.2}", sp / n, sd / n);
     report_cache(&model);
+    // with AIE_OWNED_DECODE=1: 0 means the decode figures are candle's path
+    #[cfg(feature = "cuda")]
+    println!("owned decode steps: {}", aie_candle::owned_decode_steps());
 
     if a.parity > 0 {
         let got = greedy(&model, &p, a.parity);
