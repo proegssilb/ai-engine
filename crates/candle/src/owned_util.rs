@@ -76,6 +76,17 @@ pub(crate) fn check_slots(
     Ok(())
 }
 
+/// The most keys (the new one included) for which QSA's indexer keeps every
+/// token, so that sparse attention is dense attention: a query sees the
+/// `keys / ratio` complete blocks, keeps the best `top_k / ratio` of them and
+/// the unfinished tail, so all of them while `keys / ratio <= top_k / ratio`.
+pub(crate) fn qsa_dense_keys(ratio: usize, top_k: usize) -> usize {
+    if ratio == 0 {
+        return 0;
+    }
+    (top_k / ratio) * ratio + ratio - 1
+}
+
 /// Whether a feature is asked for: an override (0: follow the environment,
 /// 1: off, 2: on) over a value read from the environment once.
 pub(crate) struct Switch {
@@ -160,5 +171,17 @@ mod tests {
         assert!(s.get(|| panic!("override ignored")));
         s.set(None);
         assert!(s.get(|| panic!("read again")));
+    }
+
+    #[test]
+    fn qsa_is_dense_up_to_the_budget_and_the_tail() {
+        // Qwen4: 2048 keys of budget; with blocks of 4, the last all-dense
+        // context is 2051 keys (512 complete blocks, then 3 of the tail)
+        assert_eq!(qsa_dense_keys(4, 2048), 2051);
+        for (ratio, top_k) in [(4usize, 2048usize), (4, 8), (16, 2048)] {
+            let last = qsa_dense_keys(ratio, top_k);
+            assert!(last / ratio <= top_k / ratio);
+            assert!((last + 1) / ratio > top_k / ratio);
+        }
     }
 }

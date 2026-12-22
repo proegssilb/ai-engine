@@ -241,6 +241,12 @@ pub(crate) struct SeqState {
 }
 
 impl SeqState {
+    /// The row of the slabs this sequence's state is in.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn slot(&self) -> usize {
+        self._slot.index
+    }
+
     /// A deep copy of the state as it is now.
     pub(crate) fn copy(&self) -> Result<Snapshot> {
         let copy = |b: &Buf| -> Result<Buf> {

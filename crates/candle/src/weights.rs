@@ -674,7 +674,6 @@ pub struct Weights {
     /// does the job.
     output_norm: Option<Tensor>,
     /// The final hyper-connection mixer (`qwen4exp`).
-    #[allow(dead_code)] // read by the forward pass, when it is written
     hyper_head: Option<Box<HyperHead>>,
     /// The output projection; the embedding matrix again when the file has
     /// no `output.weight` (tied embeddings).
@@ -1484,7 +1483,7 @@ impl Weights {
     fn output_rows(&self) -> usize {
         match &self.output {
             QMatMul::QTensor(q) => q.shape().dims().first().copied().unwrap_or(0),
-            _ => 0,
+            QMatMul::Tensor(t) | QMatMul::TensorF16(t) => t.dims().first().copied().unwrap_or(0),
         }
     }
 

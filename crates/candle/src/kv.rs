@@ -527,7 +527,12 @@ impl BlockPool {
     }
 
     /// The view of `seq`'s slot that holds the device buffer `name`.
-    fn state_tensor<'a>(&self, seq: &'a SeqKv, layer: usize, name: &str) -> Result<&'a Tensor> {
+    pub(crate) fn state_tensor<'a>(
+        &self,
+        seq: &'a SeqKv,
+        layer: usize,
+        name: &str,
+    ) -> Result<&'a Tensor> {
         let at = self.state_at(layer, name)?;
         match &Self::state_of(seq)?.bufs[layer][at] {
             Buf::Device(t) => Ok(t),
@@ -677,6 +682,27 @@ impl BlockPool {
             .pooled
             .as_ref()
             .unwrap_or_else(|| panic!("layer {layer} keeps no pooled rows"))
+    }
+
+    /// The whole aux tensor of `layer`, `(rows, width)`, if it keeps one:
+    /// for kernels that write rows of it in place.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn aux_tensor(&self, layer: usize) -> Option<&Tensor> {
+        self.layers.get(layer)?.as_ref()?.aux.as_ref()
+    }
+
+    /// The whole pooled tensor of `layer` and its stride
+    /// ([`pooled_stride`]), if it keeps one.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn pooled_tensor(&self, layer: usize) -> Option<(&Tensor, usize)> {
+        let (t, stride) = self.layers.get(layer)?.as_ref()?.pooled.as_ref()?;
+        Some((t, *stride))
+    }
+
+    /// The slot of the state slabs `seq` holds, if it has state.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn state_slot(&self, seq: &SeqKv) -> Option<usize> {
+        seq.state.as_ref().map(crate::recurrent::SeqState::slot)
     }
 
     /// The aux rows of positions `from..to` of `seq`, `(to - from, width)` in

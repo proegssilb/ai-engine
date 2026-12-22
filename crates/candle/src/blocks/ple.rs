@@ -188,16 +188,9 @@ impl Ple {
         let n = tokens.len();
         let hc_dim = x.dim(1)?;
         let streams = hc_dim / n_embd;
-        let n_prev = p.ngram_size - 1;
 
         // 1. hash the n-grams and read their rows: `(n, n_heads * head_dim)`
-        let known = start.min(n_prev);
-        let mut ids = prev[n_prev - known..].to_vec();
-        ids.extend_from_slice(tokens);
-        let mut rows = Vec::with_capacity(n * p.n_heads());
-        for g in known..known + n {
-            rows.extend(hash_rows(p, &ids, g));
-        }
+        let (rows, new_prev) = ngram_rows(p, prev, tokens, start);
         let emb = self.table.read_rows(&rows, dev)?;
         let emb = emb.reshape((n, p.n_heads() * p.head_dim))?;
 
@@ -235,11 +228,6 @@ impl Ple {
         }
         let conv = candle_nn::ops::silu(&conv.expect("conv_kernel is not zero"))?;
         let new_hist = padded.narrow(0, n, hist)?.contiguous()?;
-
-        // 4. the new "previous tokens": the last n_prev of ids (zeros fill up)
-        let mut all = prev.to_vec();
-        all.extend_from_slice(tokens);
-        let new_prev = all[all.len() - n_prev..].to_vec();
 
         Ok(((gated + conv)?, new_prev, new_hist))
     }
@@ -318,6 +306,30 @@ fn grouped_rms_norm(x: &Tensor, gamma: &Tensor, streams: usize, eps: f32) -> Res
     let ms = g.sqr()?.mean_keepdim(D::Minus1)?;
     let normed = g.broadcast_div(&(ms + f64::from(eps))?.sqrt()?)?;
     normed.reshape((rows, width))?.broadcast_mul(gamma)
+}
+
+/// The table rows of the new `tokens` of a sequence that had `start` tokens
+/// (`n_heads` rows each, in order), and the "previous tokens" after them:
+/// the last `ngram_size - 1` of `prev` then `tokens` (zeros fill up). `prev`
+/// is that list before the step. The owned decode path hashes with this too.
+pub(crate) fn ngram_rows(
+    p: &PleConfig,
+    prev: &[u32],
+    tokens: &[u32],
+    start: usize,
+) -> (Vec<usize>, Vec<u32>) {
+    let n_prev = p.ngram_size - 1;
+    let known = start.min(n_prev);
+    let mut ids = prev[n_prev - known..].to_vec();
+    ids.extend_from_slice(tokens);
+    let mut rows = Vec::with_capacity(tokens.len() * p.n_heads());
+    for g in known..known + tokens.len() {
+        rows.extend(hash_rows(p, &ids, g));
+    }
+    let mut all = prev.to_vec();
+    all.extend_from_slice(tokens);
+    let new_prev = all[all.len() - n_prev..].to_vec();
+    (rows, new_prev)
 }
 
 /// The table rows of the token at index `g` of `ids` (earlier tokens of its
