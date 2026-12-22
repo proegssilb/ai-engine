@@ -2,12 +2,19 @@
 //! small quantized model made here (the golden tiny model is all f32 and too
 //! narrow for the GPU kernels): recurrent state, PLE, hyper-connections and
 //! sparse attention, well past the length where its indexer starts dropping
-//! blocks, so that the steps choose blocks on the GPU. On the CPU the model
-//! is only checked to load and to have an owned step for every block, and
-//! the rule the owned path is judged by (`common/nudge.rs`) is tested.
-//! Real models are compared by `owned.rs`.
+//! blocks, so that the steps choose blocks on the GPU. On the GPU the pass
+//! condition is `common/bitexact.rs` (same GPU, same build: same bits) and
+//! `common/f64check.rs` (every kernel call against f64). On the CPU the model
+//! is only checked to load, to have an owned step for every block, and to run
+//! a step again from the same state. Real models are compared by `owned.rs`.
 
+#[cfg(feature = "cuda")]
+#[path = "common/bitexact.rs"]
+mod bitexact;
 mod common;
+#[cfg(feature = "cuda")]
+#[path = "common/f64check.rs"]
+mod f64check;
 #[path = "common/goldens.rs"]
 mod goldens;
 #[path = "common/nudge.rs"]
@@ -288,7 +295,32 @@ fn a_nudge_moves_the_logits_and_off_is_off() {
     assert!(diff.max < 0.01, "one ulp moved a logit by {}", diff.max);
 }
 
-/// The rule of `common/nudge.rs` on made-up logits of two tokens.
+/// Going back one step and taking it again gives the same bits, though the
+/// rows the step writes are NaN in between: what the GPU test's restarts
+/// rest on, checked on the CPU's path.
+#[test]
+fn a_step_taken_again_from_the_same_state_gives_the_same_bits() {
+    let _serial = serial();
+    let path = synthetic(true);
+    let _remove = Remove(path.clone());
+    let model = load(&path, LoadOptions::with_threads(2));
+    let mut s = model.new_session(128);
+    let prompt: Vec<_> = (0..14).map(token).collect();
+    model.forward_logits(&mut s, &prompt).unwrap();
+    // past a block of KV rows and several of the indexer's
+    for i in 14..40 {
+        let len = s.checkpoint().unwrap();
+        let first = model.forward_logits(&mut s, &[token(i)]).unwrap();
+        let state = s.state_bits().unwrap();
+        s.rewind(len).unwrap();
+        s.checkpoint().unwrap();
+        let again = model.forward_logits(&mut s, &[token(i)]).unwrap();
+        assert_eq!(s.state_bits().unwrap(), state, "at {len} keys");
+        assert_eq!(again, first, "at {len} keys");
+    }
+}
+
+/// The diagnostic table of `common/nudge.rs` on made-up logits of two tokens.
 mod rule {
     use super::nudge::judge;
 
@@ -353,7 +385,11 @@ mod rule {
 #[cfg(feature = "cuda")]
 mod gpu {
     use super::*;
-    use aie_candle::{Place, Placement, owned_decode_steps, set_owned_decode};
+    use aie_candle::{
+        Place, Placement, owned_decode_steps, owned_graph_replays, set_owned_decode,
+        set_owned_graphs,
+    };
+    use bitexact::{Path, Strict, batch, first_divergence, gpu_and_driver, restart};
     use common::compare;
     use nudge::{judge, nudged_runs};
 
@@ -362,6 +398,29 @@ mod gpu {
     /// the unfinished block, 283): the 256-key bucket, then two buckets in
     /// which the indexer drops more and more of the blocks.
     const KEYS: usize = 640;
+    /// Every kernel a decode step of this model launches.
+    const KERNELS: [&str; 20] = [
+        "matvec",
+        "rms_norm",
+        "elementwise AddMulSigmoid",
+        "elementwise MulSigmoid",
+        "elementwise MulSignedSqrtGate",
+        "elementwise SigmoidScaled",
+        "elementwise SiluMul",
+        "elementwise SiluScaled",
+        "elementwise SoftplusScale",
+        "hc_pre",
+        "hc_post",
+        "conv_step",
+        "gdn",
+        "rope_partial",
+        "index_store",
+        "index_score",
+        "block_select",
+        "decode_attention",
+        "topk_softmax",
+        "moe_ffn",
+    ];
 
     fn load_gpu(path: &std::path::Path) -> Arc<Model> {
         let mut placement = Placement::single(Place::Cuda(0));
@@ -377,18 +436,21 @@ mod gpu {
         )
     }
 
-    /// The logits after the prompt and after each later token, the step that
-    /// ends at `n` keys taking the path `owned` says.
-    fn forced(model: &Arc<Model>, owned: impl Fn(usize) -> bool) -> Vec<Vec<f32>> {
-        let mut s = model.new_session(KEYS as u32 + 16);
+    /// Candle's path with the kernels on: the reference.
+    fn reference() {
         set_owned_decode(Some(false));
+        set_owned_graphs(None);
+    }
+
+    /// The logits after the prompt and after each later token, each run from
+    /// its own history.
+    fn forced(model: &Arc<Model>) -> Vec<Vec<f32>> {
+        let mut s = model.new_session(KEYS as u32 + 16);
         let prompt: Vec<_> = (0..PROMPT).map(token).collect();
         let mut out = vec![model.forward_logits(&mut s, &prompt).unwrap()];
         for i in PROMPT..KEYS {
-            set_owned_decode(Some(owned(i + 1)));
             out.push(model.forward_logits(&mut s, &[token(i)]).unwrap());
         }
-        set_owned_decode(None);
         out
     }
 
@@ -402,44 +464,96 @@ mod gpu {
         let path = synthetic(true);
         let _remove = Remove(path.clone());
         let model = load_gpu(&path);
+        let _strict = Strict::on();
+        eprintln!(
+            "GPU and driver: {} (bit for bit; no tolerance)",
+            gpu_and_driver()
+        );
 
-        let kernels = forced(&model, |_| false);
-        aie_kernels::set_enabled(false);
-        let reference = forced(&model, |_| false);
-        let nudged = nudged_runs(&model, || forced(&model, |_| false));
-        aie_kernels::set_enabled(true);
-
-        // the owned path takes every step
-        let before = owned_decode_steps();
-        let owned = forced(&model, |_| true);
+        let prompt: Vec<_> = (0..PROMPT).map(token).collect();
+        let tokens: Vec<_> = (PROMPT..KEYS).map(token).collect();
+        let paths = [
+            Path {
+                name: "owned (graph)",
+                set: &|| set_owned_decode(Some(true)),
+            },
+            Path {
+                name: "owned (launches, no graph)",
+                set: &|| {
+                    set_owned_decode(Some(true));
+                    set_owned_graphs(Some(false));
+                },
+            },
+            Path {
+                name: "owned (graph, again)",
+                set: &|| {
+                    set_owned_decode(Some(true));
+                    set_owned_graphs(None);
+                },
+            },
+        ];
+        let mut stats = f64check::Stats::default();
+        let (ran, replayed) = (owned_decode_steps(), owned_graph_replays());
+        let (steps, mut failures) =
+            restart(&model, &prompt, &tokens, &reference, &paths, &mut |step| {
+                aie_kernels::probe::start();
+                step();
+                f64check::check(&aie_kernels::probe::take(), &mut stats)
+            });
+        eprintln!("kernel calls against f64:\n{stats}");
+        let n = steps.len() as u64;
         assert_eq!(
-            owned_decode_steps() - before,
-            (KEYS - PROMPT) as u64,
+            owned_decode_steps() - ran,
+            paths.len() as u64 * n,
             "the owned path's steps (see any 'owned decode' line above)"
         );
-        // the two paths taking turns on one sequence: each reads the state
-        // and KV the other wrote
-        let before = owned_decode_steps();
-        let turns = forced(&model, |keys| (keys / 3) % 2 == 0);
-        assert!(owned_decode_steps() > before, "no owned step in turns");
-
-        eprintln!(
-            "candle+kernels vs reference: {}",
-            compare(&kernels, &reference)
-        );
+        // two of the three by graph, but for the model's very first step
         assert!(
-            nudged.iter().any(|n| compare(n, &reference).max > 0.0),
-            "the nudge changed nothing, so it says nothing about rounding"
+            owned_graph_replays() - replayed >= 2 * n - 1,
+            "{} graph replays in {n} steps",
+            owned_graph_replays() - replayed
         );
-        // the same launches, so these should not differ at all
-        eprintln!("owned vs candle+kernels: {}", compare(&owned, &kernels));
-        eprintln!("turns vs candle+kernels: {}", compare(&turns, &kernels));
-        let mut failures = Vec::new();
-        for (name, got) in [("owned", owned), ("taking turns", turns)] {
-            let verdict = judge(&got, &reference, &nudged);
-            eprintln!("{}", verdict.table(&format!("{name} vs reference")));
-            failures.extend(verdict.failures.iter().map(|f| format!("{name}: {f}")));
+        if failures.is_empty() {
+            assert_eq!(steps.len(), tokens.len());
+            for name in KERNELS {
+                assert!(stats.0.contains_key(name), "{name} was never checked");
+            }
         }
+
+        let prompts: Vec<Vec<_>> = [6, 9, 300]
+            .iter()
+            .map(|&len| (0..len).map(token).collect())
+            .collect();
+        set_owned_decode(Some(false));
+        failures.extend(batch(&model, &prompts, 40, &|i, at| token(at + 7 * i)));
+
+        // information only: each path from its own history
+        set_owned_decode(Some(true));
+        let free = forced(&model);
+        reference();
+        eprintln!(
+            "owned from its own history: {}",
+            first_divergence(&steps, &free[1..])
+        );
+        aie_kernels::set_enabled(false);
+        let plain = forced(&model);
+        aie_kernels::set_enabled(true);
+        eprintln!(
+            "candle's ops alone (kernels off) against candle+kernels: {}",
+            compare(&plain, &forced(&model))
+        );
+        if std::env::var("AIE_TEST_NUDGE_DIAG").is_ok_and(|v| v == "1") {
+            aie_kernels::set_enabled(false);
+            let nudged = nudged_runs(&model, || forced(&model));
+            aie_kernels::set_enabled(true);
+            let verdict = judge(&free, &plain, &nudged);
+            eprintln!(
+                "{}",
+                verdict.table("diagnostic: owned against candle's ops, with nudges")
+            );
+        }
+        set_owned_decode(None);
+        set_owned_graphs(None);
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

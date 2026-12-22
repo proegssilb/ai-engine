@@ -26,14 +26,22 @@ pub fn topk_softmax(logits: &Tensor, k: usize, normalize: bool) -> Result<Routin
         candle_core::bail!("can't pick {k} of {n_exp} experts");
     }
     #[cfg(feature = "cuda")]
-    if crate::enabled()
-        && logits.device().is_cuda()
-        && logits.dtype() == DType::F32
-        && n_exp <= crate::cuda::ROUTING_MAX_EXPERTS
-        && k <= crate::cuda::ROUTING_MAX_K
-    {
-        let (ids, weights) = crate::cuda::topk_softmax(logits, k, normalize)?;
-        return Ok(Routing { ids, weights });
+    if crate::enabled() && logits.device().is_cuda() {
+        let flag = usize::from(normalize);
+        let args: &[&dyn crate::probe::Capture] = &[&logits, &k, &flag];
+        let routed = crate::probe::run("topk_softmax", args, || {
+            if logits.dtype() != DType::F32
+                || n_exp > crate::cuda::ROUTING_MAX_EXPERTS
+                || k > crate::cuda::ROUTING_MAX_K
+            {
+                return Ok(None);
+            }
+            let (ids, weights) = crate::cuda::topk_softmax(logits, k, normalize)?;
+            Ok(Some(Routing { ids, weights }))
+        })?;
+        if let Some(routed) = routed {
+            return Ok(routed);
+        }
     }
     reference(logits, k, normalize)
 }

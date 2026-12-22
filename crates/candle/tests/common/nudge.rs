@@ -1,29 +1,9 @@
-//! How the tests of the owned decode path judge it against candle's own path
-//! (the reference).
-//!
-//! # Near ties
-//!
-//! The owned path does not sum in the reference's order, so their logits
-//! differ a little, and where the reference's two best tokens are close the
-//! other one may win. Traces of such misses found that the two paths' values
-//! differ by ulps, and that this is enough: an ulp-level difference in the
-//! input of a Q8_1 block can round its f16 scale the other way at a tie,
-//! moving the block by about 5e-4 of its size, and a router near tie can
-//! pick another expert. The reference loses the same tokens when its own
-//! values are perturbed that little. So no fixed gap below the top token
-//! says whether a miss is rounding.
-//!
-//! The owner's decision (2026-12-22): "Bar from a 1-bit input nudge". The
-//! reference is run again a few times with every block input moved by one
-//! ulp ([`aie_candle::Model::set_input_nudge`]), each time with another
-//! seed, and
-//!
-//! * a step where the candidate misses the reference's top token passes only
-//!   if at least one of those nudged runs misses it at the same step,
-//!   whatever the gap; any other miss fails;
-//! * the median over the steps of the largest logit difference is at most
-//!   `max(3 x the nudged runs' median, 0.05)`;
-//! * a logit that is not finite, in any run, fails.
+//! A diagnostic of the decode tests, printed when `AIE_TEST_NUDGE_DIAG=1`;
+//! it decides nothing (the pass condition is `bitexact.rs`). It runs the
+//! reference a few times with every block input moved by one ulp
+//! ([`aie_candle::Model::set_input_nudge`]) and tables where a candidate
+//! misses the reference's top token and whether a nudged run misses it too:
+//! how far rounding alone moves a model's answer.
 
 #![allow(dead_code)]
 

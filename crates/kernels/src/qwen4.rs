@@ -120,7 +120,9 @@ macro_rules! fused {
         pub fn $name($($arg: $ty),*) -> Fused<$out> {
             #[cfg(feature = "cuda")]
             if crate::enabled() {
-                return crate::cuda::owned::tensor::$name($($arg),*);
+                return crate::probe::run(stringify!($name), &[$(&$arg),*], || {
+                    crate::cuda::owned::tensor::$name($($arg),*)
+                });
             }
             let _ = ($($arg),*);
             Ok(None)

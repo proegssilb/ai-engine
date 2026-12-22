@@ -188,6 +188,7 @@ impl Ple {
         let hc_dim = x.dim(1)?;
         let streams = hc_dim / n_embd;
         if !fused::conv_step_supported(hc_dim, p.conv_kernel, p.ngram_size) {
+            aie_kernels::probe::refused("conv_step (PLE's sizes)")?;
             return Ok(None);
         }
         let (rows, new_prev) = ngram_rows(p, prev, tokens, start);

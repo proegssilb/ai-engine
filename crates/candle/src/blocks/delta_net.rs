@@ -387,6 +387,7 @@ impl DeltaNet {
         if !fused::gdn_supported(nk, nv, d)
             || !fused::conv_step_supported(conv_dim, self.conv_kernel, 1)
         {
+            aie_kernels::probe::refused("gdn or conv_step (DeltaNet's sizes)")?;
             return Ok(None);
         }
         let flat = |t: &Tensor| t.flatten_all()?.contiguous();

@@ -64,6 +64,24 @@ const MAX_GRAPHS: usize = 128;
 /// Failed captures tolerated before graphs are given up for good.
 const MAX_CAPTURE_FAILURES: u8 = 3;
 
+/// Whether steps are recorded into graphs and replayed (a test turns it off
+/// to run the same launches directly).
+static GRAPHS: Switch = Switch::new();
+
+/// Graph replays so far, in this process.
+static REPLAYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many owned steps ran by replaying a graph (for tests).
+pub fn owned_graph_replays() -> u64 {
+    REPLAYS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// With `Some(false)`, run every owned step's launches directly, with no
+/// graph (`None`: the default, graphs). For tests that compare the two.
+pub fn set_owned_graphs(on: Option<bool>) {
+    GRAPHS.set(on);
+}
+
 /// `AIE_OWNED_DECODE=1` (read once), or what [`set_owned_decode`] says.
 static ASKED: Switch = Switch::new();
 
@@ -650,7 +668,7 @@ impl Exec {
                 .map(|s| s.plan(attend_keys))
                 .transpose()
         };
-        if self.capture_failures < MAX_CAPTURE_FAILURES && self.warm {
+        if GRAPHS.get(|| true) && self.capture_failures < MAX_CAPTURE_FAILURES && self.warm {
             if !self.graphs.contains(&key) {
                 let plan = attn_plan(arena)?;
                 let recorded =
@@ -675,6 +693,7 @@ impl Exec {
             }
             if let Some(g) = self.graphs.get(&key) {
                 g.launch()?;
+                REPLAYS.fetch_add(1, Ordering::Relaxed);
             } else {
                 let plan = attn_plan(arena)?;
                 record(&cx, arena, &self.plan, plan.as_ref())?;

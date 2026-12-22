@@ -424,7 +424,11 @@ impl Block for Qsa {
         let (nh, nkv, hd) = (self.n_head, self.n_kv_head, self.head_dim);
         let ix = &self.indexer;
 
-        let kernels = cx.kernels(x) && self.kernels_take(cx.pool, il, x.device());
+        let wanted = cx.kernels(x);
+        let kernels = wanted && self.kernels_take(cx.pool, il, x.device());
+        if wanted && !kernels {
+            aie_kernels::probe::refused("QSA's kernels")?;
+        }
         let mul = |w: &QMatMul, x: &Tensor| ops::matvec(w, x, kernels);
 
         // attn_q holds, per head, the query then the output gate

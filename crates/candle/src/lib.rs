@@ -70,6 +70,9 @@ mod placement;
 mod reader;
 mod recurrent;
 mod sampler;
+mod testhooks;
+#[doc(hidden)]
+pub use testhooks::StateBits;
 mod upstream;
 pub mod usage;
 mod weights;
@@ -91,7 +94,7 @@ pub use placement::{Devices, Place, Placement};
 pub use sampler::Sampler;
 #[cfg(feature = "cuda")]
 #[doc(hidden)]
-pub use weights::{owned_decode_steps, set_owned_decode};
+pub use weights::{owned_decode_steps, owned_graph_replays, set_owned_decode, set_owned_graphs};
 
 /// The longest run of prompt tokens given to our own model code in one
 /// forward pass. A longer prompt is cut into pieces of this size, which

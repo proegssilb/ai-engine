@@ -40,10 +40,17 @@ pub fn decode_attention(
     window: Option<usize>,
 ) -> Result<Option<Tensor>> {
     #[cfg(feature = "cuda")]
-    if crate::enabled() && supported(q, k, v, rows, lens, max_len) {
-        let f16 = crate::cuda::attn_f16();
-        return crate::cuda::decode_attention(q, k, v, rows, lens, max_len, scale, window, f16)
-            .map(Some);
+    if crate::enabled() {
+        let args: &[&dyn crate::probe::Capture] =
+            &[&q, &k, &v, &rows, &lens, &max_len, &scale, &window];
+        return crate::probe::run("decode_attention", args, || {
+            if !supported(q, k, v, rows, lens, max_len) {
+                return Ok(None);
+            }
+            let f16 = crate::cuda::attn_f16();
+            crate::cuda::decode_attention(q, k, v, rows, lens, max_len, scale, window, f16)
+                .map(Some)
+        });
     }
     let _ = (q, k, v, rows, lens, max_len, scale, window);
     Ok(None)

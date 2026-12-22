@@ -10,7 +10,11 @@ use candle_core::{DType, Device, Result, Tensor};
 /// `x / sqrt(mean(x^2) + eps) * w`.
 pub fn rms_norm(x: &Tensor, w: &Tensor, eps: f32) -> Result<Tensor> {
     // candle's fused kernel needs a contiguous input
-    candle_nn::ops::rms_norm(&x.contiguous()?, w, eps)
+    let x = x.contiguous()?;
+    let out = aie_kernels::probe::run("rms_norm", &[&x, w, &eps], || {
+        candle_nn::ops::rms_norm(&x, w, eps).map(Some)
+    })?;
+    out.ok_or_else(|| candle_core::Error::msg("rms_norm gave nothing"))
 }
 
 /// Whether a step's ops go to our kernels, the ones the owned decode path

@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[path = "owned.rs"]
 mod owned;
 #[cfg(feature = "cuda")]
-pub use owned::{owned_decode_steps, set_owned_decode};
+pub use owned::{owned_decode_steps, owned_graph_replays, set_owned_decode, set_owned_graphs};
 
 /// Reads tensors from the model's files, by name, onto the place the
 /// placement gives them, and counts what it allocates.
@@ -1398,6 +1398,11 @@ impl Weights {
         })
     }
 
+    /// The layers, for the test hooks.
+    pub(crate) fn layers(&self) -> &[Layer] {
+        &self.layers
+    }
+
     /// Test hook: see [`Model::set_input_nudge`](crate::Model::set_input_nudge).
     pub(crate) fn set_input_nudge(&self, seed: u64) {
         self.input_nudge.store(seed, Ordering::Relaxed);
@@ -1643,6 +1648,15 @@ impl Weights {
             } else {
                 2
             };
+        // (QSA attends on its own path: these tables are not what it reads)
+        if min_batch != 1
+            && c.arch != Arch::Qwen4Exp
+            && !decoding.is_empty()
+            && device.is_cuda()
+            && aie_kernels::enabled()
+        {
+            aie_kernels::probe::refused("decode_attention (this model or GPU)")?;
+        }
         let decode = if decoding.len() >= min_batch {
             // the decode kernels' sums depend on the padded length
             let by_bucket = min_batch == 1;

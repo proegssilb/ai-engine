@@ -26,10 +26,15 @@ pub fn moe_ffn(
     down: &QTensor,
 ) -> Result<Option<Tensor>> {
     #[cfg(feature = "cuda")]
-    if crate::enabled()
-        && crate::cuda::moe_ffn_supported(xs, &routing.ids, gate, up, down).is_some()
-    {
-        return crate::cuda::moe_ffn(xs, &routing.ids, &routing.weights, gate, up, down).map(Some);
+    if crate::enabled() {
+        let args: &[&dyn crate::probe::Capture] =
+            &[&xs, &routing.ids, &routing.weights, &gate, &up, &down];
+        return crate::probe::run("moe_ffn", args, || {
+            if crate::cuda::moe_ffn_supported(xs, &routing.ids, gate, up, down).is_none() {
+                return Ok(None);
+            }
+            crate::cuda::moe_ffn(xs, &routing.ids, &routing.weights, gate, up, down).map(Some)
+        });
     }
     let _ = (xs, routing, gate, up, down);
     Ok(None)

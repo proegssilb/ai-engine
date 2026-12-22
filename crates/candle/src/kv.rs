@@ -699,6 +699,64 @@ impl BlockPool {
         Some((t, *stride))
     }
 
+    /// Views of the rows of the pool that a decode step at position `pos` of
+    /// `seq` writes: every layer's new key, value and aux row, and the pooled
+    /// row of a block it completes (`ratios[layer]` positions; 0 for none).
+    /// The block of `pos` must be reserved.
+    pub(crate) fn written_rows(
+        &self,
+        seq: &SeqKv,
+        pos: usize,
+        ratios: &[usize],
+    ) -> Result<Vec<(String, Tensor)>> {
+        let slot = self.slot(seq, pos) as usize;
+        let mut rows = Vec::new();
+        for (il, layer) in self.layers.iter().enumerate() {
+            let Some(l) = layer else { continue };
+            rows.push((format!("blk.{il} kv key"), l.k.narrow(0, slot, 1)?));
+            rows.push((format!("blk.{il} kv value"), l.v.narrow(0, slot, 1)?));
+            if let Some(aux) = &l.aux {
+                rows.push((format!("blk.{il} qsa raw key"), aux.narrow(0, slot, 1)?));
+            }
+            let ratio = ratios.get(il).copied().unwrap_or(0);
+            if let Some((pooled, stride)) = &l.pooled
+                && ratio > 0
+                && (pos + 1).is_multiple_of(ratio)
+            {
+                let row = pooled.narrow(0, slot / stride, 1)?;
+                rows.push((format!("blk.{il} qsa pooled key"), row));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The names and values of `seq`'s recurrent state, `(name, is_host)`.
+    pub(crate) fn state_values(&self, seq: &SeqKv) -> Result<Vec<(String, Vec<u32>)>> {
+        let mut out = Vec::new();
+        if seq.state.is_none() {
+            return Ok(out);
+        }
+        for (il, buffers) in self.state.layout.buffers.iter().enumerate() {
+            for b in buffers {
+                let name = format!("blk.{il} state {}", b.name);
+                let values = match b.dtype {
+                    crate::recurrent::StateDType::HostU32 => {
+                        self.state_ids(seq, il, b.name)?.to_vec()
+                    }
+                    crate::recurrent::StateDType::F32 => self
+                        .state_get(seq, il, b.name)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .collect(),
+                };
+                out.push((name, values));
+            }
+        }
+        Ok(out)
+    }
+
     /// The slot of the state slabs `seq` holds, if it has state.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) fn state_slot(&self, seq: &SeqKv) -> Option<usize> {

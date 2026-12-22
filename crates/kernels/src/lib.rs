@@ -61,6 +61,7 @@ pub use cuda::owned;
 #[cfg(feature = "cuda")]
 mod launch;
 mod moe;
+pub mod probe;
 pub mod qwen4;
 mod routing;
 
