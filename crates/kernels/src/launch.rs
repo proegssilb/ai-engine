@@ -48,6 +48,9 @@ pub(crate) enum Ty {
     /// a KV pool. Only reachable through a shared view of a tensor's
     /// storage ([`Arg::InOutF16`]).
     F16InOut,
+    /// `float*`: read and written in places, like `F16InOut` (a sequence's
+    /// recurrent state). Only reachable through [`Arg::InOutF32`]
+    F32InOut,
     /// `float*`
     F32Out,
     /// `float*`, zero-filled before the launch
@@ -101,6 +104,8 @@ pub(crate) enum Arg<'a> {
     /// memory through `&Tensor` the same way. Its length must be at least
     /// the kernel's extent.
     InOutF16(CudaView<'a, half::f16>),
+    /// The same for an `f32` buffer (`Ty::F32InOut`).
+    InOutF32(CudaView<'a, f32>),
     /// A new output buffer of this many elements, allocated by [`launch`]
     /// (`Ty::F32Out`).
     OutF32(usize),
@@ -167,6 +172,7 @@ impl Arg<'_> {
                 | (Arg::InU32(_), Ty::U32In)
                 | (Arg::InBytes(_) | Arg::InWeights(_), Ty::BytesIn)
                 | (Arg::InOutF16(_), Ty::F16InOut)
+                | (Arg::InOutF32(_), Ty::F32InOut)
                 | (Arg::IntoF32(_), Ty::F32Out)
                 | (Arg::IntoU32(_), Ty::U32Out)
                 | (Arg::IntoBytes(_), Ty::BytesOut)
@@ -196,6 +202,7 @@ impl Arg<'_> {
             Arg::InU32(v) => of(v.stream()),
             Arg::InBytes(v) => of(v.stream()),
             Arg::InOutF16(v) => of(v.stream()),
+            Arg::InOutF32(v) => of(v.stream()),
             Arg::IntoF32(v) => of(v.stream()),
             Arg::IntoU32(v) => of(v.stream()),
             Arg::IntoBytes(v) => of(v.stream()),
@@ -211,6 +218,7 @@ impl Arg<'_> {
             Arg::InU32(v) => Some(v.len()),
             Arg::InBytes(v) => Some(v.len()),
             Arg::InOutF16(v) => Some(v.len()),
+            Arg::InOutF32(v) => Some(v.len()),
             Arg::IntoF32(v) => Some(v.len()),
             Arg::IntoU32(v) => Some(v.len()),
             Arg::IntoBytes(v) => Some(v.len()),
@@ -274,8 +282,8 @@ impl Buf {
 ///   entry per pointer parameter, in order, counted in elements, or bytes for
 ///   byte buffers), the kernel reads only below `e[i]` of an `...In` buffer
 ///   and reads or writes only below `e[i]` of an `...Out` buffer, whatever
-///   the buffers contain; an `F16InOut` buffer is written (and read) only
-///   below `e[i]`, in any subset of its elements, and the rest of the
+///   the buffers contain; an `F16InOut` or `F32InOut` buffer is written (and
+///   read) only below `e[i]`, in any subset of its elements, and the rest of the
 ///   buffer is left as it was;
 /// - alignment: the kernel needs no more than 16-byte alignment of a byte
 ///   buffer (`launch` refuses a byte input or weight tensor whose address is
@@ -510,6 +518,7 @@ pub(crate) fn launch<K: Kernel>(
             Arg::InF32(v) => builder.arg(&*v),
             Arg::InF16(v) => builder.arg(&*v),
             Arg::InOutF16(v) => builder.arg(&*v),
+            Arg::InOutF32(v) => builder.arg(&*v),
             Arg::IntoF32(v) => builder.arg(v),
             Arg::IntoU32(v) => builder.arg(v),
             Arg::IntoBytes(v) => builder.arg(v),
@@ -638,6 +647,7 @@ pub(crate) mod tests {
             | Ty::F32In2
             | Ty::F16In
             | Ty::F16InOut
+            | Ty::F32InOut
             | Ty::U32In
             | Ty::BytesIn
             | Ty::F32Out

@@ -1,0 +1,988 @@
+//! The launches of [`crate::qwen4`]: one `unsafe impl` per kernel, the launch
+//! into caller-owned buffers (no allocation, so a recorded step can use it),
+//! and in [`tensor`] the same on tensors.
+
+use super::{one_dim, ptx, require, to_i32, to_u32, with_f16, with_f32};
+use crate::launch::{Arg, Kernel, Ty, block, grid, int, launch, multiprocessor_count, product};
+use crate::qwen4::{
+    self, HC_MAX_STREAMS, Op, conv_step_supported, gdn_supported, index_store_supported,
+    rope_partial_supported,
+};
+use candle_core::cuda::CudaDevice;
+use candle_core::cuda::cudarc::driver::{CudaView, CudaViewMut, LaunchConfig};
+use candle_core::{DType, Result, Tensor, bail};
+
+/// Block of the elementwise-like kernels here.
+const BLOCK: usize = 256;
+/// `CUDA_ROPE_BLOCK_SIZE` of llama.cpp.
+const ROPE_BLOCK: usize = 256;
+
+/// Error unless `cfg` is a 1-D grid of 1-D blocks with at least `n` threads,
+/// few enough for 32-bit indices.
+fn covers(cfg: &LaunchConfig, n: usize, what: &str) -> Result<()> {
+    let [gx, gy, gz] = grid(cfg);
+    let [bx, by, bz] = block(cfg);
+    let threads = product(&[gx, bx])?;
+    require(
+        n > 0
+            && (1..=1024).contains(&bx)
+            && by == 1
+            && bz == 1
+            && gy == 1
+            && gz == 1
+            && threads >= n
+            && threads <= i32::MAX as usize,
+        what,
+    )
+}
+
+// ---- hyper-connections -----------------------------------------------------
+
+/// `aie_hc_pre_gated_f32(x, weights, dst, n_embd, hc, n_tokens, scale)`.
+struct HcPre;
+
+// SAFETY: `cuda/hyper.cu`, `aie_hc_pre_gated_f32`. Thread ir (1-D, 64-bit)
+// below n_embd * n_tokens (the grid covers it, checked) reads x and weights at
+// i0 + h * n_embd + it * hc * n_embd for h < hc, i0 < n_embd, it < n_tokens:
+// all below n_tokens * hc * n_embd (the first two extents), and writes
+// dst[ir]: every element of the n_tokens * n_embd output.
+unsafe impl Kernel for HcPre {
+    const MODULE: &'static str = "aie_hyper";
+    const PTX: &'static str = ptx::HYPER;
+    const PARAMS: &'static [Ty] = &[
+        Ty::F32In,
+        Ty::F32In,
+        Ty::F32Out,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::F32,
+    ];
+
+    fn entry(&self) -> String {
+        "aie_hc_pre_gated_f32".into()
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (n_embd, hc, n_tokens) = (int(args, 3)?, int(args, 4)?, int(args, 5)?);
+        require(
+            (1..=HC_MAX_STREAMS).contains(&hc),
+            "hc_pre: streams out of range",
+        )?;
+        let out = product(&[n_tokens, n_embd])?;
+        covers(cfg, out, "hc_pre: the grid does not cover the output")?;
+        let all = product(&[out, hc])?;
+        Ok(vec![all, all, out])
+    }
+}
+
+/// `aie_hc_post_gated_f32(x, residual, post, dst, n_embd, hc, n_tokens, sp1,
+/// gate_in, gate_out)`.
+struct HcPost;
+
+// SAFETY: `cuda/hyper.cu`, `aie_hc_post_gated_f32`. Thread ir below n_embd *
+// hc * n_tokens (the grid covers it, checked) reads x[i0 + it * n_embd]
+// (below n_tokens * n_embd), residual[ir] and post[idst + it * sp1], idst <
+// hc, it < n_tokens (at most (n_tokens - 1) * sp1 + hc - 1, the third extent),
+// and writes dst[ir]: every element of the output.
+unsafe impl Kernel for HcPost {
+    const MODULE: &'static str = "aie_hyper";
+    const PTX: &'static str = ptx::HYPER;
+    const PARAMS: &'static [Ty] = &[
+        Ty::F32In,
+        Ty::F32In,
+        Ty::F32In,
+        Ty::F32Out,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::F32,
+        Ty::F32,
+    ];
+
+    fn entry(&self) -> String {
+        "aie_hc_post_gated_f32".into()
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (n_embd, hc) = (int(args, 4)?, int(args, 5)?);
+        let (n_tokens, sp1) = (int(args, 6)?, int(args, 7)?);
+        require(
+            (1..=HC_MAX_STREAMS).contains(&hc),
+            "hc_post: streams out of range",
+        )?;
+        let y = product(&[n_tokens, n_embd])?;
+        let all = product(&[y, hc])?;
+        covers(cfg, all, "hc_post: the grid does not cover the output")?;
+        let post = product(&[n_tokens - 1, sp1])?
+            .checked_add(hc)
+            .ok_or_else(|| candle_core::Error::msg("hc_post: size overflows"))?;
+        Ok(vec![y, all, post, all])
+    }
+}
+
+// ---- the delta rule ----------------------------------------------------------
+
+/// `aie_gdn_<d>(q, k, v, g, beta, state, dst, n_v_heads, n_k_heads, scale)`.
+struct Gdn {
+    head_dim: usize,
+}
+
+// SAFETY: `cuda/gated_delta_net.cu`, `aie_gdn_<d>` for d = head_dim (checked
+// to be one of the instantiated sizes). The grid is (n_v_heads, 1, ceil(d /
+// (4 * block.y))) and the block (min(32, d), 1..=4) (checked), within the
+// entry's launch bounds. Block x = h < n_v_heads; a lane's column is col =
+// (z * block.y + y) * 4 + x / lanes, and threads with col >= d return (a whole
+// segment of lanes at once, so the shuffles among the others are sound; they
+// only ever exchange within a segment). It reads q and k of head h %
+// n_k_heads (below n_k_heads * d), v of head h (below n_v_heads * d), g[h]
+// and beta[h]; it reads and writes state[(h * d + col) * d + i], i < d, below
+// n_v_heads * d * d, each element by one thread; and writes dst[h * d + col]
+// for every h < n_v_heads and col < d, all of `dst`.
+unsafe impl Kernel for Gdn {
+    const MODULE: &'static str = "aie_gated_delta_net";
+    const PTX: &'static str = ptx::GATED_DELTA_NET;
+    const PARAMS: &'static [Ty] = &[
+        Ty::F32In,
+        Ty::F32In,
+        Ty::F32In,
+        Ty::F32In,
+        Ty::F32In,
+        Ty::F32InOut,
+        Ty::F32Out,
+        Ty::I32,
+        Ty::I32,
+        Ty::F32,
+    ];
+
+    fn entry(&self) -> String {
+        format!("aie_gdn_{}", self.head_dim)
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (nv, nk) = (int(args, 7)?, int(args, 8)?);
+        let d = self.head_dim;
+        require(gdn_supported(nk, nv, d), "gdn: unsupported heads")?;
+        let [bx, by, bz] = block(cfg);
+        require(
+            bx == d.min(32)
+                && (1..=4).contains(&by)
+                && bz == 1
+                && d.is_multiple_of(4 * by)
+                && grid(cfg) == [nv, 1, d / (4 * by)],
+            "gdn: the grid or block is wrong",
+        )?;
+        let keys = product(&[nk, d])?;
+        let values = product(&[nv, d])?;
+        Ok(vec![
+            keys,
+            keys,
+            values,
+            nv,
+            nv,
+            product(&[values, d])?,
+            values,
+        ])
+    }
+}
+
+// ---- the convolution -----------------------------------------------------------
+
+/// `aie_conv_step_f32(x, w, hist, out, channels, K, dilation, apply_silu)`.
+struct ConvStep;
+
+// SAFETY: `cuda/conv_step.cu`, `aie_conv_step_f32`. Thread c < channels (1-D,
+// the grid covers it, checked; K >= 2 and dilation >= 1, checked) reads x[c]
+// and w[c * K + t], t < K; reads hist[t * dilation * channels + c], t < K - 1,
+// and reads and writes hist[r * channels + c], r < (K - 1) * dilation: all in
+// its own column, below (K - 1) * dilation * channels; and writes out[c].
+unsafe impl Kernel for ConvStep {
+    const MODULE: &'static str = "aie_conv_step";
+    const PTX: &'static str = ptx::CONV_STEP;
+    const PARAMS: &'static [Ty] = &[
+        Ty::F32In,
+        Ty::F32In,
+        Ty::F32InOut,
+        Ty::F32Out,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+    ];
+
+    fn entry(&self) -> String {
+        "aie_conv_step_f32".into()
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (channels, k, dilation) = (int(args, 4)?, int(args, 5)?, int(args, 6)?);
+        require(
+            conv_step_supported(channels, k, dilation),
+            "conv_step: unsupported convolution",
+        )?;
+        covers(cfg, channels, "conv_step: the grid does not cover")?;
+        Ok(vec![
+            channels,
+            product(&[channels, k])?,
+            product(&[k - 1, dilation, channels])?,
+            channels,
+        ])
+    }
+}
+
+// ---- partial rotation ------------------------------------------------------------
+
+/// `aie_rope_partial_f32(x, dst, head_dim, heads, tokens, n_dims, pos,
+/// freq_scale, theta_scale)`.
+struct RopePartial;
+
+// SAFETY: `cuda/rope_partial.cu`, `aie_rope_partial_f32`. Block (1, 256) and
+// grid (heads * tokens, ceil(head_dim / 512)) (checked). Thread y of block
+// (row, b) has i0 = 2 * (256 b + y) and returns at i0 >= head_dim. With
+// idst = i0 / 2 + row * head_dim: for i0 >= n_dims it copies x to dst at
+// idst + i0 / 2 = row * head_dim + i0 and the next one (head_dim is even, so
+// below (row + 1) * head_dim); for i0 < n_dims it reads and writes idst and
+// idst + n_dims / 2, both inside the row. Over all threads these are each
+// value of each row once (n_dims even). It reads pos[row / heads], below
+// tokens.
+unsafe impl Kernel for RopePartial {
+    const MODULE: &'static str = "aie_rope_partial";
+    const PTX: &'static str = ptx::ROPE_PARTIAL;
+    const PARAMS: &'static [Ty] = &[
+        Ty::F32In,
+        Ty::F32Out,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::U32In,
+        Ty::F32,
+        Ty::F32,
+    ];
+
+    fn entry(&self) -> String {
+        "aie_rope_partial_f32".into()
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (d, heads) = (int(args, 2)?, int(args, 3)?);
+        let (tokens, n_dims) = (int(args, 4)?, int(args, 5)?);
+        require(
+            rope_partial_supported(d, n_dims),
+            "rope_partial: unsupported sizes",
+        )?;
+        let rows = product(&[heads, tokens])?;
+        require(
+            rows > 0
+                && rows <= i32::MAX as usize
+                && block(cfg) == [1, ROPE_BLOCK, 1]
+                && grid(cfg) == [rows, d.div_ceil(2 * ROPE_BLOCK), 1],
+            "rope_partial: the grid or block is wrong",
+        )?;
+        let n = product(&[rows, d])?;
+        Ok(vec![n, n, tokens])
+    }
+}
+
+// ---- the indexer cache ---------------------------------------------------------------
+
+/// `aie_index_store(k, step, w, aux, pooled, d, ratio, n_dims, aux_rows,
+/// pooled_rows, eps, freq_scale, theta_scale)`.
+struct IndexStore;
+
+// SAFETY: `cuda/index_store.cu`, `aie_index_store`. One block of d rounded up
+// to 32 threads, at most 1024 (checked; d <= 1024, the size of its static
+// shared array). Thread j < d reads k[j], w[i] for i < d and step[0..3 +
+// ratio]; writes aux[slot * d + j] only for slot < aux_rows, reads aux[at * d
+// + j] only for at < aux_rows, and writes pooled[row * d + j] only for row <
+// pooled_rows, whatever `step` holds. Every thread of the block reads the
+// same step[1] before the first barrier, so all or none reach the barriers.
+// Both caches are written in places only.
+unsafe impl Kernel for IndexStore {
+    const MODULE: &'static str = "aie_index_store";
+    const PTX: &'static str = ptx::INDEX_STORE;
+    const PARAMS: &'static [Ty] = &[
+        Ty::F32In,
+        Ty::U32In,
+        Ty::F32In,
+        Ty::F16InOut,
+        Ty::F16InOut,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::U32,
+        Ty::U32,
+        Ty::F32,
+        Ty::F32,
+        Ty::F32,
+    ];
+
+    fn entry(&self) -> String {
+        "aie_index_store".into()
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (d, ratio, n_dims) = (int(args, 5)?, int(args, 6)?, int(args, 7)?);
+        let (aux_rows, pooled_rows) = (int(args, 8)?, int(args, 9)?);
+        require(
+            index_store_supported(d, ratio, n_dims),
+            "index_store: unsupported sizes",
+        )?;
+        require(
+            grid(cfg) == [1, 1, 1] && block(cfg) == [d.next_multiple_of(32), 1, 1],
+            "index_store: needs one block covering the key",
+        )?;
+        Ok(vec![
+            d,
+            3 + ratio,
+            d,
+            product(&[aux_rows, d])?,
+            product(&[pooled_rows, d])?,
+        ])
+    }
+}
+
+// ---- elementwise -----------------------------------------------------------------------
+
+/// `aie_elementwise_f32(a, b, c, out, n, op, s)`.
+struct Elementwise;
+
+fn op_code(op: Op) -> (i32, f32) {
+    match op {
+        Op::SiluScaled(s) => (0, s),
+        Op::SigmoidScaled(s) => (1, s),
+        Op::SiluMul => (2, 0.0),
+        Op::MulSigmoid => (3, 0.0),
+        Op::AddMulSigmoid => (4, 0.0),
+        Op::SoftplusScale => (5, 0.0),
+    }
+}
+
+// SAFETY: `cuda/elementwise.cu`, `aie_elementwise_f32`. Thread i < n (1-D, the
+// grid covers n, checked) reads a[i]; b[i] only for ops 2 to 5; c[0] for op 4
+// and c[i] for op 5; and writes out[i] (0 for an op code it doesn't know,
+// which is refused here anyway): the extents below, all of `out`.
+unsafe impl Kernel for Elementwise {
+    const MODULE: &'static str = "aie_elementwise";
+    const PTX: &'static str = ptx::ELEMENTWISE;
+    const PARAMS: &'static [Ty] = &[
+        Ty::F32In,
+        Ty::F32In,
+        Ty::F32In,
+        Ty::F32Out,
+        Ty::I32,
+        Ty::I32,
+        Ty::F32,
+    ];
+
+    fn entry(&self) -> String {
+        "aie_elementwise_f32".into()
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (n, op) = (int(args, 4)?, int(args, 5)?);
+        covers(cfg, n, "elementwise: the grid does not cover n")?;
+        let (b, c) = match op {
+            0 | 1 => (0, 0),
+            2 | 3 => (n, 0),
+            4 => (n, 1),
+            5 => (n, n),
+            _ => bail!("kernel launch: elementwise: unknown op {op}"),
+        };
+        Ok(vec![n, b, c, n])
+    }
+}
+
+// ---- one launch each, into the caller's buffers ----------------------------------------------
+
+/// [`crate::qwen4::hc_pre`] into `out` (`rows * n_embd`); `x` and `gate` are
+/// `rows * streams * n_embd` values.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_pre(
+    dev: &CudaDevice,
+    x: CudaView<f32>,
+    gate: CudaView<f32>,
+    out: CudaViewMut<f32>,
+    rows: usize,
+    streams: usize,
+    n_embd: usize,
+    scale: f32,
+) -> Result<()> {
+    let cfg = one_dim(product(&[rows, n_embd])?, BLOCK)?;
+    launch(
+        dev,
+        &HcPre,
+        &mut [
+            Arg::InF32(x),
+            Arg::InF32(gate),
+            Arg::IntoF32(out),
+            Arg::I32(to_i32(n_embd, "width")?),
+            Arg::I32(to_i32(streams, "streams")?),
+            Arg::I32(to_i32(rows, "rows")?),
+            Arg::F32(scale),
+        ],
+        cfg,
+    )?;
+    Ok(())
+}
+
+/// [`crate::qwen4::hc_post`] into `out`; row `t` of `inject` starts at `t *
+/// inject_stride`.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_post(
+    dev: &CudaDevice,
+    y: CudaView<f32>,
+    residual: CudaView<f32>,
+    inject: CudaView<f32>,
+    inject_stride: usize,
+    out: CudaViewMut<f32>,
+    rows: usize,
+    streams: usize,
+    n_embd: usize,
+    gate_in: f32,
+    gate_out: f32,
+) -> Result<()> {
+    if rows == 0 {
+        bail!("hc_post: no rows");
+    }
+    let cfg = one_dim(product(&[rows, streams, n_embd])?, BLOCK)?;
+    launch(
+        dev,
+        &HcPost,
+        &mut [
+            Arg::InF32(y),
+            Arg::InF32(residual),
+            Arg::InF32(inject),
+            Arg::IntoF32(out),
+            Arg::I32(to_i32(n_embd, "width")?),
+            Arg::I32(to_i32(streams, "streams")?),
+            Arg::I32(to_i32(rows, "rows")?),
+            Arg::I32(to_i32(inject_stride, "stride")?),
+            Arg::F32(gate_in),
+            Arg::F32(gate_out),
+        ],
+        cfg,
+    )?;
+    Ok(())
+}
+
+/// [`crate::qwen4::gdn`] into `out` (`n_v_heads * d`), `state` updated in
+/// place. Asks the driver for the multiprocessor count (no stream work).
+#[allow(clippy::too_many_arguments)]
+pub fn gdn(
+    dev: &CudaDevice,
+    q: CudaView<f32>,
+    k: CudaView<f32>,
+    v: CudaView<f32>,
+    g: CudaView<f32>,
+    beta: CudaView<f32>,
+    state: &Tensor,
+    out: CudaViewMut<f32>,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    head_dim: usize,
+    scale: f32,
+) -> Result<()> {
+    if !gdn_supported(n_k_heads, n_v_heads, head_dim) {
+        bail!("gdn: unsupported heads");
+    }
+    // llama.cpp's choice: up to 4 warps a block, fewer when that would leave
+    // multiprocessors without a block
+    let sms = multiprocessor_count(dev)?;
+    let mut warps = 4;
+    while warps > 1 && n_v_heads * (head_dim / (4 * warps)) < sms {
+        warps /= 2;
+    }
+    let cfg = LaunchConfig {
+        grid_dim: (
+            to_u32(n_v_heads, "heads")?,
+            1,
+            to_u32(head_dim / (4 * warps), "head_dim")?,
+        ),
+        block_dim: (head_dim.min(32) as u32, warps as u32, 1),
+        shared_mem_bytes: 0,
+    };
+    with_f32(state, |state| {
+        launch(
+            dev,
+            &Gdn { head_dim },
+            &mut [
+                Arg::InF32(q),
+                Arg::InF32(k),
+                Arg::InF32(v),
+                Arg::InF32(g),
+                Arg::InF32(beta),
+                Arg::InOutF32(state),
+                Arg::IntoF32(out),
+                Arg::I32(to_i32(n_v_heads, "heads")?),
+                Arg::I32(to_i32(n_k_heads, "heads")?),
+                Arg::F32(scale),
+            ],
+            cfg,
+        )?;
+        Ok(())
+    })
+}
+
+/// [`crate::qwen4::conv_step`] into `out` (`channels`), `history` updated in
+/// place.
+#[allow(clippy::too_many_arguments)]
+pub fn conv_step(
+    dev: &CudaDevice,
+    x: CudaView<f32>,
+    weights: CudaView<f32>,
+    history: &Tensor,
+    out: CudaViewMut<f32>,
+    kernel: usize,
+    dilation: usize,
+    silu: bool,
+) -> Result<()> {
+    let channels = out.len();
+    let cfg = one_dim(channels, BLOCK)?;
+    with_f32(history, |history| {
+        launch(
+            dev,
+            &ConvStep,
+            &mut [
+                Arg::InF32(x),
+                Arg::InF32(weights),
+                Arg::InOutF32(history),
+                Arg::IntoF32(out),
+                Arg::I32(to_i32(channels, "channels")?),
+                Arg::I32(to_i32(kernel, "kernel")?),
+                Arg::I32(to_i32(dilation, "dilation")?),
+                Arg::I32(i32::from(silu)),
+            ],
+            cfg,
+        )?;
+        Ok(())
+    })
+}
+
+/// [`crate::qwen4::rope_partial`] into `out`; `positions` has one value per
+/// token.
+#[allow(clippy::too_many_arguments)]
+pub fn rope_partial(
+    dev: &CudaDevice,
+    x: CudaView<f32>,
+    positions: CudaView<u32>,
+    out: CudaViewMut<f32>,
+    tokens: usize,
+    heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    base: f32,
+    scale: f32,
+) -> Result<()> {
+    if !rope_partial_supported(head_dim, rope_dim) {
+        bail!("rope_partial: unsupported sizes");
+    }
+    let cfg = LaunchConfig {
+        grid_dim: (
+            to_u32(product(&[tokens, heads])?, "rows")?,
+            to_u32(head_dim.div_ceil(2 * ROPE_BLOCK), "head_dim")?,
+            1,
+        ),
+        block_dim: (1, ROPE_BLOCK as u32, 1),
+        shared_mem_bytes: 0,
+    };
+    launch(
+        dev,
+        &RopePartial,
+        &mut [
+            Arg::InF32(x),
+            Arg::IntoF32(out),
+            Arg::I32(to_i32(head_dim, "head_dim")?),
+            Arg::I32(to_i32(heads, "heads")?),
+            Arg::I32(to_i32(tokens, "tokens")?),
+            Arg::I32(to_i32(rope_dim, "rope_dim")?),
+            Arg::InU32(positions),
+            Arg::F32(scale),
+            Arg::F32(base.powf(-2.0 / rope_dim as f32)),
+        ],
+        cfg,
+    )?;
+    Ok(())
+}
+
+/// [`crate::qwen4::index_store`]: `aux` and `pooled` are written in place.
+#[allow(clippy::too_many_arguments)]
+pub fn index_store(
+    dev: &CudaDevice,
+    key: CudaView<f32>,
+    step: CudaView<u32>,
+    norm: CudaView<f32>,
+    aux: &Tensor,
+    pooled: &Tensor,
+    ratio: usize,
+    rope_dim: usize,
+    base: f32,
+    scale: f32,
+    eps: f32,
+) -> Result<()> {
+    let (aux_rows, d) = aux.dims2()?;
+    let (pooled_rows, d2) = pooled.dims2()?;
+    if d2 != d || !index_store_supported(d, ratio, rope_dim) {
+        bail!("index_store: unsupported sizes");
+    }
+    let cfg = LaunchConfig {
+        grid_dim: (1, 1, 1),
+        block_dim: (to_u32(d.next_multiple_of(32), "key")?, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    with_f16(aux, |aux| {
+        with_f16(pooled, |pooled| {
+            launch(
+                dev,
+                &IndexStore,
+                &mut [
+                    Arg::InF32(key),
+                    Arg::InU32(step),
+                    Arg::InF32(norm),
+                    Arg::InOutF16(aux),
+                    Arg::InOutF16(pooled),
+                    Arg::I32(to_i32(d, "key")?),
+                    Arg::I32(to_i32(ratio, "ratio")?),
+                    Arg::I32(to_i32(rope_dim, "rope_dim")?),
+                    Arg::U32(to_u32(aux_rows, "pool")?),
+                    Arg::U32(to_u32(pooled_rows, "pool")?),
+                    Arg::F32(eps),
+                    Arg::F32(scale),
+                    Arg::F32(base.powf(-2.0 / rope_dim as f32)),
+                ],
+                cfg,
+            )?;
+            Ok(())
+        })
+    })
+}
+
+/// [`crate::qwen4::elementwise`] into `out`; `b` and `c` may be any view when
+/// the op doesn't read them.
+pub fn elementwise(
+    dev: &CudaDevice,
+    op: Op,
+    a: CudaView<f32>,
+    b: CudaView<f32>,
+    c: CudaView<f32>,
+    out: CudaViewMut<f32>,
+) -> Result<()> {
+    let n = out.len();
+    let cfg = one_dim(n, BLOCK)?;
+    let (code, s) = op_code(op);
+    launch(
+        dev,
+        &Elementwise,
+        &mut [
+            Arg::InF32(a),
+            Arg::InF32(b),
+            Arg::InF32(c),
+            Arg::IntoF32(out),
+            Arg::I32(to_i32(n, "length")?),
+            Arg::I32(code),
+            Arg::F32(s),
+        ],
+        cfg,
+    )?;
+    Ok(())
+}
+
+/// [`crate::qwen4`]'s functions on tensors: check, allocate, launch.
+pub(crate) mod tensor {
+    use super::*;
+    use candle_core::cuda::cudarc::driver::CudaSlice;
+    use candle_core::op::BackpropOp;
+    use candle_core::{CudaStorage, Shape, Storage};
+    use qwen4::Fused;
+
+    /// The device of `inputs` when all are contiguous tensors of `dtype` on
+    /// one CUDA device.
+    fn device(inputs: &[&Tensor], dtype: DType) -> Option<CudaDevice> {
+        let (first, rest) = inputs.split_first()?;
+        let candle_core::Device::Cuda(dev) = first.device() else {
+            return None;
+        };
+        let ok = inputs
+            .iter()
+            .all(|t| t.dtype() == dtype && t.is_contiguous())
+            && rest.iter().all(|t| t.device().same_device(first.device()));
+        ok.then(|| dev.clone())
+    }
+
+    /// A new buffer of `n` values, and after `f` filled it, as a tensor.
+    fn output(
+        dev: &CudaDevice,
+        shape: impl Into<Shape>,
+        f: impl FnOnce(CudaViewMut<f32>) -> Result<()>,
+    ) -> Result<Tensor> {
+        let shape = shape.into();
+        let mut out: CudaSlice<f32> = dev.alloc_zeros(shape.elem_count())?;
+        f(out.slice_mut(..))?;
+        Tensor::from_storage(
+            Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())),
+            shape,
+            BackpropOp::none(),
+            false,
+        )
+        .contiguous()
+    }
+
+    pub(crate) fn hc_pre(xn: &Tensor, gate: &Tensor, scale: f32) -> Fused {
+        let (Some(dev), Ok((rows, streams, n))) = (device(&[xn, gate], DType::F32), xn.dims3())
+        else {
+            return Ok(None);
+        };
+        if xn.elem_count() == 0
+            || streams > HC_MAX_STREAMS
+            || gate.elem_count() != xn.elem_count()
+            || gate.dim(0)? != rows
+        {
+            return Ok(None);
+        }
+        let out = output(&dev, (rows, n), |out| {
+            with_f32(xn, |x| {
+                with_f32(gate, |g| {
+                    super::hc_pre(&dev, x, g, out, rows, streams, n, scale)
+                })
+            })
+        })?;
+        Ok(Some(out))
+    }
+
+    pub(crate) fn hc_post(
+        y: &Tensor,
+        residual: &Tensor,
+        inject: &Tensor,
+        gate_in: f32,
+        gate_out: f32,
+    ) -> Fused {
+        let (Some(dev), Ok((rows, n)), Ok((r2, streams))) = (
+            device(&[y, residual, inject], DType::F32),
+            y.dims2(),
+            inject.dims2(),
+        ) else {
+            return Ok(None);
+        };
+        if y.elem_count() == 0
+            || r2 != rows
+            || streams == 0
+            || streams > HC_MAX_STREAMS
+            || residual.dims() != [rows, streams * n]
+        {
+            return Ok(None);
+        }
+        let out = output(&dev, (rows, streams * n), |out| {
+            with_f32(y, |y| {
+                with_f32(residual, |r| {
+                    with_f32(inject, |i| {
+                        super::hc_post(
+                            &dev, y, r, i, streams, out, rows, streams, n, gate_in, gate_out,
+                        )
+                    })
+                })
+            })
+        })?;
+        Ok(Some(out))
+    }
+
+    pub(crate) fn gdn(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        g: &Tensor,
+        beta: &Tensor,
+        state: &Tensor,
+        scale: f32,
+    ) -> Fused {
+        let (Some(dev), Ok((nk, d)), Ok((nv, dv))) = (
+            device(&[q, k, v, g, beta, state], DType::F32),
+            k.dims2(),
+            v.dims2(),
+        ) else {
+            return Ok(None);
+        };
+        if !gdn_supported(nk, nv, d)
+            || dv != d
+            || q.dims() != [nk, d]
+            || g.elem_count() != nv
+            || beta.elem_count() != nv
+            || state.elem_count() != nv * d * d
+        {
+            return Ok(None);
+        }
+        let out = output(&dev, (nv, d), |out| {
+            with_f32(q, |q| {
+                with_f32(k, |k| {
+                    with_f32(v, |v| {
+                        with_f32(g, |g| {
+                            with_f32(beta, |b| {
+                                super::gdn(&dev, q, k, v, g, b, state, out, nk, nv, d, scale)
+                            })
+                        })
+                    })
+                })
+            })
+        })?;
+        Ok(Some(out))
+    }
+
+    pub(crate) fn conv_step(
+        x: &Tensor,
+        weights: &Tensor,
+        history: &Tensor,
+        dilation: usize,
+        silu: bool,
+    ) -> Fused {
+        let (Some(dev), Ok((channels, kernel))) =
+            (device(&[x, weights, history], DType::F32), weights.dims2())
+        else {
+            return Ok(None);
+        };
+        if !conv_step_supported(channels, kernel, dilation)
+            || x.elem_count() != channels
+            || history.elem_count() != (kernel - 1) * dilation * channels
+        {
+            return Ok(None);
+        }
+        let out = output(&dev, channels, |out| {
+            with_f32(x, |x| {
+                with_f32(weights, |w| {
+                    super::conv_step(&dev, x, w, history, out, kernel, dilation, silu)
+                })
+            })
+        })?;
+        Ok(Some(out))
+    }
+
+    pub(crate) fn rope_partial(
+        x: &Tensor,
+        positions: &Tensor,
+        rope_dim: usize,
+        base: f32,
+        scale: f32,
+    ) -> Fused {
+        let (Some(dev), Ok((tokens, heads, d))) = (device(&[x], DType::F32), x.dims3()) else {
+            return Ok(None);
+        };
+        if x.elem_count() == 0
+            || !rope_partial_supported(d, rope_dim)
+            || positions.dtype() != DType::U32
+            || !positions.is_contiguous()
+            || !positions.device().same_device(x.device())
+            || positions.dims() != [tokens]
+        {
+            return Ok(None);
+        }
+        let (storage, layout) = positions.storage_and_layout();
+        let Storage::Cuda(c) = &*storage else {
+            return Ok(None);
+        };
+        let start = layout.start_offset();
+        let pos = c.as_cuda_slice::<u32>()?.slice(start..start + tokens);
+        let out = output(&dev, (tokens, heads, d), |out| {
+            with_f32(x, |x| {
+                super::rope_partial(&dev, x, pos, out, tokens, heads, d, rope_dim, base, scale)
+            })
+        })?;
+        Ok(Some(out))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn index_store(
+        key: &Tensor,
+        step: &Tensor,
+        norm: &Tensor,
+        aux: &Tensor,
+        pooled: &Tensor,
+        ratio: usize,
+        rope_dim: usize,
+        base: f32,
+        scale: f32,
+        eps: f32,
+    ) -> Fused<()> {
+        let (Some(dev), Some(_), Ok((_, d)), Ok((_, d2))) = (
+            device(&[key, norm], DType::F32),
+            device(&[aux, pooled], DType::F16),
+            aux.dims2(),
+            pooled.dims2(),
+        ) else {
+            return Ok(None);
+        };
+        if d2 != d
+            || !index_store_supported(d, ratio, rope_dim)
+            || key.elem_count() != d
+            || norm.elem_count() != d
+            || step.dtype() != DType::U32
+            || !step.is_contiguous()
+            || step.elem_count() != 3 + ratio
+            || !step.device().same_device(key.device())
+            || !aux.device().same_device(key.device())
+        {
+            return Ok(None);
+        }
+        let (storage, layout) = step.storage_and_layout();
+        let Storage::Cuda(c) = &*storage else {
+            return Ok(None);
+        };
+        let start = layout.start_offset();
+        let step = c.as_cuda_slice::<u32>()?.slice(start..start + 3 + ratio);
+        with_f32(key, |key| {
+            with_f32(norm, |norm| {
+                super::index_store(
+                    &dev, key, step, norm, aux, pooled, ratio, rope_dim, base, scale, eps,
+                )
+            })
+        })?;
+        Ok(Some(()))
+    }
+
+    pub(crate) fn elementwise(op: Op, a: &Tensor, b: Option<&Tensor>, c: Option<&Tensor>) -> Fused {
+        let b = if op.inputs() >= 2 { b } else { Some(a) };
+        let c = if op.inputs() >= 3 { c } else { Some(a) };
+        let (Some(b), Some(c)) = (b, c) else {
+            return Ok(None);
+        };
+        let Some(dev) = device(&[a, b, c], DType::F32) else {
+            return Ok(None);
+        };
+        let n = a.elem_count();
+        let sizes_ok = (op.inputs() < 2 || b.elem_count() == n)
+            && match op {
+                Op::AddMulSigmoid => c.elem_count() == 1,
+                Op::SoftplusScale => c.elem_count() == n,
+                _ => true,
+            };
+        if n == 0 || n > i32::MAX as usize / 2 || !sizes_ok {
+            return Ok(None);
+        }
+        let out = output(&dev, a.shape(), |out| {
+            with_f32(a, |a| {
+                with_f32(b, |b| {
+                    with_f32(c, |c| super::elementwise(&dev, op, a, b, c, out))
+                })
+            })
+        })?;
+        Ok(Some(out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launch::tests::assert_signature as check;
+
+    /// Every kernel of this module agrees with its PTX. Needs no GPU.
+    #[test]
+    fn params_match_the_ptx_signatures() {
+        check(&HcPre);
+        check(&HcPost);
+        for head_dim in qwen4::GDN_HEAD_DIMS {
+            check(&Gdn { head_dim });
+        }
+        check(&ConvStep);
+        check(&RopePartial);
+        check(&IndexStore);
+        check(&Elementwise);
+    }
+}
