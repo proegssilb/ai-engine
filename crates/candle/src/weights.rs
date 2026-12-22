@@ -1642,8 +1642,10 @@ impl Weights {
         // on a GPU with our attention kernel (llama.cpp's flash attention,
         // for the shapes it takes), a single one is too
         let decoding: Vec<usize> = (0..spans.len()).filter(|&i| spans[i].n == 1).collect();
+        // (every shape `decode_attention` takes, head size 256 included: else a
+        // batch would use the kernel where the sequence alone does not)
         let min_batch =
-            if aie_kernels::decode_attention_supported(device, c.n_head, c.n_head_kv, c.head_dim) {
+            if aie_kernels::decode_attention_takes(device, c.n_head, c.n_head_kv, c.head_dim) {
                 1
             } else {
                 2
