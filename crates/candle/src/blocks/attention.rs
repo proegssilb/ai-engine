@@ -11,7 +11,6 @@ use super::{Block, StateNeed};
 use crate::ops;
 use candle_core::quantized::QMatMul;
 use candle_core::{Result, Tensor};
-use candle_nn::Module;
 use std::any::Any;
 
 /// The query, key and value projections: three matrices, or one with their
@@ -33,11 +32,12 @@ pub(crate) enum Qkv {
 
 impl Qkv {
     /// `(q, k, v)` for the rows `x`, each `(rows, dim)`.
-    pub(crate) fn forward(&self, x: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
+    pub(crate) fn forward(&self, x: &Tensor, kernels: bool) -> Result<(Tensor, Tensor, Tensor)> {
+        let mul = |w: &QMatMul| ops::matvec(w, x, kernels);
         match self {
-            Qkv::Split { wq, wk, wv } => Ok((wq.forward(x)?, wk.forward(x)?, wv.forward(x)?)),
+            Qkv::Split { wq, wk, wv } => Ok((mul(wq)?, mul(wk)?, mul(wv)?)),
             Qkv::Fused { w, q_dim, kv_dim } => {
-                let y = w.forward(x)?;
+                let y = mul(w)?;
                 // one row is a contiguous run, so its slices are views
                 Ok((
                     y.narrow(1, 0, *q_dim)?,
@@ -112,12 +112,13 @@ impl Block for Attention {
     /// attends over its own cache.
     fn forward(&self, x: &Tensor, cx: &mut StepCx<'_, '_>) -> Result<Tensor> {
         let il = cx.il;
+        let kernels = cx.kernels(x);
         let spans = cx.spans;
         let tables = cx.tables;
         let pool = &mut *cx.pool;
         let work = &mut *cx.work;
         let rows = x.dim(0)?;
-        let (q, k, v) = self.qkv.forward(x)?;
+        let (q, k, v) = self.qkv.forward(x, kernels)?;
         let q = q.reshape((1, rows, self.n_head, self.head_dim))?;
         let k = k.reshape((1, rows, self.n_kv_head, self.head_dim))?;
         let v = v.reshape((1, rows, self.n_kv_head, self.head_dim))?;
@@ -247,7 +248,7 @@ impl Block for Attention {
         if let Some(u) = tables.decode.as_ref().and_then(|d| d.unpermute.as_ref()) {
             out = out.index_select(u, 0)?;
         }
-        self.wo.forward(&out)
+        ops::matvec(&self.wo, &out, kernels)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -298,7 +299,10 @@ mod tests {
         };
         for rows in [1, 5] {
             let x = Tensor::from_vec(noise(rows * n_embd, 9), (rows, n_embd), &dev).unwrap();
-            let (a, b) = (split.forward(&x).unwrap(), fused.forward(&x).unwrap());
+            let (a, b) = (
+                split.forward(&x, false).unwrap(),
+                fused.forward(&x, false).unwrap(),
+            );
             for (a, b) in [(a.0, b.0), (a.1, b.1), (a.2, b.2)] {
                 let flat = |t: Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
                 assert_eq!(flat(a), flat(b));

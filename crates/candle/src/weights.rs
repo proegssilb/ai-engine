@@ -5,7 +5,7 @@ use crate::accounting::{self, Allocated};
 use crate::blocks::attention::{Attention, Qkv, fused_qkv_enabled};
 use crate::blocks::delta_net::DeltaNet;
 use crate::blocks::dense_ffn::DenseFfn;
-use crate::blocks::hyper::{HyperHead, HyperMix};
+use crate::blocks::hyper::{HyperHead, HyperMix, Inject};
 use crate::blocks::moe::{FusedMoeFfn, MoeFfn};
 use crate::blocks::moe_shared::MoeShared;
 use crate::blocks::ple::{IQ4_NL_BYTES, IQ4_NL_VALUES, Ple, PleTable, RowType, dequantize_iq4_nl};
@@ -23,6 +23,7 @@ use crate::moe::{ChunkedMat, DiskCache, GpuStack, Moe, StackSource, split_expert
 use crate::nudge;
 use crate::ops;
 use crate::owned_steps;
+use crate::owned_util::BUCKET;
 use crate::placement::{Devices, Place, Placement};
 use crate::reader::{AdvisedFile, ReaderPool, Threaded};
 use crate::recurrent::{StateBuf, StateLayout};
@@ -30,7 +31,7 @@ use crate::usage::Usage;
 use aie_gguf::{GgmlType, Shard, TensorInfo};
 use candle_core::quantized::{GgmlDType, QMatMul, QTensor, ggml_file::qtensor_from_ggml};
 use candle_core::{DType, Device, Error, Result, Tensor, bail};
-use candle_nn::{Linear, Module};
+use candle_nn::Linear;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::sync::Arc;
@@ -1643,7 +1644,9 @@ impl Weights {
                 2
             };
         let decode = if decoding.len() >= min_batch {
-            Some(self.decode_tables(device, spans, work, pool, &decoding)?)
+            // the decode kernels' sums depend on the padded length
+            let by_bucket = min_batch == 1;
+            Some(self.decode_tables(device, spans, work, pool, &decoding, by_bucket)?)
         } else {
             None
         };
@@ -1683,15 +1686,24 @@ impl Weights {
         work: &[SeqWork],
         pool: &BlockPool,
         which: &[usize],
+        by_bucket: bool,
     ) -> Result<DecodeTables> {
         let c = &self.cfg;
-        // by length, then cut where the length more than doubles
+        // by length, then cut where the length more than doubles, or, for
+        // the decode kernels, where the 256-key bucket changes: a sequence
+        // then attends in a batch exactly as it does alone
+        let bucket = |i: usize| (spans[i].start + 1).next_multiple_of(BUCKET);
         let mut sorted = which.to_vec();
         sorted.sort_by_key(|&i| spans[i].start);
         let mut cuts: Vec<Vec<usize>> = Vec::new();
         for i in sorted {
             match cuts.last_mut() {
-                Some(g) if spans[i].start < 2 * spans[g[0]].start.max(1) => g.push(i),
+                Some(g)
+                    if spans[i].start < 2 * spans[g[0]].start.max(1)
+                        && (!by_bucket || bucket(i) == bucket(g[0])) =>
+                {
+                    g.push(i)
+                }
                 _ => cuts.push(vec![i]),
             }
         }
@@ -1917,6 +1929,7 @@ impl Weights {
             }
         }
 
+        let decode = spans.iter().all(|s| s.n == 1);
         for (il, layer) in self.layers.iter().enumerate() {
             let home = self.homes[il];
             h = self.move_to(h, at, home)?;
@@ -1928,6 +1941,7 @@ impl Weights {
                 pool: &mut *pool,
                 work: &mut *work,
                 spans,
+                decode,
                 tables: &tables[&home],
                 timing: &mut timing,
             };
@@ -1957,8 +1971,9 @@ impl Weights {
         let h = self.move_to(h, at, self.out_place)?;
         let index = Tensor::from_slice(&last_rows, last_rows.len(), self.device(self.out_place))?;
         let rows = h.index_select(&index, 0)?;
-        let last = self.head_norm(&rows)?;
-        let mut logits = self.output.forward(&last)?.to_dtype(DType::F32)?;
+        let kernels = ops::on_kernels(decode, &rows);
+        let last = self.head_norm(&rows, kernels)?;
+        let mut logits = ops::matvec(&self.output, &last, kernels)?.to_dtype(DType::F32)?;
         if let Some(cap) = c.logit_softcap {
             logits = ((logits / f64::from(cap))?.tanh()? * f64::from(cap))?;
         }
@@ -2029,6 +2044,7 @@ impl Weights {
             pool: &mut *pool,
             work: &mut work,
             spans: &spans,
+            decode: n == 1,
             tables: &tables,
             timing: &mut timing,
         };
@@ -2044,11 +2060,11 @@ impl Weights {
     /// What comes before the output matrix: the output norm, or for
     /// `qwen4exp` the head's hyper-connection mix of the streams
     /// (`(rows, streams * n_embd)` in, `(rows, n_embd)` out).
-    fn head_norm(&self, rows: &Tensor) -> Result<Tensor> {
+    fn head_norm(&self, rows: &Tensor, kernels: bool) -> Result<Tensor> {
         match (&self.output_norm, &self.hyper_head, &self.residual) {
             (Some(n), _, _) => ops::rms_norm(rows, n, self.cfg.rms_eps),
             (None, Some(head), Residual::Hyper { streams }) => {
-                head.mix(rows, *streams, self.cfg.rms_eps)
+                head.mix(rows, *streams, self.cfg.rms_eps, kernels)
             }
             _ => bail!("this model has neither an output norm nor a head mixer"),
         }
@@ -2057,7 +2073,7 @@ impl Weights {
     /// Test hook: the head mixer on `h`, `(rows, streams * n_embd)`, on the CPU.
     pub(crate) fn run_head(&self, h: &Tensor) -> Result<Tensor> {
         let h = self.move_to(h.clone(), Place::Cpu, self.out_place)?;
-        let y = self.head_norm(&h)?;
+        let y = self.head_norm(&h, false)?;
         self.move_to(y, self.out_place, Place::Cpu)
     }
 
@@ -2072,7 +2088,10 @@ impl Weights {
         let hc = self.hyper_of(layer, sub)?;
         let home = self.homes[layer];
         let h = self.move_to(h.clone(), Place::Cpu, home)?;
-        let (m, w) = hc.pre(&h, self.cfg.rms_eps)?;
+        let (m, w) = match hc.pre(&h, self.cfg.rms_eps, false)? {
+            (m, Inject::Weights(w)) => (m, w),
+            (_, Inject::Raw(_)) => bail!("run_hyper_pre: not a decode step"),
+        };
         Ok((
             self.move_to(m, home, Place::Cpu)?,
             self.move_to(w, home, Place::Cpu)?,
@@ -2092,7 +2111,7 @@ impl Weights {
         let hc = self.hyper_of(layer, sub)?;
         let home = self.homes[layer];
         let m = |t: &Tensor| self.move_to(t.clone(), Place::Cpu, home);
-        let out = hc.inject(&m(h)?, &m(y)?, &m(inject_w)?)?;
+        let out = hc.inject(&m(h)?, &m(y)?, &Inject::Weights(m(inject_w)?))?;
         self.move_to(out, home, Place::Cpu)
     }
 

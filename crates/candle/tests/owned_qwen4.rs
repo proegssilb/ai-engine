@@ -431,6 +431,9 @@ mod gpu {
             nudged.iter().any(|n| compare(n, &reference).max > 0.0),
             "the nudge changed nothing, so it says nothing about rounding"
         );
+        // the same launches, so these should not differ at all
+        eprintln!("owned vs candle+kernels: {}", compare(&owned, &kernels));
+        eprintln!("turns vs candle+kernels: {}", compare(&turns, &kernels));
         let mut failures = Vec::new();
         for (name, got) in [("owned", owned), ("taking turns", turns)] {
             let verdict = judge(&got, &reference, &nudged);

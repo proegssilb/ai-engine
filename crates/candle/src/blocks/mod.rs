@@ -201,7 +201,8 @@ impl Residual {
                 // the mix (and its inject weights) is computed at the home
                 let (x, inject_w) = match &sub.hyper {
                     Some(hc) => {
-                        let (mixed, inject_w) = hc.pre(&h, eps)?;
+                        let kernels = cx.kernels(&h);
+                        let (mixed, inject_w) = hc.pre(&h, eps, kernels)?;
                         (mixed, Some(inject_w))
                     }
                     // a full-residual block reads the streams as they are

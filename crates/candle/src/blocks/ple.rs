@@ -42,7 +42,9 @@
 use super::step::StepCx;
 use super::{Block, StateNeed};
 use crate::config::PleConfig;
+use crate::ops;
 use crate::recurrent::StateBuf;
+use aie_kernels::qwen4::{self as fused, Op as Elem};
 use candle_core::quantized::ggml_file::qtensor_from_ggml;
 use candle_core::quantized::{GgmlDType, QMatMul};
 use candle_core::{D, DType, Device, Module, Result, Tensor, bail};
@@ -171,6 +173,71 @@ impl Ple {
 }
 
 impl Ple {
+    /// [`forward_seq`](Self::forward_seq) of one token by the owned path's
+    /// launches; `None` when a kernel doesn't take the sizes.
+    fn forward_one_kernels(
+        &self,
+        x: &Tensor,
+        tokens: &[u32],
+        start: usize,
+        (prev, conv_hist): (&[u32], &Tensor),
+        n_embd: usize,
+        eps: f32,
+    ) -> Result<Option<(Tensor, Vec<u32>, Tensor)>> {
+        let p = &self.params;
+        let hc_dim = x.dim(1)?;
+        let streams = hc_dim / n_embd;
+        if !fused::conv_step_supported(hc_dim, p.conv_kernel, p.ngram_size) {
+            return Ok(None);
+        }
+        let (rows, new_prev) = ngram_rows(p, prev, tokens, start);
+        let emb = self.table.read_rows(&rows, x.device())?;
+        let emb = emb.reshape((1, p.n_heads() * p.head_dim))?;
+        let key = ops::matvec(&self.key, &emb, true)?;
+        let value = ops::matvec(&self.value, &emb, true)?;
+        // one stream of a `(1, hc_dim)` row, normed with its own gammas
+        let norm = |t: &Tensor, gamma: &Tensor, s: usize| -> Result<Tensor> {
+            let gamma = gamma.narrow(0, s * n_embd, n_embd)?.contiguous()?;
+            let part = match t.dim(1)? {
+                w if w == n_embd => t.clone(),
+                _ => t.narrow(1, s * n_embd, n_embd)?,
+            };
+            ops::rms_norm(&part, &gamma, eps)
+        };
+        let scale = (1.0 / (n_embd as f64).sqrt()) as f32;
+        let mut gated = Vec::with_capacity(streams);
+        let mut ys = Vec::with_capacity(streams);
+        for s in 0..streams {
+            let k = norm(&key, &self.norm_key, s)?;
+            let q = norm(x, &self.norm_query, s)?;
+            let dot = ops::matvec(&QMatMul::Tensor(k), &q, true)?;
+            let g = fused::elementwise(
+                Elem::MulSignedSqrtGate(scale),
+                &value.contiguous()?,
+                None,
+                Some(&dot),
+            )?;
+            let Some(g) = g else {
+                return Ok(None);
+            };
+            ys.push(norm(&g, &self.norm_conv, s)?);
+            gated.push(g);
+        }
+        let gated = Tensor::cat(&gated, 1)?;
+        let y = Tensor::cat(&ys, 1)?.flatten_all()?;
+        // the kernel updates the history in place: a copy of it
+        let history = conv_hist.flatten_all()?.force_contiguous()?;
+        let conv1d = self.conv1d.reshape((hc_dim, p.conv_kernel))?;
+        let conv1d = conv1d.to_dtype(DType::F32)?.contiguous()?;
+        let conv = fused::conv_step(&y, &conv1d, &history, p.ngram_size, true)?;
+        let Some(conv) = conv else {
+            return Ok(None);
+        };
+        let out = (gated + conv.reshape((1, hc_dim))?)?;
+        let history = history.reshape(conv_hist.shape())?;
+        Ok(Some((out, new_prev, history)))
+    }
+
     /// One sequence's contribution: `x` is its rows of the residual,
     /// `(n, hc_dim)`; `tokens` its new token ids; `start` how many tokens
     /// came before them; `prev` and `conv_hist` the state before this step.
@@ -261,6 +328,7 @@ impl Block for Ple {
         }
         let hist = (p.conv_kernel - 1) * p.ngram_size;
         let eps = cx.weights.cfg.rms_eps;
+        let kernels = cx.kernels(&x);
         let mut out = Vec::with_capacity(cx.spans.len());
         let mut at = 0;
         for (seq, span) in cx.spans.iter().enumerate() {
@@ -278,8 +346,16 @@ impl Block for Ple {
                 .to_dtype(DType::F32)?
                 .reshape((hist, hc_dim))?;
             let xs = x.narrow(0, span.row, span.n)?;
-            let (y, new_prev, new_hist) =
-                self.forward_seq(&xs, tokens, span.start, (&prev, &conv_hist), n_embd, eps)?;
+            let state = (&prev[..], &conv_hist);
+            let fused = if kernels {
+                self.forward_one_kernels(&xs, tokens, span.start, state, n_embd, eps)?
+            } else {
+                None
+            };
+            let (y, new_prev, new_hist) = match fused {
+                Some(out) => out,
+                None => self.forward_seq(&xs, tokens, span.start, state, n_embd, eps)?,
+            };
             cx.set_state_ids(seq, "ple_prev", &new_prev)?;
             cx.state_set(seq, "ple_conv", &new_hist.flatten_all()?)?;
             out.push(y);

@@ -6,7 +6,6 @@ use crate::config::Activation;
 use crate::ops;
 use candle_core::quantized::QMatMul;
 use candle_core::{Result, Tensor};
-use candle_nn::Module;
 use std::any::Any;
 
 /// A gated feed-forward block with three weight matrices. Its width is
@@ -27,9 +26,15 @@ impl Block for DenseFfn {
         StateNeed::None
     }
 
-    fn forward(&self, x: &Tensor, _cx: &mut StepCx<'_, '_>) -> Result<Tensor> {
-        let hidden = (ops::activate(&self.gate.forward(x)?, self.act)? * self.up.forward(x)?)?;
-        self.down.forward(&hidden)
+    fn forward(&self, x: &Tensor, cx: &mut StepCx<'_, '_>) -> Result<Tensor> {
+        let kernels = cx.kernels(x);
+        let hidden = ops::gated(
+            &ops::matvec(&self.gate, x, kernels)?,
+            &ops::matvec(&self.up, x, kernels)?,
+            self.act,
+            kernels,
+        )?;
+        ops::matvec(&self.down, &hidden, kernels)
     }
 
     fn as_any(&self) -> &dyn Any {
