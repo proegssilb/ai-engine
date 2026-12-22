@@ -174,6 +174,73 @@ pub fn index_store(
     Ok((tensor(new_aux, aux_rows)?, tensor(new_pooled, pooled_rows)?))
 }
 
+/// [`super::index_score`].
+pub fn index_score(
+    q: &Tensor,
+    pooled: &Tensor,
+    rows: &Tensor,
+    lens: &Tensor,
+    n_blocks: usize,
+    ratio: usize,
+    stride: usize,
+) -> Result<Tensor> {
+    let q: Vec<Vec<f32>> = q.to_vec2()?;
+    let pooled: Vec<Vec<f32>> = pooled.to_dtype(DType::F32)?.to_vec2()?;
+    let rows: Vec<u32> = rows.to_vec1()?;
+    let complete = lens.to_vec1::<u32>()?[0] as usize / ratio;
+    let scores: Vec<f32> = (0..n_blocks)
+        .map(|b| {
+            if b >= complete {
+                return 0.0;
+            }
+            let Some(k) = pooled.get(rows[(b + 1) * ratio - 1] as usize / stride) else {
+                return 0.0;
+            };
+            let sum: f32 = q
+                .iter()
+                .map(|h| h.iter().zip(k).map(|(a, b)| a * b).sum::<f32>().max(0.0))
+                .sum();
+            sum * (1.0 / (k.len() as f64).sqrt()) as f32
+        })
+        .collect();
+    Tensor::from_vec(scores, n_blocks, lens.device())
+}
+
+/// [`super::block_select`], by sorting, as QSA's candle `select` does.
+pub fn block_select(
+    scores: &Tensor,
+    rows: &Tensor,
+    lens: &Tensor,
+    ratio: usize,
+    slots: usize,
+) -> Result<(Tensor, Tensor)> {
+    let scores: Vec<f32> = scores.to_vec1()?;
+    let rows: Vec<u32> = rows.to_vec1()?;
+    let len = (lens.to_vec1::<u32>()?[0] as usize).min(rows.len());
+    let complete = (len / ratio).min(scores.len());
+    let mut order: Vec<usize> = (0..complete).collect();
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+    order.truncate(slots);
+    order.sort_unstable();
+    let mut out: Vec<u32> = order
+        .iter()
+        .flat_map(|&b| &rows[b * ratio..(b + 1) * ratio])
+        .chain(&rows[complete * ratio..len])
+        .copied()
+        .collect();
+    if out.is_empty() && len > 0 {
+        out.push(rows[len - 1]);
+    }
+    let cap = slots * ratio + ratio - 1;
+    out.truncate(cap);
+    let n = out.len() as u32;
+    out.resize(cap, 0);
+    Ok((
+        Tensor::from_vec(out, cap, lens.device())?,
+        Tensor::from_vec(vec![n], 1, lens.device())?,
+    ))
+}
+
 /// [`super::elementwise`].
 pub fn elementwise(op: Op, a: &Tensor, b: Option<&Tensor>, c: Option<&Tensor>) -> Result<Tensor> {
     let need = |t: Option<&Tensor>| match t {

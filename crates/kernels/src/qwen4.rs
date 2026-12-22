@@ -63,6 +63,21 @@ pub fn index_store_supported(key_length: usize, ratio: usize, rope_dim: usize) -
         && (1..=INDEX_MAX_RATIO).contains(&ratio)
 }
 
+/// The most query heads of [`index_score`].
+pub const INDEX_MAX_HEADS: usize = 64;
+
+/// Whether [`index_score`] takes these.
+pub fn index_score_supported(heads: usize, key_length: usize, ratio: usize) -> bool {
+    (1..=INDEX_MAX_HEADS).contains(&heads)
+        && (1..=ROPE_MAX_HEAD_DIM).contains(&key_length)
+        && (1..=INDEX_MAX_RATIO).contains(&ratio)
+}
+
+/// Whether [`block_select`] takes these.
+pub fn block_select_supported(ratio: usize, slots: usize) -> bool {
+    (1..=INDEX_MAX_RATIO).contains(&ratio) && (1..=1 << 20).contains(&slots)
+}
+
 /// An elementwise step; see [`elementwise`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Op {
@@ -177,6 +192,29 @@ fused! {
     /// (`u32::MAX`) means no block is complete. See
     /// [`index_store_supported`].
     index_store(key: &Tensor, step: &Tensor, norm: &Tensor, aux: &Tensor, pooled: &Tensor, ratio: usize, rope_dim: usize, base: f32, scale: f32, eps: f32) -> ()
+}
+
+fused! {
+    /// The indexer's scores, `(n_blocks)`, of one query `q`
+    /// (`(heads, key_length)`, normed and rotated): `sum_h max(q_h . k_b, 0)
+    /// / sqrt(key_length)` for block `b` of a sequence whose position `p` is
+    /// in pool row `rows[p]` (`U32`, at least `n_blocks * ratio` values) and
+    /// whose length is `lens` (`U32`, one value). `k_b` is row
+    /// `rows[(b + 1) * ratio - 1] / stride` of `pooled` (`(pooled_rows,
+    /// key_length)`, F16). Blocks past `lens / ratio` score 0. See
+    /// [`index_score_supported`].
+    index_score(q: &Tensor, pooled: &Tensor, rows: &Tensor, lens: &Tensor, n_blocks: usize, ratio: usize, stride: usize) -> Tensor
+}
+
+fused! {
+    /// The positions one query attends to, as pool rows: of the `lens /
+    /// ratio` complete blocks of `scores` (`(n_blocks)`), the `slots` best,
+    /// the lower block winning a tie, then the unfinished block, as QSA's
+    /// candle `select` picks them. Returns `(rows, n)`: `rows[p]` for the
+    /// kept positions `p` in ascending order, then zeros, `slots * ratio +
+    /// ratio - 1` values, and their number (one value), both `U32`. See
+    /// [`block_select_supported`].
+    block_select(scores: &Tensor, rows: &Tensor, lens: &Tensor, ratio: usize, slots: usize) -> (Tensor, Tensor)
 }
 
 fused! {

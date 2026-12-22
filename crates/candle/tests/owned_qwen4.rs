@@ -1,8 +1,8 @@
 //! The owned GPU decode path for `qwen4exp` against candle's own path, on a
 //! small quantized model made here (the golden tiny model is all f32 and too
 //! narrow for the GPU kernels): recurrent state, PLE, hyper-connections and
-//! sparse attention up to the length where its indexer starts dropping
-//! blocks, past which the steps must be candle's again. On the CPU the model
+//! sparse attention, well past the length where its indexer starts dropping
+//! blocks, so that the steps choose blocks on the GPU. On the CPU the model
 //! is only checked to load and to have an owned step for every block.
 //! Real models are compared by `owned.rs`.
 
@@ -30,7 +30,6 @@ const SSM_NV: usize = 4;
 const CONV: usize = 4;
 const INDEX_HEADS: usize = 2;
 const INDEX_KEY: usize = 32;
-const RATIO: usize = 4;
 const TOP_K: usize = 280;
 const EXPERTS: usize = 8;
 const FF: usize = 64;
@@ -38,9 +37,8 @@ const PLE_HEAD: usize = 16;
 const PLE_SIZES: [u64; 4] = [41, 43, 47, 53];
 const VOCAB: usize = 512;
 
-/// The most keys for which every block is kept (`qsa_dense_keys`).
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-const DENSE_KEYS: usize = TOP_K / RATIO * RATIO + RATIO - 1;
+/// The longest context the test feeds.
+const CONTEXT: usize = 1024;
 
 struct Rng(u64);
 
@@ -161,6 +159,7 @@ fn synthetic() -> PathBuf {
         ("attention.indexer.head_count", u(INDEX_HEADS)),
         ("attention.indexer.key_length", u(INDEX_KEY)),
         ("attention.indexer.top_k", u(TOP_K)),
+        ("context_length", u(CONTEXT)),
         ("ple.heads_per_ngram", u(2)),
         ("embedding_length_per_layer_input", u(PLE_HEAD)),
         ("ple.head_offsets", ints(&[0, 41, 84, 131])),
@@ -237,8 +236,10 @@ mod gpu {
     use common::compare;
 
     const PROMPT: usize = 8;
-    /// Past the 256-key bucket and past [`DENSE_KEYS`].
-    const KEYS: usize = 320;
+    /// Well past the length at which every block is kept (`TOP_K` keys and
+    /// the unfinished block, 283): the 256-key bucket, then two buckets in
+    /// which the indexer drops more and more of the blocks.
+    const KEYS: usize = 640;
 
     fn load_gpu(path: &std::path::Path) -> Arc<Model> {
         let mut placement = Placement::single(Place::Cuda(0));
@@ -257,7 +258,7 @@ mod gpu {
     /// The logits after the prompt and after each later token, the step that
     /// ends at `n` keys taking the path `owned` says.
     fn forced(model: &Arc<Model>, owned: impl Fn(usize) -> bool) -> Vec<Vec<f32>> {
-        let mut s = model.new_session(400);
+        let mut s = model.new_session(KEYS as u32 + 16);
         set_owned_decode(Some(false));
         let prompt: Vec<_> = (0..PROMPT).map(token).collect();
         let mut out = vec![model.forward_logits(&mut s, &prompt).unwrap()];
@@ -288,12 +289,12 @@ mod gpu {
         aie_kernels::set_reference_nudge(false);
         aie_kernels::set_enabled(true);
 
-        // every step the owned path may take: it takes exactly those
+        // the owned path takes every step
         let before = owned_decode_steps();
         let owned = forced(&model, |_| true);
         assert_eq!(
             owned_decode_steps() - before,
-            (DENSE_KEYS - PROMPT) as u64,
+            (KEYS - PROMPT) as u64,
             "the owned path's steps (see any 'owned decode' line above)"
         );
         // the two paths taking turns on one sequence: each reads the state

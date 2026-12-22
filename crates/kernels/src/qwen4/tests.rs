@@ -7,6 +7,8 @@ fn limits() {
     assert!(conv_step_supported(8, 4, 3) && !conv_step_supported(8, 1, 1));
     assert!(rope_partial_supported(256, 64) && !rope_partial_supported(64, 66));
     assert!(index_store_supported(128, 16, 64) && !index_store_supported(2048, 16, 64));
+    assert!(index_score_supported(4, 128, 4) && !index_score_supported(65, 128, 4));
+    assert!(block_select_supported(4, 512) && !block_select_supported(4, 0));
 }
 
 /// Without a GPU (or `cuda`) nothing is run and nothing is changed.
@@ -17,6 +19,23 @@ fn says_none_on_the_cpu() {
     assert!(hc_pre(&x, &gate, 0.5).unwrap().is_none());
     let want = reference::hc_pre(&x, &gate, 0.5).unwrap();
     assert_eq!(want.dims(), &[1, 4]);
+}
+
+/// The reference's choice: the lower block wins a tie, positions come out in
+/// ascending order, and the unfinished block follows.
+#[test]
+fn the_reference_selection_breaks_ties_by_the_lower_block() {
+    let dev = Device::Cpu;
+    let u = |v: &[u32]| Tensor::from_slice(v, v.len(), &dev).unwrap();
+    let scores = Tensor::new(&[1.0f32, 3.0, 1.0, 3.0, 1.0], &dev).unwrap();
+    let rows = u(&(100..111).collect::<Vec<u32>>());
+    let (got, n) = reference::block_select(&scores, &rows, &u(&[11]), 2, 3).unwrap();
+    // blocks 1 and 3, then of the equal ones block 0
+    assert_eq!(n.to_vec1::<u32>().unwrap(), [7]);
+    assert_eq!(
+        got.to_vec1::<u32>().unwrap(),
+        [100, 101, 102, 103, 106, 107, 110]
+    );
 }
 
 /// One delta-rule step against the same recurrence written out in scalars.
@@ -239,6 +258,103 @@ mod gpu {
                 .unwrap();
                 same(&aux.to_dtype(DType::F32).unwrap(), &want_aux, 0.0);
                 same(&pooled.to_dtype(DType::F32).unwrap(), &want_pooled, 2e-3);
+            }
+        }
+    }
+
+    fn u32s(v: Vec<u32>, dev: &Device) -> Tensor {
+        let n = v.len();
+        Tensor::from_vec(v, n, dev).unwrap()
+    }
+
+    #[test]
+    fn indexer_score() {
+        let _gpu = crate::gpu_test_lock();
+        let Some(dev) = gpu() else { return };
+        for (heads, d, ratio, stride, n_blocks) in [
+            (4, 128, 4, 4, 512),
+            (2, 32, 4, 4, 5),
+            (1, 33, 3, 1, 129),
+            (4, 128, 16, 16, 1),
+        ] {
+            let positions: usize = n_blocks * ratio;
+            // blocks of the pool in reverse order, so rows are scattered
+            let rows: Vec<u32> = (0..positions)
+                .map(|p| ((n_blocks - 1 - p / ratio) * ratio + p % ratio) as u32)
+                .collect();
+            let q = rand((heads, d), 1, &dev);
+            let pooled = rand((positions.div_ceil(stride), d), 2, &dev)
+                .to_dtype(DType::F16)
+                .unwrap();
+            let rows = u32s(rows, &dev);
+            for len in [positions, positions / 2 + 1, 0] {
+                let lens = u32s(vec![len as u32], &dev);
+                let got = index_score(&q, &pooled, &rows, &lens, n_blocks, ratio, stride)
+                    .unwrap()
+                    .unwrap();
+                let want =
+                    reference::index_score(&q, &pooled, &rows, &lens, n_blocks, ratio, stride)
+                        .unwrap();
+                same(&got, &want, 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn selection_of_blocks() {
+        let _gpu = crate::gpu_test_lock();
+        let Some(dev) = gpu() else { return };
+        // (blocks, ratio, slots): around the slot count, around one chunk
+        // per thread (1024 blocks) and several
+        for (n_blocks, ratio, slots) in [
+            (1, 4, 1),
+            (70, 4, 70),
+            (71, 4, 70),
+            (512, 4, 512),
+            (513, 4, 512),
+            (1023, 3, 500),
+            (1025, 4, 512),
+            (8192, 4, 512),
+            (5000, 1, 4999),
+            (3000, 16, 1),
+        ] {
+            let positions = n_blocks * ratio + ratio - 1;
+            let rows = u32s((0..positions as u32).map(|p| p * 7 + 5).collect(), &dev);
+            // distinct values; a few values only (many ties); all equal;
+            // zeros among positives, as the rectified sum gives; signed
+            let scores: [Vec<f32>; 5] = [
+                values(n_blocks, 1),
+                (0..n_blocks).map(|b| ((b * 7) % 5) as f32).collect(),
+                vec![0.0; n_blocks],
+                values(n_blocks, 2).iter().map(|x| x.max(0.0)).collect(),
+                (0..n_blocks)
+                    .map(|b| [-1.0, -0.0, 0.0, f32::INFINITY][b % 4])
+                    .collect(),
+            ];
+            for s in scores {
+                let s = Tensor::from_vec(s, n_blocks, &dev).unwrap();
+                let lengths = [
+                    n_blocks * ratio,
+                    positions,
+                    slots * ratio,
+                    (slots + 1) * ratio,
+                    ratio.saturating_sub(1),
+                    1,
+                ];
+                for len in lengths.into_iter().filter(|&l| l <= positions) {
+                    let lens = u32s(vec![len as u32], &dev);
+                    let got = block_select(&s, &rows, &lens, ratio, slots)
+                        .unwrap()
+                        .unwrap();
+                    let want = reference::block_select(&s, &rows, &lens, ratio, slots).unwrap();
+                    for (g, w) in [(&got.0, &want.0), (&got.1, &want.1)] {
+                        assert_eq!(
+                            g.to_vec1::<u32>().unwrap(),
+                            w.to_vec1::<u32>().unwrap(),
+                            "{n_blocks} blocks of {ratio}, {slots} slots, length {len}"
+                        );
+                    }
+                }
             }
         }
     }

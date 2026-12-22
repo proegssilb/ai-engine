@@ -5,8 +5,8 @@
 use super::{one_dim, ptx, require, to_i32, to_u32, with_f16, with_f32};
 use crate::launch::{Arg, Kernel, Ty, block, grid, int, launch, multiprocessor_count, product};
 use crate::qwen4::{
-    self, HC_MAX_STREAMS, Op, conv_step_supported, gdn_supported, index_store_supported,
-    rope_partial_supported,
+    self, HC_MAX_STREAMS, Op, block_select_supported, conv_step_supported, gdn_supported,
+    index_score_supported, index_store_supported, rope_partial_supported,
 };
 use candle_core::cuda::CudaDevice;
 use candle_core::cuda::cudarc::driver::{CudaView, CudaViewMut, LaunchConfig};
@@ -343,6 +343,125 @@ unsafe impl Kernel for IndexStore {
     }
 }
 
+// ---- the indexer's choice ----------------------------------------------------------
+
+/// `aie_index_score(q, pooled, rows, lens, score, heads, d, n_blocks, ratio,
+/// stride, pooled_rows, scale)`.
+struct IndexScore;
+
+// SAFETY: `cuda/index_score.cu`, `aie_index_score`. Block (32, 4) and grid
+// ceil(n_blocks / 4) (checked). Warp y of block x takes b = 4 x + y and
+// returns whole if b >= n_blocks, so the shuffles see all 32 lanes. It reads
+// lens[0]; for b < lens[0] / ratio also rows[(b + 1) * ratio - 1], below
+// n_blocks * ratio, and, only when the pooled row r it names is below
+// pooled_rows, pooled[r * d + i] and q[h * d + i] for i < d, h < heads. Lane 0
+// writes score[b]: every b < n_blocks, so every element. stride > 0 (checked).
+unsafe impl Kernel for IndexScore {
+    const MODULE: &'static str = "aie_index_score";
+    const PTX: &'static str = ptx::INDEX_SCORE;
+    const PARAMS: &'static [Ty] = &[
+        Ty::F32In,
+        Ty::F16In,
+        Ty::U32In,
+        Ty::U32In,
+        Ty::F32Out,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::U32,
+        Ty::U32,
+        Ty::F32,
+    ];
+
+    fn entry(&self) -> String {
+        "aie_index_score".into()
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (heads, d, n_blocks) = (int(args, 5)?, int(args, 6)?, int(args, 7)?);
+        let (ratio, stride, pooled_rows) = (int(args, 8)?, int(args, 9)?, int(args, 10)?);
+        require(
+            index_score_supported(heads, d, ratio) && stride > 0 && n_blocks > 0,
+            "index_score: unsupported sizes",
+        )?;
+        require(
+            block(cfg) == [32, 4, 1] && grid(cfg) == [n_blocks.div_ceil(4), 1, 1],
+            "index_score: needs (32, 4) blocks and ceil(n_blocks / 4) of them",
+        )?;
+        let positions = product(&[n_blocks, ratio])?;
+        require(
+            positions <= i32::MAX as usize,
+            "index_score: too many positions",
+        )?;
+        Ok(vec![
+            product(&[heads, d])?,
+            product(&[pooled_rows, d])?,
+            positions,
+            1,
+            n_blocks,
+        ])
+    }
+}
+
+/// Threads of [`BlockSelect`]'s one block (`AIE_SELECT_THREADS`).
+const SELECT_THREADS: usize = 1024;
+
+/// `aie_block_select(score, rows, lens, out_rows, out_len, n_blocks, ratio,
+/// slots, max_len, cap)`.
+struct BlockSelect;
+
+// SAFETY: `cuda/block_select.cu`, `aie_block_select`. One block of 1024
+// threads (checked), which is the size of its shared arrays. It reads
+// lens[0], clamped to max_len as len; score[b] only for b < complete =
+// min(len / ratio, n_blocks); rows[p] only for p < len <= max_len (the kept
+// blocks' and the unfinished block's positions). It writes out_rows only
+// below cap: the kept blocks' places (below head = kept * ratio, each
+// written once, `kept` being exactly the number of blocks kept), then every
+// element from head to cap, as cap >= slots * ratio + ratio - 1 >= head
+// (checked). So all of out_rows, and out_len[0], are written.
+unsafe impl Kernel for BlockSelect {
+    const MODULE: &'static str = "aie_block_select";
+    const PTX: &'static str = ptx::BLOCK_SELECT;
+    const PARAMS: &'static [Ty] = &[
+        Ty::F32In,
+        Ty::U32In,
+        Ty::U32In,
+        Ty::U32Out,
+        Ty::U32Out,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+        Ty::I32,
+    ];
+
+    fn entry(&self) -> String {
+        "aie_block_select".into()
+    }
+
+    fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
+        let (n_blocks, ratio, slots) = (int(args, 5)?, int(args, 6)?, int(args, 7)?);
+        let (max_len, cap) = (int(args, 8)?, int(args, 9)?);
+        require(
+            block_select_supported(ratio, slots) && n_blocks > 0 && max_len > 0,
+            "block_select: unsupported sizes",
+        )?;
+        let need = product(&[slots, ratio])?
+            .checked_add(ratio - 1)
+            .ok_or_else(|| candle_core::Error::msg("block_select: size overflows"))?;
+        require(
+            cap >= need && cap <= i32::MAX as usize,
+            "block_select: the output is shorter than the largest choice",
+        )?;
+        require(
+            block(cfg) == [SELECT_THREADS, 1, 1] && grid(cfg) == [1, 1, 1],
+            "block_select: needs one block of 1024 threads",
+        )?;
+        Ok(vec![n_blocks, max_len, 1, cap, 1])
+    }
+}
+
 // ---- elementwise -----------------------------------------------------------------------
 
 /// `aie_elementwise_f32(a, b, c, out, n, op, s)`.
@@ -660,6 +779,99 @@ pub fn index_store(
     })
 }
 
+/// [`crate::qwen4::index_score`] into `out` (`n_blocks` values).
+#[allow(clippy::too_many_arguments)]
+pub fn index_score(
+    dev: &CudaDevice,
+    q: CudaView<f32>,
+    pooled: &Tensor,
+    rows: CudaView<u32>,
+    lens: CudaView<u32>,
+    out: CudaViewMut<f32>,
+    heads: usize,
+    ratio: usize,
+    stride: usize,
+) -> Result<()> {
+    let (pooled_rows, d) = pooled.dims2()?;
+    let n_blocks = out.len();
+    let cfg = LaunchConfig {
+        grid_dim: (to_u32(n_blocks.div_ceil(4), "blocks")?, 1, 1),
+        block_dim: (32, 4, 1),
+        shared_mem_bytes: 0,
+    };
+    with_f16(pooled, |pooled| {
+        launch(
+            dev,
+            &IndexScore,
+            &mut [
+                Arg::InF32(q),
+                Arg::InF16(pooled),
+                Arg::InU32(rows),
+                Arg::InU32(lens),
+                Arg::IntoF32(out),
+                Arg::I32(to_i32(heads, "heads")?),
+                Arg::I32(to_i32(d, "key")?),
+                Arg::I32(to_i32(n_blocks, "blocks")?),
+                Arg::I32(to_i32(ratio, "ratio")?),
+                Arg::U32(to_u32(stride, "stride")?),
+                Arg::U32(to_u32(pooled_rows, "pool")?),
+                Arg::F32((1.0 / (d as f64).sqrt()) as f32),
+            ],
+            cfg,
+        )?;
+        Ok(())
+    })
+}
+
+/// [`crate::qwen4::block_select`] into `out_rows` (at least `slots * ratio +
+/// ratio - 1` values) and `out_len` (one); all of `rows` is the `max_len` of
+/// the kernel.
+#[allow(clippy::too_many_arguments)]
+pub fn block_select(
+    dev: &CudaDevice,
+    scores: CudaView<f32>,
+    rows: CudaView<u32>,
+    lens: CudaView<u32>,
+    out_rows: CudaViewMut<u32>,
+    out_len: CudaViewMut<u32>,
+    ratio: usize,
+    slots: usize,
+) -> Result<()> {
+    let (n_blocks, max_len, cap) = (scores.len(), rows.len(), out_rows.len());
+    let cfg = LaunchConfig {
+        grid_dim: (1, 1, 1),
+        block_dim: (SELECT_THREADS as u32, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    launch(
+        dev,
+        &BlockSelect,
+        &mut [
+            Arg::InF32(scores),
+            Arg::InU32(rows),
+            Arg::InU32(lens),
+            Arg::IntoU32(out_rows),
+            Arg::IntoU32(out_len),
+            Arg::I32(to_i32(n_blocks, "blocks")?),
+            Arg::I32(to_i32(ratio, "ratio")?),
+            Arg::I32(to_i32(slots, "slots")?),
+            Arg::I32(to_i32(max_len, "length")?),
+            Arg::I32(to_i32(cap, "output")?),
+        ],
+        cfg,
+    )?;
+    Ok(())
+}
+
+/// Load the modules of [`index_score`] and [`block_select`] on `dev`. A step
+/// that first launches them while its graph is being captured would load a
+/// module during capture; call this before.
+pub fn load_select_kernels(dev: &CudaDevice) -> Result<()> {
+    dev.get_or_load_custom_func(&IndexScore.entry(), IndexScore::MODULE, IndexScore.ptx())?;
+    dev.get_or_load_custom_func(&BlockSelect.entry(), BlockSelect::MODULE, BlockSelect.ptx())?;
+    Ok(())
+}
+
 /// [`crate::qwen4::elementwise`] into `out`; `b` and `c` may be any view when
 /// the op doesn't read them.
 pub fn elementwise(
@@ -890,6 +1102,133 @@ pub(crate) mod tensor {
         Ok(Some(out))
     }
 
+    /// The elements of a contiguous `u32` tensor of `n` values on the GPU
+    /// of `like`, given to `f`; `None` when it is not one.
+    fn with_u32<R>(
+        t: &Tensor,
+        like: &Tensor,
+        f: impl FnOnce(CudaView<u32>) -> Result<R>,
+    ) -> Result<Option<R>> {
+        if t.dtype() != DType::U32 || !t.is_contiguous() || !t.device().same_device(like.device()) {
+            return Ok(None);
+        }
+        let (storage, layout) = t.storage_and_layout();
+        let Storage::Cuda(c) = &*storage else {
+            return Ok(None);
+        };
+        let start = layout.start_offset();
+        f(c.as_cuda_slice::<u32>()?
+            .slice(start..start + t.elem_count()))
+        .map(Some)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn index_score(
+        q: &Tensor,
+        pooled: &Tensor,
+        rows: &Tensor,
+        lens: &Tensor,
+        n_blocks: usize,
+        ratio: usize,
+        stride: usize,
+    ) -> Fused {
+        let (Some(dev), Ok((heads, d)), Ok((_, d2))) =
+            (device(&[q], DType::F32), q.dims2(), pooled.dims2())
+        else {
+            return Ok(None);
+        };
+        if d2 != d
+            || pooled.dtype() != DType::F16
+            || n_blocks == 0
+            || stride == 0
+            || !index_score_supported(heads, d, ratio)
+            || rows.elem_count() < n_blocks.saturating_mul(ratio)
+            || lens.elem_count() != 1
+        {
+            return Ok(None);
+        }
+        let mut out: CudaSlice<f32> = dev.alloc_zeros(n_blocks)?;
+        let ran = with_f32(q, |q_view| {
+            with_u32(rows, q, |rows| {
+                with_u32(lens, q, |lens| {
+                    super::index_score(
+                        &dev,
+                        q_view,
+                        pooled,
+                        rows.slice(0..n_blocks * ratio),
+                        lens,
+                        out.slice_mut(..),
+                        heads,
+                        ratio,
+                        stride,
+                    )
+                })
+            })
+        })?;
+        if ran.flatten().is_none() {
+            return Ok(None);
+        }
+        Tensor::from_storage(
+            Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())),
+            n_blocks,
+            BackpropOp::none(),
+            false,
+        )
+        .contiguous()
+        .map(Some)
+    }
+
+    pub(crate) fn block_select(
+        scores: &Tensor,
+        rows: &Tensor,
+        lens: &Tensor,
+        ratio: usize,
+        slots: usize,
+    ) -> Fused<(Tensor, Tensor)> {
+        let Some(dev) = device(&[scores], DType::F32) else {
+            return Ok(None);
+        };
+        if scores.elem_count() == 0
+            || rows.elem_count() == 0
+            || lens.elem_count() != 1
+            || !block_select_supported(ratio, slots)
+        {
+            return Ok(None);
+        }
+        let cap = slots * ratio + ratio - 1;
+        let mut out: CudaSlice<u32> = dev.alloc_zeros(cap)?;
+        let mut n: CudaSlice<u32> = dev.alloc_zeros(1)?;
+        let ran = with_f32(scores, |s| {
+            with_u32(rows, scores, |rows| {
+                with_u32(lens, scores, |lens| {
+                    super::block_select(
+                        &dev,
+                        s,
+                        rows,
+                        lens,
+                        out.slice_mut(..),
+                        n.slice_mut(..),
+                        ratio,
+                        slots,
+                    )
+                })
+            })
+        })?;
+        if ran.flatten().is_none() {
+            return Ok(None);
+        }
+        let wrap = |s: CudaSlice<u32>, len: usize| {
+            Tensor::from_storage(
+                Storage::Cuda(CudaStorage::wrap_cuda_slice(s, dev.clone())),
+                len,
+                BackpropOp::none(),
+                false,
+            )
+            .contiguous()
+        };
+        Ok(Some((wrap(out, cap)?, wrap(n, 1)?)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn index_store(
         key: &Tensor,
@@ -986,6 +1325,8 @@ mod tests {
         check(&ConvStep);
         check(&RopePartial);
         check(&IndexStore);
+        check(&IndexScore);
+        check(&BlockSelect);
         check(&Elementwise);
     }
 }

@@ -200,6 +200,8 @@ pub struct Qwen4Config {
     /// Width of the shared expert's feed-forward layer.
     pub n_ff_shexp: usize,
     pub ple: Option<PleConfig>,
+    /// `context_length`: the longest context the model was made for.
+    pub context_length: Option<usize>,
 }
 
 impl Qwen4Config {
@@ -449,6 +451,10 @@ fn qwen4_config(
         expert_gating,
         n_ff_shexp,
         ple,
+        context_length: g
+            .get_u64(&key("context_length"))
+            .filter(|&n| n > 0)
+            .map(|n| n as usize),
     })
 }
 

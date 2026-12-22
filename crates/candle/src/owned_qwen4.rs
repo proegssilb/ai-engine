@@ -12,9 +12,14 @@
 //! the other between any two tokens. A recorded graph points into the slot's
 //! views, so graphs are kept per state slot (and per pool and bucket).
 //!
-//! **What candle's path still does:** prefill, batches, and a sequence past
-//! the length at which QSA's indexer stops keeping every block
-//! ([`crate::owned_util::qsa_dense_keys`]).
+//! **QSA.** Up to the length at which the indexer stops keeping every block
+//! ([`crate::owned_util::qsa_dense_keys`]) a step attends to all keys. In a
+//! bucket past it, the step also scores the blocks' pooled keys and writes
+//! the pool rows of the chosen positions to a device buffer, which the same
+//! decode attention then gathers: candle's choice, the positions in the
+//! order its mask reads them.
+//!
+//! **What candle's path still does:** prefill and batches.
 
 use super::{Arena, AttnPlanOpt, Ctx, Weights};
 use crate::blocks::Sublayer;
@@ -124,6 +129,7 @@ enum Sub {
         wv: Matrix,
         wo: Matrix,
         ik: Matrix,
+        iq: Matrix,
     },
     Moe {
         gate: Matrix,
@@ -166,8 +172,25 @@ pub(super) struct QsaDims {
     /// The values the head's and the indexer's keys rotate.
     rot: usize,
     index_rot: usize,
+    /// The indexer's query heads.
+    index_heads: usize,
+    /// The blocks the indexer keeps.
+    slots: usize,
     /// The most keys for which sparse attention is dense.
-    pub(super) max_keys: usize,
+    pub(super) dense_keys: usize,
+}
+
+impl QsaDims {
+    /// The keys the attention is padded to at most: the bucket of the
+    /// longest choice.
+    pub(super) fn attend_pad(&self) -> usize {
+        self.dense_keys.next_multiple_of(super::BUCKET)
+    }
+
+    /// Whether a step of the bucket of `total_pad` keys chooses blocks.
+    pub(super) fn selects(&self, total_pad: usize) -> bool {
+        total_pad > self.dense_keys
+    }
 }
 
 /// What a `qwen4exp` model is on the owned path, found once.
@@ -346,15 +369,21 @@ pub(super) fn check(
                     key_len: ix.head_dim,
                     rot: a.rope_dim.min(c.head_dim),
                     index_rot: a.rope_dim.min(ix.head_dim),
-                    max_keys: qsa_dense_keys(ratio, ix.top_k),
+                    index_heads: ix.n_head,
+                    slots: ix.top_k / ratio.max(1),
+                    dense_keys: qsa_dense_keys(ratio, ix.top_k),
                 };
                 if qsa.is_some_and(|d| {
-                    (d.ratio, d.key_len, d.max_keys) != (ratio, ix.head_dim, dims.max_keys)
+                    (d.ratio, d.key_len, d.index_heads, d.dense_keys)
+                        != (ratio, ix.head_dim, dims.index_heads, dims.dense_keys)
                 }) {
                     return Err(at("another sparse-attention shape".into()));
                 }
                 if !fused::rope_partial_supported(c.head_dim, dims.rot)
+                    || !fused::rope_partial_supported(ix.head_dim, dims.index_rot)
                     || !fused::index_store_supported(ix.head_dim, ratio, dims.index_rot)
+                    || !fused::index_score_supported(ix.n_head, ix.head_dim, ratio)
+                    || !fused::block_select_supported(ratio, dims.slots)
                 {
                     return Err(at("QSA's shape is outside the kernels' limits".into()));
                 }
@@ -365,12 +394,14 @@ pub(super) fn check(
                 on_gpu(&a.q_norm, c.head_dim, device, "attn_q_norm").map_err(at)?;
                 on_gpu(&a.k_norm, c.head_dim, device, "attn_k_norm").map_err(at)?;
                 on_gpu(&ix.k_norm, ix.head_dim, device, "indexer.k_norm").map_err(at)?;
+                on_gpu(&ix.q_norm, ix.head_dim, device, "indexer.q_norm").map_err(at)?;
                 Sub::Qsa {
                     wq: mat(&a.wq, 2 * q_dim, n).map_err(at)?,
                     wk: mat(&a.wk, kv_dim, n).map_err(at)?,
                     wv: mat(&a.wv, kv_dim, n).map_err(at)?,
                     wo: mat(&a.wo, n, q_dim).map_err(at)?,
                     ik: mat(&ix.k_proj, ix.head_dim, n).map_err(at)?,
+                    iq: mat(&ix.q_proj, ix.n_head * ix.head_dim, n).map_err(at)?,
                 }
             }
             StepKind::MoeShared => {
@@ -456,6 +487,14 @@ pub(super) struct Buffers {
     // QSA
     qg: CudaSlice<f32>,
     raw_k: CudaSlice<f32>,
+    // the indexer's queries (projected, normed, rotated), the blocks'
+    // scores, and the chosen pool rows and their number
+    iq: CudaSlice<f32>,
+    iqn: CudaSlice<f32>,
+    iqr: CudaSlice<f32>,
+    scores: CudaSlice<f32>,
+    pub(super) sel_rows: CudaSlice<u32>,
+    pub(super) sel_len: CudaSlice<u32>,
     qsa_out: CudaSlice<f32>,
     qsa_out_q: CudaSlice<u8>,
     // the shared expert
@@ -485,6 +524,7 @@ impl Buffers {
         dev: &CudaDevice,
         w: &Weights,
         m: &Model,
+        max_pad: usize,
     ) -> std::result::Result<Buffers, String> {
         let e = |e: candle_core::Error| e.to_string();
         let c = &w.cfg;
@@ -493,6 +533,10 @@ impl Buffers {
         let ssm = m.ssm;
         let q_dim = c.n_head * c.head_dim;
         let key_len = m.qsa.map_or(1, |q| q.key_len);
+        let index_dim = m.qsa.map_or(1, |q| q.index_heads * q.key_len);
+        let blocks = m.qsa.map_or(1, |q| (max_pad / q.ratio).max(1));
+        let chosen = m.qsa.map_or(1, |q| q.attend_pad());
+        let u = |n: usize| dev.alloc_zeros::<u32>(n).map_err(e);
         let f = |n: usize| dev.alloc_zeros::<f32>(n).map_err(e);
         let b = |cols: usize| dev.alloc_zeros::<u8>(owned::q8_1_bytes(cols)).map_err(e);
         let unit = Tensor::from_vec(
@@ -522,6 +566,12 @@ impl Buffers {
             unit,
             qg: f(2 * q_dim)?,
             raw_k: f(key_len)?,
+            iq: f(index_dim)?,
+            iqn: f(index_dim)?,
+            iqr: f(index_dim)?,
+            scores: f(blocks)?,
+            sel_rows: u(chosen)?,
+            sel_len: u(1)?,
             qsa_out: f(q_dim)?,
             qsa_out_q: b(q_dim)?,
             sg: f(m.ff_shared)?,
@@ -875,8 +925,27 @@ pub(super) fn record_op(
         )?,
 
         // ---- QSA ----
-        Op::QsaQgMatvec | Op::QsaKMatvec | Op::QsaVMatvec | Op::IndexKMatvec | Op::QsaOutMatvec => {
-            let Sub::Qsa { wq, wk, wv, wo, ik } = weights()? else {
+        Op::IndexQMatvec
+        | Op::IndexQNorm
+        | Op::RopePartialIndexQ
+        | Op::IndexScore
+        | Op::BlockSelect
+            if !m.qsa.is_some_and(|q| q.selects(cx.total_pad)) => {}
+        Op::QsaQgMatvec
+        | Op::QsaKMatvec
+        | Op::QsaVMatvec
+        | Op::IndexKMatvec
+        | Op::IndexQMatvec
+        | Op::QsaOutMatvec => {
+            let Sub::Qsa {
+                wq,
+                wk,
+                wv,
+                wo,
+                ik,
+                iq,
+            } = weights()?
+            else {
                 return Err(missing());
             };
             let (input, inputq) = (x.as_view(), xq.as_view());
@@ -892,6 +961,7 @@ pub(super) fn record_op(
                     qkv.slice_mut(q_dim + kv_dim..q_dim + 2 * kv_dim),
                 )?,
                 Op::IndexKMatvec => ik.apply(dev, input, inputq, b.raw_k.as_view_mut())?,
+                Op::IndexQMatvec => iq.apply(dev, input, inputq, b.iq.as_view_mut())?,
                 _ => wo.apply(
                     dev,
                     b.qsa_out.as_view(),
@@ -981,20 +1051,86 @@ pub(super) fn record_op(
                 )
             })?;
         }
+        Op::IndexQNorm => {
+            let q = m.qsa.ok_or_else(missing)?;
+            let a: &Qsa = cblock(sublayer()?)?;
+            owned::rms_norm(
+                dev,
+                b.iq.as_view(),
+                &a.indexer.q_norm,
+                b.iqn.as_view_mut(),
+                q.index_heads,
+                q.key_len,
+                c.rms_eps,
+            )?;
+        }
+        Op::RopePartialIndexQ => {
+            let q = m.qsa.ok_or_else(missing)?;
+            owned::rope_partial(
+                dev,
+                b.iqn.as_view(),
+                u_in.slice(2..3),
+                b.iqr.as_view_mut(),
+                1,
+                q.index_heads,
+                q.key_len,
+                q.index_rot,
+                c.rope_base,
+                c.rope_scale,
+            )?;
+        }
+        Op::IndexScore => {
+            let q = m.qsa.ok_or_else(missing)?;
+            let Some((pooled, stride)) = pool.pooled_tensor(il) else {
+                bail!("owned decode: layer {il} has no indexer caches");
+            };
+            let head = m.u_head();
+            owned::index_score(
+                dev,
+                b.iqr.as_view(),
+                pooled,
+                u_in.slice(head..head + cx.total_pad),
+                u_in.slice(1..2),
+                b.scores.slice_mut(0..cx.total_pad / q.ratio),
+                q.index_heads,
+                q.ratio,
+                stride,
+            )?;
+        }
+        Op::BlockSelect => {
+            let q = m.qsa.ok_or_else(missing)?;
+            let head = m.u_head();
+            owned::block_select(
+                dev,
+                b.scores.slice(0..cx.total_pad / q.ratio),
+                u_in.slice(head..head + cx.total_pad),
+                u_in.slice(1..2),
+                b.sel_rows.as_view_mut(),
+                b.sel_len.as_view_mut(),
+                q.ratio,
+                q.slots,
+            )?;
+        }
         Op::QsaAttend => {
             let (Some(scratch), Some(plan)) = (attn_scratch.as_mut(), attn_plan) else {
                 bail!("owned decode: no attention buffers");
             };
             let (k_pool, v_pool) = pool_of();
             let head = m.u_head();
+            // every key's row, or the chosen ones
+            let (rows, len) = if m.qsa.is_some_and(|q| q.selects(cx.total_pad)) {
+                (b.sel_rows.slice(0..plan.total_pad), b.sel_len.as_view())
+            } else {
+                (u_in.slice(head..head + plan.total_pad), u_in.slice(1..2))
+            };
             scratch.attend(
                 dev,
                 plan,
                 q16.as_view(),
                 k_pool,
                 v_pool,
-                u_in.slice(head..head + plan.total_pad),
-                u_in.slice(1..2),
+                rows,
+                len,
                 (1.0 / (hd as f64).sqrt()) as f32,
                 attn.as_view_mut(),
             )?;

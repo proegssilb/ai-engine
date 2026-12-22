@@ -118,6 +118,9 @@ fn tiny_qwen4_launches_are_pinned() {
     ];
     let qsa: Vec<&str> = [QUANT, MATVEC, MATVEC, MATVEC, MATVEC]
         .into_iter()
+        // the indexer's queries (this and the two after aie_index_store are
+        // launched only past the length at which every block is kept)
+        .chain([MATVEC, NORM, "aie_rope_partial_f32"])
         .chain(repeat(NORM, HEADS)) // q, per head
         .chain([
             NORM,
@@ -125,6 +128,8 @@ fn tiny_qwen4_launches_are_pinned() {
             "aie_rope_partial_f32",
             "aie_owned_qkv_store",
             "aie_index_store",
+            "aie_index_score",
+            "aie_block_select",
             "aie_fattn_gather_f16",
             "flash_attn_mask_to_KV_max",
             "flash_attn_tile",

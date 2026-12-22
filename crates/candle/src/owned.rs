@@ -55,7 +55,8 @@ use std::sync::{Arc, Mutex};
 /// Keys per bucket (the attention kernels' padding).
 const BUCKET: usize = 256;
 /// The longest context the buffers are made for unless `AIE_OWNED_MAX_CTX`
-/// says otherwise; longer sequences run on candle's path.
+/// says otherwise (for `qwen4exp`: unless the model's file or that says
+/// otherwise); longer sequences run on candle's path.
 const DEFAULT_MAX_CTX: usize = 32 * 1024;
 /// The most graphs kept (one per pool and bucket); the least recently used
 /// goes first. The cap is the context's buckets, up to this.
@@ -354,18 +355,22 @@ impl Arena {
         // sized by the longest context asked for, not by any pool: what a
         // pool's size changes (the rows' extent) is an argument of the
         // launches, which graphs are recorded per pool for
-        let max_ctx = std::env::var("AIE_OWNED_MAX_CTX")
+        // (Qwen 4's sparse attention reads no more keys the longer the
+        // context gets, so only small buffers grow with it)
+        let model_ctx = c.qwen4.as_ref().and_then(|q| q.context_length);
+        let max_keys = std::env::var("AIE_OWNED_MAX_CTX")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
+            .or(model_ctx)
             .unwrap_or(DEFAULT_MAX_CTX)
             .max(1);
-        // past the length where QSA's indexer drops blocks, candle's path
-        let max_keys = plan
+        let max_pad = max_keys.next_multiple_of(BUCKET);
+        // the most keys the attention reads
+        let attend_pad = plan
             .q4
             .as_ref()
             .and_then(|q| q.qsa)
-            .map_or(max_ctx, |q| max_ctx.min(q.max_keys));
-        let max_pad = max_keys.next_multiple_of(BUCKET);
+            .map_or(max_pad, |q| max_pad.min(q.attend_pad()));
         let attention = plan.q4.as_ref().is_none_or(|q| q.qsa.is_some());
         // the residual stream, and the input upload before cos and sin
         let width = plan.q4.as_ref().map_or(c.n_embd, |q| q.wide(c.n_embd));
@@ -395,7 +400,7 @@ impl Arena {
             moe_out: f(c.n_embd)?,
             logits: f(rows)?,
             attn_scratch: if attention {
-                let s = AttnScratch::new(dev, c.n_head, c.n_head_kv, c.head_dim, max_pad);
+                let s = AttnScratch::new(dev, c.n_head, c.n_head_kv, c.head_dim, attend_pad);
                 Some(s.map_err(e)?)
             } else {
                 None
@@ -405,7 +410,7 @@ impl Arena {
             q4: plan
                 .q4
                 .as_ref()
-                .map(|q| qwen4::Buffers::new(dev, w, q))
+                .map(|q| qwen4::Buffers::new(dev, w, q, max_pad))
                 .transpose()?,
             max_keys,
             max_pad,
@@ -439,6 +444,9 @@ struct Ctx<'a> {
     pool: &'a BlockPool,
     kv: &'a SeqKv,
     dev: &'a CudaDevice,
+    /// The step's bucket: the keys of the context, padded (0 without
+    /// attention).
+    total_pad: usize,
 }
 
 /// The bucket's attention plan, for a model with attention.
@@ -480,16 +488,9 @@ impl Exec {
         }
         if start + 1 > self.arena.max_keys {
             let max = self.arena.max_keys;
-            let qsa = self.plan.q4.as_ref().and_then(|q| q.qsa);
-            if qsa.is_some_and(|q| q.max_keys == max) {
-                self.note((0, "qsa"), || {
-                    format!("past {max} keys QSA's indexer picks blocks")
-                });
-            } else {
-                self.note((0, "context"), || {
-                    format!("the context passed {max} keys (AIE_OWNED_MAX_CTX)")
-                });
-            }
+            self.note((0, "context"), || {
+                format!("the context passed {max} keys (AIE_OWNED_MAX_CTX)")
+            });
             return false;
         }
         let id = pool.id();
@@ -616,11 +617,20 @@ impl Exec {
             pool,
             kv,
             dev: &dev,
+            total_pad,
         };
+        let qsa = self.plan.q4.as_ref().and_then(|q| q.qsa);
+        // past the dense length the attention reads a choice of at most that
+        // many keys: its plan is the same for every such bucket
+        let attend_keys = qsa.map_or(keys, |q| keys.min(q.dense_keys));
+        if qsa.is_some_and(|q| q.selects(total_pad)) {
+            // not while a graph is being captured
+            owned::load_select_kernels(&dev)?;
+        }
         let attn_plan = |a: &Arena| -> Result<Option<AttnPlan>> {
             a.attn_scratch
                 .as_ref()
-                .map(|s| s.plan(&dev, keys))
+                .map(|s| s.plan(&dev, attend_keys))
                 .transpose()
         };
         if self.capture_failures < MAX_CAPTURE_FAILURES && self.warm {

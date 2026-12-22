@@ -40,8 +40,7 @@ pub(crate) enum StepKind {
     MoeShared,
     /// The gated delta rule and its convolution.
     DeltaNet,
-    /// Sparse attention with `heads` query heads, over at most as many keys
-    /// as make it dense (beyond that, candle's path).
+    /// Sparse attention with `heads` query heads.
     Qsa { heads: usize },
     /// The per-layer n-gram embeddings.
     Ple,
@@ -167,6 +166,16 @@ pub(crate) enum Op {
     QsaKMatvec,
     QsaVMatvec,
     IndexKMatvec,
+    /// The indexer's queries: projection, norm, rotation. These and the two
+    /// ops after [`Op::IndexStore`] are launched only for contexts past the
+    /// length at which every block is kept.
+    IndexQMatvec,
+    IndexQNorm,
+    RopePartialIndexQ,
+    /// The indexer's score of each complete block's pooled key.
+    IndexScore,
+    /// The pool rows the attention reads: the best blocks and the tail.
+    BlockSelect,
     /// RMS norm of one query head (queries and gates are interleaved).
     QsaQNorm {
         head: usize,
@@ -230,6 +239,7 @@ impl Op {
             | Op::CoreNorm
             | Op::QsaQNorm { .. }
             | Op::QsaKNorm
+            | Op::IndexQNorm
             | Op::PleKeyNorm { .. }
             | Op::PleQueryNorm { .. }
             | Op::PleConvNorm { .. } => &["rmsnorm_f32"],
@@ -257,6 +267,7 @@ impl Op {
             | Op::QsaKMatvec
             | Op::QsaVMatvec
             | Op::IndexKMatvec
+            | Op::IndexQMatvec
             | Op::QsaOutMatvec
             | Op::PleKeyMatvec
             | Op::PleValueMatvec => &["mul_mat_vec_q8_1"],
@@ -273,7 +284,11 @@ impl Op {
             Op::HcPost { .. } => &["aie_hc_post_gated_f32"],
             Op::ConvStep | Op::PleConv => &["aie_conv_step_f32"],
             Op::Gdn => &["aie_gdn"],
-            Op::RopePartialQ | Op::RopePartialK => &["aie_rope_partial_f32"],
+            Op::RopePartialQ | Op::RopePartialK | Op::RopePartialIndexQ => {
+                &["aie_rope_partial_f32"]
+            }
+            Op::IndexScore => &["aie_index_score"],
+            Op::BlockSelect => &["aie_block_select"],
             Op::IndexStore => &["aie_index_store"],
             Op::PleSum | Op::PleAdd { .. } => &["aie_owned_add"],
             Op::RopeQ | Op::RopeK => &["rope_f32"],
@@ -525,6 +540,9 @@ pub(crate) fn program(steps: &[Step], n_layer: usize) -> Vec<Planned> {
                     Op::QsaKMatvec,
                     Op::QsaVMatvec,
                     Op::IndexKMatvec,
+                    Op::IndexQMatvec,
+                    Op::IndexQNorm,
+                    Op::RopePartialIndexQ,
                 ] {
                     push(op);
                 }
@@ -537,6 +555,8 @@ pub(crate) fn program(steps: &[Step], n_layer: usize) -> Vec<Planned> {
                     Op::RopePartialK,
                     Op::QsaStore,
                     Op::IndexStore,
+                    Op::IndexScore,
+                    Op::BlockSelect,
                     Op::QsaAttend,
                 ] {
                     push(op);
