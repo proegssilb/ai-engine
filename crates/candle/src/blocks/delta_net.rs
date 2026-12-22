@@ -32,6 +32,24 @@
 //! `beta_t = sigmoid(beta_raw_t)`. `q` and `k` are scaled to length 1 first
 //! (and `q` by another `1/sqrt(head_dim)`).
 //!
+//! # One token at a time, or a chunk at a time
+//!
+//! A single new token (decode) runs the recurrence above as written. More
+//! (prefill) run it in chunks of [`CHUNK`] tokens, as Hugging Face's
+//! `torch_chunk_gated_delta_rule` does: with `S0` the state at the start of a
+//! chunk, `G_t` the sum of `g` from the chunk's start to token `t` and
+//! `P[i, j] = exp(G_i - G_j)` for `j <= i` (0 above the diagonal), the
+//! corrections `u_t = beta_t * (v_t - v_old)` of all the chunk's tokens solve
+//! one unit lower triangular system,
+//!
+//! ```text
+//! (I + A) U = beta*V - (beta*exp(G)*K) S0    A[i, j] = beta_i (k_i . k_j) P[i, j], j < i
+//! Out       = (exp(G)*Q) S0 + ((Q K^T) * P) U
+//! S         = exp(G_last) S0 + (exp(G_last - G)*K)^T U
+//! ```
+//!
+//! so only the step from `S0` to the next chunk's `S` is sequential.
+//!
 //! # Conventions of the file (found by comparing with the goldens)
 //!
 //! - The converter reordered the value heads from "grouped by key head"
@@ -49,9 +67,12 @@ use super::{Block, StateNeed};
 use crate::config::SsmConfig;
 use crate::recurrent::StateBuf;
 use candle_core::quantized::QMatMul;
-use candle_core::{DType, Module, Result, Tensor};
+use candle_core::{DType, Device, Module, Result, Tensor};
 use candle_nn::ops::sigmoid;
 use std::any::Any;
+
+/// Tokens per chunk of the chunked delta rule (Hugging Face's and fla's).
+const CHUNK: usize = 64;
 
 pub(crate) struct DeltaNet {
     pub(crate) qkv_gate: QMatMul,
@@ -106,6 +127,160 @@ fn l2_norm(x: &Tensor) -> Result<Tensor> {
     x.broadcast_mul(&(sq + 1e-6)?.sqrt()?.recip()?)
 }
 
+/// The delta rule, token by token. `q`, `k`, `v` are `(n, nv, d)` (`q`
+/// already scaled, `k` of length 1), `g` and `beta` `(n, nv)`, `s` the state
+/// `(nv, d, d)`. Returns the outputs `(n, nv * d)` and the state after.
+fn delta_rule_by_token(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    mut s: Tensor,
+) -> Result<(Tensor, Tensor)> {
+    let (n, nv, d) = q.dims3()?;
+    let keep = g.exp()?;
+    let mut outs = Vec::with_capacity(n);
+    for t in 0..n {
+        let at = |x: &Tensor| x.narrow(0, t, 1);
+        let (q_t, k_t, v_t) = (at(q)?.squeeze(0)?, at(k)?.squeeze(0)?, at(v)?.squeeze(0)?);
+        let keep_t = at(&keep)?.reshape((nv, 1, 1))?;
+        let beta_t = at(beta)?.reshape((nv, 1))?;
+        s = s.broadcast_mul(&keep_t)?;
+        // what the memory says about k: sum over the key axis of S * k
+        let v_old = s.broadcast_mul(&k_t.unsqueeze(2)?)?.sum(1)?;
+        let delta = (v_t - v_old)?.broadcast_mul(&beta_t)?;
+        // S += k delta^T (an outer product per head)
+        s = (s + k_t.unsqueeze(2)?.broadcast_mul(&delta.unsqueeze(1)?)?)?;
+        outs.push(
+            s.broadcast_mul(&q_t.unsqueeze(2)?)?
+                .sum(1)?
+                .reshape((1, nv * d))?,
+        );
+    }
+    Ok((Tensor::cat(&outs, 0)?, s))
+}
+
+/// An `(n, n)` f32 matrix of ones where `keep(row, column)`, zeros elsewhere.
+fn mask(n: usize, dev: &Device, keep: impl Fn(usize, usize) -> bool) -> Result<Tensor> {
+    let data: Vec<f32> = (0..n * n)
+        .map(|at| f32::from(u8::from(keep(at / n, at % n))))
+        .collect();
+    Tensor::from_vec(data, (n, n), dev)
+}
+
+/// The inverse of `I + a`, for `a` `(.., n, n)` with zeros on and above the
+/// diagonal. Blocks twice as large each round: the inverses `D` of the
+/// diagonal blocks of size `w` give those of size `2w` as `D - D L D`, with
+/// `L` the part of `a` below the two halves. (The series `I - a + a^2 - ...`
+/// also ends, but its terms grow huge and cancel when keys repeat.)
+fn unit_lower_inverse(a: &Tensor) -> Result<Tensor> {
+    let dims = a.dims().to_vec();
+    let n = dims[dims.len() - 1];
+    let dev = a.device();
+    let eye = mask(n, dev, |i, j| i == j)?;
+    let mut inv = eye.broadcast_as(dims.as_slice())?.contiguous()?;
+    let mut w = 1;
+    while w < n {
+        let below = mask(n, dev, |i, j| (i / w) % 2 == 1 && j / w + 1 == i / w)?;
+        let l = a.broadcast_mul(&below)?;
+        inv = (&inv - inv.matmul(&l)?.matmul(&inv)?)?;
+        w *= 2;
+    }
+    Ok(inv)
+}
+
+/// [`delta_rule_by_token`] in chunks of at most `chunk` tokens (see the
+/// module's docs): the work within a chunk is done for all chunks at once,
+/// then the state goes from chunk to chunk.
+fn delta_rule_chunked(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    mut s: Tensor,
+    chunk: usize,
+) -> Result<(Tensor, Tensor)> {
+    let (n, nv, d) = q.dims3()?;
+    let dev = q.device();
+    let c = chunk.min(n);
+    let chunks = n.div_ceil(c);
+    // The last chunk is filled up with tokens that do nothing: with beta,
+    // k and g all zero they neither write to the state nor forget from it.
+    let pad = chunks * c - n;
+    let padded = |t: &Tensor| -> Result<Tensor> {
+        if pad == 0 {
+            return Ok(t.clone());
+        }
+        let mut dims = t.dims().to_vec();
+        dims[0] = pad;
+        Tensor::cat(&[t, &Tensor::zeros(dims, t.dtype(), dev)?], 0)
+    };
+    // (n, nv, d) -> (chunks, nv, c, d), and (n, nv) -> (chunks, nv, c)
+    let split = |t: &Tensor| -> Result<Tensor> {
+        padded(t)?
+            .reshape((chunks, c, nv, d))?
+            .permute((0, 2, 1, 3))?
+            .contiguous()
+    };
+    let split_scalar = |t: &Tensor| -> Result<Tensor> {
+        padded(t)?
+            .reshape((chunks, c, nv))?
+            .permute((0, 2, 1))?
+            .contiguous()
+    };
+    let (q, k, v) = (split(q)?, split(k)?, split(v)?);
+    let (g, beta) = (split_scalar(g)?, split_scalar(beta)?.unsqueeze(3)?);
+
+    // G: the sum of g from the chunk's start, up to and with each token.
+    let cum = g
+        .reshape((chunks * nv, c))?
+        .matmul(&mask(c, dev, |i, j| i <= j)?)?
+        .reshape((chunks, nv, c))?;
+    let last = cum.narrow(2, c - 1, 1)?;
+    let since_start = cum.exp()?.unsqueeze(3)?;
+    let until_end = last.broadcast_sub(&cum)?.exp()?.unsqueeze(3)?;
+    let keep_chunk = last.exp()?.unsqueeze(3)?;
+    // P[i, j] = exp(G_i - G_j) for j <= i. (Zeroed before `exp` too: above
+    // the diagonal the difference is positive and could overflow.)
+    let lower = mask(c, dev, |i, j| j <= i)?;
+    let decay = cum
+        .unsqueeze(3)?
+        .broadcast_sub(&cum.unsqueeze(2)?)?
+        .broadcast_mul(&lower)?
+        .exp()?
+        .broadcast_mul(&lower)?;
+
+    let kt = k.t()?.contiguous()?;
+    let k_beta = k.broadcast_mul(&beta)?;
+    let strictly_lower = mask(c, dev, |i, j| j < i)?;
+    let a = (k_beta.matmul(&kt)? * &decay)?.broadcast_mul(&strictly_lower)?;
+    let inv = unit_lower_inverse(&a)?;
+    // U = u0 - us S0
+    let u0 = inv.matmul(&v.broadcast_mul(&beta)?)?;
+    let us = inv.matmul(&k_beta.broadcast_mul(&since_start)?)?;
+    let attn = (q.matmul(&kt)? * &decay)?;
+    let q = q.broadcast_mul(&since_start)?;
+    let k_end = k.broadcast_mul(&until_end)?;
+
+    let mut outs = Vec::with_capacity(chunks);
+    for i in 0..chunks {
+        let at = |x: &Tensor| x.get(i)?.contiguous();
+        let u = (at(&u0)? - at(&us)?.matmul(&s)?)?;
+        outs.push((at(&q)?.matmul(&s)? + at(&attn)?.matmul(&u)?)?);
+        let k_end_t = at(&k_end)?.t()?.contiguous()?;
+        s = (s.broadcast_mul(&at(&keep_chunk)?)? + k_end_t.matmul(&u)?)?;
+    }
+    // chunks of (nv, c, d) -> (n, nv * d)
+    let outs: Vec<Tensor> = outs
+        .iter()
+        .map(|o| o.transpose(0, 1)?.contiguous()?.reshape((c, nv * d)))
+        .collect::<Result<_>>()?;
+    let core = Tensor::cat(&outs, 0)?.narrow(0, 0, n)?.contiguous()?;
+    Ok((core, s))
+}
+
 impl DeltaNet {
     /// The part of the layer that has a memory, for one sequence's `n` new
     /// rows: `qkv` `(n, conv_dim)` (before the convolution), `beta` and
@@ -117,6 +292,21 @@ impl DeltaNet {
         beta: &Tensor,
         alpha: &Tensor,
         state: &SeqState,
+    ) -> Result<(Tensor, SeqState)> {
+        // One token (decode) has nothing to chunk.
+        let chunk = if qkv.dim(0)? == 1 { None } else { Some(CHUNK) };
+        self.mix_seq_by(qkv, beta, alpha, state, chunk)
+    }
+
+    /// [`mix_seq`](Self::mix_seq) with the way to run the delta rule chosen:
+    /// token by token (`None`) or in chunks of at most `chunk` tokens.
+    fn mix_seq_by(
+        &self,
+        qkv: &Tensor,
+        beta: &Tensor,
+        alpha: &Tensor,
+        state: &SeqState,
+        chunk: Option<usize>,
     ) -> Result<(Tensor, SeqState)> {
         let (n, conv_dim) = qkv.dims2()?;
         let (nk, nv, d) = (self.n_k_heads, self.n_v_heads, self.head_dim);
@@ -160,33 +350,13 @@ impl DeltaNet {
         // 3. The per-token scalars: how much to keep (`exp(g)`) and how hard to write.
         let beta = sigmoid(beta)?;
         let g = softplus(&alpha.broadcast_add(&self.dt_bias)?)?.broadcast_mul(&self.a)?;
-        let keep = g.exp()?;
 
-        // 4. The delta rule, token by token (`S` is `(nv, d, d)`).
-        let mut s = state.ssm.reshape((nv, d, d))?;
-        let mut outs = Vec::with_capacity(n);
-        for t in 0..n {
-            let at = |x: &Tensor| x.narrow(0, t, 1);
-            let (q_t, k_t, v_t) = (
-                at(&q)?.squeeze(0)?,
-                at(&k)?.squeeze(0)?,
-                at(&v)?.squeeze(0)?,
-            );
-            let keep_t = at(&keep)?.reshape((nv, 1, 1))?;
-            let beta_t = at(&beta)?.reshape((nv, 1))?;
-            s = s.broadcast_mul(&keep_t)?;
-            // what the memory says about k: sum over the key axis of S * k
-            let v_old = s.broadcast_mul(&k_t.unsqueeze(2)?)?.sum(1)?;
-            let delta = (v_t - v_old)?.broadcast_mul(&beta_t)?;
-            // S += k delta^T (an outer product per head)
-            s = (s + k_t.unsqueeze(2)?.broadcast_mul(&delta.unsqueeze(1)?)?)?;
-            outs.push(
-                s.broadcast_mul(&q_t.unsqueeze(2)?)?
-                    .sum(1)?
-                    .reshape((1, nv * d))?,
-            );
-        }
-        let core = Tensor::cat(&outs, 0)?;
+        // 4. The delta rule (`S` is `(nv, d, d)`).
+        let s = state.ssm.reshape((nv, d, d))?;
+        let (core, s) = match chunk {
+            None => delta_rule_by_token(&q, &k, &v, &g, &beta, s)?,
+            Some(chunk) => delta_rule_chunked(&q, &k, &v, &g, &beta, s, chunk)?,
+        };
         Ok((
             core,
             SeqState {
@@ -277,7 +447,6 @@ impl Block for DeltaNet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candle_core::Device;
 
     /// A small DeltaNet with deterministic pseudo-random weights: 2 key
     /// heads, 4 value heads, heads of 4 numbers, convolution of width 4.
@@ -372,5 +541,125 @@ mod tests {
         assert!(close(&sy.ssm, &y_end.ssm) && close(&sy.conv, &y_end.conv));
         // and the state really changed
         assert!(flat(&x_end.ssm).iter().any(|v| v.abs() > 1e-3));
+    }
+
+    /// Largest `|a - b|`, relative to the larger of 1 and the largest `|b|`.
+    fn diff(a: &Tensor, b: &Tensor) -> f32 {
+        assert_eq!(a.dims(), b.dims());
+        let (a, b) = (flat(a), flat(b));
+        let scale = b.iter().fold(1f32, |m, x| m.max(x.abs()));
+        a.iter().zip(&b).fold(0f32, |m, (x, y)| {
+            assert!(x.is_finite() && y.is_finite());
+            m.max((x - y).abs())
+        }) / scale
+    }
+
+    fn rows(n: usize, width: usize) -> Tensor {
+        Tensor::randn(0f32, 1.0, (n, width), &Device::Cpu).unwrap()
+    }
+
+    /// Chunked and token by token agree, from an empty memory and from one
+    /// that earlier tokens filled, whatever the length is to the chunk size.
+    #[test]
+    fn chunked_matches_token_by_token() {
+        let m = tiny();
+        let (nk, nv, d) = (m.n_k_heads, m.n_v_heads, m.head_dim);
+        let conv_dim = 2 * nk * d + nv * d;
+        let used = {
+            let (qkv, ba) = (rows(13, conv_dim), rows(13, 2 * nv));
+            let beta = ba.narrow(1, 0, nv).unwrap();
+            let alpha = ba.narrow(1, nv, nv).unwrap();
+            let (_, state) = m
+                .mix_seq_by(&qkv, &beta, &alpha, &zero_state(&m), None)
+                .unwrap();
+            state
+        };
+        assert!(flat(&used.ssm).iter().any(|v| v.abs() > 1e-3));
+        let mut worst = 0f32;
+        for n in [1, 2, 7, 63, 64, 65, 128, 200] {
+            for state in [&zero_state(&m), &used] {
+                let qkv = rows(n, conv_dim);
+                // alpha well below zero in places: decays near 1, so that
+                // the memory reaches across chunks.
+                let beta = rows(n, nv);
+                let alpha = (rows(n, nv) - 3.0).unwrap();
+                let run = |chunk| m.mix_seq_by(&qkv, &beta, &alpha, state, chunk).unwrap();
+                let (out, end) = run(None);
+                // the real chunk size, and small ones for more boundaries
+                for chunk in [CHUNK, 5, 1] {
+                    let (o, e) = run(Some(chunk));
+                    let here = diff(&o, &out).max(diff(&e.ssm, &end.ssm));
+                    assert!(here < 1e-4, "n {n}, chunk {chunk}: {here}");
+                    assert_eq!(flat(&e.conv), flat(&end.conv));
+                    worst = worst.max(here);
+                }
+            }
+        }
+        println!("chunked against token by token: max relative difference {worst:e}");
+    }
+
+    /// The hardest triangular system: one key over and over, written fully
+    /// (`beta` near 1) and never forgotten.
+    #[test]
+    fn chunked_holds_for_repeated_keys() {
+        let (n, nv, d) = (200, 4, 4);
+        let dev = Device::Cpu;
+        let q = (Tensor::ones((n, nv, d), DType::F32, &dev).unwrap() * 0.25).unwrap();
+        let k = (Tensor::ones((n, nv, d), DType::F32, &dev).unwrap() * 0.5).unwrap();
+        let v = Tensor::randn(0f32, 1.0, (n, nv, d), &dev).unwrap();
+        let s = Tensor::randn(0f32, 1.0, (nv, d, d), &dev).unwrap();
+        for (beta, g) in [(1.0f32, 0.0f32), (0.5, 0.0), (0.01, -0.001), (1.0, -200.0)] {
+            let beta = Tensor::full(beta, (n, nv), &dev).unwrap();
+            let g = Tensor::full(g, (n, nv), &dev).unwrap();
+            let (o1, s1) = delta_rule_by_token(&q, &k, &v, &g, &beta, s.clone()).unwrap();
+            let (o2, s2) = delta_rule_chunked(&q, &k, &v, &g, &beta, s.clone(), CHUNK).unwrap();
+            assert!(diff(&o2, &o1) < 1e-4, "{}", diff(&o2, &o1));
+            assert!(diff(&s2, &s1) < 1e-4, "{}", diff(&s2, &s1));
+        }
+    }
+
+    /// Tokens per second of one layer's recurrent part (convolution and delta
+    /// rule), both ways, on the CPU. The shapes default to Qwen4-35B-A3B's
+    /// (`ssm.group_count`, `ssm.time_step_rank`, `ssm.state_size`); set
+    /// `AIE_BENCH_K_HEADS`, `_V_HEADS`, `_HEAD_DIM` or `_CONV` for others.
+    ///
+    /// `cargo test --release -p aie-candle --lib bench_delta_rule -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a benchmark"]
+    fn bench_delta_rule() {
+        let get = |name: &str, default: usize| {
+            std::env::var(format!("AIE_BENCH_{name}"))
+                .ok()
+                .map_or(default, |v| v.parse().expect("a number"))
+        };
+        let mut m = tiny();
+        m.n_k_heads = get("K_HEADS", 16);
+        m.n_v_heads = get("V_HEADS", 32);
+        m.head_dim = get("HEAD_DIM", 128);
+        m.conv_kernel = get("CONV", 4);
+        let (nv, d) = (m.n_v_heads, m.head_dim);
+        let conv_dim = 2 * m.n_k_heads * d + nv * d;
+        let cpu = Device::Cpu;
+        m.conv1d = Tensor::randn(0f32, 0.5, (conv_dim, m.conv_kernel), &cpu).unwrap();
+        m.a = Tensor::full(-1f32, nv, &cpu).unwrap();
+        m.dt_bias = Tensor::zeros(nv, DType::F32, &cpu).unwrap();
+        for n in [1, 8, 64, 256, 512] {
+            let (qkv, beta, alpha) = (rows(n, conv_dim), rows(n, nv), rows(n, nv));
+            let rate = |chunk| {
+                let state = zero_state(&m);
+                let start = std::time::Instant::now();
+                let mut runs = 0;
+                while runs == 0 || start.elapsed().as_secs_f64() < 2.0 {
+                    m.mix_seq_by(&qkv, &beta, &alpha, &state, chunk).unwrap();
+                    runs += 1;
+                }
+                (n * runs) as f64 / start.elapsed().as_secs_f64()
+            };
+            println!(
+                "n {n:4}: token by token {:7.0} tok/s, chunked {:7.0} tok/s",
+                rate(None),
+                rate(Some(CHUNK))
+            );
+        }
     }
 }
