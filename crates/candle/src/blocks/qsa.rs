@@ -112,7 +112,8 @@ impl Qsa {
     ///
     /// `raw` holds every token's raw key, `(total, key_length)`. A block's
     /// key is the mean of its raw keys, normed, then rotated to the
-    /// position of the block's first token. This is recomputed from the raw
+    /// position of the block's first token, and rounded to f16: llama.cpp
+    /// keeps the pooled keys (like the raw ones) in an f16 cache. This is recomputed from the raw
     /// keys at every step, which costs O(total * key_length) per layer
     /// and step; caching the pooled keys too would make a decode step O(1)
     /// but needs a second cache row per block.
@@ -132,7 +133,8 @@ impl Qsa {
         let firsts: Vec<usize> = (0..n_blocks).map(|b| b * ratio).collect();
         // (n_blocks, d) -> (1, 1, n_blocks, d)
         let rotated = self.rotate(&normed.reshape((1, 1, n_blocks, ix.head_dim))?, &firsts)?;
-        Ok(Some(rotated.reshape((n_blocks, ix.head_dim))?))
+        let pooled = rotated.reshape((n_blocks, ix.head_dim))?;
+        Ok(Some(ops::round_f16(&pooled)?))
     }
 
     /// The positions each of `n` queries (the first at position `start`)
@@ -261,7 +263,7 @@ impl Block for Qsa {
         let (q, k, v) = (heads_first(&q)?, heads_first(&k)?, heads_first(&v)?);
 
         // the indexer: raw keys to cache, normed and rotated queries
-        let raw_k = ix.k_proj.forward(x)?;
+        let raw_k = ops::round_f16(&ix.k_proj.forward(x)?)?;
         let iq = ix
             .q_proj
             .forward(x)?
@@ -277,6 +279,13 @@ impl Block for Qsa {
             let qs = self.rotate(&part(&q, 2)?, &positions)?;
             let ks = self.rotate(&part(&k, 2)?, &positions)?;
             let vs = part(&v, 2)?;
+            // llama.cpp keeps K and V in f16, and its flash attention rounds
+            // the queries too; do the same, as `Attention` does
+            let (qs, ks, vs) = (
+                ops::round_f16(&qs)?,
+                ops::round_f16(&ks)?,
+                ops::round_f16(&vs)?,
+            );
             cx.pool.write(il, w.kv, start, &ks, &vs)?;
             cx.pool.write_aux(il, w.kv, start, &part(&raw_k, 0)?)?;
             let runs = cx.pool.runs(w.kv, total);

@@ -2,7 +2,7 @@
 //! embeddings, attention, activations.
 
 use crate::config::Activation;
-use candle_core::{Device, Result, Tensor};
+use candle_core::{DType, Device, Result, Tensor};
 
 /// RMS normalization over the last axis, times the weight `w`:
 /// `x / sqrt(mean(x^2) + eps) * w`.
@@ -161,6 +161,13 @@ pub fn attention(
     out.reshape((b, n_head, n, head_dim))?
         .transpose(1, 2)?
         .reshape((b * n, n_head * head_dim))
+}
+
+/// `t` (f32) rounded to f16 precision and back: the value llama.cpp reads
+/// from its f16 cache, and what our GPU pool stores. The CPU pool keeps f32,
+/// so a block that must see the same numbers rounds them itself.
+pub(crate) fn round_f16(t: &Tensor) -> Result<Tensor> {
+    t.to_dtype(DType::F16)?.to_dtype(DType::F32)
 }
 
 /// The additive masks for a batch of single decoding rows, `(seqs, 1, 1, 1,
