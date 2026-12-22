@@ -57,7 +57,9 @@
 //!   (value head `h` uses key head `h % n_k_heads`), in every tensor that has
 //!   a value-head axis. So here key heads are repeated as `[K0, K1, K0, K1]`.
 //!   Our `ssm_state` therefore holds value heads in that tiled order too.
-//! - `ssm_state` is `(n_v_heads, head_dim_k, head_dim_v)` row-major; `conv`
+//! - `ssm_state` is `(n_v_heads, head_dim_v, head_dim_k)` row-major: ggml's
+//!   order, `M = S^T` in the math above (so `v_old = M k`, `out = M q`), which
+//!   is what its delta-rule kernel updates in place; `conv`
 //!   is `(conv_kernel - 1, conv_dim)`: one row per past token, oldest first.
 //! - The convolution's tap `j` (column `j` of `ssm_conv1d`) multiplies the
 //!   input `conv_kernel - 1 - j` tokens ago: the last column is "now".
@@ -95,7 +97,7 @@ impl DeltaNet {
     /// loader and the memory prediction both use this):
     ///
     /// - `ssm_state`: the delta-rule matrix, `(n_v_heads, head_dim, head_dim)`
-    ///   f32 (llama.cpp's `n_embd_s`: `head_v_dim * head_v_dim * num_v_heads`);
+    ///   f32, value axis before key axis (llama.cpp's `n_embd_s`: `head_v_dim * head_v_dim * num_v_heads`);
     /// - `conv`: the last `conv_kernel - 1` columns of the convolution's
     ///   input, `conv_dim` channels each (queries, keys, values: the first
     ///   `2 * key_dim + value_dim` rows of `attn_qkv_gate`, not the gate's).
@@ -128,15 +130,16 @@ fn l2_norm(x: &Tensor) -> Result<Tensor> {
 }
 
 /// The delta rule, token by token. `q`, `k`, `v` are `(n, nv, d)` (`q`
-/// already scaled, `k` of length 1), `g` and `beta` `(n, nv)`, `s` the state
-/// `(nv, d, d)`. Returns the outputs `(n, nv * d)` and the state after.
+/// already scaled, `k` of length 1), `g` and `beta` `(n, nv)`, `m` the state
+/// `(nv, d, d)`, value axis first (`S^T`). Returns the outputs `(n, nv * d)`
+/// and the state after.
 fn delta_rule_by_token(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
     g: &Tensor,
     beta: &Tensor,
-    mut s: Tensor,
+    mut m: Tensor,
 ) -> Result<(Tensor, Tensor)> {
     let (n, nv, d) = q.dims3()?;
     let keep = g.exp()?;
@@ -146,19 +149,19 @@ fn delta_rule_by_token(
         let (q_t, k_t, v_t) = (at(q)?.squeeze(0)?, at(k)?.squeeze(0)?, at(v)?.squeeze(0)?);
         let keep_t = at(&keep)?.reshape((nv, 1, 1))?;
         let beta_t = at(beta)?.reshape((nv, 1))?;
-        s = s.broadcast_mul(&keep_t)?;
-        // what the memory says about k: sum over the key axis of S * k
-        let v_old = s.broadcast_mul(&k_t.unsqueeze(2)?)?.sum(1)?;
+        m = m.broadcast_mul(&keep_t)?;
+        // what the memory says about k: sum over the key axis of M * k
+        let v_old = m.broadcast_mul(&k_t.unsqueeze(1)?)?.sum(2)?;
         let delta = (v_t - v_old)?.broadcast_mul(&beta_t)?;
-        // S += k delta^T (an outer product per head)
-        s = (s + k_t.unsqueeze(2)?.broadcast_mul(&delta.unsqueeze(1)?)?)?;
+        // M += delta k^T (an outer product per head)
+        m = (m + delta.unsqueeze(2)?.broadcast_mul(&k_t.unsqueeze(1)?)?)?;
         outs.push(
-            s.broadcast_mul(&q_t.unsqueeze(2)?)?
-                .sum(1)?
+            m.broadcast_mul(&q_t.unsqueeze(1)?)?
+                .sum(2)?
                 .reshape((1, nv * d))?,
         );
     }
-    Ok((Tensor::cat(&outs, 0)?, s))
+    Ok((Tensor::cat(&outs, 0)?, m))
 }
 
 /// An `(n, n)` f32 matrix of ones where `keep(row, column)`, zeros elsewhere.
@@ -199,10 +202,12 @@ fn delta_rule_chunked(
     v: &Tensor,
     g: &Tensor,
     beta: &Tensor,
-    mut s: Tensor,
+    m: Tensor,
     chunk: usize,
 ) -> Result<(Tensor, Tensor)> {
     let (n, nv, d) = q.dims3()?;
+    // the math here is written with `S`, the state's transpose
+    let mut s = m.t()?.contiguous()?;
     let dev = q.device();
     let c = chunk.min(n);
     let chunks = n.div_ceil(c);
@@ -278,7 +283,7 @@ fn delta_rule_chunked(
         .map(|o| o.transpose(0, 1)?.contiguous()?.reshape((c, nv * d)))
         .collect::<Result<_>>()?;
     let core = Tensor::cat(&outs, 0)?.narrow(0, 0, n)?.contiguous()?;
-    Ok((core, s))
+    Ok((core, s.t()?.contiguous()?))
 }
 
 impl DeltaNet {
@@ -351,7 +356,7 @@ impl DeltaNet {
         let beta = sigmoid(beta)?;
         let g = softplus(&alpha.broadcast_add(&self.dt_bias)?)?.broadcast_mul(&self.a)?;
 
-        // 4. The delta rule (`S` is `(nv, d, d)`).
+        // 4. The delta rule (the state is `(nv, d, d)`, `S^T`).
         let s = state.ssm.reshape((nv, d, d))?;
         let (core, s) = match chunk {
             None => delta_rule_by_token(&q, &k, &v, &g, &beta, s)?,

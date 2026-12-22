@@ -529,9 +529,19 @@ impl Model {
     /// Only our own model code can batch.
     #[doc(hidden)]
     pub fn new_batch_pool(&self, n_tokens: usize) -> Result<BatchPool> {
+        // room for a few sequences' recurrent state
+        self.new_batch_pool_for(n_tokens, n_tokens.div_ceil(kv::BLOCK_SIZE).min(16))
+    }
+
+    /// [`new_batch_pool`](Self::new_batch_pool) with room for the recurrent
+    /// state of `state_seqs` sequences (for a model that has any).
+    #[doc(hidden)]
+    pub fn new_batch_pool_for(&self, n_tokens: usize, state_seqs: usize) -> Result<BatchPool> {
         match &self.engine {
             Engine::Own(w) => Ok(BatchPool {
-                pool: w.new_pool(n_tokens.div_ceil(kv::BLOCK_SIZE)).map_err(err)?,
+                pool: w
+                    .new_pool(n_tokens.div_ceil(kv::BLOCK_SIZE), state_seqs)
+                    .map_err(err)?,
             }),
             Engine::Upstream(_) => Err(Error("batching needs the engine's own model code".into())),
         }
@@ -602,7 +612,11 @@ impl Model {
         Ok(BlockSession {
             model: self.clone(),
             pool: w
-                .new_pool((n_ctx.div_ceil(kv::BLOCK_SIZE) + 1) * n_blocks.max(1))
+                .new_pool(
+                    (n_ctx.div_ceil(kv::BLOCK_SIZE) + 1) * n_blocks.max(1),
+                    // a sequence per block
+                    n_blocks,
+                )
                 .map_err(err)?,
             seqs: std::collections::BTreeMap::new(),
         })
@@ -720,7 +734,7 @@ impl Model {
                 // the whole pool at once: a session that was given its
                 // memory can't run out of it halfway through a conversation
                 let n_blocks = max_len.div_ceil(kv::BLOCK_SIZE);
-                match w.new_pool(n_blocks) {
+                match w.new_pool(n_blocks, 1) {
                     Ok(p) => session.pool = Some(p),
                     Err(e) => return Err(err(e)),
                 }

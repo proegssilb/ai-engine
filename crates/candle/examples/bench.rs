@@ -178,7 +178,7 @@ fn parse_args() -> Result<Args, String> {
 fn batch_round(model: &std::sync::Arc<Model>, prompt: &[Token], n: usize, gen_n: usize) -> f64 {
     // room for the sequence, and for the unused rest of its last block
     let per_seq = prompt.len() + gen_n + 8 + 16;
-    let mut pool = model.new_batch_pool(n * per_seq).expect("pool");
+    let mut pool = model.new_batch_pool_for(n * per_seq, n).expect("pool");
     let mut seqs: Vec<BatchSeq> = (0..n).map(|_| BatchSeq::new()).collect();
     let prompts: Vec<Vec<Token>> = (0..n)
         .map(|i| {

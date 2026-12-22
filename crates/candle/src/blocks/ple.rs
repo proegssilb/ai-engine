@@ -158,15 +158,14 @@ impl Ple {
     ///   columns (its taps are dilated by the n-gram size, llama.cpp's `hist`)
     ///   of `hc_dim` channels;
     /// - `ple_prev`: the last `ngram_size - 1` token ids, which the hash needs
-    ///   (llama.cpp reads them from the KV cells; there is no KV here). State
-    ///   buffers are f32 only, and a token id is exact in f32 up to 2^24
-    ///   (vocabulary: 248320), so ids are stored as f32 and cast back. Zeros
-    ///   at the start: the block treats a sequence shorter than the window by
-    ///   its length, not by the stored values.
+    ///   (llama.cpp reads them from the KV cells; there is no KV here). Kept
+    ///   on the host, where the hash runs. Zeros at the start: the block
+    ///   treats a sequence shorter than the window by its length, not by the
+    ///   stored values.
     pub(crate) fn state_buffers(p: &PleConfig, hc_dim: usize) -> Vec<StateBuf> {
         vec![
             StateBuf::f32("ple_conv", (p.conv_kernel - 1) * p.ngram_size * hc_dim),
-            StateBuf::f32("ple_prev", p.ngram_size - 1),
+            StateBuf::host_u32("ple_prev", p.ngram_size - 1),
         ]
     }
 }
@@ -180,10 +179,10 @@ impl Ple {
         x: &Tensor,
         tokens: &[u32],
         start: usize,
-        (prev, conv_hist): (&[f32], &Tensor),
+        (prev, conv_hist): (&[u32], &Tensor),
         n_embd: usize,
         eps: f32,
-    ) -> Result<(Tensor, Vec<f32>, Tensor)> {
+    ) -> Result<(Tensor, Vec<u32>, Tensor)> {
         let p = &self.params;
         let dev = x.device();
         let n = tokens.len();
@@ -193,7 +192,7 @@ impl Ple {
 
         // 1. hash the n-grams and read their rows: `(n, n_heads * head_dim)`
         let known = start.min(n_prev);
-        let mut ids: Vec<u32> = prev[n_prev - known..].iter().map(|&t| t as u32).collect();
+        let mut ids = prev[n_prev - known..].to_vec();
         ids.extend_from_slice(tokens);
         let mut rows = Vec::with_capacity(n * p.n_heads());
         for g in known..known + n {
@@ -238,8 +237,8 @@ impl Ple {
         let new_hist = padded.narrow(0, n, hist)?.contiguous()?;
 
         // 4. the new "previous tokens": the last n_prev of ids (zeros fill up)
-        let mut all: Vec<f32> = prev.to_vec();
-        all.extend(tokens.iter().map(|&t| t as f32));
+        let mut all = prev.to_vec();
+        all.extend_from_slice(tokens);
         let new_prev = all[all.len() - n_prev..].to_vec();
 
         Ok(((gated + conv)?, new_prev, new_hist))
@@ -285,7 +284,7 @@ impl Block for Ple {
             if tokens.len() != span.n {
                 bail!("ple: {} tokens for {} rows", tokens.len(), span.n);
             }
-            let prev: Vec<f32> = cx.state_get(seq, "ple_prev")?.to_vec1()?;
+            let prev = cx.state_ids(seq, "ple_prev")?.to_vec();
             let conv_hist = cx
                 .state_get(seq, "ple_conv")?
                 .to_dtype(DType::F32)?
@@ -293,11 +292,7 @@ impl Block for Ple {
             let xs = x.narrow(0, span.row, span.n)?;
             let (y, new_prev, new_hist) =
                 self.forward_seq(&xs, tokens, span.start, (&prev, &conv_hist), n_embd, eps)?;
-            cx.state_set(
-                seq,
-                "ple_prev",
-                &Tensor::from_vec(new_prev, p.ngram_size - 1, x.device())?,
-            )?;
+            cx.set_state_ids(seq, "ple_prev", &new_prev)?;
             cx.state_set(seq, "ple_conv", &new_hist.flatten_all()?)?;
             out.push(y);
         }

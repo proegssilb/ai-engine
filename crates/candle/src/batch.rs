@@ -45,8 +45,8 @@
 //! # Recurrent state
 //!
 //! A model with recurrent layers (see [`crate::recurrent`]) also keeps state
-//! for each sequence, and a snapshot of it, in memory that is allocated when
-//! the sequence first runs. KV blocks are bounded by the pool; the state is
+//! for each sequence, in slots allocated with the pool, and a snapshot of it
+//! (allocated when taken). KV blocks are bounded by the pool; the state is
 //! bounded by a count: at most [`max_state_seqs`] sequences are alive, which
 //! is `max_batch` running ones plus `max_batch` retained ones
 //! ([`max_retained`]). Admission needs no extra check, because a request that
@@ -186,7 +186,7 @@ impl Model {
                 "max_batch, kv_tokens, step_tokens must be above 0 and n_ctx above 1".into(),
             ));
         }
-        let pool = self.new_batch_pool(opts.kv_tokens)?;
+        let pool = self.new_batch_pool_for(opts.kv_tokens, max_state_seqs(opts.max_batch))?;
         let total_blocks = blocks_for(opts.kv_tokens);
         let shared = Arc::new(Shared {
             inbox: Mutex::new(Inbox::default()),

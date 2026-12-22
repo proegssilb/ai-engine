@@ -33,9 +33,21 @@
 //! share the block list, and the attention mask is what hides positions that
 //! have slid out of the window.
 
-use crate::recurrent::{SeqState, Snapshot, StateLayout, copy_bufs};
+use crate::recurrent::{Buf, SeqState, StateLayout, StateSlabs};
 use candle_core::{DType, Device, Error, Result, Tensor};
 use std::fmt;
+
+/// How many pool rows share one pooled row, for runs of `ratio` positions.
+/// When the runs divide the blocks, each block has `block_size / ratio` pooled
+/// rows of its own; otherwise a run may cross blocks, and every pool row gets
+/// one, so that two sequences never share one.
+pub(crate) fn pooled_stride(block_size: usize, ratio: usize) -> usize {
+    if ratio != 0 && block_size.is_multiple_of(ratio) {
+        ratio
+    } else {
+        1
+    }
+}
 
 /// Token positions per block. A bigger block wastes more of the last, partly
 /// filled one; a smaller one makes longer block lists and more, smaller copies.
@@ -90,6 +102,11 @@ impl SeqKv {
         self.len
     }
 
+    /// Whether it holds recurrent state now.
+    pub(crate) fn has_state(&self) -> bool {
+        self.state.is_some()
+    }
+
     /// How many blocks it holds (reserved ones included).
     pub fn n_blocks(&self) -> usize {
         self.blocks.len()
@@ -108,6 +125,9 @@ struct LayerPool {
     /// sparse-attention indexer's raw keys). Same rows, same blocks, so it
     /// follows the sequence through reserve, truncate and release for free.
     aux: Option<Tensor>,
+    /// Aux-wide rows that summarize runs of positions (the indexer's pooled
+    /// keys), and how many pool rows share one ([`pooled_stride`]).
+    pooled: Option<(Tensor, usize)>,
 }
 
 /// The type the cache stores keys and values in on `device`: f16 on a GPU,
@@ -140,7 +160,7 @@ pub struct BlockPool {
     layers: Vec<Option<LayerPool>>,
     /// What recurrent state each layer keeps per sequence (empty for a
     /// model that has none).
-    state_layout: StateLayout,
+    state: StateSlabs,
     /// How many copies of a sequence's whole state are alive: one for each
     /// sequence that has state, one more for each that has a snapshot.
     state_copies: u64,
@@ -201,6 +221,7 @@ impl BlockPool {
                         k: Tensor::zeros(shape, dtype(d), d)?,
                         v: Tensor::zeros(shape, dtype(d), d)?,
                         aux: None,
+                        pooled: None,
                     })
                 })
                 .transpose()
@@ -214,28 +235,34 @@ impl BlockPool {
             // reversed, so that block 0 is handed out first
             free: (0..n_blocks as BlockId).rev().collect(),
             layers,
-            state_layout: StateLayout::default(),
+            state: StateSlabs::default(),
             state_copies: 0,
         })
     }
 
     /// The same pool, which also keeps the recurrent state of `layout` for
-    /// each sequence. The state is allocated when a sequence first runs.
-    pub(crate) fn with_state(mut self, layout: StateLayout) -> BlockPool {
-        self.state_layout = layout;
-        self
+    /// up to `seqs` sequences. The memory for all of them is allocated now
+    /// (snapshots come on top, when taken).
+    pub(crate) fn with_state(mut self, layout: StateLayout, seqs: usize) -> Result<BlockPool> {
+        self.state = StateSlabs::new(layout, seqs)?;
+        Ok(self)
+    }
+
+    /// How many more sequences can take recurrent state.
+    pub(crate) fn free_state_slots(&self) -> usize {
+        self.state.free_slots()
     }
 
     /// Whether any layer keeps recurrent state.
     pub(crate) fn has_state(&self) -> bool {
-        !self.state_layout.is_empty()
+        !self.state.layout.is_empty()
     }
 
     /// Bytes of recurrent state alive now (states and snapshots of all
     /// sequences, on all devices together).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn state_bytes_in_use(&self) -> u64 {
-        self.state_copies * self.state_layout.seq_bytes()
+        self.state_copies * self.state.layout.seq_bytes()
     }
 
     /// A number no other pool of this process has.
@@ -318,9 +345,9 @@ impl BlockPool {
     /// tokens after the returned length again.
     pub fn truncate(&mut self, seq: &mut SeqKv, n: usize) -> usize {
         let kept = self.reusable_len(seq, n);
+        let kept = self.roll_back_state(seq, kept);
         // the state forced a shorter cut than asked: cut there
         let cut = if kept < n.min(seq.len) { kept } else { n };
-        self.roll_back_state(seq, kept);
         seq.len = seq.len.min(kept);
         let keep = self.blocks_for(cut).min(seq.blocks.len());
         // pushed in reverse, so the lowest of them comes out first again
@@ -336,20 +363,24 @@ impl BlockPool {
 
     /// Put the state of `seq` back at `kept` positions, which
     /// [`reusable_len`](Self::reusable_len) chose: the snapshot's length
-    /// (the snapshot becomes the state and is used up), or 0 (state dropped,
-    /// to be made again, zeroed, by the next step).
-    fn roll_back_state(&mut self, seq: &mut SeqKv, kept: usize) {
-        let Some(st) = seq.state.as_mut() else { return };
+    /// (the snapshot is copied into the sequence's slot and used up), or 0
+    /// (state dropped, to be made again, zeroed, by the next step). Returns
+    /// where the sequence ends up: 0 if the copy back failed.
+    fn roll_back_state(&mut self, seq: &mut SeqKv, kept: usize) -> usize {
+        let Some(st) = seq.state.as_mut() else {
+            return kept;
+        };
         if kept >= st.len {
-            return;
+            return kept;
         }
         if let Some(snap) = st.snapshot.take_if(|s| s.len == kept) {
-            st.bufs = snap.bufs;
-            st.len = kept;
-            self.state_copies -= 1; // the old state is gone
-        } else {
-            self.drop_state(seq);
+            self.state_copies -= 1; // the snapshot is used up
+            if st.restore(snap).is_ok() {
+                return kept;
+            }
         }
+        self.drop_state(seq);
+        0
     }
 
     /// Free the recurrent state of `seq`, snapshot included.
@@ -378,11 +409,7 @@ impl BlockPool {
                 seq.len
             ))),
             None => {
-                seq.state = Some(SeqState {
-                    len: 0,
-                    bufs: self.state_layout.zeros()?,
-                    snapshot: None,
-                });
+                seq.state = Some(self.state.take()?);
                 self.state_copies += 1;
                 Ok(())
             }
@@ -397,10 +424,7 @@ impl BlockPool {
         let Some(st) = seq.state.as_mut() else {
             return Ok(());
         };
-        let snap = Snapshot {
-            len: st.len,
-            bufs: copy_bufs(&st.bufs)?,
-        };
+        let snap = st.copy()?;
         if st.snapshot.replace(snap).is_none() {
             self.state_copies += 1;
         }
@@ -417,7 +441,8 @@ impl BlockPool {
     /// `(elems,)`, on the layer's device. The state must exist
     /// ([`ensure_state`](Self::ensure_state)).
     pub(crate) fn state_get(&self, seq: &SeqKv, layer: usize, name: &str) -> Result<Tensor> {
-        self.state_buf(seq, layer, name)?.copy()
+        // (`copy` of a view would copy the whole slab)
+        self.state_tensor(seq, layer, name)?.force_contiguous()
     }
 
     /// Overwrite the buffer `name` of `layer`'s state of `seq` with `value`
@@ -429,7 +454,7 @@ impl BlockPool {
         name: &str,
         value: &Tensor,
     ) -> Result<()> {
-        let buf = self.state_buf(seq, layer, name)?;
+        let buf = self.state_tensor(seq, layer, name)?;
         if value.elem_count() != buf.elem_count() {
             return Err(Error::msg(format!(
                 "state buffer {name:?} has {} elements, got {}",
@@ -444,18 +469,70 @@ impl BlockPool {
         buf.slice_set(&flat, 0, 0)
     }
 
-    fn state_buf<'a>(&self, seq: &'a SeqKv, layer: usize, name: &str) -> Result<&'a Tensor> {
+    /// The host buffer `name` of `layer`'s state of `seq`.
+    pub(crate) fn state_ids<'a>(
+        &self,
+        seq: &'a SeqKv,
+        layer: usize,
+        name: &str,
+    ) -> Result<&'a [u32]> {
+        let at = self.state_at(layer, name)?;
+        match &Self::state_of(seq)?.bufs[layer][at] {
+            Buf::Host(ids) => Ok(ids),
+            Buf::Device(_) => Err(Error::msg(format!(
+                "state buffer {name:?} is not on the host"
+            ))),
+        }
+    }
+
+    /// Overwrite the host buffer `name` of `layer`'s state of `seq`.
+    pub(crate) fn set_state_ids(
+        &self,
+        seq: &mut SeqKv,
+        layer: usize,
+        name: &str,
+        value: &[u32],
+    ) -> Result<()> {
+        let at = self.state_at(layer, name)?;
         let st = seq
             .state
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| Error::msg("the sequence has no recurrent state"))?;
-        let at = self
-            .state_layout
+        match &mut st.bufs[layer][at] {
+            Buf::Host(ids) if ids.len() == value.len() => {
+                ids.copy_from_slice(value);
+                Ok(())
+            }
+            _ => Err(Error::msg(format!(
+                "state buffer {name:?} is not {} ids on the host",
+                value.len()
+            ))),
+        }
+    }
+
+    fn state_of(seq: &SeqKv) -> Result<&SeqState> {
+        seq.state
+            .as_ref()
+            .ok_or_else(|| Error::msg("the sequence has no recurrent state"))
+    }
+
+    /// Where the buffer `name` is among `layer`'s.
+    fn state_at(&self, layer: usize, name: &str) -> Result<usize> {
+        self.state
+            .layout
             .buffers
             .get(layer)
             .and_then(|b| b.iter().position(|b| b.name == name))
-            .ok_or_else(|| Error::msg(format!("layer {layer} has no state buffer {name:?}")))?;
-        Ok(&st.bufs[layer][at])
+            .ok_or_else(|| Error::msg(format!("layer {layer} has no state buffer {name:?}")))
+    }
+
+    /// The view of `seq`'s slot that holds the device buffer `name`.
+    fn state_tensor<'a>(&self, seq: &'a SeqKv, layer: usize, name: &str) -> Result<&'a Tensor> {
+        let at = self.state_at(layer, name)?;
+        match &Self::state_of(seq)?.bufs[layer][at] {
+            Buf::Device(t) => Ok(t),
+            Buf::Host(_) => Err(Error::msg(format!("state buffer {name:?} is on the host"))),
+        }
     }
 
     /// Say that a step took `seq` to `end` positions: its length and its
@@ -533,6 +610,90 @@ impl BlockPool {
         Ok(self)
     }
 
+    /// Give each layer whose entry in `ratios` is non-zero a cache of pooled
+    /// rows, as wide as its aux rows: one for every `ratios[layer]` positions
+    /// of a sequence that are complete (see [`write_pooled`](Self::write_pooled)).
+    /// Call after [`with_aux`](Self::with_aux).
+    pub(crate) fn with_pooled(mut self, ratios: &[usize]) -> Result<BlockPool> {
+        let rows = self.n_blocks * self.block_size;
+        for (layer, &ratio) in self.layers.iter_mut().zip(ratios) {
+            if ratio == 0 {
+                continue;
+            }
+            let Some((l, aux)) = layer.as_mut().and_then(|l| {
+                let aux = l.aux.clone()?;
+                Some((l, aux))
+            }) else {
+                return Err(Error::msg("pooled rows need a layer with aux rows"));
+            };
+            let stride = pooled_stride(self.block_size, ratio);
+            let t = Tensor::zeros(
+                (rows.div_ceil(stride), aux.dim(1)?),
+                aux.dtype(),
+                aux.device(),
+            )?;
+            l.pooled = Some((t, stride));
+        }
+        Ok(self)
+    }
+
+    /// Store `row`, `(1, width)`, as the pooled row of the run of positions
+    /// of `seq` that ends at `last` (its block must be reserved). It lives as
+    /// long as that position does: whoever writes the position again writes
+    /// the pooled row again.
+    pub(crate) fn write_pooled(
+        &self,
+        layer: usize,
+        seq: &SeqKv,
+        last: usize,
+        row: &Tensor,
+    ) -> Result<()> {
+        let (pooled, stride) = self.pooled(layer);
+        let at = self.slot(seq, last) as usize / stride;
+        pooled
+            .narrow(0, at, 1)?
+            .slice_set(&row.to_dtype(pooled.dtype())?.contiguous()?, 0, 0)
+    }
+
+    /// The pooled rows of the first `n` runs of `ratio` positions of `seq`,
+    /// `(n, width)` in f32.
+    pub(crate) fn gather_pooled(
+        &self,
+        layer: usize,
+        seq: &SeqKv,
+        ratio: usize,
+        n: usize,
+    ) -> Result<Tensor> {
+        let (pooled, stride) = self.pooled(layer);
+        let index: Vec<u32> = (1..=n)
+            .map(|b| self.slot(seq, b * ratio - 1) / *stride as u32)
+            .collect();
+        let index = Tensor::from_vec(index, n, pooled.device())?;
+        pooled.index_select(&index, 0)?.to_dtype(DType::F32)
+    }
+
+    fn pooled(&self, layer: usize) -> &(Tensor, usize) {
+        self.kv(layer)
+            .pooled
+            .as_ref()
+            .unwrap_or_else(|| panic!("layer {layer} keeps no pooled rows"))
+    }
+
+    /// The aux rows of positions `from..to` of `seq`, `(to - from, width)` in
+    /// f32.
+    pub(crate) fn gather_aux_range(
+        &self,
+        layer: usize,
+        seq: &SeqKv,
+        from: usize,
+        to: usize,
+    ) -> Result<Tensor> {
+        let aux = self.aux(layer);
+        let index: Vec<u32> = (from..to).map(|p| self.slot(seq, p)).collect();
+        let index = Tensor::from_vec(index, to - from, aux.device())?;
+        aux.index_select(&index, 0)?.to_dtype(DType::F32)
+    }
+
     /// Store `rows`, `(n, width)`, as the aux rows of positions `start..start
     /// + n` of `seq` in `layer` (blocks reserved; the length of `seq` is not
     ///   changed, [`write`](Self::write) of the keys does that).
@@ -556,17 +717,6 @@ impl BlockPool {
             done += piece;
         }
         Ok(())
-    }
-
-    /// The aux rows of the positions that `runs` ([`runs`](Self::runs))
-    /// name, `(len, width)` in f32.
-    pub(crate) fn gather_aux(&self, layer: usize, runs: &[(usize, usize)]) -> Result<Tensor> {
-        let aux = self.aux(layer);
-        let views = runs
-            .iter()
-            .map(|&(first, n)| aux.narrow(0, first, n))
-            .collect::<Result<Vec<_>>>()?;
-        Tensor::cat(&views, 0)?.to_dtype(DType::F32)
     }
 
     fn aux(&self, layer: usize) -> &Tensor {
@@ -959,6 +1109,40 @@ mod tests {
             tail.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
             new.flatten_all().unwrap().to_vec1::<f32>().unwrap()
         );
+    }
+
+    /// Pooled rows stay with their sequence, whether or not the runs of
+    /// positions they stand for divide the block.
+    #[test]
+    fn pooled_rows_are_per_sequence_for_any_ratio() {
+        for ratio in [2, 3, B, B + 1] {
+            let cpu = Device::Cpu;
+            let mut p = BlockPool::new(16, B, HEADS, DIM, &[&cpu])
+                .unwrap()
+                .with_aux(&[2])
+                .unwrap()
+                .with_pooled(&[ratio])
+                .unwrap();
+            let (mut a, mut b) = (SeqKv::new(), SeqKv::new());
+            // alternate reservations, so the blocks of each are not adjacent
+            for len in [B, 2 * B, 3 * B, 4 * B] {
+                p.reserve(&mut a, len).unwrap();
+                p.reserve(&mut b, len).unwrap();
+            }
+            let n = 4 * B / ratio;
+            for (s, base) in [(&a, 0.0f32), (&b, 100.0)] {
+                for i in 0..n {
+                    let row = Tensor::full(base + i as f32, (1, 2), &cpu).unwrap();
+                    p.write_pooled(0, s, (i + 1) * ratio - 1, &row).unwrap();
+                }
+            }
+            for (s, base) in [(&a, 0.0f32), (&b, 100.0)] {
+                let got: Vec<Vec<f32>> =
+                    p.gather_pooled(0, s, ratio, n).unwrap().to_vec2().unwrap();
+                let want: Vec<Vec<f32>> = (0..n).map(|i| vec![base + i as f32; 2]).collect();
+                assert_eq!(got, want, "ratio {ratio}");
+            }
+        }
     }
 
     #[test]
