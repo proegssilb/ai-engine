@@ -13,8 +13,13 @@ use common::serial;
 use goldens::{Goldens, Tol, compare_logits};
 use std::sync::Arc;
 
-/// Exact f32 math on both sides; the layers' sums are in another order.
+/// Our engine against itself (batched or after a failure, against alone):
+/// only the order of sums differs.
 const TOL: Tol = Tol::new(1e-4, 1e-3);
+/// Against the transformers goldens, which are computed in f32: we round q,
+/// k, v and the indexer keys to f16 as llama.cpp does (as `TOL_OWN` of
+/// `goldens.rs` allows for Qwen 3).
+const TOL_GOLDEN: Tol = Tol::new(5e-4, 5e-3);
 
 fn ids(g: &Goldens, name: &str) -> Vec<Token> {
     g.i64(name).iter().map(|&t| t as Token).collect()
@@ -48,7 +53,7 @@ fn tiny_qwen4_prefill_and_decode_match_transformers() {
         &ours,
         &all[(prefill.len() - 1) * vocab..],
         vocab,
-        TOL,
+        TOL_GOLDEN,
     );
     for (i, &t) in decode.iter().enumerate() {
         let ours = model.forward_logits(&mut s, &[t]).unwrap();
@@ -57,7 +62,7 @@ fn tiny_qwen4_prefill_and_decode_match_transformers() {
             &ours,
             &g.f32(&format!("decode.{i}.logits")),
             vocab,
-            TOL,
+            TOL_GOLDEN,
         );
     }
 }
@@ -77,7 +82,7 @@ fn tiny_qwen4_token_by_token_prefill_matches_every_position() {
         &ours,
         &g.f32("prefill.logits"),
         vocab,
-        TOL,
+        TOL_GOLDEN,
     );
 }
 
@@ -101,7 +106,7 @@ fn tiny_qwen4_chunked_prefill_matches() {
             &last,
             &all[(prefill.len() - 1) * vocab..],
             vocab,
-            TOL,
+            TOL_GOLDEN,
         );
         let ours = model.forward_logits(&mut s, &decode[..1]).unwrap();
         compare_logits(
@@ -109,7 +114,7 @@ fn tiny_qwen4_chunked_prefill_matches() {
             &ours,
             &g.f32("decode.0.logits"),
             vocab,
-            TOL,
+            TOL_GOLDEN,
         );
     }
 }
@@ -206,7 +211,7 @@ fn tiny_qwen4_batched_sequences_equal_alone() {
         &got[0][0],
         &g.f32("prefill.logits")[(a.len() - 1) * vocab..],
         vocab,
-        TOL,
+        TOL_GOLDEN,
     );
 }
 

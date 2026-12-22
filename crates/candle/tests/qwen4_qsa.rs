@@ -16,8 +16,10 @@ use common::serial;
 use goldens::{Goldens, Tol, compare};
 
 const LAYER: usize = 3;
-/// Exact f32 math on both sides; what is left is summation order.
-const TOL: Tol = Tol::new(1e-5, 1e-4);
+/// transformers computes in f32; we round q, k, v and the indexer keys to
+/// f16 as llama.cpp does (summation order alone would be about 1e-6, the
+/// rounding is about 1.5e-4 here). The selections are still compared exactly.
+const TOL: Tol = Tol::new(3e-4, 1e-3);
 
 fn ids(g: &Goldens, name: &str) -> Vec<Token> {
     g.i64(name).iter().map(|&t| t as Token).collect()

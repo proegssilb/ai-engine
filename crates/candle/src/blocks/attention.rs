@@ -10,7 +10,7 @@ use super::step::StepCx;
 use super::{Block, StateNeed};
 use crate::ops;
 use candle_core::quantized::QMatMul;
-use candle_core::{DType, Result, Tensor};
+use candle_core::{Result, Tensor};
 use candle_nn::Module;
 use std::any::Any;
 
@@ -152,8 +152,11 @@ impl Block for Attention {
         // (flash attention, on by default) rounds the queries to f16 too.
         // Round the same way, so that the two engines see the same numbers
         // and pick the same token when two are nearly tied.
-        let round = |t: &Tensor| t.to_dtype(DType::F16)?.to_dtype(DType::F32);
-        let (q, k, v) = (round(&q)?, round(&k)?, round(&v)?);
+        let (q, k, v) = (
+            ops::round_f16(&q)?,
+            ops::round_f16(&k)?,
+            ops::round_f16(&v)?,
+        );
 
         let mut outs = Vec::with_capacity(spans.len());
         let batched = tables.decode.as_ref().map_or(&[][..], |d| &d.spans);

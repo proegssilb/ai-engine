@@ -113,9 +113,9 @@ struct LayerPool {
 /// The type the cache stores keys and values in on `device`: f16 on a GPU,
 /// which halves its memory and is what the decode attention kernel reads
 /// (llama.cpp keeps its cache in f16 too), and f32 on the CPU, whose
-/// activations are f32 and where f16 arithmetic is slow. Values are rounded
-/// to f16 before attention anyway (see `Layer::attend` in `weights.rs`), so
-/// storing f16 changes no number.
+/// activations are f32 and where f16 arithmetic is slow. The attention blocks
+/// round to f16 before writing anyway ([`crate::ops::round_f16`]), so storing
+/// f16 changes no number.
 pub fn storage_dtype(device: &Device) -> DType {
     if device.is_cuda() {
         DType::F16
