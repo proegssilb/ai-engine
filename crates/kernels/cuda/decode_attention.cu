@@ -21,6 +21,11 @@
 //     and strides per sequence, which a sequence of scattered pool blocks
 //     is not, so the copy stays.
 //
+// This module's tile kernel is llama.cpp's fp16 build (sm_70 has
+// FAST_FP16_AVAILABLE): K @ Q in half2, softmax weights in half, VKQ in half2.
+// It runs only with AIE_ATTN_F16=1; by default the launch uses the f32 build
+// of the same kernel, in decode_attention_f32.cu.
+//
 // Layouts:
 //   q      [seqs, n_head, d] f32, contiguous
 //   k, v   [seqs, n_kv, total_pad, d] f16 (made by the gather kernel), zero
@@ -59,7 +64,7 @@ AIE_FATTN_INSTANCE(256);
 template __global__ void flash_attn_mask_to_KV_max<1>(const half2 *, int *, const int, const int64_t,
                                                       const int64_t);
 
-// The configuration the Rust side assumes (cuda.rs: DECODE_CONFIGS).
+// The configuration the Rust side assumes (cuda.rs: `decode_config`).
 static_assert(ggml_cuda_fattn_tile_get_config_nvidia_fp16(64, 64, 8) ==
                   ((256 << 0) | (3 << 10) | (128 << 14) | (64 << 23)),
               "fattn tile config for head size 64 changed");

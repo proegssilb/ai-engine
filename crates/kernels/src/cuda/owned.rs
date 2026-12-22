@@ -24,10 +24,10 @@ mod qwen4;
 pub use qwen4::*;
 
 use super::{
-    DECODE_WARPS, DecodeCombine, DecodeGather, DecodeKvMax, DecodeTile, Down, FATTN_KV_PAD, GateUp,
-    MoeQuant, Q8_1_BLOCK, Q8_1_BLOCK_BYTES, Quantize, TopkSoftmax, decode_fattn_supported,
-    decode_nbatch_fa, decode_parallel_blocks, decode_tile_scalars, fattn_device_ok, moe_quant, ptx,
-    require,
+    DecodeCombine, DecodeGather, DecodeKvMax, DecodeTile, Down, FATTN_KV_PAD, GateUp, MoeQuant,
+    Q8_1_BLOCK, Q8_1_BLOCK_BYTES, Quantize, TopkSoftmax, attn_f16, decode_config,
+    decode_fattn_supported, decode_parallel_blocks, decode_tile_scalars, fattn_device_ok,
+    moe_quant, ptx, require,
 };
 use crate::launch::{
     Arg, Kernel, Ty, block, grid, int, launch, max_blocks_per_sm, multiprocessor_count, product,
@@ -765,6 +765,8 @@ pub struct AttnScratch {
     n_kv: usize,
     dim: usize,
     max_pad: usize,
+    /// Which build of the tile kernel: [`attn_f16`], as of `new`.
+    f16: bool,
     k16: CudaSlice<u8>,
     v16: CudaSlice<u8>,
     mask: CudaSlice<u8>,
@@ -797,7 +799,8 @@ impl AttnScratch {
         dim: usize,
         max_ctx: usize,
     ) -> Result<Self> {
-        let Some(nbatch) = decode_nbatch_fa(dim) else {
+        let f16 = attn_f16();
+        let Some((_, nbatch)) = decode_config(dim, f16) else {
             bail!("owned attention: unsupported head size {dim}");
         };
         if !decode_fattn_supported(n_head, n_kv, dim) || max_ctx == 0 {
@@ -812,6 +815,7 @@ impl AttnScratch {
             n_kv,
             dim,
             max_pad,
+            f16,
             k16: dev.alloc_zeros::<u8>(kv_bytes)?,
             v16: dev.alloc_zeros::<u8>(kv_bytes)?,
             mask: dev.alloc_zeros::<u8>(max_pad * 2)?,
@@ -834,9 +838,12 @@ impl AttnScratch {
         if total_pad > self.max_pad {
             bail!("owned attention: {keys} keys is more than the buffers hold");
         }
-        let nbatch = decode_nbatch_fa(self.dim).expect("checked in new");
-        let tile = DecodeTile { dim: self.dim };
-        let max_blocks = max_blocks_per_sm(dev, &tile, 32 * DECODE_WARPS)?;
+        let (warps, nbatch) = decode_config(self.dim, self.f16).expect("checked in new");
+        let tile = DecodeTile {
+            dim: self.dim,
+            f16: self.f16,
+        };
+        let max_blocks = max_blocks_per_sm(dev, &tile, 32 * warps)?;
         let n_sm = multiprocessor_count(dev)?;
         let parallel_blocks = decode_parallel_blocks(
             max_blocks.max(1),
@@ -962,14 +969,15 @@ impl AttnScratch {
                     .slice_mut(0..product(&[n_head, parallel_blocks, 2])?),
             ),
         ];
+        let (warps, _) = decode_config(dim, self.f16).expect("checked in new");
         args.extend(decode_tile_scalars(scale, dim, n_head, n_kv, 1, total_pad)?);
         launch(
             dev,
-            &DecodeTile { dim },
+            &DecodeTile { dim, f16: self.f16 },
             &mut args,
             LaunchConfig {
                 grid_dim: (1, to_u32(parallel_blocks, "max_len")?, tiles_z),
-                block_dim: (32, DECODE_WARPS as u32, 1),
+                block_dim: (32, warps as u32, 1),
                 shared_mem_bytes: 0,
             },
         )?;

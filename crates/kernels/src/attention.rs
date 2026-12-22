@@ -8,8 +8,10 @@ use candle_core::{Result, Tensor};
 /// (`flash_attn_tile` and `flash_attn_combine_results`, what llama.cpp
 /// itself picks on Volta for one query token). A kernel gathers each
 /// sequence's rows of the pool into padded buffers first (the engine's cache
-/// holds F16 values on a GPU, so that is a copy; the kernel rounds the queries
-/// to F16 too).
+/// holds F16 values on a GPU, so that is a copy). The arithmetic is f32;
+/// with `AIE_ATTN_F16=1` in the environment it is llama.cpp's f16 kernel,
+/// which rounds the scaled queries and the softmax weights to F16 and
+/// accumulates the values in F16 (for benchmarks).
 ///
 /// - `q`: `[seqs, n_head, dim]` F32, the new rows' queries (already rotated).
 /// - `k`, `v`: `[slots, n_kv, dim]` F16, one layer's pool (the cache's
@@ -39,7 +41,8 @@ pub fn decode_attention(
 ) -> Result<Option<Tensor>> {
     #[cfg(feature = "cuda")]
     if crate::enabled() && supported(q, k, v, rows, lens, max_len) {
-        return crate::cuda::decode_attention(q, k, v, rows, lens, max_len, scale, window)
+        let f16 = crate::cuda::attn_f16();
+        return crate::cuda::decode_attention(q, k, v, rows, lens, max_len, scale, window, f16)
             .map(Some);
     }
     let _ = (q, k, v, rows, lens, max_len, scale, window);
@@ -206,6 +209,9 @@ mod tests {
         out
     }
 
+    /// Both builds of the tile kernel. The bar is the f16 one's; the f32 one
+    /// is held to a tighter bar by
+    /// `the_f32_decode_kernel_matches_an_f32_reference`.
     #[test]
     fn the_kernel_matches_plain_rust() {
         let _gpu = crate::gpu_test_lock();
@@ -242,24 +248,6 @@ mod tests {
             let v = f16_values(slots * n_kv * dim, 3);
             let scale = 1.0 / (dim as f32).sqrt();
             let t = |x: &[f32], s: (usize, usize, usize)| Tensor::from_slice(x, s, &gpu).unwrap();
-            let got = decode_attention(
-                &t(&q, (seqs, n_head, dim)),
-                &t(&k, (slots, n_kv, dim))
-                    .to_dtype(candle_core::DType::F16)
-                    .unwrap(),
-                &t(&v, (slots, n_kv, dim))
-                    .to_dtype(candle_core::DType::F16)
-                    .unwrap(),
-                &Tensor::from_slice(&rows, seqs * max_len, &gpu).unwrap(),
-                &Tensor::from_slice(&lens, seqs, &gpu).unwrap(),
-                max_len,
-                scale,
-                window,
-            )
-            .unwrap()
-            .expect("the kernel takes these");
-            assert_eq!(got.dims(), &[seqs, n_head * dim]);
-            let got: Vec<f32> = got.flatten_all().unwrap().to_vec1().unwrap();
             let want = naive(
                 &q,
                 &k,
@@ -270,14 +258,125 @@ mod tests {
                 scale,
                 window,
             );
-            let err = got
-                .iter()
-                .zip(&want)
-                .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
-            assert!(
-                err < 5e-3,
-                "lens {lens:?} heads {n_head}/{n_kv} dim {dim}: error {err}"
-            );
+            for f16 in [false, true] {
+                let got = crate::cuda::decode_attention(
+                    &t(&q, (seqs, n_head, dim)),
+                    &t(&k, (slots, n_kv, dim))
+                        .to_dtype(candle_core::DType::F16)
+                        .unwrap(),
+                    &t(&v, (slots, n_kv, dim))
+                        .to_dtype(candle_core::DType::F16)
+                        .unwrap(),
+                    &Tensor::from_slice(&rows, seqs * max_len, &gpu).unwrap(),
+                    &Tensor::from_slice(&lens, seqs, &gpu).unwrap(),
+                    max_len,
+                    scale,
+                    window,
+                    f16,
+                )
+                .unwrap();
+                assert_eq!(got.dims(), &[seqs, n_head * dim]);
+                let got: Vec<f32> = got.flatten_all().unwrap().to_vec1().unwrap();
+                let err = got
+                    .iter()
+                    .zip(&want)
+                    .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                assert!(
+                    err < 5e-3,
+                    "f16 {f16} lens {lens:?} heads {n_head}/{n_kv} dim {dim}: error {err}"
+                );
+            }
+        }
+    }
+
+    /// The default (f32) decode kernel against f32 attention on the same
+    /// F16-valued q, k and v (summed in f64 here, so that the reference's own
+    /// rounding does not count), at the head sizes of Qwen3 and of Qwen4's
+    /// QSA, over one to 2048 keys. The values are all positive, so that an
+    /// output is not a near cancellation and its relative error means
+    /// something. The f16 kernel is off by some 5e-4 here.
+    #[test]
+    fn the_f32_decode_kernel_matches_an_f32_reference() {
+        let _gpu = crate::gpu_test_lock();
+        let Ok(gpu) = Device::new_cuda(0) else {
+            eprintln!("no CUDA device: skipped");
+            return;
+        };
+        if !crate::cuda::fattn_device_ok(&gpu) {
+            eprintln!("not a Volta device: skipped");
+            return;
+        }
+        let (n_head, n_kv) = (16usize, 2usize);
+        for dim in [128usize, 256] {
+            for len in [
+                1usize, 2, 31, 32, 33, 63, 64, 65, 255, 256, 257, 570, 1024, 2047, 2048,
+            ] {
+                let q = f16_values(n_head * dim, 1);
+                let k = f16_values(len * n_kv * dim, 2);
+                // in [1, 3], still on the F16 grid after the round trip
+                let v: Vec<f32> = f16_values(len * n_kv * dim, 3)
+                    .iter()
+                    .map(|x| half::f16::from_f32(x + 2.0).to_f32())
+                    .collect();
+                // wider scores than 1 / sqrt(dim) gives, so that the softmax
+                // weights differ
+                let scale = 4.0 / (dim as f32).sqrt();
+                let rows: Vec<u32> = (0..len as u32).collect();
+                let pool = |x: &[f32]| {
+                    Tensor::from_slice(x, (len, n_kv, dim), &gpu)
+                        .and_then(|t| t.to_dtype(candle_core::DType::F16))
+                        .unwrap()
+                };
+                let got: Vec<f32> = crate::cuda::decode_attention(
+                    &Tensor::from_slice(&q, (1, n_head, dim), &gpu).unwrap(),
+                    &pool(&k),
+                    &pool(&v),
+                    &Tensor::from_slice(&rows, len, &gpu).unwrap(),
+                    &Tensor::from_slice(&[len as u32], 1, &gpu).unwrap(),
+                    len,
+                    scale,
+                    None,
+                    false,
+                )
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1()
+                .unwrap();
+                for (h, (qh, got)) in q.chunks(dim).zip(got.chunks(dim)).enumerate() {
+                    let g = h / (n_head / n_kv);
+                    let scores: Vec<f64> = (0..len)
+                        .map(|p| {
+                            let kr = &k[(p * n_kv + g) * dim..][..dim];
+                            qh.iter()
+                                .zip(kr)
+                                .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                                .sum::<f64>()
+                                * f64::from(scale)
+                        })
+                        .collect();
+                    let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
+                    let total: f64 = weights.iter().sum();
+                    let mut want = vec![0.0f64; dim];
+                    for (p, w) in weights.iter().enumerate() {
+                        let vr = &v[(p * n_kv + g) * dim..][..dim];
+                        for (o, x) in want.iter_mut().zip(vr) {
+                            *o += w / total * f64::from(*x);
+                        }
+                    }
+                    let norm = want.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+                    let err = got
+                        .iter()
+                        .zip(&want)
+                        .fold(0.0f64, |m, (a, b)| m.max((f64::from(*a) - b).abs()));
+                    assert!(
+                        err <= 1e-5 * norm,
+                        "dim {dim}, {len} keys, head {h}: relative error {}",
+                        err / norm
+                    );
+                }
+            }
         }
     }
 
