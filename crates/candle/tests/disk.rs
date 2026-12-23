@@ -153,12 +153,15 @@ fn experts_on_disk_are_counted_as_disk_and_the_dry_run_agrees() {
     assert_eq!(a.weights[&Place::Cpu] + exps, r.weights[&Place::Cpu]);
     assert_eq!(&aie_candle::predict(&cfg, &shards, &p), a);
     // reading them needs scratch, in proportion to what a step selects
-    assert_eq!(disk_scratch_bytes(&cfg, r, 512), 0);
+    assert_eq!(disk_scratch_bytes(&cfg, r, 512, 512), 0);
     let per_expert = a.disk_expert_bytes();
     assert_eq!(per_expert, exps / (cfg.n_layer * cfg.n_expert) as u64);
     // 512 rows select every expert of a tiny layer
     let selected = cfg.n_expert as u64;
-    assert_eq!(disk_scratch_bytes(&cfg, a, 512), 2 * selected * per_expert);
+    assert_eq!(
+        disk_scratch_bytes(&cfg, a, 512, 512),
+        2 * selected * per_expert
+    );
     // one layer on disk: only that layer's bytes
     let one = load(&file.0, Some(with_disk(&cfg, |il| il == 1))).unwrap();
     assert_eq!(one.allocated().disk, exps / cfg.n_layer as u64);

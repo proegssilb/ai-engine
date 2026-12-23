@@ -98,11 +98,28 @@ pub use sampler::Sampler;
 #[doc(hidden)]
 pub use weights::{owned_decode_steps, owned_graph_replays, set_owned_decode, set_owned_graphs};
 
-/// The longest run of prompt tokens given to our own model code in one
-/// forward pass. A longer prompt is cut into pieces of this size, which
-/// bounds the attention scores held at once; the result is the same.
-/// (Upstream models get the whole prompt in one call.)
-const PREFILL_CHUNK: usize = 512;
+/// The default of [`LoadOptions::prefill_chunk_tokens`]: the longest run of
+/// prompt tokens given to our own model code in one forward pass. A longer
+/// prompt is cut into pieces of this size; the result is the same up to
+/// rounding. (Upstream models get the whole prompt in one call.)
+pub const DEFAULT_PREFILL_CHUNK: usize = 512;
+
+/// The smallest prefill chunk that can be configured.
+pub const MIN_PREFILL_CHUNK: usize = 64;
+
+/// The largest prefill chunk that can be configured.
+pub const MAX_PREFILL_CHUNK: usize = 8192;
+
+/// `n` if it can be a prefill chunk size, else why not.
+pub fn check_prefill_chunk(n: usize) -> std::result::Result<usize, String> {
+    if (MIN_PREFILL_CHUNK..=MAX_PREFILL_CHUNK).contains(&n) {
+        Ok(n)
+    } else {
+        Err(format!(
+            "a prefill chunk of {n} tokens is outside {MIN_PREFILL_CHUNK}..={MAX_PREFILL_CHUNK}"
+        ))
+    }
+}
 
 fn err(e: impl std::fmt::Display) -> Error {
     Error(e.to_string())
@@ -209,6 +226,10 @@ pub struct LoadOptions {
     /// else. [`predict`] does not know of it.
     #[doc(hidden)]
     pub state_probe: bool,
+    /// The longest run of prompt tokens a session gives our own model code
+    /// in one forward pass ([`MIN_PREFILL_CHUNK`] to [`MAX_PREFILL_CHUNK`]).
+    /// A batcher has its own: [`BatchOptions::step_tokens`].
+    pub prefill_chunk_tokens: usize,
 }
 
 /// How a mixture-of-experts layer runs on the CPU. Chosen when loading,
@@ -238,6 +259,7 @@ impl Default for LoadOptions {
             usage_halflife: usage::DEFAULT_HALFLIFE,
             usage_seed: None,
             state_probe: false,
+            prefill_chunk_tokens: DEFAULT_PREFILL_CHUNK,
         }
     }
 }
@@ -280,12 +302,15 @@ pub struct Model {
     tokenizer: Tokenizer,
     /// Our own thread pool when a thread count was asked for.
     pool: Option<rayon::ThreadPool>,
+    /// [`LoadOptions::prefill_chunk_tokens`].
+    prefill_chunk: usize,
 }
 
 impl Model {
     /// Load a GGUF file, or a split one given its first file
     /// (`NAME-00001-of-0000N.gguf`; the others must be next to it).
     pub fn load(path: &Path, opts: &LoadOptions) -> Result<Arc<Model>> {
+        let prefill_chunk = check_prefill_chunk(opts.prefill_chunk_tokens).map_err(Error)?;
         let shards = aie_gguf::open_shards(path, true).map_err(err)?;
         let header = &shards[0].gguf;
         let cfg = Config::from_gguf(header).map_err(Error)?;
@@ -406,6 +431,7 @@ impl Model {
             alloc,
             tokenizer,
             pool,
+            prefill_chunk,
         }))
     }
 
@@ -764,8 +790,9 @@ impl Model {
     ) -> Result<Vec<f32>> {
         let mut logits = None;
         let max_len = session.n_ctx as usize;
-        for (i, chunk) in ids.chunks(PREFILL_CHUNK).enumerate() {
-            let last = (i + 1) * PREFILL_CHUNK >= ids.len();
+        let size = self.prefill_chunk;
+        for (i, chunk) in ids.chunks(size).enumerate() {
+            let last = (i + 1) * size >= ids.len();
             if session.pool.is_none() {
                 // the whole pool at once: a session that was given its
                 // memory can't run out of it halfway through a conversation
@@ -785,7 +812,7 @@ impl Model {
                     return Err(err(e));
                 }
             }
-            let from = i * PREFILL_CHUNK;
+            let from = i * size;
             session
                 .cached
                 .extend_from_slice(&tokens[from..from + chunk.len()]);

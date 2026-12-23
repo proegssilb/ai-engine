@@ -105,7 +105,9 @@ pub struct BatchOptions {
     /// whole blocks. Memory for all of them is allocated at once.
     pub kv_tokens: usize,
     /// Tokens (rows) in one step: the decoding requests' one each, and the
-    /// prompt chunk fills up what is left (at least one token).
+    /// prompt chunk fills up what is left (at least one token). A longer
+    /// step needs more scratch memory and holds up the decoding requests
+    /// for longer.
     pub step_tokens: usize,
     /// The context size: prompt plus generated text of one request.
     pub n_ctx: u32,
@@ -116,7 +118,7 @@ impl Default for BatchOptions {
         BatchOptions {
             max_batch: 8,
             kv_tokens: 8192,
-            step_tokens: 512,
+            step_tokens: crate::DEFAULT_PREFILL_CHUNK,
             n_ctx: 4096,
         }
     }

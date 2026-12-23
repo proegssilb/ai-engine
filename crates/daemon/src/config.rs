@@ -49,6 +49,11 @@ pub struct Config {
     /// Token positions of KV cache a candle worker shares between its
     /// requests; 0 = `n_ctx * max_batch`. `AIE_KV_TOKENS` overrides the file.
     pub kv_tokens: u64,
+    /// Prompt tokens a candle worker prefills in one model step (64 to
+    /// 8192; default 512). Longer steps prefill faster, need more GPU
+    /// memory and hold up other requests' tokens for longer.
+    /// `AIE_PREFILL_CHUNK_TOKENS` overrides the file.
+    pub prefill_chunk_tokens: usize,
     /// Whether a candle worker tells the kernel to drop the page-cache pages
     /// of the experts it reads from disk (`posix_fadvise(DONTNEED)`). On by
     /// default, so its expert cache is not doubled by the page cache; under
@@ -86,6 +91,7 @@ struct File {
     anonymous_cache: Option<bool>,
     max_batch: Option<usize>,
     kv_tokens: Option<u64>,
+    prefill_chunk_tokens: Option<usize>,
     candle_drop_page_cache: Option<bool>,
     routing_profiles: Option<bool>,
     api_keys: Option<Vec<String>>,
@@ -110,6 +116,7 @@ impl Config {
             anonymous_cache: true,
             max_batch: 4,
             kv_tokens: 0,
+            prefill_chunk_tokens: aie_worker::DEFAULT_PREFILL_CHUNK,
             candle_drop_page_cache: true,
             routing_profiles: true,
             api_keys: Vec::new(),
@@ -170,6 +177,10 @@ impl Config {
             if let Some(v) = f.kv_tokens {
                 c.kv_tokens = v;
             }
+            if let Some(v) = f.prefill_chunk_tokens {
+                c.prefill_chunk_tokens = aie_worker::check_prefill_chunk(v)
+                    .map_err(|e| format!("{}: prefill_chunk_tokens: {e}", path.display()))?;
+            }
             if let Some(v) = f.candle_drop_page_cache {
                 c.candle_drop_page_cache = v;
             }
@@ -200,6 +211,9 @@ impl Config {
                 .trim()
                 .parse()
                 .map_err(|_| format!("AIE_KV_TOKENS: not a number: {v:?}"))?;
+        }
+        if let Ok(v) = std::env::var("AIE_PREFILL_CHUNK_TOKENS") {
+            c.prefill_chunk_tokens = parse_prefill_chunk(&v)?;
         }
         for (var, field) in [
             ("AIE_CANDLE_DROP_PAGE_CACHE", &mut c.candle_drop_page_cache),
@@ -295,6 +309,14 @@ pub fn parse_bool(s: &str) -> Option<bool> {
 /// The most requests one batching engine may run together.
 pub const MAX_BATCH_LIMIT: usize = 256;
 
+fn parse_prefill_chunk(v: &str) -> Result<usize, String> {
+    v.trim()
+        .parse()
+        .map_err(|_| format!("not a number: {v:?}"))
+        .and_then(aie_worker::check_prefill_chunk)
+        .map_err(|e| format!("AIE_PREFILL_CHUNK_TOKENS: {e}"))
+}
+
 fn check_max_batch(n: usize) -> Result<usize, String> {
     if n > MAX_BATCH_LIMIT {
         return Err(format!(
@@ -307,6 +329,19 @@ fn check_max_batch(n: usize) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefill_chunk_from_file_and_environment_text() {
+        let f: File = toml::from_str("prefill_chunk_tokens = 2048").unwrap();
+        assert_eq!(f.prefill_chunk_tokens, Some(2048));
+        assert_eq!(Config::new("/x".into()).prefill_chunk_tokens, 512);
+        assert_eq!(parse_prefill_chunk(" 64 "), Ok(64));
+        assert_eq!(parse_prefill_chunk("8192"), Ok(8192));
+        for bad in ["0", "63", "8193", "-1", "big"] {
+            let e = parse_prefill_chunk(bad).unwrap_err();
+            assert!(e.starts_with("AIE_PREFILL_CHUNK_TOKENS"), "{e}");
+        }
+    }
 
     #[test]
     fn max_batch_is_capped() {

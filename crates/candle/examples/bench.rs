@@ -5,8 +5,12 @@
 //! ```text
 //! cargo run --release -p aie-candle --example bench -- model.gguf \
 //!     [--prompt-tokens 64] [--gen 32] [--threads N] [--moe one-job|per-expert] [--rounds 2] \
-//!     [--device cpu|cuda:N] [--experts cpu|disk] [--split-gpus] [--model-code own|upstream] [--parity N]
+//!     [--device cpu|cuda:N] [--experts cpu|disk] [--split-gpus] [--model-code own|upstream] [--parity N] \
+//!     [--prefill-chunk 512]
 //! ```
+//!
+//! `--prefill-chunk N` (or `AIE_PREFILL_CHUNK_TOKENS`) is the server's
+//! `prefill_chunk_tokens`.
 //!
 //! - `--device cuda:N` runs the whole model on that GPU (needs a build with
 //!   `--features cuda`); the default code of the architecture runs unless
@@ -71,6 +75,8 @@ struct Args {
     /// `--drop-page-cache on|off`: `posix_fadvise(DONTNEED)` after each
     /// expert read from disk (default on).
     drop_page_cache: bool,
+    /// `--prefill-chunk N`: prompt tokens per forward pass.
+    prefill_chunk: usize,
 }
 
 fn parse_moe(s: &str) -> Result<MoeMode, String> {
@@ -81,7 +87,7 @@ fn parse_moe(s: &str) -> Result<MoeMode, String> {
     }
 }
 
-const USAGE: &str = "usage: bench <gguf> [--prompt-tokens N] [--gen N] [--threads N] [--moe one-job|per-expert] [--rounds N] [--device cpu|cuda:N] [--experts cpu|disk] [--split-gpus] [--model-code own|upstream] [--parity N] [--batch N] [--expert-cache-mb N] [--drop-page-cache on|off]";
+const USAGE: &str = "usage: bench <gguf> [--prompt-tokens N] [--gen N] [--threads N] [--moe one-job|per-expert] [--rounds N] [--device cpu|cuda:N] [--experts cpu|disk] [--split-gpus] [--model-code own|upstream] [--parity N] [--batch N] [--expert-cache-mb N] [--drop-page-cache on|off] [--prefill-chunk N]";
 
 fn parse_args() -> Result<Args, String> {
     let mut path = None;
@@ -101,9 +107,16 @@ fn parse_args() -> Result<Args, String> {
         batch: 0,
         expert_ram_cache_bytes: 0,
         drop_page_cache: true,
+        prefill_chunk: aie_candle::DEFAULT_PREFILL_CHUNK,
     };
     if let Ok(v) = std::env::var("AIE_CANDLE_MOE") {
         a.moe = parse_moe(&v)?;
+    }
+    if let Ok(v) = std::env::var("AIE_PREFILL_CHUNK_TOKENS") {
+        a.prefill_chunk = v
+            .trim()
+            .parse()
+            .map_err(|e| format!("AIE_PREFILL_CHUNK_TOKENS: {e}"))?;
     }
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -128,6 +141,7 @@ fn parse_args() -> Result<Args, String> {
                     v => return Err(format!("--drop-page-cache takes on or off, not {v:?}")),
                 }
             }
+            "--prefill-chunk" => a.prefill_chunk = num(value(&arg)?)?,
             "--parity" => a.parity = num(value(&arg)?)?,
             "--split-gpus" => a.split_gpus = true,
             "--experts" => match value(&arg)?.as_str() {
@@ -168,6 +182,7 @@ fn parse_args() -> Result<Args, String> {
     if a.experts_cpu && a.experts_disk {
         return Err("--experts takes one of cpu or disk".into());
     }
+    aie_candle::check_prefill_chunk(a.prefill_chunk)?;
     a.path = path.ok_or(USAGE)?;
     Ok(a)
 }
@@ -352,6 +367,7 @@ fn main() {
         model_code: a.code,
         expert_ram_cache_bytes: a.expert_ram_cache_bytes,
         drop_page_cache: a.drop_page_cache,
+        prefill_chunk_tokens: a.prefill_chunk,
         ..Default::default()
     };
     if a.split_gpus {
@@ -374,7 +390,7 @@ fn main() {
     let t = Instant::now();
     let model = Model::load(&a.path, &opts).expect("load");
     println!(
-        "loaded in {:.1}s; {:?} code; {}; moe {:?}; candle threads {}; prompt {} tokens, generate {}",
+        "loaded in {:.1}s; {:?} code; {}; moe {:?}; candle threads {}; prompt {} tokens, generate {}; prefill chunk {}",
         t.elapsed().as_secs_f64(),
         model.model_code(),
         if a.split_gpus {
@@ -397,7 +413,8 @@ fn main() {
         a.moe,
         candle_core::utils::get_num_threads(),
         a.prompt_tokens,
-        a.gen_tokens
+        a.gen_tokens,
+        a.prefill_chunk
     );
     if model.allocated().disk > 0 {
         println!(

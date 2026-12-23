@@ -367,6 +367,10 @@ impl Qsa {
     }
 }
 
+/// The most queries of one sequence that dense attention takes at once. The
+/// default prefill chunk, so that the default runs one piece as before.
+pub(crate) const QSA_ATTN_ROWS: usize = crate::DEFAULT_PREFILL_CHUNK;
+
 /// A kernel's result, where its limits were checked beforehand.
 fn ran<T>(out: Option<T>) -> Result<T> {
     match out {
@@ -507,14 +511,24 @@ impl Block for Qsa {
                 .squeeze(0)?
                 .transpose(0, 1)?
                 .contiguous()?;
-            let sel = self.select(&iqs, pooled.as_ref(), start)?;
+            // Attention here is dense: the scores are (heads, queries, keys)
+            // and the mask (queries, keys). Take the queries in pieces, so
+            // that a long prefill chunk does not multiply them by the context.
+            let mut picked = Vec::new();
+            for from in (0..n).step_by(QSA_ATTN_ROWS) {
+                let m = QSA_ATTN_ROWS.min(n - from);
+                let iqs = iqs.narrow(0, from, m)?.contiguous()?;
+                let sel = self.select(&iqs, pooled.as_ref(), start + from)?;
+                let mask = selection_mask(&sel, self.selection_width(), total, x.device())?;
+                let qs = qs.narrow(2, from, m)?.contiguous()?;
+                outs.push(ops::attention(&qs, &k_all, &v_all, Some(&mask), scale)?);
+                picked.extend(sel);
+            }
             if self.record.on.load(Ordering::Relaxed)
                 && let Ok(mut last) = self.record.last.lock()
             {
-                *last = Some((self.selection_width(), sel.clone()));
+                *last = Some((self.selection_width(), picked));
             }
-            let mask = selection_mask(&sel, self.selection_width(), total, x.device())?;
-            outs.push(ops::attention(&qs, &k_all, &v_all, Some(&mask), scale)?);
         }
         let out = if outs.len() == 1 {
             outs.remove(0)

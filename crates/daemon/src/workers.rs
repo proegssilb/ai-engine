@@ -610,6 +610,7 @@ impl Manager {
             },
             candle: aie_worker::CandleSettings {
                 drop_page_cache: self.cfg.candle_drop_page_cache,
+                prefill_chunk_tokens: self.cfg.prefill_chunk_tokens,
                 // the worker reads it when it plans; a missing or unfitting
                 // file is ignored there
                 routing_profile: self.profile_path(&spec.path),

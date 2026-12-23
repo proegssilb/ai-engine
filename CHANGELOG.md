@@ -10,6 +10,12 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
+- `prefill_chunk_tokens` (config file, or `AIE_PREFILL_CHUNK_TOKENS`): prompt
+  tokens the candle backend prefills in one model step, 64 to 8192, default
+  512 as before. Longer steps need more GPU memory. Qwen 4 prefill no longer
+  holds unused attention masks on the GPU, and its dense attention takes at
+  most 512 queries at a time, so a longer step does not multiply its memory
+  by the context length.
 - Placement API and UI for candle: `loaded.expert_tiers` (experts per tier for
   each layer), `loaded.routing_profile`, `stats.expert_cache.rejected`, and
   `intended_expert_tiers` for a saved placement. The UI edits the RAM
