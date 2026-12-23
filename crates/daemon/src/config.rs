@@ -50,7 +50,7 @@ pub struct Config {
     /// requests; 0 = `n_ctx * max_batch`. `AIE_KV_TOKENS` overrides the file.
     pub kv_tokens: u64,
     /// Prompt tokens a candle worker prefills in one model step (64 to
-    /// 8192; default 512). Longer steps prefill faster, need more GPU
+    /// 8192; default 1024). Longer steps prefill faster, need more GPU
     /// memory and hold up other requests' tokens for longer.
     /// `AIE_PREFILL_CHUNK_TOKENS` overrides the file.
     pub prefill_chunk_tokens: usize,
@@ -334,7 +334,7 @@ mod tests {
     fn prefill_chunk_from_file_and_environment_text() {
         let f: File = toml::from_str("prefill_chunk_tokens = 2048").unwrap();
         assert_eq!(f.prefill_chunk_tokens, Some(2048));
-        assert_eq!(Config::new("/x".into()).prefill_chunk_tokens, 512);
+        assert_eq!(Config::new("/x".into()).prefill_chunk_tokens, 1024);
         assert_eq!(parse_prefill_chunk(" 64 "), Ok(64));
         assert_eq!(parse_prefill_chunk("8192"), Ok(8192));
         for bad in ["0", "63", "8193", "-1", "big"] {

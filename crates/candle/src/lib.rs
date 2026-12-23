@@ -102,7 +102,7 @@ pub use weights::{owned_decode_steps, owned_graph_replays, set_owned_decode, set
 /// prompt tokens given to our own model code in one forward pass. A longer
 /// prompt is cut into pieces of this size; the result is the same up to
 /// rounding. (Upstream models get the whole prompt in one call.)
-pub const DEFAULT_PREFILL_CHUNK: usize = 512;
+pub const DEFAULT_PREFILL_CHUNK: usize = 1024;
 
 /// The smallest prefill chunk that can be configured.
 pub const MIN_PREFILL_CHUNK: usize = 64;

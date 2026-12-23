@@ -96,7 +96,7 @@ Settings go in `~/.ai-engine/config.toml` (`listen`, `management_listen`, `store
 | --- | --- | --- |
 | `max_batch` | `1` | Requests a model on the candle backend runs at once (continuous batching); more wait their turn. `1` is one at a time. llama.cpp always runs one at a time and ignores it. |
 | `kv_tokens` | `0` | Token positions of KV cache the candle backend shares between those requests; `0` means `n_ctx * max_batch`. Memory for all of them is allocated when the model loads, and the placement check counts it. |
-| `prefill_chunk_tokens` | `512` | Prompt tokens the candle backend prefills in one model step, 64 to 8192 (`AIE_PREFILL_CHUNK_TOKENS`). Longer steps are fuller and can prefill faster, but need more GPU memory (which the placement's headroom must cover) and make the other requests' next tokens wait longer. llama.cpp ignores it (see `n_batch`). |
+| `prefill_chunk_tokens` | `1024` | Prompt tokens the candle backend prefills in one model step, 64 to 8192 (`AIE_PREFILL_CHUNK_TOKENS`). Longer steps are fuller and can prefill faster, but need more GPU memory (which the placement's headroom must cover) and make the other requests' next tokens wait longer. llama.cpp ignores it (see `n_batch`). |
 
 ### A separate management address
 

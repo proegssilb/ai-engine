@@ -367,9 +367,10 @@ impl Qsa {
     }
 }
 
-/// The most queries of one sequence that dense attention takes at once. The
-/// default prefill chunk, so that the default runs one piece as before.
-pub(crate) const QSA_ATTN_ROWS: usize = crate::DEFAULT_PREFILL_CHUNK;
+/// The most queries of one sequence that dense attention takes at once, so
+/// that a longer prefill chunk does not multiply attention memory by the
+/// context length.
+pub(crate) const QSA_ATTN_ROWS: usize = 512;
 
 /// A kernel's result, where its limits were checked beforehand.
 fn ran<T>(out: Option<T>) -> Result<T> {
