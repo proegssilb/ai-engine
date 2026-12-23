@@ -395,3 +395,15 @@ mod gpu {
         }
     }
 }
+
+#[test]
+fn columns_are_launched_four_at_a_time_at_most() {
+    let chunks = |n, rows| super::mmvq_chunks(n, rows).collect::<Vec<_>>();
+    assert_eq!(chunks(1, 64), [(0, 1)]);
+    assert_eq!(chunks(4, 64), [(0, 4)]);
+    assert_eq!(chunks(5, 64), [(0, 4), (4, 1)]);
+    assert_eq!(chunks(11, 64), [(0, 4), (4, 4), (8, 3)]);
+    // an odd number of weight rows: one column at a time
+    assert_eq!(chunks(3, 63), [(0, 1), (1, 1), (2, 1)]);
+    assert_eq!(chunks(0, 64), []);
+}

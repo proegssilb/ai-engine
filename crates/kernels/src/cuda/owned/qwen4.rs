@@ -1098,9 +1098,9 @@ pub(crate) mod tensor {
         Ok(Some(out))
     }
 
-    /// `out[r] = w * x[r]` for each of the rows of `x`, one launch (two for a
-    /// quantized `w`: the row's q8_1 form first) per row: the launches of the
-    /// owned path, so the same bits.
+    /// `out[r] = w * x[r]` for each of the rows of `x`, by the kernels of the
+    /// owned path, several rows to a launch (for a quantized `w`, their q8_1
+    /// forms in one launch first): each row gets the bits it gets alone.
     pub(crate) fn matvec(w: &QMatMul, x: &Tensor) -> Fused {
         let (Some(dev), Ok((rows, cols))) = (device(&[x], DType::F32), x.dims2()) else {
             return Ok(None);
@@ -1136,23 +1136,15 @@ pub(crate) mod tensor {
         if rows == 0 || n == 0 || cols == 0 {
             return Ok(None);
         }
-        let mut xq: CudaSlice<u8> = dev.alloc_zeros(super::super::q8_1_bytes(cols))?;
-        let out = output(&dev, (rows, n), |mut out| {
-            with_f32(x, |x| {
-                for r in 0..rows {
-                    let row = x.slice(r * cols..(r + 1) * cols);
-                    let to = out.slice_mut(r * n..(r + 1) * n);
-                    match &weights {
-                        Weights::Quantized(q) => {
-                            super::super::quantize_q8_1(&dev, row, xq.slice_mut(..), cols)?;
-                            super::super::matvec_q8_1(&dev, q, xq.as_view(), to, n, cols)?;
-                        }
-                        Weights::F32(w) => {
-                            super::super::matvec_f32(&dev, w, row, to, n, cols)?;
-                        }
-                    }
+        let out = output(&dev, (rows, n), |out| {
+            with_f32(x, |x| match &weights {
+                Weights::Quantized(q) => {
+                    let mut xq: CudaSlice<u8> =
+                        dev.alloc_zeros(rows * super::super::q8_1_bytes(cols))?;
+                    super::super::quantize_q8_1_rows(&dev, x, xq.slice_mut(..), rows, cols)?;
+                    super::super::matvec_q8_1_batch(&dev, q, xq.as_view(), out, rows, n, cols)
                 }
-                Ok(())
+                Weights::F32(w) => super::super::matvec_f32_batch(&dev, w, x, out, rows, n, cols),
             })
         })?;
         Ok(Some(out))

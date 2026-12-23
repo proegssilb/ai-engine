@@ -203,8 +203,10 @@ fused! {
 fused! {
     /// `w * x[r]` for each row of `x`, `(rows, cols)` F32, `w` `(out, cols)`
     /// (quantized, or f32/f16/bf16 taken as f32): `(rows, out)`, with the
-    /// launches of the owned decode path (`quantize_q8_1` and
-    /// `mul_mat_vec_*_q8_1`, or `aie_owned_matvec_f32`), one row at a time.
+    /// kernels of the owned decode path (`quantize_q8_1` and
+    /// `mul_mat_vec_*_q8_1`, or `aie_owned_matvec_f32`): all rows quantized
+    /// in one launch, then up to four rows to a matvec launch (all of them for
+    /// an f32 `w`). A row's result does not depend on the others, bit for bit.
     /// Candle's own quantized matmul is other code and cuBLAS sums in an
     /// order of its own, so a decode step that must give the owned path's
     /// bits uses this.
@@ -239,6 +241,31 @@ fused! {
     /// reads them (`None` for the ones it doesn't). The result has `a`'s
     /// shape.
     elementwise(op: Op, a: &Tensor, b: Option<&Tensor>, c: Option<&Tensor>) -> Tensor
+}
+
+/// The most columns of activations one `mul_mat_vec_*_q8_1_cuda<n>` launch
+/// takes here. Up to 4 columns every entry point is the same arithmetic per
+/// output as `cuda1`: 4 warps to a block, each thread summing the same blocks
+/// of the row in the same order, then the warps' and the lanes' sums added in
+/// the same order. From 5 columns candle's kernel uses 2 warps, which splits
+/// the sum differently and gives other bits, so more columns go in chunks.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) const MMVQ_MAX_COLS: usize = 4;
+
+/// How `n` columns of activations are launched, as `(first, columns)` chunks.
+/// A kernel of two or more columns takes two weight rows to a block without
+/// looking at the end of the matrix, so an odd number of weight rows goes one
+/// column at a time.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn mmvq_chunks(n: usize, weight_rows: usize) -> impl Iterator<Item = (usize, usize)> {
+    let step = if weight_rows.is_multiple_of(2) {
+        MMVQ_MAX_COLS
+    } else {
+        1
+    };
+    (0..n)
+        .step_by(step)
+        .map(move |first| (first, step.min(n - first)))
 }
 
 pub mod reference;

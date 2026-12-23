@@ -10,7 +10,7 @@
 //! Where the kernels come from:
 //!
 //! - candle's own PTX (`candle_kernels`): `rmsnorm_f32`, `rope_f32`,
-//!   `quantize_q8_1` and `mul_mat_vec_*_q8_1_cuda1`. Reused, not copied: only
+//!   `quantize_q8_1` and `mul_mat_vec_*_q8_1_cuda1` to `cuda4`. Reused, not copied: only
 //!   their parameter lists and bounds are described here.
 //! - this crate's other kernels, reused as they are: the MoE router's
 //!   top-k softmax, the q8_1 quantizer and the gate/up and down kernels of
@@ -30,6 +30,7 @@ use super::{
     moe_quant, ptx, require,
 };
 use crate::launch::{Arg, Kernel, Ty, block, grid, int, launch, product};
+use crate::qwen4::{MMVQ_MAX_COLS, mmvq_chunks};
 use candle_core::cuda::CudaDevice;
 use candle_core::cuda::WrapErr;
 use candle_core::cuda::cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
@@ -88,15 +89,18 @@ unsafe impl Kernel for Add {
     }
 }
 
-/// `aie_owned_matvec_f32(w, x, out, rows, cols)`.
+/// `aie_owned_matvec_f32(w, x, out, rows, cols)`, one layer of the grid per
+/// column of `x`.
 struct MatvecF32;
 
 // SAFETY: `cuda/owned_decode.cu`, `aie_owned_matvec_f32`. Block (32, 4)
-// (checked): the warp (threadIdx.y) of block x takes row blockIdx.x * 4 +
-// threadIdx.y and returns whole if row >= rows (so the shuffles see all 32
-// lanes), else reads w[row * cols + c] (64-bit index) and x[c] for c < cols
-// and lane 0 writes out[row]. The grid is ceil(rows / 4) blocks (checked),
-// so every row < rows is taken: every element of `out`.
+// (checked): the warp (threadIdx.y) of block (x, y) takes row blockIdx.x * 4
+// + threadIdx.y of column blockIdx.y of the activations and returns whole if
+// row >= rows (so the shuffles see all 32 lanes), else reads w[row * cols +
+// c] and x[blockIdx.y * cols + c] (64-bit indices) for c < cols, and lane 0
+// writes out[blockIdx.y * rows + row]. The grid is (ceil(rows / 4), n)
+// (checked), and the extents of x and out are n * cols and n * rows: every
+// element of `out`.
 unsafe impl Kernel for MatvecF32 {
     const MODULE: &'static str = "aie_owned_decode";
     const PTX: &'static str = ptx::OWNED_DECODE;
@@ -108,12 +112,12 @@ unsafe impl Kernel for MatvecF32 {
 
     fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
         let (rows, cols) = (int(args, 3)?, int(args, 4)?);
-        let [gx, gy, gz] = grid(cfg);
+        let [gx, n, gz] = grid(cfg);
         require(
             rows > 0
                 && cols > 0
                 && block(cfg) == [32, 4, 1]
-                && gy == 1
+                && n > 0
                 && gz == 1
                 && gx == rows.div_ceil(4),
             "owned matvec: needs (32, 4) blocks and ceil(rows / 4) of them",
@@ -122,7 +126,11 @@ unsafe impl Kernel for MatvecF32 {
             product(&[gx, 4])? <= i32::MAX as usize,
             "owned matvec: the grid is too wide",
         )?;
-        Ok(vec![product(&[rows, cols])?, cols, rows])
+        Ok(vec![
+            product(&[rows, cols])?,
+            product(&[n, cols])?,
+            product(&[n, rows])?,
+        ])
     }
 }
 
@@ -326,7 +334,7 @@ unsafe impl Kernel for QuantizeQ81 {
     }
 }
 
-/// A weight type of candle's `mul_mat_vec_*_q8_1_cuda1`.
+/// A weight type of candle's `mul_mat_vec_*_q8_1_cuda<n>`.
 #[derive(Clone, Copy)]
 struct Mmvq {
     name: &'static str,
@@ -350,19 +358,25 @@ fn mmvq(dtype: GgmlDType) -> Option<Mmvq> {
     })
 }
 
-/// candle's `mul_mat_vec_<type>_q8_1_cuda1(vx, vy, dst, ncols_x, nrows_x,
-/// nrows_y, nrows_dst)`.
-struct MatvecQ(Mmvq);
+/// candle's `mul_mat_vec_<type>_q8_1_cuda<n>(vx, vy, dst, ncols_x, nrows_x,
+/// nrows_y, nrows_dst)`, `n` columns of activations.
+struct MatvecQ {
+    ty: Mmvq,
+    n: usize,
+}
 
-// SAFETY: `candle-kernels/src/quantized.cu`, `mul_mat_vec_q<1, ...>` for one
-// column of activations (4 warps of 32 threads, one output row per block:
-// checked, grid (nrows_x, 1, 1)). With ncols_x a multiple of the block size
-// (checked), block x reads the blocks_per_row = ncols_x / block blocks of
-// row blockIdx.x < nrows_x of the weights (inside nrows_x * blocks_per_row
-// blocks of the type's size: the first extent) and the matching ncols_x / 32
-// q8_1 blocks of the activations, at most nrows_y / 32 of them as nrows_y >=
-// ncols_x (checked; the second extent). Thread (0, 0) writes dst[blockIdx.x]
-// (nrows_dst == nrows_x, checked), for every block: all of `dst`.
+// SAFETY: `candle-kernels/src/quantized.cu`, `mul_mat_vec_q<n, ...>` for
+// n <= 4 columns of activations (4 warps of 32 threads, `per` output rows to a
+// block, 1 for one column and 2 for more: checked, grid (nrows_x / per, 1,
+// 1), nrows_x a multiple of per). With ncols_x a multiple of the block size
+// (checked), block x reads the blocks_per_row = ncols_x / block blocks of the
+// weight rows per * blockIdx.x + i, i < per, all below nrows_x (inside nrows_x
+// * blocks_per_row blocks of the type's size: the first extent), and the
+// matching ncols_x / 32 q8_1 blocks of activation column j < n, which starts
+// at block j * nrows_y / 32, nrows_y >= ncols_x (checked; the second extent is
+// n columns). Threads below `per` of warp 0 write dst[j * nrows_dst + row]
+// (nrows_dst == nrows_x, checked), for every column and row: all n * nrows_x
+// elements of `dst`.
 unsafe impl Kernel for MatvecQ {
     const MODULE: &'static str = "candle_quantized";
     const PTX: &'static str = "";
@@ -381,35 +395,39 @@ unsafe impl Kernel for MatvecQ {
     }
 
     fn entry(&self) -> String {
-        format!("mul_mat_vec_{}_q8_1_cuda1", self.0.name)
+        format!("mul_mat_vec_{}_q8_1_cuda{}", self.ty.name, self.n)
     }
 
     fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
         let (ncols, nrows, nrows_y, nrows_dst) =
             (int(args, 3)?, int(args, 4)?, int(args, 5)?, int(args, 6)?);
         let [gx, gy, gz] = grid(cfg);
+        let per = if self.n == 1 { 1 } else { 2 };
         require(
-            ncols > 0
-                && ncols % self.0.block == 0
+            (1..=MMVQ_MAX_COLS).contains(&self.n)
+                && ncols > 0
+                && ncols % self.ty.block == 0
                 && nrows > 0
+                && nrows % per == 0
                 && nrows_y >= ncols
                 && nrows_y % Q8_1_BLOCK == 0
                 && nrows_dst == nrows
-                && gx == nrows
+                && gx == nrows / per
                 && gy == 1
                 && gz == 1
                 && block(cfg) == [32, 4, 1],
-            "owned matvec: needs a grid of one 4-warp block per row",
+            "owned matvec: needs one 4-warp block per row, or per two rows for several columns",
         )?;
-        let blocks = product(&[nrows, ncols / self.0.block])?;
+        let blocks = product(&[nrows, ncols / self.ty.block])?;
         require(
-            product(&[blocks, self.0.block])? <= i32::MAX as usize,
+            product(&[blocks, self.ty.block])? <= i32::MAX as usize
+                && product(&[self.n, nrows])? <= i32::MAX as usize,
             "owned matvec: too large for the kernel's 32-bit indices",
         )?;
         Ok(vec![
-            product(&[blocks, self.0.bytes])?,
-            nrows_y / Q8_1_BLOCK * Q8_1_BLOCK_BYTES,
-            nrows,
+            product(&[blocks, self.ty.bytes])?,
+            product(&[self.n, nrows_y / Q8_1_BLOCK, Q8_1_BLOCK_BYTES])?,
+            product(&[self.n, nrows])?,
         ])
     }
 }
@@ -560,9 +578,26 @@ pub fn quantize_q8_1(
     out: CudaViewMut<u8>,
     cols: usize,
 ) -> Result<()> {
+    quantize_q8_1_rows(dev, x, out, 1, cols)
+}
+
+/// [`quantize_q8_1`] for `rows` rows of `cols` values, one after the other,
+/// in one launch: `out` is `rows` times [`q8_1_bytes`]`(cols)` bytes. Each
+/// row is quantized on its own, to the bytes it gets alone.
+pub fn quantize_q8_1_rows(
+    dev: &CudaDevice,
+    x: CudaView<f32>,
+    out: CudaViewMut<u8>,
+    rows: usize,
+    cols: usize,
+) -> Result<()> {
     let padded = pad(cols);
     let cfg = LaunchConfig {
-        grid_dim: (to_u32(padded.div_ceil(256), "cols")?, 1, 1),
+        grid_dim: (
+            to_u32(padded.div_ceil(256), "cols")?,
+            to_u32(rows, "rows")?,
+            1,
+        ),
         block_dim: (256, 1, 1),
         shared_mem_bytes: 0,
     };
@@ -590,6 +625,21 @@ pub fn matvec_f32(
     rows: usize,
     cols: usize,
 ) -> Result<()> {
+    matvec_f32_batch(dev, w, x, out, 1, rows, cols)
+}
+
+/// [`matvec_f32`] for `n` rows of activations (`x` `n * cols`, `out` `n *
+/// rows`, row after row), in one launch: the same kernel code for each, so
+/// the same bits as one at a time.
+pub fn matvec_f32_batch(
+    dev: &CudaDevice,
+    w: &Tensor,
+    x: CudaView<f32>,
+    out: CudaViewMut<f32>,
+    n: usize,
+    rows: usize,
+    cols: usize,
+) -> Result<()> {
     if w.elem_count() != product(&[rows, cols])? {
         bail!(
             "owned matvec: the matrix is {:?}, expected [{rows}, {cols}]",
@@ -597,7 +647,7 @@ pub fn matvec_f32(
         );
     }
     let cfg = LaunchConfig {
-        grid_dim: (to_u32(rows.div_ceil(4), "rows")?, 1, 1),
+        grid_dim: (to_u32(rows.div_ceil(4), "rows")?, to_u32(n, "batch")?, 1),
         block_dim: (32, 4, 1),
         shared_mem_bytes: 0,
     };
@@ -666,7 +716,22 @@ pub fn matvec_q8_1(
     rows: usize,
     cols: usize,
 ) -> Result<()> {
-    let Some(t) = mmvq(w.dtype()) else {
+    matvec_q8_1_batch(dev, w, xq, out, 1, rows, cols)
+}
+
+/// [`matvec_q8_1`] for `n` rows of activations made by
+/// [`quantize_q8_1_rows`] (`out` `n * rows`, row after row), up to four to a
+/// launch: the same bits as one at a time (see `MMVQ_MAX_COLS`).
+pub fn matvec_q8_1_batch(
+    dev: &CudaDevice,
+    w: &QTensor,
+    xq: CudaView<u8>,
+    mut out: CudaViewMut<f32>,
+    n: usize,
+    rows: usize,
+    cols: usize,
+) -> Result<()> {
+    let Some(ty) = mmvq(w.dtype()) else {
         bail!("owned matvec: {:?} is not a type of the kernels", w.dtype());
     };
     if w.shape().dims() != [rows, cols] {
@@ -675,25 +740,32 @@ pub fn matvec_q8_1(
             w.shape().dims()
         );
     }
-    let cfg = LaunchConfig {
-        grid_dim: (to_u32(rows, "rows")?, 1, 1),
-        block_dim: (32, 4, 1),
-        shared_mem_bytes: 0,
-    };
-    launch(
-        dev,
-        &MatvecQ(t),
-        &mut [
-            Arg::InWeights(w),
-            Arg::InBytes(xq),
-            Arg::IntoF32(out),
-            Arg::I32(to_i32(cols, "cols")?),
-            Arg::I32(to_i32(rows, "rows")?),
-            Arg::I32(to_i32(pad(cols), "cols")?),
-            Arg::I32(to_i32(rows, "rows")?),
-        ],
-        cfg,
-    )?;
+    let stride = q8_1_bytes(cols);
+    if xq.len() < product(&[n, stride])? || out.len() < product(&[n, rows])? {
+        bail!("owned matvec: {n} rows do not fit the buffers");
+    }
+    for (first, k) in mmvq_chunks(n, rows) {
+        let per = if k == 1 { 1 } else { 2 };
+        let cfg = LaunchConfig {
+            grid_dim: (to_u32(rows / per, "rows")?, 1, 1),
+            block_dim: (32, 4, 1),
+            shared_mem_bytes: 0,
+        };
+        launch(
+            dev,
+            &MatvecQ { ty, n: k },
+            &mut [
+                Arg::InWeights(w),
+                Arg::InBytes(xq.slice(first * stride..(first + k) * stride)),
+                Arg::IntoF32(out.slice_mut(first * rows..(first + k) * rows)),
+                Arg::I32(to_i32(cols, "cols")?),
+                Arg::I32(to_i32(rows, "rows")?),
+                Arg::I32(to_i32(pad(cols), "cols")?),
+                Arg::I32(to_i32(rows, "rows")?),
+            ],
+            cfg,
+        )?;
+    }
     Ok(())
 }
 
@@ -1297,7 +1369,12 @@ mod tests {
             GgmlDType::Q5K,
             GgmlDType::Q6K,
         ] {
-            check(&MatvecQ(mmvq(dt).unwrap()));
+            for n in 1..=MMVQ_MAX_COLS {
+                check(&MatvecQ {
+                    ty: mmvq(dt).unwrap(),
+                    n,
+                });
+            }
         }
     }
 
@@ -1307,6 +1384,62 @@ mod tests {
         assert_eq!(q8_1_bytes(2048), 2048 / 32 * 36);
         // 768 columns pad to 1024
         assert_eq!(q8_1_bytes(768), 1024 / 32 * 36);
+    }
+
+    /// Several rows of activations in one call give, bit for bit, what each
+    /// gives alone: every weight type, 1 to 9 rows, an even and an odd number
+    /// of weight rows, and widths with and without q8_1 padding.
+    #[test]
+    fn a_batched_matvec_gives_the_bits_of_one_row_at_a_time() {
+        use candle_core::quantized::QMatMul;
+        let _gpu = crate::gpu_test_lock();
+        let Some(dev) = gpu() else { return };
+        let device = Device::Cuda(dev.clone());
+        // other magnitudes in every row, so each has its own q8_1 scale
+        let values = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    let v = ((i * 7919 + seed * 104_729) % 100_003) as f32 / 50_001.0 - 1.0;
+                    v * (1 + (i / 97 + seed) % 13) as f32
+                })
+                .collect()
+        };
+        let bits = |t: Tensor| -> Vec<u32> {
+            let v = t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            v.into_iter().map(f32::to_bits).collect()
+        };
+        let types = [
+            Some(GgmlDType::Q8_0),
+            Some(GgmlDType::Q4K),
+            Some(GgmlDType::Q5K),
+            Some(GgmlDType::Q6K),
+            None, // f32
+        ];
+        for dtype in types {
+            for (rows, cols) in [(64usize, 256usize), (63, 768), (2050, 2048)] {
+                let m = Tensor::from_vec(values(rows * cols, 1), (rows, cols), &device).unwrap();
+                let w = match dtype {
+                    Some(t) => QMatMul::from_qtensor(QTensor::quantize(&m, t).unwrap()).unwrap(),
+                    None => QMatMul::Tensor(m),
+                };
+                for n in 1..=9usize {
+                    let x = Tensor::from_vec(values(n * cols, 2), (n, cols), &device).unwrap();
+                    let run = |x: &Tensor| {
+                        let y = crate::qwen4::matvec(&w, x).unwrap();
+                        bits(y.expect("the kernels take it"))
+                    };
+                    let together = run(&x);
+                    for r in 0..n {
+                        let alone = run(&x.narrow(0, r, 1).unwrap().contiguous().unwrap());
+                        assert_eq!(
+                            together[r * rows..(r + 1) * rows],
+                            alone[..],
+                            "{dtype:?} {rows}x{cols}: row {r} of {n}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn gpu() -> Option<CudaDevice> {

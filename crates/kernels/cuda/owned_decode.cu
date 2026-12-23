@@ -19,9 +19,11 @@ extern "C" __global__ void aie_owned_add(const float *__restrict__ a, const floa
     }
 }
 
-// out[r] = dot(w[r, :], x) for r < rows: the router's f32 matrix times one
-// row. One warp per output row; the grid has ceil(rows / 4) blocks of
-// (32, 4) threads, and a warp past the last row returns whole.
+// out[n, r] = dot(w[r, :], x[n, :]) for r < rows and each row n of x: the
+// router's f32 matrix times the rows of a batch. One warp per output; the grid
+// is (ceil(rows / 4), rows of x) blocks of (32, 4) threads, and a warp past
+// the last weight row returns whole. A layer of the grid does what a launch
+// for its row of x alone does.
 extern "C" __global__ void aie_owned_matvec_f32(const float *__restrict__ w,
                                                 const float *__restrict__ x,
                                                 float *__restrict__ out, const int rows,
@@ -31,16 +33,17 @@ extern "C" __global__ void aie_owned_matvec_f32(const float *__restrict__ w,
         return;
     }
     const float *wr = w + (int64_t) row * cols;
+    const float *xr = x + (int64_t) blockIdx.y * cols;
     float sum = 0.0f;
     for (int c = threadIdx.x; c < cols; c += 32) {
-        sum = fmaf(wr[c], x[c], sum);
+        sum = fmaf(wr[c], xr[c], sum);
     }
 #pragma unroll
     for (int m = 16; m > 0; m >>= 1) {
         sum += __shfl_xor_sync(0xffffffffu, sum, m, 32);
     }
     if (threadIdx.x == 0) {
-        out[row] = sum;
+        out[(int64_t) blockIdx.y * rows + row] = sum;
     }
 }
 
