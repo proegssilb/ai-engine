@@ -455,6 +455,37 @@ mod gpu {
         out
     }
 
+    /// A prompt past the length where the indexer drops blocks, prefilled on
+    /// the flash-attention kernel over each query's picked keys, against
+    /// dense attention over all keys with the choice as a mask.
+    #[test]
+    fn qwen4_picked_key_prefill_on_the_kernel_matches_dense() {
+        let _serial = serial();
+        if candle_core::Device::new_cuda(0).is_err() {
+            eprintln!("no CUDA device: skipped");
+            return;
+        }
+        let path = synthetic(true);
+        let _remove = Remove(path.clone());
+        let model = load_gpu(&path);
+        let prompt: Vec<_> = (0..KEYS).map(token).collect();
+        let run = |dense| {
+            aie_candle::set_qsa_prefill_test(dense, 0);
+            let mut s = model.new_session(KEYS as u32 + 16);
+            model.forward_logits(&mut s, &prompt)
+        };
+        let (want, got) = (run(true), run(false));
+        aie_candle::set_qsa_prefill_test(false, 0);
+        let (want, got) = (want.unwrap(), got.unwrap());
+        goldens::compare_logits(
+            "picked-key prefill",
+            &got,
+            &want,
+            want.len(),
+            goldens::Tol::new(1e-3, 5e-3),
+        );
+    }
+
     #[test]
     fn owned_qwen4_decode_matches_candle() {
         let _serial = serial();

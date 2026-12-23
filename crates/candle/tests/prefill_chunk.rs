@@ -133,3 +133,38 @@ fn a_chunk_outside_the_range_is_refused() {
         assert!(e.0.contains("prefill chunk"), "{e}");
     }
 }
+
+/// QSA's bounded prefill (only the picked keys, the queries and the pooled
+/// keys cut into pieces) against dense attention over all keys with the
+/// choice as a mask, on a prompt of thousands of tokens.
+#[test]
+fn tiny_qwen4_bounded_qsa_prefill_matches_dense() {
+    let _serial = serial();
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            aie_candle::set_qsa_prefill_test(false, 0);
+        }
+    }
+    let _reset = Reset;
+    let model = load(&goldens::dir().join("tiny-qwen4.gguf"), 1024);
+    aie_candle::set_qsa_prefill_test(true, 0);
+    let (want, tokens) = run(&model);
+    let vocab = want[0].len();
+    // the default budget, and one so small that the 512 queries of a slice
+    // go in many groups and the pooled keys are scored a few at a time
+    for score_bytes in [0, 16 << 10] {
+        aie_candle::set_qsa_prefill_test(false, score_bytes);
+        let (got, got_tokens) = run(&model);
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            compare_logits(
+                &format!("score bytes {score_bytes} step {i}"),
+                g,
+                w,
+                vocab,
+                TOL,
+            );
+        }
+        assert_eq!(got_tokens, tokens, "score bytes {score_bytes}");
+    }
+}

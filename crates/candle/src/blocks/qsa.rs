@@ -16,7 +16,7 @@
 
 use super::step::StepCx;
 use super::{Block, StateNeed};
-use crate::kv::{BLOCK_SIZE, BlockPool, pooled_stride};
+use crate::kv::{BLOCK_SIZE, BlockPool, SeqKv, pooled_stride};
 use crate::ops;
 use crate::owned_util::{BUCKET, qsa_dense_keys};
 use aie_kernels::qwen4::{self as fused, Op as Elem};
@@ -25,7 +25,7 @@ use candle_core::{DType, Device, Result, Tensor, bail};
 use candle_nn::Module;
 use std::any::Any;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// The indexer that picks which cached tokens a query reads.
 pub(crate) struct Indexer {
@@ -140,37 +140,58 @@ impl Qsa {
     /// block left to give is -1 throughout; the tail follows, padded to
     /// `ratio - 1` entries with -1.
     ///
-    /// `q` is the normed, rotated indexer queries, `(n, heads, key_length)`.
-    fn select(&self, q: &Tensor, pooled: Option<&Tensor>, start: usize) -> Result<Vec<i64>> {
+    /// `q` is the normed, rotated indexer queries, `(n, heads, key_length)`,
+    /// and `n_pooled` the blocks of `seq` that have a pooled key in layer
+    /// `il`. The keys are read and scored a run of blocks at a time, so the
+    /// device holds at most [`score_bytes`] of scores, whatever the context.
+    fn select(
+        &self,
+        q: &Tensor,
+        pool: &BlockPool,
+        il: usize,
+        seq: &SeqKv,
+        n_pooled: usize,
+        start: usize,
+    ) -> Result<Vec<i64>> {
         let ratio = self.compress_ratio;
         let ix = &self.indexer;
         let n = q.dim(0)?;
         let slots = ix.top_k / ratio;
         let width = self.selection_width();
         // scores[r][b], row-major (n, n_pooled)
-        let (n_pooled, scores) = match pooled {
-            Some(k) => {
-                let nb = k.dim(0)?;
-                let s = q
-                    .reshape((n * ix.n_head, ix.head_dim))?
-                    .matmul(&k.t()?)?
-                    .relu()?
-                    .reshape((n, ix.n_head, nb))?
-                    .sum(1)?
-                    / (ix.head_dim as f64).sqrt();
-                (nb, s?.flatten_all()?.to_vec1::<f32>()?)
+        let mut scores = vec![0f32; n * n_pooled];
+        let step = (score_bytes() / (n * ix.n_head * 4)).max(1);
+        for from in (0..n_pooled).step_by(step) {
+            let nb = step.min(n_pooled - from);
+            let k = pool.gather_pooled(il, seq, ratio, from, from + nb)?;
+            let s = q
+                .reshape((n * ix.n_head, ix.head_dim))?
+                .matmul(&k.t()?)?
+                .relu()?
+                .reshape((n, ix.n_head, nb))?
+                .sum(1)?
+                / (ix.head_dim as f64).sqrt();
+            let s = s?.flatten_all()?.to_vec1::<f32>()?;
+            for (all, part) in scores.chunks_mut(n_pooled).zip(s.chunks(nb)) {
+                all[from..from + nb].copy_from_slice(part);
             }
-            None => (0, Vec::new()),
-        };
+        }
         let mut out = vec![-1i64; n * width];
+        let mut order: Vec<usize> = Vec::with_capacity(n_pooled);
         for r in 0..n {
             let row = &mut out[r * width..(r + 1) * width];
             let seen = start + r + 1; // tokens up to and including the query
             let complete = (seen / ratio).min(n_pooled);
-            let mut order: Vec<usize> = (0..complete).collect();
+            order.clear();
+            order.extend(0..complete);
             // best first; the lower block wins an exact tie
             let s = &scores[r * n_pooled..(r + 1) * n_pooled];
-            order.sort_by(|&a, &b| s[b].total_cmp(&s[a]).then(a.cmp(&b)));
+            let best_first = |&a: &usize, &b: &usize| s[b].total_cmp(&s[a]).then(a.cmp(&b));
+            if complete > slots && slots > 0 {
+                order.select_nth_unstable_by(slots - 1, best_first);
+                order.truncate(slots);
+            }
+            order.sort_unstable_by(best_first);
             for (slot, &b) in order.iter().take(slots).enumerate() {
                 for j in 0..ratio {
                     row[slot * ratio + j] = (b * ratio + j) as i64;
@@ -306,11 +327,7 @@ impl Qsa {
             let max_len = total.min(dense).next_multiple_of(BUCKET);
             let iqs = iq.narrow(0, row, 1)?.squeeze(0)?.contiguous()?;
             if self.record.on.load(Ordering::Relaxed) {
-                let blocks = total / ratio;
-                let pooled = (blocks > 0)
-                    .then(|| pool.gather_pooled(il, w.kv, ratio, blocks))
-                    .transpose()?;
-                let sel = self.select(&iqs.unsqueeze(0)?, pooled.as_ref(), start)?;
+                let sel = self.select(&iqs.unsqueeze(0)?, pool, il, w.kv, total / ratio, start)?;
                 if let Ok(mut last) = self.record.last.lock() {
                     *last = Some((self.selection_width(), sel));
                 }
@@ -360,6 +377,110 @@ impl Qsa {
         Tensor::cat(&outs, 0)
     }
 
+    /// The attention of prefill queries over the keys `sel` picked for them
+    /// (`(m, width)`, as [`select`](Self::select) gives them), on the decode
+    /// path's flash-attention kernel: each query is a "sequence" of it, with
+    /// its own list of pool rows, so only the picked keys are read, in place
+    /// in the f16 pool. The queries go [`gather_queries`] at a time, which
+    /// bounds the kernel's gather buffers. `q` is `(m, n_head, head_dim)`.
+    ///
+    /// `Ok(None)` when the kernel does not take this (not a Volta GPU, or
+    /// kernels off).
+    fn attend_picked_kernel(
+        &self,
+        pool: &BlockPool,
+        il: usize,
+        seq: &SeqKv,
+        q: &Tensor,
+        sel: &[i64],
+        total: usize,
+    ) -> Result<Option<Tensor>> {
+        let (k_pool, v_pool) = pool.layer(il);
+        if !crate::blocks::attention::prefill_attn_kernel()
+            || k_pool.dtype() != DType::F16
+            || !aie_kernels::decode_attention_takes(
+                q.device(),
+                self.n_head,
+                self.n_kv_head,
+                self.head_dim,
+            )
+        {
+            return Ok(None);
+        }
+        let device = q.device();
+        let width = self.selection_width();
+        let m = q.dim(0)?;
+        // as the decode step pads them
+        let max_len = width.min(total).next_multiple_of(BUCKET);
+        let at_once = gather_queries(max_len, self.n_kv_head, self.head_dim);
+        let scale = (1.0 / (self.head_dim as f64).sqrt()) as f32;
+        let mut outs = Vec::with_capacity(m.div_ceil(at_once));
+        let mut picks: Vec<usize> = Vec::with_capacity(width);
+        for from in (0..m).step_by(at_once) {
+            let n = at_once.min(m - from);
+            let mut rows = vec![0u32; n * max_len];
+            let mut lens = Vec::with_capacity(n);
+            let these = &sel[from * width..(from + n) * width];
+            for (row, sel) in rows.chunks_mut(max_len).zip(these.chunks(width)) {
+                picks.clear();
+                picks.extend(sel.iter().filter(|&&p| p >= 0).map(|&p| p as usize));
+                // in position order, as the decode step's choice is
+                picks.sort_unstable();
+                for (slot, &p) in row.iter_mut().zip(&picks) {
+                    *slot = pool.slot_of(seq, p);
+                }
+                lens.push(picks.len() as u32);
+            }
+            let rows = Tensor::from_vec(rows, n * max_len, device)?;
+            let lens = Tensor::from_vec(lens, n, device)?;
+            let qs = q.narrow(0, from, n)?.contiguous()?;
+            outs.push(ran(aie_kernels::decode_attention(
+                &qs, k_pool, v_pool, &rows, &lens, max_len, scale, None,
+            )?)?);
+        }
+        Ok(Some(Tensor::cat(&outs, 0)?))
+    }
+
+    /// The same with candle's ops: queries go in groups (see
+    /// [`union_groups`]) that attend together over the union of their picks,
+    /// each query masked to its own. `q` is `(1, n_head, m, head_dim)`.
+    fn attend_picked(
+        &self,
+        pool: &BlockPool,
+        il: usize,
+        seq: &SeqKv,
+        q: &Tensor,
+        sel: &[i64],
+        total: usize,
+    ) -> Result<Vec<Tensor>> {
+        let width = self.selection_width();
+        let max_cells = (score_bytes() / (self.n_head * 4)).max(1);
+        let scale = 1.0 / (self.head_dim as f64).sqrt();
+        let (device, pool_device) = (q.device(), pool.layer(il).0.device());
+        let mut outs = Vec::new();
+        for group in union_groups(sel, width, total, max_cells, UNION_WIDTHS * width) {
+            let (from, m) = (group.queries.start, group.queries.len());
+            let slots: Vec<u32> = group.keys.iter().map(|&p| pool.slot_of(seq, p)).collect();
+            let n_keys = slots.len();
+            let slots = Tensor::from_vec(slots, n_keys, pool_device)?;
+            let (k, v) = pool.gather_rows(il, &slots, 1)?;
+            let mut mask = vec![f32::NEG_INFINITY; m * n_keys];
+            let these = &sel[from * width..(from + m) * width];
+            for (row, picks) in mask.chunks_mut(n_keys).zip(these.chunks(width)) {
+                for &p in picks.iter().filter(|&&p| p >= 0) {
+                    // the union holds every pick
+                    if let Ok(at) = group.keys.binary_search(&(p as usize)) {
+                        row[at] = 0.0;
+                    }
+                }
+            }
+            let mask = Tensor::from_vec(mask, (m, n_keys), device)?;
+            let qs = q.narrow(2, from, m)?.contiguous()?;
+            outs.push(ops::attention(&qs, &k, &v, Some(&mask), scale)?);
+        }
+        Ok(outs)
+    }
+
     /// Entries per query in [`select`](Self::select)'s rows.
     fn selection_width(&self) -> usize {
         let ratio = self.compress_ratio;
@@ -367,10 +488,104 @@ impl Qsa {
     }
 }
 
-/// The most queries of one sequence that dense attention takes at once, so
-/// that a longer prefill chunk does not multiply attention memory by the
-/// context length.
+/// The most queries of one sequence whose choice is scored, and that
+/// attention takes, at once.
 pub(crate) const QSA_ATTN_ROWS: usize = 512;
+
+/// The bytes of one f32 score matrix of prefill: the indexer's, and the
+/// candle attention's `(n_head, queries, keys)`, of which a few copies are
+/// alive at once. Queries and keys are cut into pieces that keep within it,
+/// so that prefill memory does not grow with the context.
+pub(crate) const QSA_SCORE_BYTES: usize = 64 << 20;
+
+/// The bytes the flash-attention kernel may gather at once for prefill
+/// queries: each query gets a copy of the keys and values it picked.
+pub(crate) const QSA_GATHER_BYTES: usize = 256 << 20;
+
+/// The most keys a group of queries of candle's prefill attention reads, in
+/// selections: a query pays for every key of its group, not only its own.
+pub(crate) const UNION_WIDTHS: usize = 4;
+
+static SCORE_BYTES: AtomicUsize = AtomicUsize::new(0);
+static DENSE_PREFILL: AtomicBool = AtomicBool::new(false);
+
+/// Test hook: with `dense`, prefill attends to all keys with the choice as a
+/// mask (the reference for the bounded paths); `score_bytes` replaces
+/// [`QSA_SCORE_BYTES`] (0: the default), to cut small models into pieces.
+pub fn set_qsa_prefill_test(dense: bool, score_bytes: usize) {
+    DENSE_PREFILL.store(dense, Ordering::Relaxed);
+    SCORE_BYTES.store(score_bytes, Ordering::Relaxed);
+}
+
+fn score_bytes() -> usize {
+    match SCORE_BYTES.load(Ordering::Relaxed) {
+        0 => QSA_SCORE_BYTES,
+        n => n,
+    }
+}
+
+/// How many prefill queries, each with `max_len` picked keys of its own, the
+/// kernel attends at once (two f16 halves each for a key's and a value's
+/// elements).
+pub(crate) fn gather_queries(max_len: usize, n_kv: usize, head_dim: usize) -> usize {
+    (QSA_GATHER_BYTES / (max_len * n_kv * head_dim * 4).max(1)).clamp(1, QSA_ATTN_ROWS)
+}
+
+/// Queries that attend together, and the positions any of them picked,
+/// ascending.
+#[derive(Debug, PartialEq)]
+struct Group {
+    queries: std::ops::Range<usize>,
+    keys: Vec<usize>,
+}
+
+/// Cut the queries of `sel` (rows of `width` positions below `total`, -1 for
+/// none) into runs for which `queries * keys` is at most `max_cells`, and
+/// `keys` (the union of their picks) at most `max_keys`; a query alone is a
+/// group whatever its picks.
+fn union_groups(
+    sel: &[i64],
+    width: usize,
+    total: usize,
+    max_cells: usize,
+    max_keys: usize,
+) -> Vec<Group> {
+    let mut groups = Vec::new();
+    let mut held = vec![false; total];
+    let mut keys: Vec<usize> = Vec::new();
+    let mut from = 0;
+    let n = sel.len() / width;
+    let close = |from: usize, to: usize, keys: &mut Vec<usize>, held: &mut [bool]| {
+        let mut keys = std::mem::take(keys);
+        keys.sort_unstable();
+        for &p in &keys {
+            held[p] = false;
+        }
+        Group {
+            queries: from..to,
+            keys,
+        }
+    };
+    for (r, picks) in sel.chunks(width).enumerate() {
+        let picks = || picks.iter().filter(|&&p| p >= 0).map(|&p| p as usize);
+        let new = picks().filter(|&p| !held[p]).count();
+        let len = keys.len() + new;
+        if r > from && (len > max_keys || (r - from + 1) * len > max_cells) {
+            groups.push(close(from, r, &mut keys, &mut held));
+            from = r;
+        }
+        for p in picks() {
+            if !held[p] {
+                held[p] = true;
+                keys.push(p);
+            }
+        }
+    }
+    if from < n {
+        groups.push(close(from, n, &mut keys, &mut held));
+    }
+    groups
+}
 
 /// A kernel's result, where its limits were checked beforehand.
 fn ran<T>(out: Option<T>) -> Result<T> {
@@ -420,9 +635,10 @@ impl Block for Qsa {
     /// Gated attention over the tokens the indexer picks, for the batch's
     /// rows `x`, `(rows, n_embd)`. The projections work on all rows at once;
     /// each sequence then stores its keys, values and raw indexer keys and
-    /// attends over its own cache with the non-selected positions masked
-    /// out (dense attention with a -inf mask: it computes what the sparse
-    /// kernel would, at dense cost).
+    /// attends over its own cache to the positions the indexer picks. While
+    /// those can be all there are (and for a decode step) that is dense
+    /// attention with a -inf mask; past it, prefill reads only the picked
+    /// keys, so that its memory does not grow with the context.
     fn forward(&self, x: &Tensor, cx: &mut StepCx<'_, '_>) -> Result<Tensor> {
         let il = cx.il;
         let rows = x.dim(0)?;
@@ -486,8 +702,6 @@ impl Block for Qsa {
             );
             cx.pool.write(il, w.kv, start, &ks, &vs)?;
             cx.pool.write_aux(il, w.kv, start, &part(&raw_k, 0)?)?;
-            let runs = cx.pool.runs(w.kv, total);
-            let (k_all, v_all) = cx.pool.gather(il, &runs)?;
 
             // pool the blocks these tokens complete, then read them all
             let ratio = self.compress_ratio;
@@ -502,9 +716,6 @@ impl Block for Qsa {
                     cx.pool.write_pooled(il, w.kv, (b + 1) * ratio - 1, &row)?;
                 }
             }
-            let pooled = (complete > 0)
-                .then(|| cx.pool.gather_pooled(il, w.kv, ratio, complete))
-                .transpose()?;
             // (n, heads, d) -> (1, heads, n, d) to rotate, and back
             let iqs = part(&iq, 0)?.transpose(0, 1)?.unsqueeze(0)?.contiguous()?;
             let iqs = self
@@ -512,17 +723,37 @@ impl Block for Qsa {
                 .squeeze(0)?
                 .transpose(0, 1)?
                 .contiguous()?;
-            // Attention here is dense: the scores are (heads, queries, keys)
-            // and the mask (queries, keys). Take the queries in pieces, so
-            // that a long prefill chunk does not multiply them by the context.
+            // Dense attention reads every key: only while the indexer keeps
+            // every block, or for a decode step. Its scores are (heads,
+            // queries, keys) and its mask (queries, keys).
+            let dense = cx.decode
+                || total <= qsa_dense_keys(ratio, ix.top_k)
+                || DENSE_PREFILL.load(Ordering::Relaxed);
+            let all = if dense {
+                Some(cx.pool.gather(il, &cx.pool.runs(w.kv, total))?)
+            } else {
+                None
+            };
             let mut picked = Vec::new();
             for from in (0..n).step_by(QSA_ATTN_ROWS) {
                 let m = QSA_ATTN_ROWS.min(n - from);
                 let iqs = iqs.narrow(0, from, m)?.contiguous()?;
-                let sel = self.select(&iqs, pooled.as_ref(), start + from)?;
-                let mask = selection_mask(&sel, self.selection_width(), total, x.device())?;
+                let sel = self.select(&iqs, cx.pool, il, w.kv, complete, start + from)?;
                 let qs = qs.narrow(2, from, m)?.contiguous()?;
-                outs.push(ops::attention(&qs, &k_all, &v_all, Some(&mask), scale)?);
+                if let Some((k_all, v_all)) = &all {
+                    let mask = selection_mask(&sel, self.selection_width(), total, x.device())?;
+                    outs.push(ops::attention(&qs, k_all, v_all, Some(&mask), scale)?);
+                } else {
+                    // (m, heads, d) for the kernel; not for a decode step,
+                    // whose kernels are `attend_kernels`
+                    let rows_first = qs.squeeze(0)?.transpose(0, 1)?.contiguous()?;
+                    match self.attend_picked_kernel(cx.pool, il, w.kv, &rows_first, &sel, total)? {
+                        Some(o) => outs.push(o),
+                        None => {
+                            outs.extend(self.attend_picked(cx.pool, il, w.kv, &qs, &sel, total)?)
+                        }
+                    }
+                }
                 picked.extend(sel);
             }
             if self.record.on.load(Ordering::Relaxed)
@@ -542,5 +773,42 @@ impl Block for Qsa {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every query is in one group, in order, with all its picks among the
+    /// group's keys, and the groups keep within both limits.
+    #[test]
+    fn union_groups_keep_within_their_limits() {
+        let (width, total) = (6, 200);
+        let sel: Vec<i64> = (0..50 * width)
+            .map(|i| match i % 7 {
+                0 => -1,
+                _ => ((i * 37) % total) as i64,
+            })
+            .collect();
+        for (max_cells, max_keys) in [(1, 1), (64, 24), (500, 40), (1 << 20, 1 << 20)] {
+            let groups = union_groups(&sel, width, total, max_cells, max_keys);
+            let mut next = 0;
+            for g in &groups {
+                assert_eq!(g.queries.start, next);
+                next = g.queries.end;
+                assert!(g.keys.windows(2).all(|w| w[0] < w[1]));
+                if g.queries.len() > 1 {
+                    assert!(g.queries.len() * g.keys.len() <= max_cells);
+                    assert!(g.keys.len() <= max_keys);
+                }
+                for r in g.queries.clone() {
+                    for &p in sel[r * width..(r + 1) * width].iter().filter(|&&p| p >= 0) {
+                        assert!(g.keys.binary_search(&(p as usize)).is_ok());
+                    }
+                }
+            }
+            assert_eq!(next, 50);
+        }
     }
 }
