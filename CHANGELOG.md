@@ -42,6 +42,11 @@ stage of [docs/vision.md](docs/vision.md)).
   `AIE_MAX_BATCH=0` keeps the old one-request-at-a-time queue (models on
   upstream's code always use it).
 
+### Changed
+
+- candle: sampling no longer sorts the whole vocabulary for every token when
+  top-k, top-p or min-p is set. The tokens drawn are the same as before.
+
 ## [0.1.0] - 2026-12-13
 
 The first release: the MVP of

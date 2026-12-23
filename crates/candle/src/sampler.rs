@@ -4,6 +4,8 @@
 //! greedy when the temperature is 0 or less; otherwise top-k, top-p, min-p,
 //! temperature, then a random draw from what is left.
 
+use std::cmp::Ordering;
+
 use aie_backend::{Sampling, Token};
 
 /// A small seeded random number generator (xorshift64*): the same seed gives
@@ -58,39 +60,7 @@ impl Sampler {
         if s.temperature <= 0.0 {
             return argmax(logits);
         }
-        // candidates: (token, logit), best first
-        let mut cand: Vec<(Token, f32)> = logits
-            .iter()
-            .enumerate()
-            .map(|(i, &l)| (i as Token, l))
-            .collect();
-        let by_logit_desc = |a: &(Token, f32), b: &(Token, f32)| b.1.total_cmp(&a.1);
-        // the stable sort keeps lower ids first among equal logits
-        cand.sort_by(by_logit_desc);
-        if s.top_k > 0 {
-            cand.truncate(s.top_k as usize);
-        }
-        if s.top_p < 1.0 {
-            // keep the smallest top set whose probability reaches top_p
-            let probs = softmax(&cand);
-            let mut sum = 0.0;
-            let mut keep = cand.len();
-            for (i, p) in probs.iter().enumerate() {
-                sum += p;
-                if sum >= s.top_p {
-                    keep = i + 1;
-                    break;
-                }
-            }
-            cand.truncate(keep.max(1));
-        }
-        if s.min_p > 0.0 {
-            // keep tokens at least min_p times as likely as the best one
-            // (llama.cpp compares logits: logit >= best + ln(min_p))
-            let floor = cand[0].1 + s.min_p.ln();
-            let keep = cand.iter().take_while(|c| c.1 >= floor).count();
-            cand.truncate(keep.max(1));
-        }
+        let mut cand = candidates(s, logits);
         for c in &mut cand {
             c.1 /= s.temperature;
         }
@@ -105,6 +75,129 @@ impl Sampler {
         }
         cand[cand.len() - 1].0
     }
+}
+
+/// Candidates: (token, logit).
+type Candidates = Vec<(Token, f32)>;
+
+/// Best first: by logit, and the lower id first among equal logits. No two
+/// candidates compare equal, so unstable sorts and selections are exact.
+fn best_first(a: &(Token, f32), b: &(Token, f32)) -> Ordering {
+    b.1.total_cmp(&a.1).then(a.0.cmp(&b.0))
+}
+
+/// The `m` best tokens, best first, without sorting the rest of the vocabulary.
+fn best(logits: &[f32], m: usize) -> Candidates {
+    let all = logits.iter().enumerate().map(|(i, &l)| (i as Token, l));
+    if m >= logits.len() / 2 {
+        // much of the vocabulary is wanted: sort it all. It starts in id
+        // order, so a stable sort by logit alone leaves ties as `best_first`
+        let mut cand: Candidates = all.collect();
+        cand.sort_by(|a, b| b.1.total_cmp(&a.1));
+        cand.truncate(m);
+        return cand;
+    }
+    // hold at most 2m: when full, drop the worse half, and from then on only
+    // take tokens that beat the worst one kept
+    let mut held = Vec::with_capacity(2 * m);
+    let mut worst: Option<f32> = None;
+    for c in all {
+        // ids only rise, so a token that ties the worst one loses to it
+        if worst.is_none_or(|w| c.1.total_cmp(&w) == Ordering::Greater) {
+            held.push(c);
+            if held.len() == 2 * m {
+                held.select_nth_unstable_by(m - 1, best_first);
+                held.truncate(m);
+                worst = Some(held[m - 1].1);
+            }
+        }
+    }
+    if m < held.len() {
+        held.select_nth_unstable_by(m, best_first);
+        held.truncate(m);
+    }
+    held.sort_unstable_by(best_first);
+    held
+}
+
+/// What top-k, top-p and min-p leave, best first. Each of them keeps a prefix
+/// of the tokens in that order, so only the start of the order is ever sorted.
+fn candidates(s: &Sampling, logits: &[f32]) -> Candidates {
+    let k = if s.top_k > 0 {
+        logits.len().min(s.top_k as usize)
+    } else {
+        logits.len()
+    };
+    let cuts = s.top_p < 1.0 || s.min_p > 0.0;
+    if !cuts {
+        return best(logits, k);
+    }
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    // NaN or an infinite best logit: no shortcuts, sort all that top-k keeps
+    let odd = !max.is_finite() || logits.iter().any(|l| l.is_nan());
+    // no more than this many can be left after min-p
+    let limit = if s.min_p > 0.0 && !odd {
+        let floor = max + s.min_p.ln();
+        k.min(logits.iter().filter(|&&l| l >= floor).count().max(1))
+    } else {
+        k
+    };
+
+    let mut cand;
+    if s.top_p < 1.0 {
+        // keep the smallest top set whose probability reaches top_p. The
+        // probabilities are over all of the top-k set, summed in f32 best
+        // first: sort a growing prefix until what follows cannot change the sum
+        let mut m = if odd { k } else { k.min(256) };
+        loop {
+            cand = best(logits, m);
+            if m < k && !sum_is_complete(&cand) {
+                m = k.min(m.saturating_mul(16));
+                continue;
+            }
+            let mut sum = 0.0;
+            let reached = softmax(&cand).iter().position(|p| {
+                sum += p;
+                sum >= s.top_p
+            });
+            match reached {
+                Some(i) => cand.truncate(i + 1),
+                // the cut lies further on than what is sorted
+                None if cand.len() < limit => {
+                    m = limit;
+                    continue;
+                }
+                None => {}
+            }
+            break;
+        }
+    } else {
+        cand = best(logits, limit);
+    }
+    if s.min_p > 0.0 {
+        // keep tokens at least min_p times as likely as the best one
+        // (llama.cpp compares logits: logit >= best + ln(min_p))
+        let floor = cand[0].1 + s.min_p.ln();
+        let keep = cand.iter().take_while(|c| c.1 >= floor).count();
+        cand.truncate(keep.max(1));
+    }
+    cand
+}
+
+/// Whether the softmax denominator of this best-first prefix is already that of
+/// any longer one: its last term no longer changes the f32 sum, so no smaller
+/// term can.
+fn sum_is_complete(prefix: &[(Token, f32)]) -> bool {
+    let Some(&(_, max)) = prefix.first() else {
+        return false;
+    };
+    let mut sum = 0.0f32;
+    let mut last = 0.0f32;
+    for c in prefix {
+        last = (c.1 - max).exp();
+        sum += last;
+    }
+    sum + last == sum
 }
 
 /// The index of the largest value; the first one on a tie, as llama.cpp's
@@ -205,5 +298,186 @@ mod tests {
         let mut s = Sampler::new(&sampling(1.0, 0, 1.0, 0.0, 11));
         let first = (0..4000).filter(|_| s.sample(&logits) == 0).count();
         assert!((2800..3200).contains(&first), "{first} of 4000");
+    }
+
+    /// The sampler as it was, sorting the whole vocabulary: what `candidates`
+    /// and `sample` must still agree with, bit for bit.
+    fn reference_candidates(s: &Sampling, logits: &[f32]) -> Candidates {
+        let mut cand: Candidates = logits
+            .iter()
+            .enumerate()
+            .map(|(i, &l)| (i as Token, l))
+            .collect();
+        // the stable sort keeps lower ids first among equal logits
+        cand.sort_by(|a, b| b.1.total_cmp(&a.1));
+        if s.top_k > 0 {
+            cand.truncate(s.top_k as usize);
+        }
+        if s.top_p < 1.0 {
+            let probs = softmax(&cand);
+            let mut sum = 0.0;
+            let mut keep = cand.len();
+            for (i, p) in probs.iter().enumerate() {
+                sum += p;
+                if sum >= s.top_p {
+                    keep = i + 1;
+                    break;
+                }
+            }
+            cand.truncate(keep.max(1));
+        }
+        if s.min_p > 0.0 {
+            let floor = cand[0].1 + s.min_p.ln();
+            let keep = cand.iter().take_while(|c| c.1 >= floor).count();
+            cand.truncate(keep.max(1));
+        }
+        cand
+    }
+
+    fn reference_sample(s: &Sampling, rng: &mut Rng, logits: &[f32]) -> Token {
+        if s.temperature <= 0.0 {
+            return argmax(logits);
+        }
+        let mut cand = reference_candidates(s, logits);
+        for c in &mut cand {
+            c.1 /= s.temperature;
+        }
+        let probs = softmax(&cand);
+        let r = rng.next_f64() * probs.iter().map(|&p| f64::from(p)).sum::<f64>();
+        let mut acc = 0.0;
+        for (c, &p) in cand.iter().zip(&probs) {
+            acc += f64::from(p);
+            if r < acc {
+                return c.0;
+            }
+        }
+        cand[cand.len() - 1].0
+    }
+
+    fn pick<T: Copy>(rng: &mut Rng, of: &[T]) -> T {
+        of[(rng.next_f64() * of.len() as f64) as usize]
+    }
+
+    fn random_logits(rng: &mut Rng, n: usize) -> Vec<f32> {
+        let shape = pick(rng, &[0, 1, 2, 3, 4]);
+        let mut logits: Vec<f32> = (0..n)
+            .map(|_| {
+                let x = rng.next_f64() as f32;
+                match shape {
+                    // spread out
+                    0 => x * 60.0 - 30.0,
+                    // nearly flat: the sum never saturates early
+                    1 => x * 0.01,
+                    // many ties
+                    2 => (x * 6.0).floor(),
+                    // a long tail under a few peaks
+                    3 => x * 4.0 + if x > 0.99 { 20.0 } else { 0.0 },
+                    _ => x * 30.0,
+                }
+            })
+            .collect();
+        // now and then, values that are not ordinary numbers
+        if rng.next_f64() < 0.3 {
+            let odd = [
+                f32::NAN,
+                -f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                0.0,
+                -0.0,
+                f32::MAX,
+            ];
+            let one = pick(rng, &odd);
+            for _ in 0..pick(rng, &[1, 2, n / 2 + 1, 4 * n]) {
+                let i = (rng.next_f64() * n as f64) as usize;
+                logits[i] = if rng.next_f64() < 0.8 {
+                    one
+                } else {
+                    pick(rng, &odd)
+                };
+            }
+        }
+        logits
+    }
+
+    fn bits(c: &[(Token, f32)]) -> Vec<(Token, u32)> {
+        c.iter().map(|c| (c.0, c.1.to_bits())).collect()
+    }
+
+    #[test]
+    fn same_as_sorting_everything() {
+        let mut rng = Rng::new(1234);
+        for case in 0..6000 {
+            let n = pick(&mut rng, &[1, 2, 3, 10, 100, 600, 1000, 6000]);
+            let logits = random_logits(&mut rng, n);
+            let cfg = sampling(
+                pick(&mut rng, &[0.0, 0.01, 0.7, 1.0, 2.0]),
+                pick(&mut rng, &[-1, 0, 1, 2, 40, 300, n as i32, n as i32 + 5]),
+                pick(
+                    &mut rng,
+                    &[-0.5, 0.0, 0.3, 0.9, 0.95, 0.999_999, 1.0, 1.5, f32::NAN],
+                ),
+                pick(&mut rng, &[0.0, 1e-30, 0.001, 0.05, 0.5, 1.0, 1.5]),
+                case,
+            );
+            assert_eq!(
+                bits(&candidates(&cfg, &logits)),
+                bits(&reference_candidates(&cfg, &logits)),
+                "case {case}: {cfg:?}, {n} logits"
+            );
+            let mut new = Sampler::new(&cfg);
+            let mut old = Rng::new(cfg.seed);
+            for draw in 0..8 {
+                assert_eq!(
+                    new.sample(&logits),
+                    reference_sample(&cfg, &mut old, &logits),
+                    "case {case}, draw {draw}: {cfg:?}, {n} logits"
+                );
+            }
+            assert_eq!(new.rng.0, old.0, "case {case}: RNG draws differ");
+        }
+    }
+
+    /// `cargo test --release -p aie-candle sampler_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a timing, not a check of behaviour"]
+    fn sampler_speed() {
+        use std::time::Instant;
+        const N: usize = 248_000;
+        const DRAWS: u32 = 100;
+        // most tokens around 0 (Box-Muller, deviation 2.5), a few likely ones
+        let mut rng = Rng::new(7);
+        let mut logits: Vec<f32> = (0..N)
+            .map(|_| {
+                let (a, b) = (1.0 - rng.next_f64(), rng.next_f64());
+                (2.5 * (-2.0 * a.ln()).sqrt() * (std::f64::consts::TAU * b).cos()) as f32
+            })
+            .collect();
+        for i in 0..20 {
+            logits[i * 12_007] = 22.0 - i as f32 * 0.5;
+        }
+        for (name, top_k, top_p, min_p) in [
+            ("top_k=40 top_p=0.95 min_p=0.05", 40, 0.95, 0.05),
+            ("top_k=40", 40, 1.0, 0.0),
+            ("min_p=0.05", 0, 1.0, 0.05),
+            ("top_p=0.95", 0, 0.95, 0.0),
+            ("no filters", 0, 1.0, 0.0),
+        ] {
+            let cfg = sampling(0.8, top_k, top_p, min_p, 3);
+            let mut old = Rng::new(cfg.seed);
+            let start = Instant::now();
+            let before: Vec<Token> = (0..DRAWS)
+                .map(|_| reference_sample(&cfg, &mut old, std::hint::black_box(&logits)))
+                .collect();
+            let old_ms = start.elapsed().as_secs_f64() * 1e3 / f64::from(DRAWS);
+            let mut new = Sampler::new(&cfg);
+            let start = Instant::now();
+            let after: Vec<Token> = (0..DRAWS)
+                .map(|_| new.sample(std::hint::black_box(&logits)))
+                .collect();
+            let new_ms = start.elapsed().as_secs_f64() * 1e3 / f64::from(DRAWS);
+            println!("{name:32} before {old_ms:7.3} ms/token, after {new_ms:7.3} ms/token");
+            assert_eq!(before, after);
+        }
     }
 }
