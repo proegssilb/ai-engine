@@ -660,17 +660,19 @@ impl BlockPool {
             .slice_set(&row.to_dtype(pooled.dtype())?.contiguous()?, 0, 0)
     }
 
-    /// The pooled rows of the first `n` runs of `ratio` positions of `seq`,
-    /// `(n, width)` in f32.
+    /// The pooled rows of runs `from..to` of `ratio` positions of `seq`,
+    /// `(to - from, width)` in f32.
     pub(crate) fn gather_pooled(
         &self,
         layer: usize,
         seq: &SeqKv,
         ratio: usize,
-        n: usize,
+        from: usize,
+        to: usize,
     ) -> Result<Tensor> {
         let (pooled, stride) = self.pooled(layer);
-        let index: Vec<u32> = (1..=n)
+        let n = to - from;
+        let index: Vec<u32> = (from + 1..=to)
             .map(|b| self.slot(seq, b * ratio - 1) / *stride as u32)
             .collect();
         let index = Tensor::from_vec(index, n, pooled.device())?;
@@ -1221,8 +1223,11 @@ mod tests {
                 }
             }
             for (s, base) in [(&a, 0.0f32), (&b, 100.0)] {
-                let got: Vec<Vec<f32>> =
-                    p.gather_pooled(0, s, ratio, n).unwrap().to_vec2().unwrap();
+                let got: Vec<Vec<f32>> = p
+                    .gather_pooled(0, s, ratio, 0, n)
+                    .unwrap()
+                    .to_vec2()
+                    .unwrap();
                 let want: Vec<Vec<f32>> = (0..n).map(|i| vec![base + i as f32; 2]).collect();
                 assert_eq!(got, want, "ratio {ratio}");
             }

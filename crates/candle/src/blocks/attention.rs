@@ -87,7 +87,7 @@ pub(crate) struct Attention {
 /// keeps candle's ops (read once).
 const PREFILL_ATTN_MIN_TOKENS: usize = 32;
 
-fn prefill_attn_kernel() -> bool {
+pub(crate) fn prefill_attn_kernel() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("AIE_CANDLE_PREFILL_ATTN").map_or(true, |v| v.trim() != "candle")

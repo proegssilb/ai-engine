@@ -42,9 +42,10 @@
 //! [`Weights::allocated`]: crate::weights::Weights::allocated
 
 use crate::blocks::StateNeed;
-use crate::blocks::qsa::QSA_ATTN_ROWS;
+use crate::blocks::qsa::{QSA_ATTN_ROWS, QSA_GATHER_BYTES, QSA_SCORE_BYTES, UNION_WIDTHS};
 use crate::config::{Arch, Config};
 use crate::kv::BLOCK_SIZE;
+use crate::owned_util::qsa_dense_keys;
 use crate::placement::{Place, Placement};
 use aie_gguf::{GgmlType, Shard, TensorInfo};
 use std::collections::BTreeMap;
@@ -476,8 +477,8 @@ fn predict_state(cfg: &Config, placement: &Placement) -> Allocated {
 /// The biggest parts, for a run of `n = min(chunk, n_ctx)` tokens over a
 /// context of `n_ctx` (`chunk` is the prefill chunk):
 /// - attention scores, f32 `(n_head, n, n_ctx)`, held twice (scores and the
-///   softmax of them); QSA attends at most [`QSA_ATTN_ROWS`] queries at a
-///   time, so for `qwen4exp` this part does not grow with a longer chunk;
+///   softmax of them); `qwen4exp` instead holds [`qsa_scratch_bytes`], which
+///   stops growing with the context;
 /// - the feed-forward's gate and up products and their product, three f32
 ///   `(n, width)` where the width is taken as the larger of four times the
 ///   embedding width and the expert width (the dense width is not in
@@ -490,15 +491,53 @@ fn predict_state(cfg: &Config, placement: &Placement) -> Allocated {
 /// larger of the two widths, is meant to cover them.
 pub fn scratch_bytes(cfg: &Config, n_ctx: u64, chunk: usize) -> u64 {
     let n = (chunk as u64).min(n_ctx.max(1));
-    let queries = match cfg.arch {
-        Arch::Qwen4Exp => n.min(QSA_ATTN_ROWS as u64),
-        _ => n,
+    let scores = match cfg.arch {
+        Arch::Qwen4Exp => qsa_scratch_bytes(cfg, n_ctx, chunk),
+        _ => 2 * cfg.n_head as u64 * n * n_ctx * 4,
     };
-    let scores = 2 * cfg.n_head as u64 * queries * n_ctx * 4;
     let ff = (4 * cfg.n_embd).max(cfg.n_ff_exp) as u64;
     let ffn = 3 * n * ff * 4;
     let attn = 4 * n * (cfg.n_head * cfg.head_dim) as u64 * 4;
     scores + ffn + attn
+}
+
+/// The temporary memory of one QSA layer's prefill (layers run one after the
+/// other, so this is all of them):
+/// - while the indexer keeps every block (`dense` keys), dense attention:
+///   four copies of the f32 scores `(n_head, queries, keys)`;
+/// - past it, the larger of the flash-attention kernel's gather
+///   ([`QSA_GATHER_BYTES`]) and candle's attention over the picked keys (four
+///   copies of [`QSA_SCORE_BYTES`], and the f32 keys and values of a group);
+/// - and the indexer's scores, three copies of [`QSA_SCORE_BYTES`] at most.
+///
+/// Only the first depends on the context, up to `dense` keys.
+pub fn qsa_scratch_bytes(cfg: &Config, n_ctx: u64, chunk: usize) -> u64 {
+    let Some(q) = &cfg.qwen4 else {
+        return 0;
+    };
+    let ratio = q.compress_ratios.iter().copied().find(|&r| r > 0);
+    let Some(ratio) = ratio else {
+        return 0;
+    };
+    let dense = qsa_dense_keys(ratio, q.indexer.top_k) as u64;
+    let queries = (chunk as u64).min(n_ctx.max(1)).min(QSA_ATTN_ROWS as u64);
+    let heads = cfg.n_head as u64;
+    let score = QSA_SCORE_BYTES as u64;
+    let attention = if n_ctx <= dense {
+        4 * heads * queries * n_ctx * 4
+    } else {
+        // a group of candle's reads at most UNION_WIDTHS selections; K and V
+        let keys = UNION_WIDTHS as u64 * dense;
+        let kv = 2 * keys * (cfg.n_head_kv * cfg.head_dim) as u64 * 4;
+        (QSA_GATHER_BYTES as u64).max(4 * score + kv)
+    };
+    let indexer_scores = queries * q.indexer.n_head as u64 * (n_ctx / ratio as u64) * 4;
+    let indexer = if n_ctx <= dense {
+        3 * indexer_scores.min(score)
+    } else {
+        3 * score
+    };
+    attention + indexer
 }
 
 /// The host memory a step needs to read the experts it selects from disk, on
@@ -566,6 +605,28 @@ mod tests {
         // each sequence holds a state and a snapshot
         let pool = a.recurrent_pool_bytes(3);
         assert_eq!(pool.get(&Place::Cpu), Some(&(2 * 3 * 84)));
+    }
+
+    /// The tiny Qwen 4's file at Qwen4-35B-A3B's sizes: past the lengths the
+    /// indexer keeps whole, the estimate does not move with the context.
+    #[test]
+    fn qsa_scratch_does_not_grow_with_the_context() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/goldens/tiny-qwen4.gguf"
+        );
+        let g = aie_gguf::Gguf::open(std::path::Path::new(path)).unwrap();
+        let mut cfg = Config::from_gguf(&g).unwrap();
+        (cfg.n_embd, cfg.n_head, cfg.n_head_kv, cfg.head_dim) = (2048, 16, 2, 256);
+        let q = cfg.qwen4.as_mut().unwrap();
+        (q.indexer.n_head, q.indexer.head_dim, q.indexer.top_k) = (4, 128, 2048);
+        let at = |n_ctx| scratch_bytes(&cfg, n_ctx, 1024);
+        assert_eq!(at(28_000), at(100_000));
+        assert_eq!(at(28_000), at(262_144));
+        let qsa = qsa_scratch_bytes(&cfg, 262_144, 1024);
+        assert!(qsa <= 512 << 20, "{qsa}");
+        // and it is less while the context is short
+        assert!(qsa_scratch_bytes(&cfg, 512, 1024) < qsa);
     }
 
     #[test]

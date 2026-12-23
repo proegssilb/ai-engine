@@ -65,6 +65,8 @@ mod moe;
 mod nudge;
 mod ops;
 #[doc(hidden)]
+pub use blocks::qsa::set_qsa_prefill_test;
+#[doc(hidden)]
 pub use ops::set_decode_reference;
 mod owned_steps;
 mod owned_util;

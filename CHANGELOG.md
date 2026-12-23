@@ -8,6 +8,14 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ## [Unreleased]
 
+### Fixed
+
+- Qwen 4 on the candle backend ran out of GPU memory on prompts of about
+  28,000 tokens or more: each step of prefill held scores over the whole
+  context. Past the length where the indexer starts dropping blocks, prefill
+  now reads only the keys each query picked, and the memory estimate counts
+  a bounded amount for it.
+
 ### Added
 
 - `prefill_chunk_tokens` (config file, or `AIE_PREFILL_CHUNK_TOKENS`): prompt
