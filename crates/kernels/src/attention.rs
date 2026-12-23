@@ -8,10 +8,8 @@ use candle_core::{Result, Tensor};
 /// (`flash_attn_tile` and `flash_attn_combine_results`, what llama.cpp
 /// itself picks on Volta for one query token). A kernel gathers each
 /// sequence's rows of the pool into padded buffers first (the engine's cache
-/// holds F16 values on a GPU, so that is a copy). The arithmetic is f32;
-/// with `AIE_ATTN_F16=1` in the environment it is llama.cpp's f16 kernel,
-/// which rounds the scaled queries and the softmax weights to F16 and
-/// accumulates the values in F16 (for benchmarks).
+/// holds F16 values on a GPU, so that is a copy). The arithmetic is f32
+/// (llama.cpp's fp32 build of the kernel).
 ///
 /// - `q`: `[seqs, n_head, dim]` F32, the new rows' queries (already rotated).
 /// - `k`, `v`: `[slots, n_kv, dim]` F16, one layer's pool (the cache's
@@ -47,9 +45,7 @@ pub fn decode_attention(
             if !supported(q, k, v, rows, lens, max_len) {
                 return Ok(None);
             }
-            let f16 = crate::cuda::attn_f16();
-            crate::cuda::decode_attention(q, k, v, rows, lens, max_len, scale, window, f16)
-                .map(Some)
+            crate::cuda::decode_attention(q, k, v, rows, lens, max_len, scale, window).map(Some)
         });
     }
     let _ = (q, k, v, rows, lens, max_len, scale, window);
@@ -234,9 +230,6 @@ mod tests {
         out
     }
 
-    /// Both builds of the tile kernel. The bar is the f16 one's; the f32 one
-    /// is held to a tighter bar by
-    /// `the_f32_decode_kernel_matches_an_f32_reference`.
     #[test]
     fn the_kernel_matches_plain_rust() {
         let _gpu = crate::gpu_test_lock();
@@ -283,43 +276,40 @@ mod tests {
                 scale,
                 window,
             );
-            for f16 in [false, true] {
-                let got = crate::cuda::decode_attention(
-                    &t(&q, (seqs, n_head, dim)),
-                    &t(&k, (slots, n_kv, dim))
-                        .to_dtype(candle_core::DType::F16)
-                        .unwrap(),
-                    &t(&v, (slots, n_kv, dim))
-                        .to_dtype(candle_core::DType::F16)
-                        .unwrap(),
-                    &Tensor::from_slice(&rows, seqs * max_len, &gpu).unwrap(),
-                    &Tensor::from_slice(&lens, seqs, &gpu).unwrap(),
-                    max_len,
-                    scale,
-                    window,
-                    f16,
-                )
-                .unwrap();
-                assert_eq!(got.dims(), &[seqs, n_head * dim]);
-                let got: Vec<f32> = got.flatten_all().unwrap().to_vec1().unwrap();
-                let err = got
-                    .iter()
-                    .zip(&want)
-                    .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
-                assert!(
-                    err < 5e-3,
-                    "f16 {f16} lens {lens:?} heads {n_head}/{n_kv} dim {dim}: error {err}"
-                );
-            }
+            let got = crate::cuda::decode_attention(
+                &t(&q, (seqs, n_head, dim)),
+                &t(&k, (slots, n_kv, dim))
+                    .to_dtype(candle_core::DType::F16)
+                    .unwrap(),
+                &t(&v, (slots, n_kv, dim))
+                    .to_dtype(candle_core::DType::F16)
+                    .unwrap(),
+                &Tensor::from_slice(&rows, seqs * max_len, &gpu).unwrap(),
+                &Tensor::from_slice(&lens, seqs, &gpu).unwrap(),
+                max_len,
+                scale,
+                window,
+            )
+            .unwrap();
+            assert_eq!(got.dims(), &[seqs, n_head * dim]);
+            let got: Vec<f32> = got.flatten_all().unwrap().to_vec1().unwrap();
+            let err = got
+                .iter()
+                .zip(&want)
+                .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(
+                err < 5e-3,
+                "lens {lens:?} heads {n_head}/{n_kv} dim {dim}: error {err}"
+            );
         }
     }
 
-    /// The default (f32) decode kernel against f32 attention on the same
+    /// The decode kernel against f32 attention on the same
     /// F16-valued q, k and v (summed in f64 here, so that the reference's own
     /// rounding does not count), at the head sizes of Qwen3 and of Qwen4's
     /// QSA, over one to 2048 keys. The values are all positive, so that an
     /// output is not a near cancellation and its relative error means
-    /// something. The f16 kernel is off by some 5e-4 here.
+    /// something.
     #[test]
     fn the_f32_decode_kernel_matches_an_f32_reference() {
         let _gpu = crate::gpu_test_lock();
@@ -361,7 +351,6 @@ mod tests {
                     len,
                     scale,
                     None,
-                    false,
                 )
                 .unwrap()
                 .flatten_all()

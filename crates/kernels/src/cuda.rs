@@ -1697,26 +1697,15 @@ fn moe_prefill_mmq_chunk(
 
 // ---- decode attention (llama.cpp's flash attention) -------------------------
 
-/// Whether decode attention runs llama.cpp's fp16 tile kernel
-/// (`AIE_ATTN_F16=1`, read once; for benchmarks) rather than the f32 one,
-/// which is the default because it agrees with candle's f32 attention.
-pub(crate) fn attn_f16() -> bool {
-    static F16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *F16.get_or_init(|| std::env::var("AIE_ATTN_F16").is_ok_and(|v| v.trim() == "1"))
-}
-
-/// `(warps of a block, nbatch_fa)` of llama.cpp's `flash_attn_tile` for 8
-/// columns, `nbatch_fa` being the keys per tile iteration: the fp16
-/// configuration (`decode_attention.cu` static_asserts it) or the fp32 one
-/// (`decode_attention_f32.cu`). Head size 256 (QSA) is only launched by the
-/// owned path and the tests.
-fn decode_config(dim: usize, f16: bool) -> Option<(usize, usize)> {
-    match (dim, f16) {
-        (64, true) => Some((8, 128)),
-        (128 | 256, true) => Some((8, 64)),
-        (64, false) => Some((4, 32)),
-        (128, false) => Some((4, 64)),
-        (256, false) => Some((8, 32)),
+/// `(warps of a block, nbatch_fa)` of llama.cpp's `flash_attn_tile` (its fp32
+/// configuration, which `decode_attention.cu` static_asserts) for 8 columns,
+/// `nbatch_fa` being the keys per tile iteration. Head size 256 (QSA) is only
+/// launched by the owned path and the tests.
+fn decode_config(dim: usize) -> Option<(usize, usize)> {
+    match dim {
+        64 => Some((4, 32)),
+        128 => Some((4, 64)),
+        256 => Some((8, 32)),
         _ => None,
     }
 }
@@ -1725,7 +1714,7 @@ fn decode_config(dim: usize, f16: bool) -> Option<(usize, usize)> {
 /// [`fattn_supported`], which is also about the prefill kernels: they have no
 /// head size 256.
 pub(crate) fn decode_fattn_supported(n_head: usize, n_kv: usize, dim: usize) -> bool {
-    n_kv > 0 && n_head.is_multiple_of(FATTN_COLS2 * n_kv) && decode_config(dim, true).is_some()
+    n_kv > 0 && n_head.is_multiple_of(FATTN_COLS2 * n_kv) && decode_config(dim).is_some()
 }
 
 /// `aie_fattn_gather_f16(k, v, rows, lens, k_out, v_out, mask, n_kv, d,
@@ -1844,15 +1833,12 @@ unsafe impl Kernel for DecodeKvMax {
 /// llama.cpp's `flash_attn_tile<dim, dim, 1, 8, false, false, F16, F16, false>`.
 struct DecodeTile {
     dim: usize,
-    /// llama.cpp's fp16 build of it, else the fp32 one.
-    f16: bool,
 }
 
 // SAFETY: `cuda/fattn/fattn-tile.cuh`, `flash_attn_tile` for head size D =
-// `dim` (64, 128 or 256), in either of its two builds (decode_attention.cu:
-// fp16; decode_attention_f32.cu: fp32, which reads and writes the same
-// buffers, differing only in shared memory types, block and tile sizes), 1
-// query x 8 heads per tile, `seqs` sequences, no sinks, no KV rows, no bias, no soft cap, not sparse. Parameter names are
+// `dim` (64, 128 or 256), as built by decode_attention.cu (fp32), 1 query x 8
+// heads per tile, `seqs` sequences, no sinks, no KV rows, no bias, no soft
+// cap, not sparse. Parameter names are
 // llama.cpp's. `extents` checks: ne00 = ne10 = D; ne01 = 1 (the `Fastdiv`
 // divisor, so the query column is always 0); ne02 = n_head heads, ne12 = n_kv
 // kv heads with n_head a multiple of 8 * n_kv; ne03 = ne13 = ne33 = seqs;
@@ -1864,7 +1850,7 @@ struct DecodeTile {
 // total_pad * D / 2, s13 = s23 = n_kv * s12 half2); mask `(seqs, total_pad)`
 // halves (ne31 = ne32 = 1, s31 = s33 = total_pad, s32 = 0); grid (1,
 // parallel_blocks >= 2, (n_head / 8) * seqs), block (32, warps, 1) with the
-// warps of `decode_config` for that build and no dynamic shared memory (the
+// warps of `decode_config` and no dynamic shared memory (the
 // kernel's is static, below 48 KiB); every product below fits the
 // kernel's 32-bit ints. Then, in the kernel: block z is (sequence = z /
 // (n_head / 8), head0 = 8 * (z % (n_head / 8))), the 8 heads head0 .. head0
@@ -1927,32 +1913,16 @@ unsafe impl Kernel for DecodeTile {
         Ty::NullBias, // 38 bias
     ];
 
-    fn ptx(&self) -> &'static str {
-        if self.f16 {
-            Self::PTX
-        } else {
-            ptx::DECODE_ATTENTION_F32
-        }
-    }
-
-    fn module(&self) -> &'static str {
-        if self.f16 {
-            Self::MODULE
-        } else {
-            "aie_decode_attention_f32"
-        }
-    }
-
     fn entry(&self) -> String {
         ptx_entry(
-            self.ptx(),
+            Self::PTX,
             &format!("flash_attn_tileILi{0}ELi{0}ELi1ELi8ELb0ELb0E", self.dim),
         )
     }
 
     fn extents(&self, args: &[Arg], cfg: &LaunchConfig) -> Result<Vec<usize>> {
         let d = self.dim;
-        let Some((warps, _)) = decode_config(d, self.f16) else {
+        let Some((warps, _)) = decode_config(d) else {
             bail!("decode tile: unsupported head size");
         };
         let half_d = d / 2;
@@ -2068,7 +2038,7 @@ unsafe impl Kernel for DecodeCombine {
         let parallel_blocks = int(args, 3)?;
         let [gx, n_head, seqs] = grid(cfg);
         require(
-            decode_config(d, true).is_some()
+            decode_config(d).is_some()
                 && parallel_blocks > 0
                 && gx == 1
                 && n_head > 0
@@ -2168,7 +2138,6 @@ pub(crate) fn decode_attention(
     max_len: usize,
     scale: f32,
     window: Option<usize>,
-    f16: bool,
 ) -> Result<Tensor> {
     let (seqs, n_head, dim) = q.dims3()?;
     let (slots, n_kv, dim_k) = k.dims3()?;
@@ -2198,7 +2167,7 @@ pub(crate) fn decode_attention(
         Some(w) => to_i32(w.max(1), "window").unwrap_or(i32::MAX),
         None => 0,
     };
-    let (warps, nbatch_fa) = decode_config(dim, f16).ok_or_else(|| msg("head size"))?;
+    let (warps, nbatch_fa) = decode_config(dim).ok_or_else(|| msg("head size"))?;
     let kv_out = seqs
         .checked_mul(n_kv)
         .and_then(|n| n.checked_mul(total_pad))
@@ -2283,7 +2252,7 @@ pub(crate) fn decode_attention(
         },
     )?)?;
 
-    let tile = DecodeTile { dim, f16 };
+    let tile = DecodeTile { dim };
     let tiles_z = (n_head / FATTN_COLS2) * seqs;
     let parallel_blocks = decode_parallel_blocks(total_pad / nbatch_fa);
     let parallel_u = u32::try_from(parallel_blocks)
@@ -2963,18 +2932,10 @@ mod tests {
         }
         for dim in [64, 128] {
             check(&FattnMma { dim });
-            check(&DecodeTile { dim, f16: true });
-            check(&DecodeTile { dim, f16: false });
+            check(&DecodeTile { dim });
             check(&DecodeCombine { dim });
         }
-        check(&DecodeTile {
-            dim: 256,
-            f16: true,
-        });
-        check(&DecodeTile {
-            dim: 256,
-            f16: false,
-        });
+        check(&DecodeTile { dim: 256 });
         check(&DecodeCombine { dim: 256 });
     }
 

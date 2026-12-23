@@ -25,9 +25,8 @@ pub use qwen4::*;
 
 use super::{
     DecodeCombine, DecodeGather, DecodeKvMax, DecodeTile, Down, FATTN_KV_PAD, GateUp, MoeQuant,
-    Q8_1_BLOCK, Q8_1_BLOCK_BYTES, Quantize, TopkSoftmax, attn_f16, decode_config,
-    decode_fattn_supported, decode_parallel_blocks, decode_tile_scalars, fattn_device_ok,
-    moe_quant, ptx, require,
+    Q8_1_BLOCK, Q8_1_BLOCK_BYTES, Quantize, TopkSoftmax, decode_config, decode_fattn_supported,
+    decode_parallel_blocks, decode_tile_scalars, fattn_device_ok, moe_quant, ptx, require,
 };
 use crate::launch::{Arg, Kernel, Ty, block, grid, int, launch, product};
 use candle_core::cuda::CudaDevice;
@@ -763,8 +762,6 @@ pub struct AttnScratch {
     n_kv: usize,
     dim: usize,
     max_pad: usize,
-    /// Which build of the tile kernel: [`attn_f16`], as of `new`.
-    f16: bool,
     k16: CudaSlice<u8>,
     v16: CudaSlice<u8>,
     mask: CudaSlice<u8>,
@@ -797,8 +794,7 @@ impl AttnScratch {
         dim: usize,
         max_ctx: usize,
     ) -> Result<Self> {
-        let f16 = attn_f16();
-        let Some((_, nbatch)) = decode_config(dim, f16) else {
+        let Some((_, nbatch)) = decode_config(dim) else {
             bail!("owned attention: unsupported head size {dim}");
         };
         if !decode_fattn_supported(n_head, n_kv, dim) || max_ctx == 0 {
@@ -813,7 +809,6 @@ impl AttnScratch {
             n_kv,
             dim,
             max_pad,
-            f16,
             k16: dev.alloc_zeros::<u8>(kv_bytes)?,
             v16: dev.alloc_zeros::<u8>(kv_bytes)?,
             mask: dev.alloc_zeros::<u8>(max_pad * 2)?,
@@ -835,7 +830,7 @@ impl AttnScratch {
         if total_pad > self.max_pad {
             bail!("owned attention: {keys} keys is more than the buffers hold");
         }
-        let (_, nbatch) = decode_config(self.dim, self.f16).expect("checked in new");
+        let (_, nbatch) = decode_config(self.dim).expect("checked in new");
         Ok(AttnPlan {
             total_pad,
             parallel_blocks: decode_parallel_blocks(total_pad / nbatch),
@@ -954,11 +949,11 @@ impl AttnScratch {
                     .slice_mut(0..product(&[n_head, parallel_blocks, 2])?),
             ),
         ];
-        let (warps, _) = decode_config(dim, self.f16).expect("checked in new");
+        let (warps, _) = decode_config(dim).expect("checked in new");
         args.extend(decode_tile_scalars(scale, dim, n_head, n_kv, 1, total_pad)?);
         launch(
             dev,
-            &DecodeTile { dim, f16: self.f16 },
+            &DecodeTile { dim },
             &mut args,
             LaunchConfig {
                 grid_dim: (1, to_u32(parallel_blocks, "max_len")?, tiles_z),

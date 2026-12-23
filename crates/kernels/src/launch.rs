@@ -320,12 +320,6 @@ pub(crate) unsafe trait Kernel {
         Self::PTX
     }
 
-    /// The name [`ptx`](Kernel::ptx) is loaded under: [`MODULE`](Kernel::MODULE),
-    /// unless the configuration picks another PTX.
-    fn module(&self) -> &'static str {
-        Self::MODULE
-    }
-
     /// The entry point's name (it may depend on the kernel's configuration).
     fn entry(&self) -> String;
 
@@ -452,7 +446,7 @@ pub(crate) fn launch<K: Kernel>(
             "{entry}: a buffer is shorter than this launch needs (has {lens:?}, needs {extents:?})"
         );
     }
-    let func = dev.get_or_load_custom_func(&entry, kernel.module(), kernel.ptx())?;
+    let func = dev.get_or_load_custom_func(&entry, K::MODULE, kernel.ptx())?;
     if cfg.shared_mem_bytes > DEFAULT_SHARED_BYTES {
         let bytes = i32::try_from(cfg.shared_mem_bytes)
             .map_err(|_| candle_core::Error::msg(format!("{entry}: too much shared memory")))?;

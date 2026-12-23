@@ -260,7 +260,7 @@ pub fn batch(
             .map(|(i, p)| [token(i, p.len() + step)])
             .collect();
         set_decode_reference(false);
-        let mut together = |(pool, seqs): &mut (_, Vec<BatchSeq>)| -> Vec<Step> {
+        let together = |(pool, seqs): &mut (_, Vec<BatchSeq>)| -> Vec<Step> {
             let mut work: Vec<_> = seqs
                 .iter_mut()
                 .zip(&next)

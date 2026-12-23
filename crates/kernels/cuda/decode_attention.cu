@@ -21,10 +21,14 @@
 //     and strides per sequence, which a sequence of scattered pool blocks
 //     is not, so the copy stays.
 //
-// This module's tile kernel is llama.cpp's fp16 build (sm_70 has
-// FAST_FP16_AVAILABLE): K @ Q in half2, softmax weights in half, VKQ in half2.
-// It runs only with AIE_ATTN_F16=1; by default the launch uses the f32 build
-// of the same kernel, in decode_attention_f32.cu.
+// The tile kernel is the f32 build of llama.cpp's template. llama.cpp defines
+// FAST_FP16_AVAILABLE for sm_70 (common.cuh), and then the kernel holds Q and
+// the K tile as half2, the softmax weights as half and accumulates V @ weights
+// in half2; candle's path computes all of that in f32 on the same f16 q, k
+// and v. Dropping the macro after common.cuh and before the headers that test
+// it selects llama.cpp's branch for GPUs with slow f16 (arch 610), with
+// `ggml_cuda_fattn_tile_get_config_nvidia_fp32`, for this PTX module only:
+// K and V are still read as f16.
 //
 // Layouts:
 //   q      [seqs, n_head, d] f32, contiguous
@@ -36,9 +40,13 @@
 //   out    [seqs, n_head, d] f32 (that is, [seqs, n_head * d])
 //
 // Limits the Rust launch checks (cuda.rs `Decode*`): d is 64, 128 or 256;
-// n_head / n_kv a multiple of 8; block (32, 8, 1) for the tile kernel (what
-// its configuration says for 8 columns).
+// n_head / n_kv a multiple of 8; block (32, 4, 1) for the tile kernel with
+// head sizes 64 and 128, (32, 8, 1) with 256 (what its configuration says for
+// 8 columns). Its shared memory is static, below the default limit of 48 KiB:
+// 39936 bytes for head size 128, 42496 for 256.
 
+#include "fattn/common.cuh"
+#undef FAST_FP16_AVAILABLE
 #include "fattn/fattn-tile.cuh"
 
 // The parameter list of `flash_attn_tile`, as in fattn-tile.cuh.
@@ -65,15 +73,15 @@ template __global__ void flash_attn_mask_to_KV_max<1>(const half2 *, int *, cons
                                                       const int64_t);
 
 // The configuration the Rust side assumes (cuda.rs: `decode_config`).
-static_assert(ggml_cuda_fattn_tile_get_config_nvidia_fp16(64, 64, 8) ==
-                  ((256 << 0) | (3 << 10) | (128 << 14) | (64 << 23)),
-              "fattn tile config for head size 64 changed");
-static_assert(ggml_cuda_fattn_tile_get_config_nvidia_fp16(128, 128, 8) ==
-                  ((256 << 0) | (2 << 10) | (64 << 14) | (64 << 23)),
-              "fattn tile config for head size 128 changed");
-static_assert(ggml_cuda_fattn_tile_get_config_nvidia_fp16(256, 256, 8) ==
-                  ((256 << 0) | (2 << 10) | (64 << 14) | (64 << 23)),
-              "fattn tile config for head size 256 changed");
+static_assert(ggml_cuda_fattn_tile_get_config_nvidia_fp32(64, 64, 8) ==
+                  ((128 << 0) | (3 << 10) | (32 << 14) | (64 << 23)),
+              "fattn fp32 tile config for head size 64 changed");
+static_assert(ggml_cuda_fattn_tile_get_config_nvidia_fp32(128, 128, 8) ==
+                  ((128 << 0) | (3 << 10) | (64 << 14) | (128 << 23)),
+              "fattn fp32 tile config for head size 128 changed");
+static_assert(ggml_cuda_fattn_tile_get_config_nvidia_fp32(256, 256, 8) ==
+                  ((256 << 0) | (2 << 10) | (32 << 14) | (256 << 23)),
+              "fattn fp32 tile config for head size 256 changed");
 
 // ---- inputs -------------------------------------------------------------
 

@@ -386,8 +386,8 @@ mod rule {
 mod gpu {
     use super::*;
     use aie_candle::{
-        Place, Placement, owned_decode_steps, owned_graph_replays, set_decode_reference, set_owned_decode,
-        set_owned_graphs,
+        Place, Placement, owned_decode_steps, owned_graph_replays, set_decode_reference,
+        set_owned_decode, set_owned_graphs,
     };
     use bitexact::{Path, Strict, batch, first_divergence, gpu_and_driver, restart};
     use common::compare;

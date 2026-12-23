@@ -23,8 +23,8 @@ mod nudge;
 
 use aie_backend::Model as _;
 use aie_candle::{
-    LoadOptions, Model, Place, Placement, owned_decode_steps, set_decode_reference, set_owned_decode,
-    set_owned_graphs,
+    LoadOptions, Model, Place, Placement, owned_decode_steps, set_decode_reference,
+    set_owned_decode, set_owned_graphs,
 };
 use bitexact::{Path, Strict, batch, first_divergence, gpu_and_driver, restart};
 use common::{candle_greedy, compare, serial};

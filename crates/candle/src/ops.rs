@@ -35,7 +35,10 @@ pub fn set_decode_reference(on: bool) {
 /// tests' reference ([`set_decode_reference`]), for a decode step (every
 /// sequence adds one token), on a GPU with the kernels on.
 pub(crate) fn on_kernels(decode: bool, x: &Tensor) -> bool {
-    decode && DECODE_REFERENCE.load(Ordering::Relaxed) && x.device().is_cuda() && aie_kernels::enabled()
+    decode
+        && DECODE_REFERENCE.load(Ordering::Relaxed)
+        && x.device().is_cuda()
+        && aie_kernels::enabled()
 }
 
 /// `w * x[r]` for each row of `x`, `(rows, cols)`. With `kernels`, by the
