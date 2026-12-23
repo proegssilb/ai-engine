@@ -5,7 +5,7 @@ use crate::accounting::{self, Allocated};
 use crate::blocks::attention::{Attention, Qkv, fused_qkv_enabled};
 use crate::blocks::delta_net::DeltaNet;
 use crate::blocks::dense_ffn::DenseFfn;
-use crate::blocks::hyper::{HyperHead, HyperMix};
+use crate::blocks::hyper::{HyperHead, HyperMix, Inject};
 use crate::blocks::moe::{FusedMoeFfn, MoeFfn};
 use crate::blocks::moe_shared::MoeShared;
 use crate::blocks::ple::{IQ4_NL_BYTES, IQ4_NL_VALUES, Ple, PleTable, RowType, dequantize_iq4_nl};
@@ -20,6 +20,7 @@ use crate::config::{Arch, Config};
 use crate::fused::FusedMoe;
 use crate::kv::{BLOCK_SIZE, BlockPool, SeqKv};
 use crate::moe::{ChunkedMat, DiskCache, GpuStack, Moe, StackSource, split_experts};
+use crate::nudge;
 use crate::ops;
 use crate::owned_steps;
 use crate::placement::{Devices, Place, Placement};
@@ -29,17 +30,17 @@ use crate::usage::Usage;
 use aie_gguf::{GgmlType, Shard, TensorInfo};
 use candle_core::quantized::{GgmlDType, QMatMul, QTensor, ggml_file::qtensor_from_ggml};
 use candle_core::{DType, Device, Error, Result, Tensor, bail};
-use candle_nn::{Linear, Module};
+use candle_nn::Linear;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(feature = "cuda")]
 #[path = "owned.rs"]
 mod owned;
 #[cfg(feature = "cuda")]
-pub use owned::{owned_decode_steps, set_owned_decode};
+pub use owned::{owned_decode_steps, owned_graph_replays, set_owned_decode, set_owned_graphs};
 
 /// Reads tensors from the model's files, by name, onto the place the
 /// placement gives them, and counts what it allocates.
@@ -674,7 +675,6 @@ pub struct Weights {
     /// does the job.
     output_norm: Option<Tensor>,
     /// The final hyper-connection mixer (`qwen4exp`).
-    #[allow(dead_code)] // read by the forward pass, when it is written
     hyper_head: Option<Box<HyperHead>>,
     /// The output projection; the embedding matrix again when the file has
     /// no `output.weight` (tied embeddings).
@@ -687,6 +687,8 @@ pub struct Weights {
     alloc: Allocated,
     /// How many times a tensor crossed from one place to another.
     transfers: AtomicUsize,
+    /// Test hook: the seed of [`Weights::nudged_input`]; 0 is off.
+    input_nudge: AtomicU64,
     /// The hot-expert cache of the experts on disk.
     expert_cache: Arc<DiskCache>,
     /// Which experts the router picked, for the cache and the profile.
@@ -1389,9 +1391,36 @@ impl Weights {
             transfers: AtomicUsize::new(0),
             expert_cache,
             usage,
+            input_nudge: AtomicU64::new(0),
             #[cfg(feature = "cuda")]
             owned: owned::Owned::new(),
         })
+    }
+
+    /// The layers, for the test hooks.
+    pub(crate) fn layers(&self) -> &[Layer] {
+        &self.layers
+    }
+
+    /// Test hook: see [`Model::set_input_nudge`](crate::Model::set_input_nudge).
+    pub(crate) fn set_input_nudge(&self, seed: u64) {
+        self.input_nudge.store(seed, Ordering::Relaxed);
+    }
+
+    /// `x`, the input of the `kind` block of layer `il` for the rows from
+    /// position `start`, as it is, or for a test with every element moved by
+    /// one ulp (see [`nudge`](crate::nudge)).
+    pub(crate) fn nudged_input(
+        &self,
+        x: Tensor,
+        il: usize,
+        kind: &str,
+        start: usize,
+    ) -> Result<Tensor> {
+        match self.input_nudge.load(Ordering::Relaxed) {
+            0 => Ok(x),
+            seed => nudge::one_ulp(&x, nudge::key(seed, il, kind, start)),
+        }
     }
 
     /// The kind of each block of each layer (see [`Block::kind`]).
@@ -1484,7 +1513,7 @@ impl Weights {
     fn output_rows(&self) -> usize {
         match &self.output {
             QMatMul::QTensor(q) => q.shape().dims().first().copied().unwrap_or(0),
-            _ => 0,
+            QMatMul::Tensor(t) | QMatMul::TensorF16(t) => t.dims().first().copied().unwrap_or(0),
         }
     }
 
@@ -1612,12 +1641,23 @@ impl Weights {
         // on a GPU with our attention kernel (llama.cpp's flash attention,
         // for the shapes it takes), a single one is too
         let decoding: Vec<usize> = (0..spans.len()).filter(|&i| spans[i].n == 1).collect();
+        // (every shape `decode_attention` takes, head size 256 included: else a
+        // batch would use the kernel where the sequence alone does not)
         let min_batch =
-            if aie_kernels::decode_attention_supported(device, c.n_head, c.n_head_kv, c.head_dim) {
+            if aie_kernels::decode_attention_takes(device, c.n_head, c.n_head_kv, c.head_dim) {
                 1
             } else {
                 2
             };
+        // (QSA attends on its own path: these tables are not what it reads)
+        if min_batch != 1
+            && c.arch != Arch::Qwen4Exp
+            && !decoding.is_empty()
+            && device.is_cuda()
+            && aie_kernels::enabled()
+        {
+            aie_kernels::probe::refused("decode_attention (this model or GPU)")?;
+        }
         let decode = if decoding.len() >= min_batch {
             Some(self.decode_tables(device, spans, work, pool, &decoding)?)
         } else {
@@ -1893,6 +1933,7 @@ impl Weights {
             }
         }
 
+        let decode = spans.iter().all(|s| s.n == 1);
         for (il, layer) in self.layers.iter().enumerate() {
             let home = self.homes[il];
             h = self.move_to(h, at, home)?;
@@ -1904,6 +1945,7 @@ impl Weights {
                 pool: &mut *pool,
                 work: &mut *work,
                 spans,
+                decode,
                 tables: &tables[&home],
                 timing: &mut timing,
             };
@@ -1933,8 +1975,9 @@ impl Weights {
         let h = self.move_to(h, at, self.out_place)?;
         let index = Tensor::from_slice(&last_rows, last_rows.len(), self.device(self.out_place))?;
         let rows = h.index_select(&index, 0)?;
-        let last = self.head_norm(&rows)?;
-        let mut logits = self.output.forward(&last)?.to_dtype(DType::F32)?;
+        let kernels = ops::on_kernels(decode, &rows);
+        let last = self.head_norm(&rows, kernels)?;
+        let mut logits = ops::matvec(&self.output, &last, kernels)?.to_dtype(DType::F32)?;
         if let Some(cap) = c.logit_softcap {
             logits = ((logits / f64::from(cap))?.tanh()? * f64::from(cap))?;
         }
@@ -2005,6 +2048,7 @@ impl Weights {
             pool: &mut *pool,
             work: &mut work,
             spans: &spans,
+            decode: n == 1,
             tables: &tables,
             timing: &mut timing,
         };
@@ -2020,11 +2064,11 @@ impl Weights {
     /// What comes before the output matrix: the output norm, or for
     /// `qwen4exp` the head's hyper-connection mix of the streams
     /// (`(rows, streams * n_embd)` in, `(rows, n_embd)` out).
-    fn head_norm(&self, rows: &Tensor) -> Result<Tensor> {
+    fn head_norm(&self, rows: &Tensor, kernels: bool) -> Result<Tensor> {
         match (&self.output_norm, &self.hyper_head, &self.residual) {
             (Some(n), _, _) => ops::rms_norm(rows, n, self.cfg.rms_eps),
             (None, Some(head), Residual::Hyper { streams }) => {
-                head.mix(rows, *streams, self.cfg.rms_eps)
+                head.mix(rows, *streams, self.cfg.rms_eps, kernels)
             }
             _ => bail!("this model has neither an output norm nor a head mixer"),
         }
@@ -2033,7 +2077,7 @@ impl Weights {
     /// Test hook: the head mixer on `h`, `(rows, streams * n_embd)`, on the CPU.
     pub(crate) fn run_head(&self, h: &Tensor) -> Result<Tensor> {
         let h = self.move_to(h.clone(), Place::Cpu, self.out_place)?;
-        let y = self.head_norm(&h)?;
+        let y = self.head_norm(&h, false)?;
         self.move_to(y, self.out_place, Place::Cpu)
     }
 
@@ -2048,7 +2092,10 @@ impl Weights {
         let hc = self.hyper_of(layer, sub)?;
         let home = self.homes[layer];
         let h = self.move_to(h.clone(), Place::Cpu, home)?;
-        let (m, w) = hc.pre(&h, self.cfg.rms_eps)?;
+        let (m, w) = match hc.pre(&h, self.cfg.rms_eps, false)? {
+            (m, Inject::Weights(w)) => (m, w),
+            (_, Inject::Raw(_)) => bail!("run_hyper_pre: not a decode step"),
+        };
         Ok((
             self.move_to(m, home, Place::Cpu)?,
             self.move_to(w, home, Place::Cpu)?,
@@ -2068,7 +2115,7 @@ impl Weights {
         let hc = self.hyper_of(layer, sub)?;
         let home = self.homes[layer];
         let m = |t: &Tensor| self.move_to(t.clone(), Place::Cpu, home);
-        let out = hc.inject(&m(h)?, &m(y)?, &m(inject_w)?)?;
+        let out = hc.inject(&m(h)?, &m(y)?, &Inject::Weights(m(inject_w)?))?;
         self.move_to(out, home, Place::Cpu)
     }
 

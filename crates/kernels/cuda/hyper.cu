@@ -8,6 +8,8 @@
 // computed here (except the row stride of `post`, which is a column slice
 // of a wider matrix for more than one token); extern "C" entry points.
 //
+// No fused multiply-add (__fmul_rn, __fadd_rn): see the crate docs, "FMA".
+//
 // Limits the Rust launch checks (cuda/owned/qwen4.rs): counts > 0; a 1-D
 // grid of 1-D blocks covering every output element.
 
@@ -38,7 +40,7 @@ extern "C" __global__ void aie_hc_pre_gated_f32(
         const int64_t at = i0 + ih * n_embd + it * hc * n_embd;
         const float xv = x[at];
         const float wv = 1.0f / (1.0f + expf(-weights[at]));
-        sum += xv * wv;
+        sum = __fadd_rn(sum, __fmul_rn(xv, wv));
     }
 
     dst[i0 + it * n_embd] = scale * sum;
@@ -70,8 +72,5 @@ extern "C" __global__ void aie_hc_post_gated_f32(
     float p = post[idst + it * sp1];
     p = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * p))));
 
-    float sum = x[i0 + it * n_embd] * p;
-    sum += residual[ir];
-
-    dst[ir] = sum;
+    dst[ir] = __fadd_rn(__fmul_rn(x[i0 + it * n_embd], p), residual[ir]);
 }

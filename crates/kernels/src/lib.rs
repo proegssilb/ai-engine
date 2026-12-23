@@ -6,6 +6,31 @@
 //! crate is built without `cuda`, and for any input a kernel doesn't take
 //! (its limits are listed per function). The tests compare the two.
 //!
+//! # Bit-exact references
+//!
+//! On one GPU and build, two paths that run a decode step must give the same
+//! bits (tolerance is only for comparing across hardware). The sums depend on
+//! their order, so they do not get there by doing the same math: they launch
+//! the same PTX. The reference for aie-candle's owned decode path is candle's
+//! path under a test hook (`set_decode_reference`), which calls these kernels
+//! for every decode op that sums or fuses (no cuBLAS). Without the hook, as in
+//! production, candle's path runs candle's own ops, which are faster: a check
+//! of the math, not of the bits, and so is prefill, which uses other kernels.
+//!
+//! What the launches depend on is fixed by the input alone: rotation cosines
+//! and sines are made on the host (in f64) and read by the kernels, and the
+//! split of the decode attention's keys between blocks depends on the 256-key
+//! bucket only.
+//!
+//! # FMA
+//!
+//! nvcc fuses `a * b + c` into one rounding wherever it likes, which a
+//! rewrite elsewhere can't see. In the kernels of the Qwen4 and owned decode
+//! steps every multiply-add says which it is: `fmaf` where fused,
+//! `__fmul_rn` and `__fadd_rn` (never fused) where not. llama.cpp's flash
+//! attention and MMQ code is left to the compiler, so compare them only as
+//! the same PTX.
+//!
 //! # Where the `unsafe` is
 //!
 //! In two places only, both private and both with `SAFETY:` comments
@@ -36,10 +61,13 @@ pub use cuda::owned;
 #[cfg(feature = "cuda")]
 mod launch;
 mod moe;
+pub mod probe;
 pub mod qwen4;
 mod routing;
 
-pub use attention::{decode_attention, decode_attention_supported, prefill_attention};
+pub use attention::{
+    decode_attention, decode_attention_supported, decode_attention_takes, prefill_attention,
+};
 pub use moe::{moe_ffn, moe_prefill, moe_prefill_mmq};
 pub use routing::{Routing, set_reference_nudge, topk_softmax};
 

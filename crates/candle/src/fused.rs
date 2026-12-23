@@ -4,7 +4,8 @@
 //! `aie_kernels::moe_ffn` too; a prefill uses `aie_kernels::moe_prefill`, and
 //! candle's `moe_gemm_gguf` for what the kernels don't take.
 
-use candle_core::quantized::QTensor;
+use crate::ops;
+use candle_core::quantized::{QMatMul, QTensor};
 use candle_core::{D, DType, Result, Tensor};
 use candle_nn::{Activation, Linear, Module};
 use std::sync::Arc;
@@ -37,11 +38,17 @@ pub(crate) struct FusedMoe {
 impl FusedMoe {
     /// `xs` is `[tokens, width]`; `is_prefill` picks `moe_gemm_gguf`'s
     /// many-rows kernel.
-    pub fn forward(&self, xs: &Tensor, is_prefill: bool) -> Result<Tensor> {
+    pub fn forward(&self, xs: &Tensor, is_prefill: bool, kernels: bool) -> Result<Tensor> {
         let (num_tokens, hidden_dim) = xs.dims2()?;
         let original_dtype = xs.dtype();
         let xs = xs.to_dtype(DType::F32)?;
-        let logits = self.gate.forward(&xs)?;
+        let logits = if kernels {
+            // the owned path's router launch, not cuBLAS
+            let router = QMatMul::Tensor(self.gate.weight().clone());
+            ops::matvec(&router, &xs, true)?
+        } else {
+            self.gate.forward(&xs)?
+        };
         let routing =
             aie_kernels::topk_softmax(&logits, self.num_experts_per_tok, self.norm_topk_prob)?;
         // Our own kernels (they are SiLU-gated): four launches for a few

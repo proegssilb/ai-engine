@@ -9,7 +9,7 @@
 //! bucket and replays it.
 //!
 //! Per token, the host does: dequantize the embedding row (as the candle
-//! path), compute the rotation row, upload `[embedding | cos | sin]` and
+//! path), compute the rotation rows, upload `[embedding | cos | sin]` and
 //! `[slot, len, rows...]` into fixed device slots (two copies), replay the
 //! graph and read the logits back (one copy). The kernels see nothing that
 //! changes by value from token to token: the position's data are in the
@@ -19,7 +19,9 @@
 //!
 //! Active only when `AIE_OWNED_DECODE=1`, on one GPU with every layer and
 //! expert resident, for batches of one sequence adding one token, and for
-//! a Qwen 3 MoE model; every other step is the candle path, unchanged. What
+//! a Qwen 3 MoE or `qwen4exp` model (the latter's parts are in
+//! `owned_qwen4.rs`: recurrent state, sparse attention, PLE); every other
+//! step is the candle path, unchanged. What
 //! is launched, and in which order, is `crate::owned_steps`' list; a model
 //! with a block that has no step there is off, with the reason printed. The
 //! KV pool and the sequence's bookkeeping stay the source of truth: this
@@ -28,13 +30,19 @@
 //!
 //! This is a child module of `weights` (to read its private types).
 
+#[path = "owned_qwen4.rs"]
+mod qwen4;
+
 use super::{Arch, Device, Place, QMatMul, Weights};
 use crate::blocks::Sublayer;
 use crate::blocks::attention::{Attention, Qkv};
 use crate::blocks::moe::FusedMoeFfn;
+use crate::blocks::moe_shared::MoeShared;
+use crate::blocks::ple::{Ple, ngram_rows};
 use crate::fused::FusedMoe;
 use crate::kv::{BlockPool, SeqKv};
 use crate::owned_steps::{self, Op, Planned, Resid, StepKind};
+use crate::owned_util::BUCKET;
 use crate::owned_util::{Lru, Switch, check_slots};
 use aie_kernels::owned::{self, AttnPlan, AttnScratch, Graph, MoeScratch};
 use candle_core::cuda::cudarc::driver::CudaSlice;
@@ -46,15 +54,33 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Keys per bucket (the attention kernels' padding).
-const BUCKET: usize = 256;
 /// The longest context the buffers are made for unless `AIE_OWNED_MAX_CTX`
-/// says otherwise; longer sequences run on candle's path.
+/// says otherwise (for `qwen4exp`: unless the model's file or that says
+/// otherwise); longer sequences run on candle's path.
 const DEFAULT_MAX_CTX: usize = 32 * 1024;
 /// The most graphs kept (one per pool and bucket); the least recently used
 /// goes first. The cap is the context's buckets, up to this.
 const MAX_GRAPHS: usize = 128;
 /// Failed captures tolerated before graphs are given up for good.
 const MAX_CAPTURE_FAILURES: u8 = 3;
+
+/// Whether steps are recorded into graphs and replayed (a test turns it off
+/// to run the same launches directly).
+static GRAPHS: Switch = Switch::new();
+
+/// Graph replays so far, in this process.
+static REPLAYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many owned steps ran by replaying a graph (for tests).
+pub fn owned_graph_replays() -> u64 {
+    REPLAYS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// With `Some(false)`, run every owned step's launches directly, with no
+/// graph (`None`: the default, graphs). For tests that compare the two.
+pub fn set_owned_graphs(on: Option<bool>) {
+    GRAPHS.set(on);
+}
 
 /// `AIE_OWNED_DECODE=1` (read once), or what [`set_owned_decode`] says.
 static ASKED: Switch = Switch::new();
@@ -121,9 +147,7 @@ impl Owned {
             Ok(exec) => {
                 eprintln!(
                     "aie-candle: owned decode is on (GPU {}, {} layers, graphs per {BUCKET}-key bucket, up to {} keys)",
-                    exec.plan.ordinal,
-                    w.cfg.n_layer,
-                    exec.max_pad()
+                    exec.plan.ordinal, w.cfg.n_layer, exec.arena.max_keys
                 );
                 *state = State::On(Box::new(exec));
                 self.status.store(ON, Ordering::Release);
@@ -162,11 +186,16 @@ impl Owned {
             return Ok(None);
         };
         let start = kv.len();
-        if !exec.accepts(w, pool, start) {
+        if !exec.accepts(w, pool, kv, start) {
             return Ok(None);
         }
-        let logits = exec.run(w, pool, kv, token, want_logits)?;
-        pool.mark_written(kv, start + 1);
+        let logits = exec.run(w, pool, kv, token, want_logits).inspect_err(|_| {
+            // whatever of the step was queued still writes the sequence's
+            // state and KV rows: let it finish before the caller frees them
+            let _ = exec.plan.dev.cuda_stream().synchronize();
+        })?;
+        // the length, and the recurrent state the graph updated in place
+        pool.finish_step(kv, start + 1);
         STEPS.fetch_add(1, Ordering::Relaxed);
         Ok(Some(logits))
     }
@@ -178,6 +207,8 @@ struct Plan {
     ordinal: usize,
     /// The whole step, in launch order.
     program: Vec<Planned>,
+    /// What a `qwen4exp` model needs beyond that.
+    q4: Option<qwen4::Model>,
 }
 
 impl Plan {
@@ -186,8 +217,8 @@ impl Plan {
         let c = &w.cfg;
         // first, so that a model with other blocks says which
         let steps = owned_steps::steps(&w.layers)?;
-        if c.arch != Arch::Qwen3Moe {
-            return Err("the model is not qwen3moe".into());
+        if !matches!(c.arch, Arch::Qwen3Moe | Arch::Qwen4Exp) {
+            return Err("the model is not qwen3moe or qwen4exp".into());
         }
         if c.rope_interleaved
             || c.sliding_window.is_some()
@@ -212,6 +243,15 @@ impl Plan {
         let Device::Cuda(dev) = w.device(Place::Cuda(ordinal)) else {
             return Err("the GPU's device is not CUDA".into());
         };
+        if c.arch == Arch::Qwen4Exp {
+            let q4 = qwen4::check(w, &steps, ordinal)?;
+            return Ok(Plan {
+                dev: dev.clone(),
+                ordinal,
+                program: owned_steps::program(&steps, c.n_layer),
+                q4: Some(q4),
+            });
+        }
         if !aie_kernels::decode_attention_supported(
             w.device(Place::Cuda(ordinal)),
             c.n_head,
@@ -232,6 +272,7 @@ impl Plan {
             layer: il,
             sub,
             kind,
+            ..
         } in &steps
         {
             let sublayer = &w.layers[il].sublayers[sub];
@@ -272,6 +313,10 @@ impl Plan {
                         return Err(format!("layer {il}: the experts' types or shapes"));
                     }
                 }
+                // (`steps` makes these for qwen4exp's layers only)
+                StepKind::MoeShared | StepKind::DeltaNet | StepKind::Qsa { .. } | StepKind::Ple => {
+                    return Err(format!("layer {il}: a Qwen 4 block"));
+                }
             }
         }
         if !quant(&w.output, w.output_rows(), c.n_embd) {
@@ -284,6 +329,7 @@ impl Plan {
             dev: dev.clone(),
             ordinal,
             program: owned_steps::program(&steps, c.n_layer),
+            q4: None,
         })
     }
 }
@@ -293,7 +339,7 @@ struct Arena {
     /// Residual stream, in and out of each layer (layers alternate).
     h_a: CudaSlice<f32>,
     h_b: CudaSlice<f32>,
-    /// Inputs, uploaded per token: `[embedding | cos | sin]` and
+    /// Inputs, uploaded per token: `[embedding | PLE rows | rotation rows]` and
     /// `[slot, len, rows...]`.
     f_in: CudaSlice<f32>,
     u_in: CudaSlice<u32>,
@@ -310,8 +356,12 @@ struct Arena {
     h_mid: CudaSlice<f32>,
     moe_out: CudaSlice<f32>,
     logits: CudaSlice<f32>,
-    attn_scratch: AttnScratch,
+    /// `None` for a model without attention of any kind.
+    attn_scratch: Option<AttnScratch>,
     moe: MoeScratch,
+    q4: Option<qwen4::Buffers>,
+    /// The most keys a step here has, and that rounded up to a bucket.
+    max_keys: usize,
     max_pad: usize,
 }
 
@@ -323,20 +373,40 @@ impl Arena {
         // sized by the longest context asked for, not by any pool: what a
         // pool's size changes (the rows' extent) is an argument of the
         // launches, which graphs are recorded per pool for
-        let max_ctx = std::env::var("AIE_OWNED_MAX_CTX")
+        // (Qwen 4's sparse attention reads no more keys the longer the
+        // context gets, so only small buffers grow with it)
+        let model_ctx = c.qwen4.as_ref().and_then(|q| q.context_length);
+        let max_keys = std::env::var("AIE_OWNED_MAX_CTX")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
+            .or(model_ctx)
             .unwrap_or(DEFAULT_MAX_CTX)
             .max(1);
-        let max_pad = max_ctx.next_multiple_of(BUCKET);
+        let max_pad = max_keys.next_multiple_of(BUCKET);
+        // the most keys the attention reads
+        let attend_pad = plan
+            .q4
+            .as_ref()
+            .and_then(|q| q.qsa)
+            .map_or(max_pad, |q| max_pad.min(q.attend_pad()));
+        let attention = plan.q4.as_ref().is_none_or(|q| q.qsa.is_some());
+        // the residual stream, and the input upload before cos and sin
+        let width = plan.q4.as_ref().map_or(c.n_embd, |q| q.wide(c.n_embd));
+        let ples = plan.q4.as_ref().map_or(0, |q| q.ple_layers.len());
+        let u_head = plan.q4.as_ref().map_or(2, |q| q.u_head());
+        // the rotation rows of the upload: see `Exec::run`
+        let rope_len = match plan.q4.as_ref().map(|q| q.qsa) {
+            None => c.head_dim,
+            Some(qsa) => qsa.map_or(0, |q| q.rope_len()),
+        };
         let (q_dim, kv_dim) = (c.n_head * c.head_dim, c.n_head_kv * c.head_dim);
         let rows = w.output_rows();
         let f = |n: usize| dev.alloc_zeros::<f32>(n).map_err(e);
         Ok(Arena {
-            h_a: f(c.n_embd)?,
-            h_b: f(c.n_embd)?,
-            f_in: f(c.n_embd + c.head_dim)?,
-            u_in: dev.alloc_zeros::<u32>(2 + max_pad).map_err(e)?,
+            h_a: f(width)?,
+            h_b: f(width)?,
+            f_in: f(width + ples * c.n_embd + rope_len)?,
+            u_in: dev.alloc_zeros::<u32>(u_head + max_pad).map_err(e)?,
             x: f(c.n_embd)?,
             xq: dev
                 .alloc_zeros::<u8>(owned::q8_1_bytes(c.n_embd.max(q_dim)))
@@ -352,10 +422,20 @@ impl Arena {
             h_mid: f(c.n_embd)?,
             moe_out: f(c.n_embd)?,
             logits: f(rows)?,
-            attn_scratch: AttnScratch::new(dev, c.n_head, c.n_head_kv, c.head_dim, max_pad)
-                .map_err(e)?,
+            attn_scratch: if attention {
+                let s = AttnScratch::new(dev, c.n_head, c.n_head_kv, c.head_dim, attend_pad);
+                Some(s.map_err(e)?)
+            } else {
+                None
+            },
             moe: MoeScratch::new(dev, c.n_embd, c.n_ff_exp, c.n_expert, c.n_expert_used)
                 .map_err(e)?,
+            q4: plan
+                .q4
+                .as_ref()
+                .map(|q| qwen4::Buffers::new(dev, w, q, max_pad))
+                .transpose()?,
+            max_keys,
             max_pad,
         })
     }
@@ -365,9 +445,10 @@ impl Arena {
 struct Exec {
     plan: Plan,
     arena: Arena,
-    /// A graph per (pool, bucket), with the plan it was recorded with. A
-    /// graph points into one pool's tensors and bakes in its extent.
-    graphs: Lru<(u64, usize), (Graph, AttnPlan)>,
+    /// A graph per (pool, bucket, state slot). A graph points into one
+    /// pool's tensors and bakes in its extent, and into one sequence's slot
+    /// of the pool's state (0 for a model without state).
+    graphs: Lru<(u64, usize, usize), Graph>,
     /// Whether any step has run yet (the first runs eagerly, loading every
     /// module, before anything is captured).
     warm: bool,
@@ -380,10 +461,26 @@ struct Exec {
     rows_host: Vec<u32>,
 }
 
+/// What an op's launches read besides the buffers.
+struct Ctx<'a> {
+    w: &'a Weights,
+    pool: &'a BlockPool,
+    kv: &'a SeqKv,
+    dev: &'a CudaDevice,
+    /// The step's bucket: the keys of the context, padded (0 without
+    /// attention).
+    total_pad: usize,
+}
+
+/// The bucket's attention plan, for a model with attention.
+type AttnPlanOpt<'a> = Option<&'a AttnPlan>;
+
 impl Exec {
     fn new(w: &Weights, plan: Plan) -> std::result::Result<Exec, String> {
         let arena = Arena::new(w, &plan)?;
-        let cap = (arena.max_pad / BUCKET).clamp(1, MAX_GRAPHS);
+        // one sequence's state slot at a time, mostly: room for a few
+        let slots = if plan.q4.is_some() { 4 } else { 1 };
+        let cap = (arena.max_pad / BUCKET * slots).clamp(1, MAX_GRAPHS);
         Ok(Exec {
             plan,
             arena,
@@ -394,10 +491,6 @@ impl Exec {
             noted: HashSet::new(),
             rows_host: Vec::new(),
         })
-    }
-
-    fn max_pad(&self) -> usize {
-        self.arena.max_pad
     }
 
     /// Say `msg` once per `key`.
@@ -412,14 +505,12 @@ impl Exec {
 
     /// Whether this step (the token at position `start` of a sequence in
     /// `pool`) can run on the owned path; says why once when it cannot.
-    fn accepts(&mut self, w: &Weights, pool: &BlockPool, start: usize) -> bool {
-        // recurrent state has no owned step yet (and such a model is off
-        // before it gets here)
-        if pool.has_state() {
+    fn accepts(&mut self, w: &Weights, pool: &BlockPool, kv: &SeqKv, start: usize) -> bool {
+        if pool.has_state() && (self.plan.q4.is_none() || pool.state_slot(kv).is_none()) {
             return false;
         }
-        if start + 1 > self.arena.max_pad {
-            let max = self.arena.max_pad;
+        if start + 1 > self.arena.max_keys {
+            let max = self.arena.max_keys;
             self.note((0, "context"), || {
                 format!("the context passed {max} keys (AIE_OWNED_MAX_CTX)")
             });
@@ -450,48 +541,141 @@ impl Exec {
         &mut self,
         w: &Weights,
         pool: &BlockPool,
-        kv: &SeqKv,
+        kv: &mut SeqKv,
         token: u32,
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>> {
         let c = &w.cfg;
         let dev = self.plan.dev.clone();
-        let arena = &mut self.arena;
         let start = kv.len();
         let keys = start + 1;
-        let total_pad = keys.next_multiple_of(BUCKET);
-        let key = (pool.id(), total_pad);
+        let attention = self.arena.attn_scratch.is_some();
+        let total_pad = if attention {
+            keys.next_multiple_of(BUCKET)
+        } else {
+            0
+        };
+        let key = (pool.id(), total_pad, pool.state_slot(kv).unwrap_or(0));
 
-        // inputs: [embedding | cos | sin] and [slot, len, rows...]
-        let mut f_host = w.embed(&[token])?.flatten_all()?.to_vec1::<f32>()?;
-        let (cos, sin) = crate::ops::rope_row(start, c.head_dim, c.rope_base, c.rope_scale, None);
-        f_host.extend(cos);
-        f_host.extend(sin);
+        // inputs: [embedding | PLE rows | cos and sin rows] and
+        // [slot, len, (indexer step), rows...]
+        let embd = w.embed(&[token])?.flatten_all()?.to_vec1::<f32>()?;
+        // every stream starts as the embedding
+        let streams = self
+            .plan
+            .q4
+            .as_ref()
+            .map_or(1, |q| q.wide(c.n_embd) / c.n_embd);
+        let mut f_host = embd.repeat(streams);
+        // the PLE layers' n-gram rows, hashed and read from the file here
+        let mut new_prev = Vec::new();
+        for &il in self.plan.q4.iter().flat_map(|q| &q.ple_layers) {
+            let ple = w.layers[il]
+                .find::<Ple>()
+                .ok_or_else(|| candle_core::Error::msg("owned decode: a PLE layer lost PLE"))?;
+            let prev = pool.state_ids(kv, il, "ple_prev")?;
+            let (rows, next) = ngram_rows(&ple.params, prev, &[token], start);
+            new_prev.push((il, next));
+            let emb = ple.table.read_rows(&rows, &Device::Cpu)?;
+            f_host.extend(emb.flatten_all()?.to_vec1::<f32>()?);
+        }
+        // the rotation rows, `rope_row`'s of the candle path
+        let mut row = |position: usize, dim: usize| {
+            let (cos, sin) = crate::ops::rope_row(position, dim, c.rope_base, c.rope_scale, None);
+            f_host.extend(cos);
+            f_host.extend(sin);
+        };
+        match self.plan.q4.as_ref().map(|q| q.qsa) {
+            None => row(start, c.head_dim),
+            // QSA: the head's keys, the indexer's queries, and the indexer's
+            // key of the block this token completes, at its first position
+            Some(Some(q)) => {
+                let complete = (start + 1).is_multiple_of(q.ratio);
+                let first = if complete { start + 1 - q.ratio } else { 0 };
+                row(start, q.rot);
+                row(start, q.index_rot);
+                row(first, q.index_rot);
+            }
+            Some(None) => {}
+        }
+
+        let slot = pool.slot_of(kv, start);
         self.rows_host.clear();
-        self.rows_host.push(pool.slot_of(kv, start));
+        self.rows_host.push(slot);
         self.rows_host.push(keys as u32);
-        self.rows_host
-            .extend(pool.gather_slots(kv, keys, total_pad));
+        // the pool rows the step writes or reads
+        let mut touched = vec![slot];
+        if let Some(q) = &self.plan.q4 {
+            // the indexer's step: [slot, pooled row, the block's slots]; a
+            // block is pooled by the token completing it
+            self.rows_host.push(slot);
+            let ratio = q.qsa.map_or(0, |d| d.ratio);
+            let complete = ratio > 0 && keys.is_multiple_of(ratio);
+            let mut block = vec![slot; ratio];
+            let mut row = u32::MAX;
+            if complete {
+                let first = keys - ratio;
+                for (i, b) in block.iter_mut().enumerate() {
+                    *b = pool.slot_of(kv, first + i);
+                }
+                touched.extend(&block);
+                if let Some((t, stride)) = self
+                    .plan
+                    .program
+                    .iter()
+                    .find(|p| p.op == Op::IndexStore)
+                    .and_then(|p| pool.pooled_tensor(p.layer))
+                {
+                    row = slot / stride as u32;
+                    check_slots([row], t.dim(0)?).map_err(candle_core::Error::msg)?;
+                }
+            }
+            self.rows_host.push(row);
+            self.rows_host.extend(block);
+        }
+        if attention {
+            let rows = pool.gather_slots(kv, keys, total_pad);
+            touched.extend(&rows);
+            self.rows_host.extend(rows);
+        }
         // the kernels skip a row outside the pool without a word
-        check_slots(
-            self.rows_host
-                .iter()
-                .skip(2)
-                .copied()
-                .chain(self.rows_host.first().copied()),
-            pool.capacity(),
-        )
-        .map_err(candle_core::Error::msg)?;
-        dev.memcpy_htod(&f_host, &mut arena.f_in)?;
-        dev.memcpy_htod(&self.rows_host, &mut arena.u_in.slice_mut(0..2 + total_pad))?;
+        check_slots(touched, pool.capacity()).map_err(candle_core::Error::msg)?;
+        let arena = &mut self.arena;
+        dev.memcpy_htod(&f_host, &mut arena.f_in.slice_mut(0..f_host.len()))?;
+        dev.memcpy_htod(
+            &self.rows_host,
+            &mut arena.u_in.slice_mut(0..self.rows_host.len()),
+        )?;
 
-        if self.capture_failures < MAX_CAPTURE_FAILURES && self.warm {
+        let cx = Ctx {
+            w,
+            pool,
+            kv,
+            dev: &dev,
+            total_pad,
+        };
+        let qsa = self.plan.q4.as_ref().and_then(|q| q.qsa);
+        // past the dense length the attention reads a choice of at most that
+        // many keys: its plan is the same for every such bucket
+        let attend_keys = qsa.map_or(keys, |q| keys.min(q.dense_keys));
+        if qsa.is_some_and(|q| q.selects(total_pad)) {
+            // not while a graph is being captured
+            owned::load_select_kernels(&dev)?;
+        }
+        let attn_plan = |a: &Arena| -> Result<Option<AttnPlan>> {
+            a.attn_scratch
+                .as_ref()
+                .map(|s| s.plan(attend_keys))
+                .transpose()
+        };
+        if GRAPHS.get(|| true) && self.capture_failures < MAX_CAPTURE_FAILURES && self.warm {
             if !self.graphs.contains(&key) {
-                let plan = arena.attn_scratch.plan(&dev, keys)?;
-                let recorded = owned::capture(&dev, || record(w, pool, arena, &self.plan, &plan));
+                let plan = attn_plan(arena)?;
+                let recorded =
+                    owned::capture(&dev, || record(&cx, arena, &self.plan, plan.as_ref()));
                 match recorded {
                     Ok(g) => {
-                        self.graphs.insert(key, (g, plan));
+                        self.graphs.insert(key, g);
                     }
                     Err(e) => {
                         self.capture_failures += 1;
@@ -507,24 +691,29 @@ impl Exec {
                     }
                 }
             }
-            if let Some((g, _)) = self.graphs.get(&key) {
+            if let Some(g) = self.graphs.get(&key) {
                 g.launch()?;
+                REPLAYS.fetch_add(1, Ordering::Relaxed);
             } else {
-                let plan = arena.attn_scratch.plan(&dev, keys)?;
-                record(w, pool, arena, &self.plan, &plan)?;
+                let plan = attn_plan(arena)?;
+                record(&cx, arena, &self.plan, plan.as_ref())?;
             }
         } else {
-            let plan = arena.attn_scratch.plan(&dev, keys)?;
-            record(w, pool, arena, &self.plan, &plan)?;
+            let plan = attn_plan(arena)?;
+            record(&cx, arena, &self.plan, plan.as_ref())?;
             self.warm = true;
         }
-        if want_logits {
-            Ok(Some(dev.clone_dtoh(&arena.logits)?))
+        let logits = if want_logits {
+            Some(dev.clone_dtoh(&arena.logits)?)
         } else {
             // the host buffers above are reused by the next step
             dev.cuda_stream().synchronize().w()?;
-            Ok(None)
+            None
+        };
+        for (il, prev) in new_prev {
+            pool.set_state_ids(kv, il, "ple_prev", &prev)?;
         }
+        Ok(logits)
     }
 }
 
@@ -532,7 +721,12 @@ impl Exec {
 /// kernels read.
 fn check_pool(w: &Weights, plan: &Plan, pool: &BlockPool) -> std::result::Result<(), String> {
     let c = &w.cfg;
-    for il in 0..c.n_layer {
+    // the layers that read and write the pool
+    let kv_layers = plan.program.iter().filter_map(|p| match p.op {
+        Op::Attend | Op::QsaAttend => Some(p.layer),
+        _ => None,
+    });
+    for il in kv_layers {
         let (k, v) = pool.layer(il);
         let ok = |t: &Tensor| {
             t.dtype() == candle_core::DType::F16
@@ -544,24 +738,43 @@ fn check_pool(w: &Weights, plan: &Plan, pool: &BlockPool) -> std::result::Result
             return Err("this KV pool is not f16 on the GPU".into());
         }
     }
+    // the sparse-attention layers' indexer caches
+    for p in &plan.program {
+        if p.op != Op::IndexStore {
+            continue;
+        }
+        let ok = |t: &Tensor| {
+            t.dtype() == candle_core::DType::F16
+                && t.is_contiguous()
+                && t.device().same_device(w.device(Place::Cuda(plan.ordinal)))
+        };
+        let caches = pool.aux_tensor(p.layer).zip(pool.pooled_tensor(p.layer));
+        if !caches.is_some_and(|(aux, (pooled, _))| ok(aux) && ok(pooled)) {
+            return Err("this pool's indexer caches are not f16 on the GPU".into());
+        }
+    }
     Ok(())
 }
 
 /// The whole step as launches into the arena: `plan.program`, op by op.
 /// Allocates nothing on the GPU, copies nothing and waits for nothing, so it
 /// can be captured.
-fn record(
-    w: &Weights,
-    pool: &BlockPool,
-    a: &mut Arena,
-    plan: &Plan,
-    attn_plan: &AttnPlan,
-) -> Result<()> {
+fn record(cx: &Ctx<'_>, a: &mut Arena, plan: &Plan, attn_plan: AttnPlanOpt<'_>) -> Result<()> {
+    let (w, pool) = (cx.w, cx.pool);
     let dev = &plan.dev;
     let c = &w.cfg;
     let (n_embd, hd) = (c.n_embd, c.head_dim);
     let (q_dim, kv_dim) = (c.n_head * hd, c.n_head_kv * hd);
-    for &Planned { layer: il, sub, op } in &plan.program {
+    for &planned in &plan.program {
+        let Planned { layer: il, sub, op } = planned;
+        // qwen4exp's ops, its head's matrix included; it shares the three
+        // below that are any model's
+        if let Some(q4) = &plan.q4
+            && !matches!(op, Op::QuantizeInput | Op::Experts | Op::QuantizeHead)
+        {
+            qwen4::record_op(cx, q4, a, attn_plan, planned)?;
+            continue;
+        }
         // the sublayer whose weights the op reads (the head ops have none)
         let sublayer = || -> Result<&Sublayer> {
             w.layers
@@ -678,7 +891,10 @@ fn record(
             }
             Op::Attend => {
                 let (k_pool, v_pool) = pool.layer(il);
-                a.attn_scratch.attend(
+                let (Some(scratch), Some(attn_plan)) = (a.attn_scratch.as_mut(), attn_plan) else {
+                    bail!("owned decode: no attention buffers");
+                };
+                scratch.attend(
                     dev,
                     attn_plan,
                     a.q16.as_view(),
@@ -770,6 +986,7 @@ fn record(
                     n_embd,
                 )?;
             }
+            other => bail!("owned decode: {other:?} is not an op of this model"),
         }
     }
     Ok(())
@@ -787,9 +1004,13 @@ fn attention(sublayer: &Sublayer) -> std::result::Result<&Attention, String> {
 /// The experts of a sublayer planned as experts, as the kernels read them
 /// (the fused block: the experts are on a GPU).
 fn experts(sublayer: &Sublayer) -> std::result::Result<&FusedMoe, String> {
-    sublayer
-        .block
-        .as_any()
+    let block = sublayer.block.as_any();
+    // qwen4exp's routed experts are inside the block with the shared one
+    let block = match block.downcast_ref::<MoeShared>() {
+        Some(m) => m.routed.as_any(),
+        None => block,
+    };
+    block
         .downcast_ref::<FusedMoeFfn>()
         .map(|b| &b.moe)
         .ok_or_else(|| format!("owned decode unsupported: {}", sublayer.block.kind()))

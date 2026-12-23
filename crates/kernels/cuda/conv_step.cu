@@ -11,6 +11,8 @@
 // per channel: a thread reads and writes only its own column, so the update
 // in place needs no synchronization.
 //
+// No fused multiply-add (__fmul_rn, __fadd_rn): see the crate docs, "FMA".
+//
 // Limits the Rust launch checks: K >= 2, dilation >= 1, channels > 0; a 1-D
 // grid of 1-D blocks covering every channel.
 
@@ -32,9 +34,9 @@ extern "C" __global__ void aie_conv_step_f32(const float * x,       // [channels
     const float now = x[c];
     float sum = 0.0f;
     for (int t = 0; t < K - 1; t++) {
-        sum += wc[t] * hist[(int64_t) t * dilation * channels + c];
+        sum = __fadd_rn(sum, __fmul_rn(wc[t], hist[(int64_t) t * dilation * channels + c]));
     }
-    sum += wc[K - 1] * now;
+    sum = __fadd_rn(sum, __fmul_rn(wc[K - 1], now));
     out[c] = apply_silu ? sum / (1.0f + expf(-sum)) : sum;
 
     for (int r = 0; r + 1 < rows; r++) {

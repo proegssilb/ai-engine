@@ -13,6 +13,7 @@
 //! in place**; they may be views into a larger buffer. The launches into
 //! caller-owned buffers, for a recorded step, are in [`crate::owned`].
 
+use candle_core::quantized::QMatMul;
 use candle_core::{Result, Tensor};
 
 /// The head sizes [`gdn`] has a kernel for.
@@ -63,6 +64,21 @@ pub fn index_store_supported(key_length: usize, ratio: usize, rope_dim: usize) -
         && (1..=INDEX_MAX_RATIO).contains(&ratio)
 }
 
+/// The most query heads of [`index_score`].
+pub const INDEX_MAX_HEADS: usize = 64;
+
+/// Whether [`index_score`] takes these.
+pub fn index_score_supported(heads: usize, key_length: usize, ratio: usize) -> bool {
+    (1..=INDEX_MAX_HEADS).contains(&heads)
+        && (1..=ROPE_MAX_HEAD_DIM).contains(&key_length)
+        && (1..=INDEX_MAX_RATIO).contains(&ratio)
+}
+
+/// Whether [`block_select`] takes these.
+pub fn block_select_supported(ratio: usize, slots: usize) -> bool {
+    (1..=INDEX_MAX_RATIO).contains(&ratio) && (1..=1 << 20).contains(&slots)
+}
+
 /// An elementwise step; see [`elementwise`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Op {
@@ -78,6 +94,9 @@ pub enum Op {
     AddMulSigmoid,
     /// `softplus(a + b) * c`
     SoftplusScale,
+    /// `a * sigmoid(sign(z) * sqrt(max(|z|, 1e-6)))` with `z = c * s`, `c`
+    /// one value and `sign(0) = 0`: PLE's gate from a stream's dot product
+    MulSignedSqrtGate(f32),
 }
 
 impl Op {
@@ -86,7 +105,7 @@ impl Op {
         match self {
             Op::SiluScaled(_) | Op::SigmoidScaled(_) => 1,
             Op::SiluMul | Op::MulSigmoid => 2,
-            Op::AddMulSigmoid | Op::SoftplusScale => 3,
+            Op::AddMulSigmoid | Op::SoftplusScale | Op::MulSignedSqrtGate(_) => 3,
         }
     }
 }
@@ -101,7 +120,9 @@ macro_rules! fused {
         pub fn $name($($arg: $ty),*) -> Fused<$out> {
             #[cfg(feature = "cuda")]
             if crate::enabled() {
-                return crate::cuda::owned::tensor::$name($($arg),*);
+                return crate::probe::run(stringify!($name), &[$(&$arg),*], || {
+                    crate::cuda::owned::tensor::$name($($arg),*)
+                });
             }
             let _ = ($($arg),*);
             Ok(None)
@@ -157,9 +178,11 @@ fused! {
 fused! {
     /// Rotate the first `rope_dim` values of each head of `x`, `(tokens,
     /// heads, head_dim)`, pairing `j` with `j + rope_dim / 2`, by the angle
-    /// `position * scale * base^(-2j / rope_dim)`; the rest is copied.
-    /// `positions` is `(tokens)`, `U32`. See [`rope_partial_supported`].
-    rope_partial(x: &Tensor, positions: &Tensor, rope_dim: usize, base: f32, scale: f32) -> Tensor
+    /// whose cosine and sine are `cos[t, j]` and `sin[t, j]` (`(tokens,
+    /// rope_dim / 2)` F32) for token `t`; the rest is copied. The host makes
+    /// the table (in f64), so both decode paths rotate alike. See
+    /// [`rope_partial_supported`].
+    rope_partial(x: &Tensor, cos: &Tensor, sin: &Tensor, rope_dim: usize) -> Tensor
 }
 
 fused! {
@@ -167,13 +190,48 @@ fused! {
     /// (`(key_length)`) goes, rounded to f16, to row `step[0]` of `aux`
     /// (`(rows, key_length)`, F16). When `step[1]` is a row of `pooled`
     /// (`(pooled_rows, key_length)`, F16), that row gets the pooled key of
-    /// the block this token completes: the mean of the `aux` rows `step[3..3
+    /// the block this token completes: the mean of the `aux` rows `step[2..2
     /// + ratio]` (the block's tokens, this one among them), RMS-normed times
-    /// `norm`, rotated like [`rope_partial`] to position `step[2]`, rounded to
-    /// f16. `step` is `U32` of `3 + ratio` values; a `step[1]` past the end
+    /// `norm`, rotated like [`rope_partial`] by `cos` and `sin` (`rope_dim /
+    /// 2` values each, the rotation of the block's first position), rounded to
+    /// f16. `step` is `U32` of `2 + ratio` values; a `step[1]` past the end
     /// (`u32::MAX`) means no block is complete. See
     /// [`index_store_supported`].
-    index_store(key: &Tensor, step: &Tensor, norm: &Tensor, aux: &Tensor, pooled: &Tensor, ratio: usize, rope_dim: usize, base: f32, scale: f32, eps: f32) -> ()
+    index_store(key: &Tensor, step: &Tensor, norm: &Tensor, aux: &Tensor, pooled: &Tensor, ratio: usize, cos: &Tensor, sin: &Tensor, eps: f32) -> ()
+}
+
+fused! {
+    /// `w * x[r]` for each row of `x`, `(rows, cols)` F32, `w` `(out, cols)`
+    /// (quantized, or f32/f16/bf16 taken as f32): `(rows, out)`, with the
+    /// launches of the owned decode path (`quantize_q8_1` and
+    /// `mul_mat_vec_*_q8_1`, or `aie_owned_matvec_f32`), one row at a time.
+    /// Candle's own quantized matmul is other code and cuBLAS sums in an
+    /// order of its own, so a decode step that must give the owned path's
+    /// bits uses this.
+    matvec(w: &QMatMul, x: &Tensor) -> Tensor
+}
+
+fused! {
+    /// The indexer's scores, `(n_blocks)`, of one query `q`
+    /// (`(heads, key_length)`, normed and rotated): `sum_h max(q_h . k_b, 0)
+    /// / sqrt(key_length)` for block `b` of a sequence whose position `p` is
+    /// in pool row `rows[p]` (`U32`, at least `n_blocks * ratio` values) and
+    /// whose length is `lens` (`U32`, one value). `k_b` is row
+    /// `rows[(b + 1) * ratio - 1] / stride` of `pooled` (`(pooled_rows,
+    /// key_length)`, F16). Blocks past `lens / ratio` score 0. See
+    /// [`index_score_supported`].
+    index_score(q: &Tensor, pooled: &Tensor, rows: &Tensor, lens: &Tensor, n_blocks: usize, ratio: usize, stride: usize) -> Tensor
+}
+
+fused! {
+    /// The positions one query attends to, as pool rows: of the `lens /
+    /// ratio` complete blocks of `scores` (`(n_blocks)`), the `slots` best,
+    /// the lower block winning a tie, then the unfinished block, as QSA's
+    /// candle `select` picks them. Returns `(rows, n)`: `rows[p]` for the
+    /// kept positions `p` in ascending order, then zeros, `slots * ratio +
+    /// ratio - 1` values, and their number (one value), both `U32`. See
+    /// [`block_select_supported`].
+    block_select(scores: &Tensor, rows: &Tensor, lens: &Tensor, ratio: usize, slots: usize) -> (Tensor, Tensor)
 }
 
 fused! {

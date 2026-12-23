@@ -184,6 +184,7 @@ impl Residual {
                     None => h.clone(),
                 };
                 cx.timing.lap(Phase::Other, w.device(home));
+                let x = w.nudged_input(x, cx.il, sub.block.kind(), cx.spans[0].start)?;
                 // a hybrid layer's block is elsewhere: send the input there
                 let x = w.move_to(x, home, sub.place)?;
                 let y = sub.block.forward(&x, cx)?;
@@ -200,13 +201,15 @@ impl Residual {
                 // the mix (and its inject weights) is computed at the home
                 let (x, inject_w) = match &sub.hyper {
                     Some(hc) => {
-                        let (mixed, inject_w) = hc.pre(&h, eps)?;
+                        let kernels = cx.kernels(&h);
+                        let (mixed, inject_w) = hc.pre(&h, eps, kernels)?;
                         (mixed, Some(inject_w))
                     }
                     // a full-residual block reads the streams as they are
                     None => (h.clone(), None),
                 };
                 cx.timing.lap(Phase::Other, w.device(home));
+                let x = w.nudged_input(x, cx.il, sub.block.kind(), cx.spans[0].start)?;
                 let x = w.move_to(x, home, sub.place)?;
                 let y = sub.block.forward(&x, cx)?;
                 cx.timing

@@ -16,10 +16,12 @@
 
 use super::step::StepCx;
 use super::{Block, StateNeed};
-use crate::kv::{BLOCK_SIZE, pooled_stride};
+use crate::kv::{BLOCK_SIZE, BlockPool, pooled_stride};
 use crate::ops;
+use crate::owned_util::{BUCKET, qsa_dense_keys};
+use aie_kernels::qwen4::{self as fused, Op as Elem};
 use candle_core::quantized::QMatMul;
-use candle_core::{Device, Result, Tensor};
+use candle_core::{DType, Device, Result, Tensor, bail};
 use candle_nn::Module;
 use std::any::Any;
 use std::sync::Mutex;
@@ -187,10 +189,189 @@ impl Qsa {
         Ok(out)
     }
 
+    /// Whether a decode step's attention can run on the owned path's kernels:
+    /// their limits, and the layer's caches in f16 on the GPU.
+    fn kernels_take(&self, pool: &BlockPool, il: usize, device: &Device) -> bool {
+        let ix = &self.indexer;
+        let ratio = self.compress_ratio;
+        let f16 = |t: &Tensor| t.dtype() == DType::F16 && t.device().same_device(device);
+        let (k, v) = pool.layer(il);
+        let caches = pool.aux_tensor(il).zip(pool.pooled_tensor(il));
+        f16(k)
+            && f16(v)
+            && caches.is_some_and(|(aux, (pooled, _))| f16(aux) && f16(pooled))
+            && fused::rope_partial_supported(self.head_dim, self.rope_dim.min(self.head_dim))
+            && fused::rope_partial_supported(ix.head_dim, self.rope_dim.min(ix.head_dim))
+            && fused::index_store_supported(ix.head_dim, ratio, self.rope_dim.min(ix.head_dim))
+            && fused::index_score_supported(ix.n_head, ix.head_dim, ratio)
+            && fused::block_select_supported(ratio, ix.top_k / ratio)
+            && aie_kernels::decode_attention_takes(
+                device,
+                self.n_head,
+                self.n_kv_head,
+                self.head_dim,
+            )
+    }
+
+    /// The attention of a decode step by the owned path's launches, in its
+    /// order, for the projections of all rows: `q` and `k` normed `(rows,
+    /// heads, head_dim)`, `v` likewise, `raw_k` `(rows, key_length)` and the
+    /// normed indexer queries `iq` `(rows, index_heads, key_length)`. Each
+    /// sequence stores its token, pools the block it completes, and attends
+    /// to every key while there are few, else to the keys the indexer picks.
+    /// Returns `(rows, n_head * head_dim)`.
+    fn attend_kernels(
+        &self,
+        cx: &mut StepCx<'_, '_>,
+        (q, k, v): (&Tensor, &Tensor, &Tensor),
+        raw_k: &Tensor,
+        iq: &Tensor,
+    ) -> Result<Tensor> {
+        let il = cx.il;
+        let device = q.device().clone();
+        let ix = &self.indexer;
+        let ratio = self.compress_ratio;
+        let dense = qsa_dense_keys(ratio, ix.top_k);
+        let index_rot = self.rope_dim.min(ix.head_dim);
+        // one row per token, each at its sequence's position
+        let mut positions = vec![0usize; q.dim(0)?];
+        for span in cx.spans {
+            positions[span.row] = span.start;
+        }
+        let rotate = |x: &Tensor| -> Result<Tensor> {
+            let rot = self.rope_dim.min(x.dim(2)?);
+            let (cos, sin) = ops::rope_tables_at(
+                &positions,
+                rot,
+                self.rope_base,
+                self.rope_scale,
+                None,
+                &device,
+            )?;
+            ran(fused::rope_partial(&x.contiguous()?, &cos, &sin, rot)?)
+        };
+        let q = ops::round_f16(&rotate(q)?)?;
+        let k = ops::round_f16(&rotate(k)?)?;
+        let v = ops::round_f16(v)?;
+        let iq = rotate(iq)?;
+
+        let mut outs = Vec::with_capacity(cx.spans.len());
+        for (span, w) in cx.spans.iter().zip(cx.work.iter_mut()) {
+            let (row, start, total) = (span.row, span.start, span.start + 1);
+            // (1, heads, d) -> (1, heads, 1, d)
+            let stored = |t: &Tensor| {
+                t.narrow(0, row, 1)?
+                    .transpose(0, 1)?
+                    .unsqueeze(0)?
+                    .contiguous()
+            };
+            cx.pool.write(il, w.kv, start, &stored(&k)?, &stored(&v)?)?;
+
+            // the indexer's caches: [slot, pooled row, the block's slots]
+            let pool = &*cx.pool;
+            let (Some(aux), Some((pooled, stride))) = (pool.aux_tensor(il), pool.pooled_tensor(il))
+            else {
+                bail!("qsa: layer {il} has no indexer caches");
+            };
+            let slot = pool.slot_of(w.kv, start);
+            let complete = total.is_multiple_of(ratio);
+            let first = if complete { total - ratio } else { 0 };
+            let mut step = vec![slot, u32::MAX];
+            if complete {
+                step[1] = slot / stride as u32;
+                step.extend((first..total).map(|p| pool.slot_of(w.kv, p)));
+            } else {
+                step.resize(2 + ratio, slot);
+            }
+            let step = Tensor::from_vec(step, 2 + ratio, &device)?;
+            let (cos, sin) = ops::rope_row(first, index_rot, self.rope_base, self.rope_scale, None);
+            let cos = Tensor::from_vec(cos, index_rot / 2, &device)?;
+            let sin = Tensor::from_vec(sin, index_rot / 2, &device)?;
+            let key = raw_k.narrow(0, row, 1)?.flatten_all()?.contiguous()?;
+            ran(fused::index_store(
+                &key,
+                &step,
+                &ix.k_norm,
+                aux,
+                pooled,
+                ratio,
+                &cos,
+                &sin,
+                self.rms_eps,
+            )?)?;
+
+            // the keys to attend to, as the owned path chooses them: by the
+            // bucket, not by the number of keys
+            let total_pad = total.next_multiple_of(BUCKET);
+            let max_len = total.min(dense).next_multiple_of(BUCKET);
+            let iqs = iq.narrow(0, row, 1)?.squeeze(0)?.contiguous()?;
+            if self.record.on.load(Ordering::Relaxed) {
+                let blocks = total / ratio;
+                let pooled = (blocks > 0)
+                    .then(|| pool.gather_pooled(il, w.kv, ratio, blocks))
+                    .transpose()?;
+                let sel = self.select(&iqs.unsqueeze(0)?, pooled.as_ref(), start)?;
+                if let Ok(mut last) = self.record.last.lock() {
+                    *last = Some((self.selection_width(), sel));
+                }
+            }
+            let slots = pool.gather_slots(w.kv, total, total_pad);
+            let slots = Tensor::from_vec(slots, total_pad, &device)?;
+            let len = Tensor::from_vec(vec![total as u32], 1, &device)?;
+            let (rows, len) = if total_pad > dense {
+                let scores = ran(fused::index_score(
+                    &iqs,
+                    pooled,
+                    &slots,
+                    &len,
+                    total_pad / ratio,
+                    ratio,
+                    stride,
+                )?)?;
+                let (rows, len) = ran(fused::block_select(
+                    &scores,
+                    &slots,
+                    &len,
+                    ratio,
+                    ix.top_k / ratio,
+                )?)?;
+                let pad = max_len - rows.elem_count();
+                let rows = if pad == 0 {
+                    rows
+                } else {
+                    Tensor::cat(&[rows, Tensor::zeros(pad, DType::U32, &device)?], 0)?
+                };
+                (rows, len)
+            } else {
+                (slots, len)
+            };
+            let (k_pool, v_pool) = pool.layer(il);
+            outs.push(ran(aie_kernels::decode_attention(
+                &q.narrow(0, row, 1)?.contiguous()?,
+                k_pool,
+                v_pool,
+                &rows,
+                &len,
+                max_len,
+                (1.0 / (self.head_dim as f64).sqrt()) as f32,
+                None,
+            )?)?);
+        }
+        Tensor::cat(&outs, 0)
+    }
+
     /// Entries per query in [`select`](Self::select)'s rows.
     fn selection_width(&self) -> usize {
         let ratio = self.compress_ratio;
         self.indexer.top_k / ratio * ratio + ratio - 1
+    }
+}
+
+/// A kernel's result, where its limits were checked beforehand.
+fn ran<T>(out: Option<T>) -> Result<T> {
+    match out {
+        Some(t) => Ok(t),
+        None => bail!("qsa: a kernel refused the step"),
     }
 }
 
@@ -243,28 +424,44 @@ impl Block for Qsa {
         let (nh, nkv, hd) = (self.n_head, self.n_kv_head, self.head_dim);
         let ix = &self.indexer;
 
+        let wanted = cx.kernels(x);
+        let kernels = wanted && self.kernels_take(cx.pool, il, x.device());
+        if wanted && !kernels {
+            aie_kernels::probe::refused("QSA's kernels")?;
+        }
+        let mul = |w: &QMatMul, x: &Tensor| ops::matvec(w, x, kernels);
+
         // attn_q holds, per head, the query then the output gate
-        let qg = self.wq.forward(x)?.reshape((rows, nh, 2 * hd))?;
+        let qg = mul(&self.wq, x)?.reshape((rows, nh, 2 * hd))?;
         let q = qg.narrow(2, 0, hd)?;
         let gate = qg
             .narrow(2, hd, hd)?
             .contiguous()?
             .reshape((rows, nh * hd))?;
         let q = ops::rms_norm(&q, &self.q_norm, self.rms_eps)?;
-        let k = self.wk.forward(x)?.reshape((rows, nkv, hd))?;
+        let k = mul(&self.wk, x)?.reshape((rows, nkv, hd))?;
         let k = ops::rms_norm(&k, &self.k_norm, self.rms_eps)?;
-        let v = self.wv.forward(x)?.reshape((rows, nkv, hd))?;
+        let v = mul(&self.wv, x)?.reshape((rows, nkv, hd))?;
+        // the indexer: raw keys to cache, normed (and then rotated) queries
+        let raw_k = mul(&ix.k_proj, x)?;
+        let iq = mul(&ix.q_proj, x)?.reshape((rows, ix.n_head, ix.head_dim))?;
+        let iq = ops::rms_norm(&iq, &ix.q_norm, self.rms_eps)?;
+
+        if kernels {
+            let out = self.attend_kernels(cx, (&q, &k, &v), &raw_k, &iq)?;
+            let out = ran(fused::elementwise(
+                Elem::MulSigmoid,
+                &out,
+                Some(&gate.contiguous()?),
+                None,
+            )?)?;
+            return ops::matvec(&self.wo, &out, true);
+        }
+
         // (rows, heads, d) -> (1, heads, rows, d)
         let heads_first = |t: &Tensor| t.transpose(0, 1)?.unsqueeze(0)?.contiguous();
         let (q, k, v) = (heads_first(&q)?, heads_first(&k)?, heads_first(&v)?);
-
-        // the indexer: raw keys to cache, normed and rotated queries
-        let raw_k = ops::round_f16(&ix.k_proj.forward(x)?)?;
-        let iq = ix
-            .q_proj
-            .forward(x)?
-            .reshape((rows, ix.n_head, ix.head_dim))?;
-        let iq = ops::rms_norm(&iq, &ix.q_norm, self.rms_eps)?;
+        let raw_k = ops::round_f16(&raw_k)?;
 
         let scale = 1.0 / (hd as f64).sqrt();
         let mut outs = Vec::with_capacity(cx.spans.len());

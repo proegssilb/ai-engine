@@ -1,29 +1,35 @@
 //! The owned GPU decode path (`owned.rs`, graph replay of one token's step)
-//! against candle's own path, on a real Qwen 3 MoE model on the first GPU.
-//! Needs the `cuda` feature, a GPU and `AIE_CANDLE_TEST_MODELS` (see
-//! `real_models.rs`); otherwise it does nothing.
+//! against candle's own path, on real Qwen 3 MoE and `qwen4exp` models on the
+//! first GPU. Needs the `cuda` feature, a GPU and `AIE_CANDLE_TEST_MODELS`
+//! (see `real_models.rs`); otherwise it does nothing.
 //!
-//! The model generates greedily on candle's path; then the prompt and those
-//! tokens are fed one at a time with the owned path and with candle's ops
-//! alone (our kernels off, the reference of `kernels.rs`), and the logits
-//! compared under the rule `kernels.rs` uses: the owned path
-//! sums in a different order than candle's (the router, the quantized
-//! matvecs), so it may route a near tie differently; it must stay within a
-//! small multiple of what a rounding-sized nudge of the reference's router
-//! logits moves them, and miss the top token only on near ties.
-//!
-//! Every token after the prompt is a decode step of the owned path. The
-//! first runs launch by launch; the later ones replay one graph per 256-key
-//! bucket (the prompts are short, so a long generation crosses a bucket).
+//! The pass condition is `common/bitexact.rs`: every decode step restarts
+//! from the reference's state (candle's path with our kernels), and the owned
+//! path, by graph and without, must give the reference's bits, logits and
+//! state; a batched decode step must give the same bits run to run. The
+//! tokens are those candle's path generates greedily
+//! (`AIE_OWNED_TEST_STEPS` of them, 300 by default, so the second 256-key
+//! bucket is entered). Kernels that decline are errors. What the kernels
+//! compute is checked against f64 on the tiny model only (`owned_qwen4.rs`).
+//! With `AIE_TEST_NUDGE_DIAG=1` the table of `common/nudge.rs` is printed too.
 
 #![cfg(feature = "cuda")]
 
+#[path = "common/bitexact.rs"]
+mod bitexact;
 mod common;
+#[path = "common/nudge.rs"]
+mod nudge;
 
 use aie_backend::Model as _;
-use aie_candle::{LoadOptions, Model, Place, Placement, owned_decode_steps, set_owned_decode};
+use aie_candle::{
+    LoadOptions, Model, Place, Placement, owned_decode_steps, set_decode_reference,
+    set_owned_decode, set_owned_graphs,
+};
+use bitexact::{Path, Strict, batch, first_divergence, gpu_and_driver, restart};
 use common::{candle_greedy, compare, serial};
-use std::path::Path;
+use nudge::{judge, nudged_runs};
+use std::path::Path as FilePath;
 use std::sync::Arc;
 
 const PROMPTS: &[&str] = &[
@@ -33,8 +39,10 @@ const PROMPTS: &[&str] = &[
 ];
 /// More than 256 decoded tokens, so the second bucket is entered.
 const STEPS: usize = 300;
+/// The decode steps of the batch comparison.
+const BATCH_STEPS: usize = 32;
 
-fn load(path: &Path) -> Arc<Model> {
+fn load(path: &FilePath) -> Arc<Model> {
     let mut placement = Placement::single(Place::Cuda(0));
     // the GPU path keeps the embeddings in RAM
     placement
@@ -47,7 +55,15 @@ fn load(path: &Path) -> Arc<Model> {
     Model::load(path, &opts).expect("the model loads on GPU 0")
 }
 
-/// Logits after the prompt and after each of `tokens`, fed one at a time.
+/// Candle's path with our kernels: the reference.
+fn reference() {
+    set_decode_reference(true);
+    set_owned_decode(Some(false));
+    set_owned_graphs(None);
+}
+
+/// Logits after the prompt and after each of `tokens`, fed one at a time,
+/// from the run's own history.
 fn forced(
     model: &Arc<Model>,
     prompt: &[aie_backend::Token],
@@ -55,7 +71,7 @@ fn forced(
 ) -> Vec<Vec<f32>> {
     let mut s = model.new_session(2048);
     let mut out = vec![model.forward_logits(&mut s, prompt).unwrap()];
-    for t in &tokens[..tokens.len() - 1] {
+    for t in tokens {
         out.push(model.forward_logits(&mut s, &[*t]).unwrap());
     }
     out
@@ -72,77 +88,108 @@ fn owned_decode_matches_candle_on_real_models() {
         eprintln!("no CUDA device: skipped");
         return;
     }
+    let length = std::env::var("AIE_OWNED_TEST_STEPS").map_or(STEPS, |v| {
+        v.parse().expect("AIE_OWNED_TEST_STEPS is a number")
+    });
     for path in std::env::split_paths(&list) {
         let model = load(&path);
-        // only Qwen 3 MoE models have an owned path
-        if !model.description().starts_with("qwen3moe") {
-            eprintln!("{}: not qwen3moe, skipped", path.display());
+        // only these architectures have an owned path
+        let arch = model.description();
+        if !arch.starts_with("qwen3moe") && !arch.starts_with("qwen4exp") {
+            eprintln!("{}: not qwen3moe or qwen4exp, skipped", path.display());
             continue;
         }
-        let (mut steps, mut owned_misses, mut nudge_misses) = (0, 0, 0);
+        let _strict = Strict::on();
+        eprintln!(
+            "{}\nGPU and driver: {} (bit for bit; no tolerance)",
+            path.display(),
+            gpu_and_driver()
+        );
+        let paths = [
+            Path {
+                name: "owned (graph)",
+                set: &|| set_owned_decode(Some(true)),
+            },
+            Path {
+                name: "owned (launches, no graph)",
+                set: &|| {
+                    set_owned_decode(Some(true));
+                    set_owned_graphs(Some(false));
+                },
+            },
+            Path {
+                name: "owned (graph, again)",
+                set: &|| {
+                    set_owned_decode(Some(true));
+                    set_owned_graphs(None);
+                },
+            },
+        ];
+        let mut failures = Vec::new();
+        let (mut prompts, mut generated) = (Vec::new(), Vec::new());
         for text in PROMPTS {
             let prompt = model.tokenize(text, true).unwrap();
-            set_owned_decode(Some(false));
-            let tokens = candle_greedy(&model, &prompt, STEPS).tokens;
-            if tokens.len() < 2 {
+            reference();
+            let tokens = candle_greedy(&model, &prompt, length).tokens;
+            if tokens.is_empty() {
                 continue;
             }
-            // candle's path with our kernels (the path the owned one replaces)
-            let kernels = forced(&model, &prompt, &tokens);
-            // the reference and the rounding floor are candle ops alone, as in
-            // tests/kernels.rs: the nudge only acts with the kernels off
-            aie_kernels::set_enabled(false);
-            let reference = forced(&model, &prompt, &tokens);
-            aie_kernels::set_reference_nudge(true);
-            let nudged = forced(&model, &prompt, &tokens);
-            aie_kernels::set_reference_nudge(false);
-            aie_kernels::set_enabled(true);
-            set_owned_decode(Some(true));
-            let ran_before = owned_decode_steps();
-            let owned = forced(&model, &prompt, &tokens);
-            set_owned_decode(None);
-            assert!(
-                owned_decode_steps() > ran_before,
-                "{}: the owned path did not run (see the 'owned decode is off' line above)",
+            let ran = owned_decode_steps();
+            let (steps, found) =
+                restart(&model, &prompt, &tokens, &reference, &paths, &mut |step| {
+                    step();
+                    Ok(())
+                });
+            assert_eq!(
+                owned_decode_steps() - ran,
+                (paths.len() * steps.len()) as u64,
+                "{}: the owned path's steps (see any 'owned decode' line above)",
                 path.display()
             );
+            failures.extend(found.iter().map(|f| format!("{text:?}: {f}")));
 
-            let diff = compare(&owned, &reference);
-            let noise = compare(&nudged, &reference);
-            let kernels_diff = compare(&kernels, &reference);
+            // information only: each path from its own history
+            set_owned_decode(Some(true));
+            let free = forced(&model, &prompt, &tokens);
+            reference();
             eprintln!(
-                "{} {text:?}\n  owned vs reference: {diff}\n  candle+kernels vs reference: {kernels_diff}\n  nudged reference vs reference: {noise}",
-                path.display()
+                "{text:?}: {} steps; owned from its own history: {}",
+                steps.len(),
+                first_divergence(&steps, &free[1..])
             );
-            assert!(
-                noise.median > 0.0,
-                "the nudge changed nothing, so there is no rounding floor to compare with"
+            aie_kernels::set_enabled(false);
+            let plain = forced(&model, &prompt, &tokens);
+            aie_kernels::set_enabled(true);
+            eprintln!(
+                "  candle's ops alone (kernels off) against candle+kernels: {}",
+                compare(&plain, &forced(&model, &prompt, &tokens))
             );
-            steps += diff.steps;
-            owned_misses += diff.steps - diff.agree;
-            nudge_misses += noise.steps - noise.agree;
-            assert!(
-                diff.worst_gap < 0.5,
-                "a miss {} logits below the top is not a near tie",
-                diff.worst_gap
-            );
-            let bar = (3.0 * noise.median).max(0.05);
-            assert!(
-                diff.median <= bar,
-                "typical logit difference {} is more than rounding ({} for a nudge)",
-                diff.median,
-                noise.median
-            );
+            if std::env::var("AIE_TEST_NUDGE_DIAG").is_ok_and(|v| v == "1") {
+                aie_kernels::set_enabled(false);
+                let nudged = nudged_runs(&model, || forced(&model, &prompt, &tokens));
+                aie_kernels::set_enabled(true);
+                let verdict = judge(&free, &plain, &nudged);
+                eprintln!(
+                    "{}",
+                    verdict.table("diagnostic: owned against candle's ops, with nudges")
+                );
+            }
+            prompts.push(prompt);
+            generated.push(tokens);
         }
-        eprintln!(
-            "{}: top token missed on {owned_misses} of {steps} steps (nudge: {nudge_misses})",
-            path.display()
-        );
-        let allowed = (3 * nudge_misses + 4).min(steps / 32);
+        reference();
+        let steps = generated.iter().map(Vec::len).fold(BATCH_STEPS, usize::min);
+        failures.extend(batch(&model, &prompts, steps, &|i, at| {
+            generated[i][at - prompts[i].len()]
+        }));
+        set_decode_reference(false);
+        set_owned_decode(None);
+        set_owned_graphs(None);
         assert!(
-            owned_misses <= allowed,
-            "the owned path missed the top token on {owned_misses} of {steps} steps \
-             (allowed {allowed}; a rounding-sized nudge missed {nudge_misses})"
+            failures.is_empty(),
+            "{}:\n{}",
+            path.display(),
+            failures.join("\n")
         );
     }
 }

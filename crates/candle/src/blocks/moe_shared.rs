@@ -19,9 +19,9 @@ use super::{Block, StateNeed};
 use crate::config::Activation;
 use crate::ops;
 use crate::placement::Place;
+use aie_kernels::qwen4::Op as Elem;
 use candle_core::quantized::QMatMul;
 use candle_core::{Result, Tensor};
-use candle_nn::Module;
 use std::any::Any;
 
 pub(crate) struct MoeShared {
@@ -37,6 +37,31 @@ pub(crate) struct MoeShared {
     /// `(n_embd)`: the shared expert's scalar gate, before the sigmoid.
     pub(crate) shared_gate_inp: Tensor,
     pub(crate) act: Activation,
+}
+
+impl MoeShared {
+    /// `routed + shared * sigmoid(gate_inp . x)` row by row, by the owned
+    /// path's launches (its matvec for the dot product).
+    fn add_gated(&self, routed: &Tensor, shared: &Tensor, x: &Tensor) -> Result<Option<Tensor>> {
+        let dot = QMatMul::Tensor(self.shared_gate_inp.unsqueeze(0)?);
+        let logit = ops::matvec(&dot, x, true)?;
+        let (routed, shared) = (routed.contiguous()?, shared.contiguous()?);
+        let mut rows = Vec::with_capacity(x.dim(0)?);
+        for r in 0..x.dim(0)? {
+            let row = |t: &Tensor| t.narrow(0, r, 1)?.contiguous();
+            let out = aie_kernels::qwen4::elementwise(
+                Elem::AddMulSigmoid,
+                &row(&routed)?,
+                Some(&row(&shared)?),
+                Some(&row(&logit)?),
+            )?;
+            match out {
+                Some(out) => rows.push(out),
+                None => return Ok(None),
+            }
+        }
+        Tensor::cat(&rows, 0).map(Some)
+    }
 }
 
 impl Block for MoeShared {
@@ -58,9 +83,17 @@ impl Block for MoeShared {
 
         // Shared expert: a gated MLP that every token goes through, scaled
         // per token by sigmoid(gate_inp . x).
-        let hidden = (ops::activate(&self.shared_gate.forward(x)?, self.act)?
-            * self.shared_up.forward(x)?)?;
-        let shared = self.shared_down.forward(&hidden)?;
+        let kernels = cx.kernels(x);
+        let hidden = ops::gated(
+            &ops::matvec(&self.shared_gate, x, kernels)?,
+            &ops::matvec(&self.shared_up, x, kernels)?,
+            self.act,
+            kernels,
+        )?;
+        let shared = ops::matvec(&self.shared_down, &hidden, kernels)?;
+        if kernels && let Some(out) = self.add_gated(&routed, &shared, x)? {
+            return Ok(out);
+        }
         let logit = x.matmul(&self.shared_gate_inp.unsqueeze(1)?)?; // (n, 1)
         let shared = shared.broadcast_mul(&candle_nn::ops::sigmoid(&logit)?)?;
 

@@ -315,6 +315,8 @@ fn tiny_qwen4_a_failed_batch_step_leaves_the_sequences_usable() {
             .unwrap()
     };
     let (want_a, want_b) = (alone(&a), alone(&b_tokens));
+    common::assert_finite("alone", &want_a);
+    common::assert_finite("alone", &want_b);
 
     let br = Breakable::new("batch");
     let m = Model::load(&br.path, &LoadOptions::with_threads(2)).unwrap();

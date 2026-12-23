@@ -24,14 +24,11 @@ mod qwen4;
 pub use qwen4::*;
 
 use super::{
-    DECODE_WARPS, DecodeCombine, DecodeGather, DecodeKvMax, DecodeTile, Down, FATTN_KV_PAD, GateUp,
-    MoeQuant, Q8_1_BLOCK, Q8_1_BLOCK_BYTES, Quantize, TopkSoftmax, decode_nbatch_fa,
-    decode_parallel_blocks, decode_tile_scalars, fattn_device_ok, fattn_supported, moe_quant, ptx,
-    require,
+    DecodeCombine, DecodeGather, DecodeKvMax, DecodeTile, Down, FATTN_KV_PAD, GateUp, MoeQuant,
+    Q8_1_BLOCK, Q8_1_BLOCK_BYTES, Quantize, TopkSoftmax, decode_config, decode_fattn_supported,
+    decode_parallel_blocks, decode_tile_scalars, fattn_device_ok, moe_quant, ptx, require,
 };
-use crate::launch::{
-    Arg, Kernel, Ty, block, grid, int, launch, max_blocks_per_sm, multiprocessor_count, product,
-};
+use crate::launch::{Arg, Kernel, Ty, block, grid, int, launch, product};
 use candle_core::cuda::CudaDevice;
 use candle_core::cuda::WrapErr;
 use candle_core::cuda::cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
@@ -419,7 +416,7 @@ unsafe impl Kernel for MatvecQ {
 // ---- safe views of tensors ------------------------------------------------------
 
 /// Run `f` with a view of the elements of the contiguous `t` on the GPU.
-fn with_f32<R>(t: &Tensor, f: impl FnOnce(CudaView<'_, f32>) -> Result<R>) -> Result<R> {
+pub fn with_f32<R>(t: &Tensor, f: impl FnOnce(CudaView<'_, f32>) -> Result<R>) -> Result<R> {
     if t.dtype() != DType::F32 || !t.is_contiguous() {
         bail!("owned decode: expected a contiguous f32 tensor");
     }
@@ -582,6 +579,76 @@ pub fn quantize_q8_1(
     Ok(())
 }
 
+/// `out = w * x` for the f32 matrix `w` (`rows` by `cols`) and the f32 row
+/// `x`: our own `aie_owned_matvec_f32`.
+pub fn matvec_f32(
+    dev: &CudaDevice,
+    w: &Tensor,
+    x: CudaView<f32>,
+    out: CudaViewMut<f32>,
+    rows: usize,
+    cols: usize,
+) -> Result<()> {
+    if w.elem_count() != product(&[rows, cols])? {
+        bail!(
+            "owned matvec: the matrix is {:?}, expected [{rows}, {cols}]",
+            w.shape()
+        );
+    }
+    let cfg = LaunchConfig {
+        grid_dim: (to_u32(rows.div_ceil(4), "rows")?, 1, 1),
+        block_dim: (32, 4, 1),
+        shared_mem_bytes: 0,
+    };
+    with_f32(w, |w| {
+        launch(
+            dev,
+            &MatvecF32,
+            &mut [
+                Arg::InF32(w),
+                Arg::InF32(x),
+                Arg::IntoF32(out),
+                Arg::I32(to_i32(rows, "rows")?),
+                Arg::I32(to_i32(cols, "cols")?),
+            ],
+            cfg,
+        )?;
+        Ok(())
+    })
+}
+
+/// `out = w . x` for two f32 rows of `cols` values (one output).
+pub fn dot_f32(
+    dev: &CudaDevice,
+    w: CudaView<f32>,
+    x: CudaView<f32>,
+    out: CudaViewMut<f32>,
+) -> Result<()> {
+    let cols = out.len();
+    let n = w.len();
+    if cols != 1 {
+        bail!("owned dot: one output, not {cols}");
+    }
+    let cfg = LaunchConfig {
+        grid_dim: (1, 1, 1),
+        block_dim: (32, 4, 1),
+        shared_mem_bytes: 0,
+    };
+    launch(
+        dev,
+        &MatvecF32,
+        &mut [
+            Arg::InF32(w),
+            Arg::InF32(x),
+            Arg::IntoF32(out),
+            Arg::I32(1),
+            Arg::I32(to_i32(n, "cols")?),
+        ],
+        cfg,
+    )?;
+    Ok(())
+}
+
 /// Whether [`matvec_q8_1`] takes a weight matrix of this type.
 pub fn matvec_supported(dtype: GgmlDType) -> bool {
     mmvq(dtype).is_some()
@@ -715,7 +782,7 @@ impl AttnScratch {
     /// Whether the attention kernels take a model of this shape on this
     /// device: [`crate::decode_attention_supported`].
     pub fn supported(device: &Device, n_head: usize, n_kv: usize, dim: usize) -> bool {
-        fattn_device_ok(device) && fattn_supported(n_head, n_kv, dim)
+        fattn_device_ok(device) && decode_fattn_supported(n_head, n_kv, dim)
     }
 
     /// Allocate the buffers for contexts of up to `max_ctx` keys (rounded up
@@ -727,10 +794,10 @@ impl AttnScratch {
         dim: usize,
         max_ctx: usize,
     ) -> Result<Self> {
-        let Some(nbatch) = decode_nbatch_fa(dim) else {
+        let Some((_, nbatch)) = decode_config(dim) else {
             bail!("owned attention: unsupported head size {dim}");
         };
-        if !fattn_supported(n_head, n_kv, dim) || max_ctx == 0 {
+        if !decode_fattn_supported(n_head, n_kv, dim) || max_ctx == 0 {
             bail!("owned attention: unsupported shape");
         }
         let max_pad = max_ctx.next_multiple_of(FATTN_KV_PAD);
@@ -757,26 +824,16 @@ impl AttnScratch {
     }
 
     /// The plan of the bucket of `keys` keys (its `total_pad` is `keys`
-    /// rounded up to a multiple of 256). Asks the driver about occupancy, so
-    /// call it before capturing a graph, not while capturing.
-    pub fn plan(&self, dev: &CudaDevice, keys: usize) -> Result<AttnPlan> {
+    /// rounded up to a multiple of 256).
+    pub fn plan(&self, keys: usize) -> Result<AttnPlan> {
         let total_pad = keys.max(1).next_multiple_of(FATTN_KV_PAD);
         if total_pad > self.max_pad {
             bail!("owned attention: {keys} keys is more than the buffers hold");
         }
-        let nbatch = decode_nbatch_fa(self.dim).expect("checked in new");
-        let tile = DecodeTile { dim: self.dim };
-        let max_blocks = max_blocks_per_sm(dev, &tile, 32 * DECODE_WARPS)?;
-        let n_sm = multiprocessor_count(dev)?;
-        let parallel_blocks = decode_parallel_blocks(
-            max_blocks.max(1),
-            n_sm.max(1),
-            self.n_head / super::FATTN_COLS2,
-            total_pad / nbatch,
-        );
+        let (_, nbatch) = decode_config(self.dim).expect("checked in new");
         Ok(AttnPlan {
             total_pad,
-            parallel_blocks,
+            parallel_blocks: decode_parallel_blocks(total_pad / nbatch),
         })
     }
 
@@ -892,6 +949,7 @@ impl AttnScratch {
                     .slice_mut(0..product(&[n_head, parallel_blocks, 2])?),
             ),
         ];
+        let (warps, _) = decode_config(dim).expect("checked in new");
         args.extend(decode_tile_scalars(scale, dim, n_head, n_kv, 1, total_pad)?);
         launch(
             dev,
@@ -899,7 +957,7 @@ impl AttnScratch {
             &mut args,
             LaunchConfig {
                 grid_dim: (1, to_u32(parallel_blocks, "max_len")?, tiles_z),
-                block_dim: (32, DECODE_WARPS as u32, 1),
+                block_dim: (32, warps as u32, 1),
                 shared_mem_bytes: 0,
             },
         )?;

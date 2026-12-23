@@ -14,7 +14,8 @@ backend API (the flash-attention device code does not use either):
   vendors/cuda.h, ggml-impl.h, ggml-cuda.h
 
 The entry points that use this code are in ../prefill_attention.cu (the
-tensor-core kernel) and ../decode_attention.cu (the tile kernel).
+tensor-core kernel) and ../decode_attention.cu (the tile kernel, on its fp32
+branch).
 
 llama.cpp license text:
 

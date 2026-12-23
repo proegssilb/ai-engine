@@ -67,9 +67,11 @@
 use super::step::StepCx;
 use super::{Block, StateNeed};
 use crate::config::SsmConfig;
+use crate::ops;
 use crate::recurrent::StateBuf;
+use aie_kernels::qwen4::{self as fused, Op as Elem};
 use candle_core::quantized::QMatMul;
-use candle_core::{DType, Device, Module, Result, Tensor};
+use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::ops::sigmoid;
 use std::any::Any;
 
@@ -371,6 +373,71 @@ impl DeltaNet {
         ))
     }
 
+    /// [`mix_seq`](Self::mix_seq) of one token by the owned path's launches:
+    /// `None` when a kernel doesn't take the sizes.
+    fn mix_one_kernels(
+        &self,
+        qkv: &Tensor,
+        beta: &Tensor,
+        alpha: &Tensor,
+        state: &SeqState,
+    ) -> Result<Option<(Tensor, SeqState)>> {
+        let (nk, nv, d) = (self.n_k_heads, self.n_v_heads, self.head_dim);
+        let (kd, conv_dim) = (nk * d, qkv.dim(1)?);
+        if !fused::gdn_supported(nk, nv, d)
+            || !fused::conv_step_supported(conv_dim, self.conv_kernel, 1)
+        {
+            aie_kernels::probe::refused("gdn or conv_step (DeltaNet's sizes)")?;
+            return Ok(None);
+        }
+        let flat = |t: &Tensor| t.flatten_all()?.contiguous();
+        // the kernels update the state in place: copies of it
+        let history = state.conv.flatten_all()?.force_contiguous()?;
+        let matrix = state.ssm.flatten_all()?.force_contiguous()?;
+        let conv1d = self.conv1d.to_dtype(DType::F32)?.contiguous()?;
+        let Some(conv) = fused::conv_step(&flat(qkv)?, &conv1d, &history, 1, true)? else {
+            return Ok(None);
+        };
+        // x / sqrt(mean(x^2) + 1e-6 / d) / sqrt(d) = x / |x| (+ 1e-6)
+        let unit = Tensor::full((1.0 / (d as f64).sqrt()) as f32, d, qkv.device())?;
+        let l2 = |at: usize| {
+            let part = conv.narrow(0, at, kd)?.reshape((nk, d))?;
+            ops::rms_norm(&part, &unit, (1e-6 / d as f64) as f32)
+        };
+        let (q, k) = (l2(0)?, l2(kd)?);
+        let v = conv.narrow(0, 2 * kd, nv * d)?.reshape((nv, d))?;
+        let beta = fused::elementwise(Elem::SigmoidScaled(1.0), &flat(beta)?, None, None)?;
+        let g = fused::elementwise(
+            Elem::SoftplusScale,
+            &flat(alpha)?,
+            Some(&self.dt_bias),
+            Some(&self.a),
+        )?;
+        let (Some(beta), Some(g)) = (beta, g) else {
+            return Ok(None);
+        };
+        let scale = (1.0 / (d as f64).sqrt()) as f32;
+        let core = fused::gdn(&q, &k, &v.contiguous()?, &g, &beta, &matrix, scale)?;
+        let Some(core) = core else {
+            return Ok(None);
+        };
+        Ok(Some((
+            core.reshape((1, nv * d))?,
+            SeqState {
+                ssm: matrix,
+                conv: history,
+            },
+        )))
+    }
+
+    /// [`gated_norm`](Self::gated_norm) by the owned path's launches.
+    fn gated_norm_kernels(&self, core: &Tensor, z: &Tensor) -> Result<Option<Tensor>> {
+        let (rows, width) = core.dims2()?;
+        let h = core.reshape((rows * self.n_v_heads, self.head_dim))?;
+        let norm = ops::rms_norm(&h, &self.norm, self.rms_eps)?.reshape((rows, width))?;
+        fused::elementwise(Elem::MulSigmoid, &norm, Some(&z.contiguous()?), None)
+    }
+
     /// `norm(core) * weight * sigmoid(z)`, per head: `core` and `z` are
     /// `(rows, n_v_heads * head_dim)`. Same shape out.
     fn gated_norm(&self, core: &Tensor, z: &Tensor) -> Result<Tensor> {
@@ -404,9 +471,10 @@ impl Block for DeltaNet {
 
     fn forward(&self, x: &Tensor, cx: &mut StepCx<'_, '_>) -> Result<Tensor> {
         let x = x.to_dtype(DType::F32)?;
+        let kernels = cx.kernels(&x);
         // The projections have no memory: all the batch's rows at once.
-        let qkv_gate = self.qkv_gate.forward(&x)?;
-        let ba = self.beta_alpha.forward(&x)?;
+        let qkv_gate = ops::matvec(&self.qkv_gate, &x, kernels)?;
+        let ba = ops::matvec(&self.beta_alpha, &x, kernels)?;
         let conv_dim = 2 * self.n_k_heads * self.head_dim + self.n_v_heads * self.head_dim;
         let value_dim = self.n_v_heads * self.head_dim;
         let qkv = qkv_gate.narrow(1, 0, conv_dim)?;
@@ -423,12 +491,20 @@ impl Block for DeltaNet {
                 ssm: cx.state_get(i, "ssm_state")?,
                 conv: cx.state_get(i, "conv")?,
             };
-            let (core, state) = self.mix_seq(
-                &qkv.narrow(0, row, n)?,
-                &beta.narrow(0, row, n)?,
-                &alpha.narrow(0, row, n)?,
-                &state,
-            )?;
+            let (qkv, beta, alpha) = (
+                qkv.narrow(0, row, n)?,
+                beta.narrow(0, row, n)?,
+                alpha.narrow(0, row, n)?,
+            );
+            let fused = if kernels {
+                self.mix_one_kernels(&qkv, &beta, &alpha, &state)?
+            } else {
+                None
+            };
+            let (core, state) = match fused {
+                Some(out) => out,
+                None => self.mix_seq(&qkv, &beta, &alpha, &state)?,
+            };
             cx.state_set(i, "ssm_state", &state.ssm)?;
             cx.state_set(i, "conv", &state.conv)?;
             cores.push(core);
@@ -440,8 +516,16 @@ impl Block for DeltaNet {
         };
 
         // Gated RMS norm per head, then the output projection.
-        let y = self.gated_norm(&core, &z)?;
-        self.out.forward(&y)
+        let fused = if kernels {
+            self.gated_norm_kernels(&core, &z)?
+        } else {
+            None
+        };
+        let y = match fused {
+            Some(y) => y,
+            None => self.gated_norm(&core, &z)?,
+        };
+        ops::matvec(&self.out, &y, kernels)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -452,6 +536,7 @@ impl Block for DeltaNet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use candle_core::Module;
 
     /// A small DeltaNet with deterministic pseudo-random weights: 2 key
     /// heads, 4 value heads, heads of 4 numbers, convolution of width 4.

@@ -25,6 +25,8 @@ pub(crate) struct StepCx<'a, 'w> {
     pub(crate) work: &'a mut [SeqWork<'w>],
     /// Where each sequence's new rows are in the batch.
     pub(crate) spans: &'a [Span],
+    /// Every sequence adds one token.
+    pub(crate) decode: bool,
     /// Rotation tables and masks, for the place the layer runs on.
     pub(crate) tables: &'a Tables,
     /// The step's clock (the `AIE_CANDLE_STEP_TIMING` log).
@@ -32,6 +34,12 @@ pub(crate) struct StepCx<'a, 'w> {
 }
 
 impl StepCx<'_, '_> {
+    /// Whether this step's ops on `x` go to the kernels, see
+    /// [`ops::on_kernels`](crate::ops::on_kernels).
+    pub(crate) fn kernels(&self, x: &Tensor) -> bool {
+        crate::ops::on_kernels(self.decode, x)
+    }
+
     /// A copy of this layer's state buffer `name` for sequence `seq` of the
     /// batch (its index in `work`), flat `(elems,)`, on the layer's home. A
     /// block that declared `StateNeed::Recurrent` reads it, works out the

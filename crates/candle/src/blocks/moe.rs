@@ -50,13 +50,14 @@ impl Block for FusedMoeFfn {
         StateNeed::None
     }
 
-    fn forward(&self, x: &Tensor, _cx: &mut StepCx<'_, '_>) -> Result<Tensor> {
+    fn forward(&self, x: &Tensor, cx: &mut StepCx<'_, '_>) -> Result<Tensor> {
         // A run of several rows is the kernel's "prefill" path.
         // Only a long run of rows is a prefill: that kernel
         // dequantizes whole experts and tiles by experts, which
         // costs far more than the per-row kernel for a handful of
         // rows (a batch of decoding sequences).
-        self.moe.forward(x, x.dim(0)? > fused_moe_prefill_rows())
+        self.moe
+            .forward(x, x.dim(0)? > fused_moe_prefill_rows(), cx.kernels(x))
     }
 
     fn as_any(&self) -> &dyn Any {
