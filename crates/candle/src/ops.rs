@@ -5,6 +5,7 @@ use crate::config::Activation;
 use candle_core::Module;
 use candle_core::quantized::QMatMul;
 use candle_core::{DType, Device, Result, Tensor};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// RMS normalization over the last axis, times the weight `w`:
 /// `x / sqrt(mean(x^2) + eps) * w`.
@@ -17,13 +18,24 @@ pub fn rms_norm(x: &Tensor, w: &Tensor, eps: f32) -> Result<Tensor> {
     out.ok_or_else(|| candle_core::Error::msg("rms_norm gave nothing"))
 }
 
-/// Whether a step's ops go to our kernels, the ones the owned decode path
-/// launches. Only for a decode step (every sequence adds one token), on a
-/// GPU with the kernels on. That is the bit-exact reference of the owned
-/// path: same GPU, same build, same PTX. Without it (kernels off, CPU,
-/// prefill) the ops are candle's own: a check of the math, not of the bits.
+/// Set by [`set_decode_reference`].
+static DECODE_REFERENCE: AtomicBool = AtomicBool::new(false);
+
+/// Test hook: with `true`, candle's path runs its decode steps on the owned
+/// decode path's kernels, which makes it that path's bit-exact reference
+/// (same GPU, same build, same PTX). Off by default, and for the whole
+/// process: production decode, of one sequence or a batch, runs candle's own
+/// ops, which are faster.
+#[doc(hidden)]
+pub fn set_decode_reference(on: bool) {
+    DECODE_REFERENCE.store(on, Ordering::Relaxed);
+}
+
+/// Whether a step's ops go to the owned decode path's kernels: only as the
+/// tests' reference ([`set_decode_reference`]), for a decode step (every
+/// sequence adds one token), on a GPU with the kernels on.
 pub(crate) fn on_kernels(decode: bool, x: &Tensor) -> bool {
-    decode && x.device().is_cuda() && aie_kernels::enabled()
+    decode && DECODE_REFERENCE.load(Ordering::Relaxed) && x.device().is_cuda() && aie_kernels::enabled()
 }
 
 /// `w * x[r]` for each row of `x`, `(rows, cols)`. With `kernels`, by the

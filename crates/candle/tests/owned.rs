@@ -6,7 +6,7 @@
 //! The pass condition is `common/bitexact.rs`: every decode step restarts
 //! from the reference's state (candle's path with our kernels), and the owned
 //! path, by graph and without, must give the reference's bits, logits and
-//! state; decode steps in a batch must give the bits they give alone. The
+//! state; a batched decode step must give the same bits run to run. The
 //! tokens are those candle's path generates greedily
 //! (`AIE_OWNED_TEST_STEPS` of them, 300 by default, so the second 256-key
 //! bucket is entered). Kernels that decline are errors. What the kernels
@@ -23,7 +23,8 @@ mod nudge;
 
 use aie_backend::Model as _;
 use aie_candle::{
-    LoadOptions, Model, Place, Placement, owned_decode_steps, set_owned_decode, set_owned_graphs,
+    LoadOptions, Model, Place, Placement, owned_decode_steps, set_decode_reference, set_owned_decode,
+    set_owned_graphs,
 };
 use bitexact::{Path, Strict, batch, first_divergence, gpu_and_driver, restart};
 use common::{candle_greedy, compare, serial};
@@ -56,6 +57,7 @@ fn load(path: &FilePath) -> Arc<Model> {
 
 /// Candle's path with our kernels: the reference.
 fn reference() {
+    set_decode_reference(true);
     set_owned_decode(Some(false));
     set_owned_graphs(None);
 }
@@ -180,6 +182,7 @@ fn owned_decode_matches_candle_on_real_models() {
         failures.extend(batch(&model, &prompts, steps, &|i, at| {
             generated[i][at - prompts[i].len()]
         }));
+        set_decode_reference(false);
         set_owned_decode(None);
         set_owned_graphs(None);
         assert!(

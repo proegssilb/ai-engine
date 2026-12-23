@@ -386,7 +386,7 @@ mod rule {
 mod gpu {
     use super::*;
     use aie_candle::{
-        Place, Placement, owned_decode_steps, owned_graph_replays, set_owned_decode,
+        Place, Placement, owned_decode_steps, owned_graph_replays, set_decode_reference, set_owned_decode,
         set_owned_graphs,
     };
     use bitexact::{Path, Strict, batch, first_divergence, gpu_and_driver, restart};
@@ -436,8 +436,9 @@ mod gpu {
         )
     }
 
-    /// Candle's path with the kernels on: the reference.
+    /// Candle's path with our kernels: the reference.
     fn reference() {
+        set_decode_reference(true);
         set_owned_decode(Some(false));
         set_owned_graphs(None);
     }
@@ -552,6 +553,7 @@ mod gpu {
                 verdict.table("diagnostic: owned against candle's ops, with nudges")
             );
         }
+        set_decode_reference(false);
         set_owned_decode(None);
         set_owned_graphs(None);
         assert!(failures.is_empty(), "{}", failures.join("\n"));

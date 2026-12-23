@@ -11,8 +11,11 @@
 //!   tolerance.
 //! - The reference against itself, the owned path by graph replay and by
 //!   direct launches, and by graph replay twice.
-//! - **Batches**: decode steps of several sequences at once against the same
-//!   sequences alone.
+//! - **Batches** run candle's own ops, not the kernels of the above, so they
+//!   are not held to the reference's bits: the same batched step taken twice
+//!   from the same state must give the same bits, and each sequence's logits
+//!   must be nearer its own reference's than another sequence's. How far they
+//!   are is printed.
 //! - Kernels that decline are errors (`aie_kernels::probe::set_strict`).
 //!
 //! The arithmetic itself is checked apart from this (`f64check.rs`): two
@@ -23,9 +26,9 @@
 
 #![allow(dead_code)]
 
-use super::common::argmax;
+use super::common::{argmax, compare};
 use aie_backend::Token;
-use aie_candle::{BatchSeq, Model, Session, StateBits};
+use aie_candle::{BatchSeq, Model, Session, StateBits, set_decode_reference};
 use std::sync::Arc;
 
 /// The most failures listed.
@@ -206,9 +209,20 @@ pub fn restart(
     (steps, failures)
 }
 
-/// Decode `steps` tokens of each of `prompts` one sequence at a time and all
-/// at once (candle's path), from the same prefills, and compare bit for bit.
-/// `token(i)` is the token at position `i`.
+/// The largest difference between two rows of logits.
+fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b)
+        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()))
+}
+
+/// Decode `steps` tokens of each of `prompts` all at once (production:
+/// candle's ops), twice over, and one sequence at a time on the reference
+/// (our kernels), from the same prefills. The two batched runs must agree bit
+/// for bit, and each sequence must be nearer its own reference than any other
+/// sequence's, which a mixed-up row would not be; the distance to the
+/// reference is printed. `token(i, at)` is sequence `i`'s token at position
+/// `at`. Leaves the reference's switch on.
 pub fn batch(
     model: &Arc<Model>,
     prompts: &[Vec<Token>],
@@ -216,63 +230,99 @@ pub fn batch(
     token: &dyn Fn(usize, usize) -> Token,
 ) -> Vec<String> {
     let kinds = model.layer_kinds();
+    let n = prompts.len();
     let room: usize = prompts.iter().map(|p| p.len() + steps + 32).sum();
-    let pool = || {
-        model
-            .new_batch_pool_for(room, prompts.len())
-            .expect("a pool")
-    };
-    let (mut alone, mut together) = (pool(), pool());
-    let mut a: Vec<BatchSeq> = prompts.iter().map(|_| BatchSeq::new()).collect();
-    let mut b: Vec<BatchSeq> = prompts.iter().map(|_| BatchSeq::new()).collect();
-    for (i, p) in prompts.iter().enumerate() {
-        for (pool, seq) in [(&mut alone, &mut a[i]), (&mut together, &mut b[i])] {
+    // one run alone, two batched
+    let mut runs: Vec<_> = (0..3)
+        .map(|_| {
+            let pool = model.new_batch_pool_for(room, n).expect("a pool");
+            let seqs: Vec<BatchSeq> = prompts.iter().map(|_| BatchSeq::new()).collect();
+            (pool, seqs)
+        })
+        .collect();
+    set_decode_reference(false);
+    for (pool, seqs) in &mut runs {
+        for (seq, p) in seqs.iter_mut().zip(prompts) {
             model
                 .forward_batch_logits(pool, &mut [(seq, p, false)])
                 .expect("the prompt runs");
         }
     }
     let mut failures = Vec::new();
+    let (mut own, mut reference) = (vec![Vec::new(); n], vec![Vec::new(); n]);
+    let [alone, first, second] = &mut runs[..] else {
+        unreachable!("three runs");
+    };
     for step in 0..steps {
         let next: Vec<[Token; 1]> = prompts
             .iter()
             .enumerate()
             .map(|(i, p)| [token(i, p.len() + step)])
             .collect();
-        let mut work: Vec<_> = b
-            .iter_mut()
-            .zip(&next)
-            .map(|(seq, t)| (seq, &t[..], true))
-            .collect();
-        let logits = model
-            .forward_batch_logits(&mut together, &mut work)
-            .expect("the batched step runs");
-        for (i, batched) in logits.into_iter().enumerate() {
-            let one = model
-                .forward_batch_logits(&mut alone, &mut [(&mut a[i], &next[i], true)])
-                .expect("the step runs")
-                .remove(0)
-                .expect("logits");
-            let want = Step {
-                logits: one,
-                state: alone.state_bits(model, &a[i]).expect("the state"),
-            };
-            let got = Step {
-                logits: batched.expect("logits"),
-                state: together.state_bits(model, &b[i]).expect("the state"),
-            };
-            if let Some(d) = difference(&kinds, &got, &want) {
+        set_decode_reference(false);
+        let mut together = |(pool, seqs): &mut (_, Vec<BatchSeq>)| -> Vec<Step> {
+            let mut work: Vec<_> = seqs
+                .iter_mut()
+                .zip(&next)
+                .map(|(seq, t)| (seq, &t[..], true))
+                .collect();
+            let logits = model
+                .forward_batch_logits(pool, &mut work)
+                .expect("the batched step runs");
+            logits
+                .into_iter()
+                .zip(seqs.iter())
+                .map(|(l, seq)| Step {
+                    logits: l.expect("logits"),
+                    state: pool.state_bits(model, seq).expect("the state"),
+                })
+                .collect()
+        };
+        let got = together(first);
+        let again = together(second);
+        for (i, (got, again)) in got.iter().zip(&again).enumerate() {
+            if let Some(d) = difference(&kinds, again, got) {
                 failures.push(format!(
-                    "step {step}, sequence {i} ({} keys): batch of {} against alone: {d}",
-                    a[i].len(),
-                    prompts.len()
+                    "step {step}, sequence {i}: a batch of {n} run to run: {d}"
                 ));
             }
         }
-        // the sequences have diverged: later steps only repeat it
+        set_decode_reference(true);
+        let (pool, seqs) = &mut *alone;
+        let want: Vec<Vec<f32>> = seqs
+            .iter_mut()
+            .zip(&next)
+            .map(|(seq, t)| {
+                model
+                    .forward_batch_logits(pool, &mut [(seq, t, true)])
+                    .expect("the step runs")
+                    .remove(0)
+                    .expect("logits")
+            })
+            .collect();
+        for (i, got) in got.into_iter().enumerate() {
+            assert!(
+                got.logits.iter().all(|x| x.is_finite()),
+                "step {step}, sequence {i}: a batched logit is not finite"
+            );
+            let near = max_diff(&got.logits, &want[i]);
+            if let Some(j) = (0..n).find(|&j| j != i && max_diff(&got.logits, &want[j]) <= near) {
+                failures.push(format!(
+                    "step {step}, sequence {i}: batched logits are nearer sequence {j}'s reference than its own"
+                ));
+            }
+            own[i].push(got.logits);
+            reference[i].push(want[i].clone());
+        }
         if !failures.is_empty() {
             break;
         }
+    }
+    for (i, (a, b)) in own.iter().zip(&reference).enumerate() {
+        eprintln!(
+            "sequence {i}, batch of {n} (candle's ops) against alone (the reference): {}",
+            compare(a, b)
+        );
     }
     failures
 }

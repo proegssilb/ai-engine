@@ -23,7 +23,6 @@ use crate::moe::{ChunkedMat, DiskCache, GpuStack, Moe, StackSource, split_expert
 use crate::nudge;
 use crate::ops;
 use crate::owned_steps;
-use crate::owned_util::BUCKET;
 use crate::placement::{Devices, Place, Placement};
 use crate::reader::{AdvisedFile, ReaderPool, Threaded};
 use crate::recurrent::{StateBuf, StateLayout};
@@ -1660,9 +1659,7 @@ impl Weights {
             aie_kernels::probe::refused("decode_attention (this model or GPU)")?;
         }
         let decode = if decoding.len() >= min_batch {
-            // the decode kernels' sums depend on the padded length
-            let by_bucket = min_batch == 1;
-            Some(self.decode_tables(device, spans, work, pool, &decoding, by_bucket)?)
+            Some(self.decode_tables(device, spans, work, pool, &decoding)?)
         } else {
             None
         };
@@ -1702,24 +1699,15 @@ impl Weights {
         work: &[SeqWork],
         pool: &BlockPool,
         which: &[usize],
-        by_bucket: bool,
     ) -> Result<DecodeTables> {
         let c = &self.cfg;
-        // by length, then cut where the length more than doubles, or, for
-        // the decode kernels, where the 256-key bucket changes: a sequence
-        // then attends in a batch exactly as it does alone
-        let bucket = |i: usize| (spans[i].start + 1).next_multiple_of(BUCKET);
+        // by length, then cut where the length more than doubles
         let mut sorted = which.to_vec();
         sorted.sort_by_key(|&i| spans[i].start);
         let mut cuts: Vec<Vec<usize>> = Vec::new();
         for i in sorted {
             match cuts.last_mut() {
-                Some(g)
-                    if spans[i].start < 2 * spans[g[0]].start.max(1)
-                        && (!by_bucket || bucket(i) == bucket(g[0])) =>
-                {
-                    g.push(i)
-                }
+                Some(g) if spans[i].start < 2 * spans[g[0]].start.max(1) => g.push(i),
                 _ => cuts.push(vec![i]),
             }
         }

@@ -12,10 +12,10 @@
 //! bits (tolerance is only for comparing across hardware). The sums depend on
 //! their order, so they do not get there by doing the same math: they launch
 //! the same PTX. The reference for aie-candle's owned decode path is candle's
-//! path with the kernels on, which calls these kernels for every decode op
-//! that sums or fuses (no cuBLAS). With the kernels off, candle's own ops are
-//! a check of the math, not of the bits, and so is prefill, which uses other
-//! kernels.
+//! path under a test hook (`set_decode_reference`), which calls these kernels
+//! for every decode op that sums or fuses (no cuBLAS). Without the hook, as in
+//! production, candle's path runs candle's own ops, which are faster: a check
+//! of the math, not of the bits, and so is prefill, which uses other kernels.
 //!
 //! What the launches depend on is fixed by the input alone: rotation cosines
 //! and sines are made on the host (in f64) and read by the kernels, and the

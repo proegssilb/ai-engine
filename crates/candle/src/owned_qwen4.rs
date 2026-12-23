@@ -19,9 +19,10 @@
 //! decode attention then gathers: candle's choice, the positions in the
 //! order its mask reads them.
 //!
-//! **What candle's path still does:** prefill and batches. Its decode steps
-//! launch the same kernels as these ops, so both give the same bits on one
-//! GPU and build (see aie-kernels' crate docs).
+//! **What candle's path still does:** prefill and batches, with candle's own
+//! ops. For the tests, its decode step of one sequence can launch the same
+//! kernels as these ops instead, and then both give the same bits on one GPU
+//! and build (see aie-kernels' crate docs).
 
 use super::{Arena, AttnPlanOpt, Ctx, Weights};
 use crate::blocks::Sublayer;
