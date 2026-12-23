@@ -1665,6 +1665,16 @@ impl Weights {
         };
         let mut seqs = Vec::with_capacity(spans.len());
         for (i, (span, w)) in spans.iter().zip(work).enumerate() {
+            // (QSA makes its own masks: these, `(rows, keys)` on the device,
+            // would only take memory)
+            if c.arch == Arch::Qwen4Exp {
+                seqs.push(SeqTables {
+                    mask_full: None,
+                    mask_swa: None,
+                    blocks: None,
+                });
+                continue;
+            }
             if decode.is_some() && spans[i].n == 1 {
                 seqs.push(SeqTables {
                     mask_full: None,

@@ -42,6 +42,7 @@
 //! [`Weights::allocated`]: crate::weights::Weights::allocated
 
 use crate::blocks::StateNeed;
+use crate::blocks::qsa::QSA_ATTN_ROWS;
 use crate::config::{Arch, Config};
 use crate::kv::BLOCK_SIZE;
 use crate::placement::{Place, Placement};
@@ -472,10 +473,11 @@ fn predict_state(cfg: &Config, placement: &Placement) -> Allocated {
 /// a promise**: candle allocates each intermediate result as it goes and
 /// frees it soon after, so the real peak depends on the allocator.
 ///
-/// The biggest parts, for a run of `n = min(prefill chunk, n_ctx)` tokens
-/// over a context of `n_ctx`:
+/// The biggest parts, for a run of `n = min(chunk, n_ctx)` tokens over a
+/// context of `n_ctx` (`chunk` is the prefill chunk):
 /// - attention scores, f32 `(n_head, n, n_ctx)`, held twice (scores and the
-///   softmax of them);
+///   softmax of them); QSA attends at most [`QSA_ATTN_ROWS`] queries at a
+///   time, so for `qwen4exp` this part does not grow with a longer chunk;
 /// - the feed-forward's gate and up products and their product, three f32
 ///   `(n, width)` where the width is taken as the larger of four times the
 ///   embedding width and the expert width (the dense width is not in
@@ -486,9 +488,13 @@ fn predict_state(cfg: &Config, placement: &Placement) -> Allocated {
 /// own for a run of tokens (its F16 copy of the input and f32 outputs, about
 /// `n * n_expert_used * width` values); the `ffn` term, which takes the
 /// larger of the two widths, is meant to cover them.
-pub fn scratch_bytes(cfg: &Config, n_ctx: u64) -> u64 {
-    let n = (crate::PREFILL_CHUNK as u64).min(n_ctx.max(1));
-    let scores = 2 * cfg.n_head as u64 * n * n_ctx * 4;
+pub fn scratch_bytes(cfg: &Config, n_ctx: u64, chunk: usize) -> u64 {
+    let n = (chunk as u64).min(n_ctx.max(1));
+    let queries = match cfg.arch {
+        Arch::Qwen4Exp => n.min(QSA_ATTN_ROWS as u64),
+        _ => n,
+    };
+    let scores = 2 * cfg.n_head as u64 * queries * n_ctx * 4;
     let ff = (4 * cfg.n_embd).max(cfg.n_ff_exp) as u64;
     let ffn = 3 * n * ff * 4;
     let attn = 4 * n * (cfg.n_head * cfg.head_dim) as u64 * 4;
@@ -496,15 +502,15 @@ pub fn scratch_bytes(cfg: &Config, n_ctx: u64) -> u64 {
 }
 
 /// The host memory a step needs to read the experts it selects from disk, on
-/// top of [`scratch_bytes`]. A step of `n = min(prefill chunk, n_ctx)` rows
+/// top of [`scratch_bytes`]. A step of `n = min(chunk, n_ctx)` rows
 /// selects at most `min(n_expert, n * n_expert_used)` distinct experts in a
 /// layer; each is read and cut into row chunks (a copy of its bytes), and the
 /// raw read buffers of the experts in flight add up to at most as much
 /// again, so this counts twice the bytes of the selected experts. 0 when no
 /// expert is on disk. An upper bound for one layer: the chunks are dropped
 /// when the layer is done.
-pub fn disk_scratch_bytes(cfg: &Config, a: &Allocated, n_ctx: u64) -> u64 {
-    let n = (crate::PREFILL_CHUNK as u64).min(n_ctx.max(1));
+pub fn disk_scratch_bytes(cfg: &Config, a: &Allocated, n_ctx: u64, chunk: usize) -> u64 {
+    let n = (chunk as u64).min(n_ctx.max(1));
     let selected = (cfg.n_expert as u64).min(n * cfg.n_expert_used as u64);
     2 * selected * a.disk_expert_bytes()
 }

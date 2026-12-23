@@ -264,9 +264,10 @@ fn kv_and_scratch(
     batched: bool,
     model: &aie_candle::Config,
     vocab: u64,
+    chunk: usize,
 ) -> (u64, u64) {
     let n_ctx = u64::from(ctx.n_ctx);
-    let scratch = aie_candle::scratch_bytes(model, n_ctx);
+    let scratch = aie_candle::scratch_bytes(model, n_ctx, chunk);
     if !batched {
         return (n_ctx, scratch);
     }
@@ -380,8 +381,8 @@ pub(crate) fn threads_for(cfg: &Config) -> usize {
 /// takes: the read buffers of a step, and the hot-expert cache (the intent's
 /// `expert_ram_cache_bytes`, host RAM, capped at the bytes
 /// that are on disk). Both the dry run and the live report use it.
-fn host_scratch(p: &Prepared, a: &aie_candle::Allocated, n_ctx: u64) -> u64 {
-    aie_candle::disk_scratch_bytes(&p.model_cfg, a, n_ctx)
+fn host_scratch(p: &Prepared, a: &aie_candle::Allocated, n_ctx: u64, chunk: usize) -> u64 {
+    aie_candle::disk_scratch_bytes(&p.model_cfg, a, n_ctx, chunk)
         + aie_candle::expert_cache_bytes(a, p.plan.expert_ram_cache_bytes)
 }
 
@@ -399,6 +400,7 @@ pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
         cfg.context.max_batch >= 1 && own,
         &p.model_cfg,
         vocab_size(&p.shards),
+        cfg.candle.prefill_chunk_tokens,
     );
     Ok(DryRun {
         measured: memory_rows(
@@ -406,7 +408,12 @@ pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
             kv,
             state_seqs(&cfg.context, cfg.context.max_batch >= 1 && own),
             scratch,
-            host_scratch(&p, &predicted, cfg.context.n_ctx.into()),
+            host_scratch(
+                &p,
+                &predicted,
+                cfg.context.n_ctx.into(),
+                cfg.candle.prefill_chunk_tokens,
+            ),
             aie_candle::gpu::mem_info,
         ),
         plan: p.plan,
@@ -432,6 +439,7 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
             placement: Some(p.placement.clone()),
             expert_ram_cache_bytes: p.plan.expert_ram_cache_bytes,
             drop_page_cache: cfg.candle.drop_page_cache,
+            prefill_chunk_tokens: cfg.candle.prefill_chunk_tokens,
             // the profile's counts are where this run's start, so the
             // profile keeps accumulating across loads
             usage_seed: p.hints.profile().map(|pr| pr.counts.clone()),
@@ -445,14 +453,20 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
     // Batching needs the engine's own model code; upstream's models, and a
     // `max_batch` of 0, are served one request at a time.
     let batched = cfg.context.max_batch >= 1 && model.model_code() == aie_candle::ModelCode::Own;
-    let (kv_tokens, scratch) =
-        kv_and_scratch(&cfg.context, batched, &p.model_cfg, vocab_size(&p.shards));
+    let chunk = cfg.candle.prefill_chunk_tokens;
+    let (kv_tokens, scratch) = kv_and_scratch(
+        &cfg.context,
+        batched,
+        &p.model_cfg,
+        vocab_size(&p.shards),
+        chunk,
+    );
     let serving = if batched {
         let engine = model
             .batcher(aie_candle::BatchOptions {
                 max_batch: cfg.context.max_batch,
                 kv_tokens: kv_tokens as usize,
-                step_tokens: aie_candle::BatchOptions::default().step_tokens,
+                step_tokens: chunk,
                 n_ctx,
             })
             .map_err(|e| e.to_string())?;
@@ -461,7 +475,7 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
         Serving::queue(model.new_session(n_ctx))
     };
     let weight_bytes = files_size(&p.shards)?;
-    let disk_scratch = host_scratch(&p, model.allocated(), n_ctx.into());
+    let disk_scratch = host_scratch(&p, model.allocated(), n_ctx.into(), chunk);
     let rows = memory_rows(
         model.allocated(),
         kv_tokens,

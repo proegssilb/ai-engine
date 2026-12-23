@@ -357,8 +357,8 @@ fn scratch_estimate_grows_with_the_context() {
     let _serial = serial();
     let file = make(Kind::Qwen3, None);
     let cfg = load(&file.0, None, None).config().clone();
-    let small = aie_candle::scratch_bytes(&cfg, 128);
-    let big = aie_candle::scratch_bytes(&cfg, 4096);
+    let small = aie_candle::scratch_bytes(&cfg, 128, 512);
+    let big = aie_candle::scratch_bytes(&cfg, 4096, 512);
     assert!(small > 0 && big > small);
 }
 

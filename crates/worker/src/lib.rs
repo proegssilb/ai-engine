@@ -78,6 +78,8 @@ pub struct Config {
     pub candle: CandleSettings,
 }
 
+pub use aie_candle::{DEFAULT_PREFILL_CHUNK, check_prefill_chunk};
+
 /// What the daemon tells a candle worker beyond the placement.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -91,6 +93,10 @@ pub struct CandleSettings {
     /// planning (if it exists and fits the model), to keep the most used
     /// experts in RAM. The daemon writes it; the worker never does.
     pub routing_profile: Option<PathBuf>,
+    /// Prompt tokens per prefill step
+    /// ([`MIN_PREFILL_CHUNK`](aie_candle::MIN_PREFILL_CHUNK) to
+    /// [`MAX_PREFILL_CHUNK`](aie_candle::MAX_PREFILL_CHUNK)).
+    pub prefill_chunk_tokens: usize,
 }
 
 impl Default for CandleSettings {
@@ -98,6 +104,7 @@ impl Default for CandleSettings {
         CandleSettings {
             drop_page_cache: true,
             routing_profile: None,
+            prefill_chunk_tokens: DEFAULT_PREFILL_CHUNK,
         }
     }
 }
