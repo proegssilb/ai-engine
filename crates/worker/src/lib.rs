@@ -1078,8 +1078,8 @@ impl Worker for Service {
             start: aie_constrain::Start::Answer { may_think: false },
             tools: false,
         };
-        // the call `tool_choice` demands, and the grammar it must follow
-        let mut calls: Option<aie_constrain::Schema> = None;
+        // the grammar of the tool calls, where one holds them
+        let mut calls = Grammar::Free;
         let text = match req.input {
             Some(Input::Prompt(p)) => p,
             // plain role and content messages: the same path, without tools
@@ -1107,9 +1107,9 @@ impl Worker for Service {
                 let r = self.render_chat_json(&j).await?;
                 // building the grammar walks every tool's schema
                 let ((grammar, one_call), r) =
-                    tokio::task::spawn_blocking(move || forced_grammar(&j, &r).map(|g| (g, r)))
+                    tokio::task::spawn_blocking(move || call_grammar(&j, &r).map(|g| (g, r)))
                         .await
-                        .map_err(|e| Status::internal(format!("tool_choice: {e}")))??;
+                        .map_err(|e| Status::internal(format!("tool calls: {e}")))??;
                 calls = grammar;
                 shape = Shape::of_chat(&r);
                 chat = Some(ChatStream {
@@ -1142,9 +1142,18 @@ impl Worker for Service {
         let sampling = sampling(req.sampling);
         // a forced call leaves no answer for a JSON schema to hold
         let constraint = match (calls, &req.json_schema) {
-            (Some(calls), _) => Some(constraint(&self.0, Holds::Calls(calls), shape).await?),
-            (None, Some(s)) => Some(constraint(&self.0, Holds::Json(s), shape).await?),
-            (None, None) => None,
+            (Grammar::Forced(calls), _) => {
+                Some(constraint(&self.0, Holds::Calls(calls), shape).await?)
+            }
+            (Grammar::Strict(calls), s) if self.0.candle.is_some() => {
+                Some(constraint(&self.0, Holds::Strict(s.as_deref(), calls), shape).await?)
+            }
+            (_, Some(s)) => Some(constraint(&self.0, Holds::Json(s), shape).await?),
+            (Grammar::Strict(_), None) => {
+                eprintln!("warning: strict tools aren't enforced on the llama.cpp backend");
+                None
+            }
+            (Grammar::Free, None) => None,
         };
         let stops = req.stop;
         let cache_key = req.cache_key;
@@ -1216,30 +1225,61 @@ impl Shape {
     }
 }
 
-/// The grammar of the tool calls a chat's `tool_choice` demands, if it does,
-/// and whether only one call may be made.
-fn forced_grammar(
-    chat_json: &str,
-    r: &chat::Rendered,
-) -> Result<(Option<aie_constrain::Schema>, bool), Status> {
+/// What holds a chat's tool calls.
+enum Grammar {
+    Free,
+    /// The calls `tool_choice` demands.
+    Forced(aie_constrain::Schema),
+    /// The calls the model chooses to make, as some tool is `strict`.
+    Strict(aie_constrain::Schema),
+}
+
+/// The grammar of a chat's tool calls, and whether only one call may be
+/// made.
+fn call_grammar(chat_json: &str, r: &chat::Rendered) -> Result<(Grammar, bool), Status> {
     let req: serde_json::Value = serde_json::from_str(chat_json)
         .map_err(|e| Status::invalid_argument(format!("chat request: {e}")))?;
     let one_call = req["parallel_tool_calls"] == false;
-    let Some(forced) = chat::forced_call(&req).map_err(Status::invalid_argument)? else {
-        return Ok((None, one_call));
+    let forced = chat::forced_call(&req).map_err(Status::invalid_argument)?;
+    let strict = |name: &str| {
+        req["strict_tools"]
+            .as_array()
+            .is_some_and(|s| s.iter().any(|n| n == name))
     };
+    let named = forced.as_ref().and_then(|f| f.name);
     let tools: Vec<aie_constrain::Tool<'_>> = r
         .tool_specs
         .iter()
         .filter_map(|t| {
             let f = t.get("function").unwrap_or(t);
+            let name = f["name"].as_str()?;
             Some(aie_constrain::Tool {
-                name: f["name"].as_str()?,
+                name,
                 parameters: &f["parameters"],
+                strict: strict(name),
             })
         })
-        .filter(|t| forced.name.is_none_or(|n| n == t.name))
+        .filter(|t| named.is_none_or(|n| n == t.name))
         .collect();
+    let Some(forced) = forced else {
+        // the model's own calls: held where a tool is strict, if the
+        // template's way of writing them is known
+        let (Some(syntax), true) = (r.call_syntax, tools.iter().any(|t| t.strict)) else {
+            return Ok((Grammar::Free, one_call));
+        };
+        // the others' arguments stay free: no schema of theirs is used
+        let null = serde_json::Value::Null;
+        let tools: Vec<_> = tools
+            .into_iter()
+            .map(|t| aie_constrain::Tool {
+                parameters: if t.strict { t.parameters } else { &null },
+                ..t
+            })
+            .collect();
+        return aie_constrain::Schema::tool_calls(syntax, &tools, false)
+            .map(|g| (Grammar::Strict(g), one_call))
+            .map_err(Status::invalid_argument);
+    };
     if tools.is_empty() {
         return Err(Status::invalid_argument(match forced.name {
             Some(n) => format!("tool_choice names no tool: {n:?}"),
@@ -1249,16 +1289,8 @@ fn forced_grammar(
     let syntax = r.call_syntax.ok_or_else(|| {
         Status::invalid_argument("tool_choice required is not supported for this model's template")
     })?;
-    // the daemon has checked what it can without knowing the syntax
-    let strict = req["strict_tools"].as_array();
-    for t in &tools {
-        if strict.is_some_and(|s| s.iter().any(|n| n == t.name)) {
-            aie_constrain::check_strict(t.parameters, Some(syntax))
-                .map_err(|e| Status::invalid_argument(format!("strict tool {:?}: {e}", t.name)))?;
-        }
-    }
     aie_constrain::Schema::tool_calls(syntax, &tools, forced.parallel)
-        .map(|g| (Some(g), one_call))
+        .map(|g| (Grammar::Forced(g), one_call))
         .map_err(|e| Status::invalid_argument(format!("tool_choice: {e}")))
 }
 
@@ -1266,6 +1298,9 @@ fn forced_grammar(
 enum Holds<'a> {
     Json(&'a str),
     Calls(aie_constrain::Schema),
+    /// The model's own calls, and the rest of the answer to a schema if one
+    /// is given.
+    Strict(Option<&'a str>, aie_constrain::Schema),
 }
 
 /// The token mask that holds a request's answer.
@@ -1276,20 +1311,21 @@ async fn constraint(
 ) -> Result<Box<dyn aie_backend::Constraint>, Status> {
     let Some(candle) = loaded.candle.clone() else {
         return Err(Status::invalid_argument(match holds {
-            Holds::Json(_) => {
+            Holds::Json(_) | Holds::Strict(..) => {
                 "structured output (format / response_format) is not supported on this \
                  backend (llama.cpp)"
             }
             Holds::Calls(_) => "tool_choice required is not supported on this backend (llama.cpp)",
         }));
     };
-    let (schema, calls) = match holds {
-        Holds::Json(s) => {
-            let s = aie_constrain::Schema::parse(s)
-                .map_err(|e| Status::invalid_argument(format!("unsupported JSON schema: {e}")))?;
-            (s, false)
-        }
-        Holds::Calls(s) => (s, true),
+    let parse = |s: &str| {
+        aie_constrain::Schema::parse(s)
+            .map_err(|e| Status::invalid_argument(format!("unsupported JSON schema: {e}")))
+    };
+    // the schema is compiled before the vocabulary is read
+    let answer = match &holds {
+        Holds::Json(s) | Holds::Strict(Some(s), _) => Some(parse(s)?),
+        _ => None,
     };
     let loaded = loaded.clone();
     let vocab = tokio::task::spawn_blocking(move || {
@@ -1306,10 +1342,18 @@ async fn constraint(
     })
     .await
     .map_err(|e| Status::internal(format!("reading the vocabulary: {e}")))?;
-    Ok(Box::new(if calls {
-        aie_constrain::TokenConstraint::tool_calls(vocab, schema, shape.start)
-    } else {
-        aie_constrain::TokenConstraint::new(vocab, schema, shape.start, shape.tools)
+    use aie_constrain::TokenConstraint;
+    let Shape { start, tools } = shape;
+    Ok(Box::new(match (holds, answer) {
+        (Holds::Calls(calls), _) => TokenConstraint::tool_calls(vocab, calls, start),
+        (Holds::Strict(_, calls), Some(answer)) => {
+            TokenConstraint::new(vocab, answer, start, tools).with_calls(calls)
+        }
+        (Holds::Strict(_, calls), None) => TokenConstraint::strict_calls(vocab, calls, start),
+        (Holds::Json(_), answer) => {
+            let answer = answer.ok_or_else(|| Status::internal("no schema to hold"))?;
+            TokenConstraint::new(vocab, answer, start, tools)
+        }
     }))
 }
 
@@ -1935,9 +1979,47 @@ mod tests {
             r#"{"type":"function","function":{"name":"f"}}"#,
         ] {
             let req = format!(r#"{{"tool_choice":{choice},"tools":[]}}"#);
-            let e = forced_grammar(&req, &r).unwrap_err();
+            let e = call_grammar(&req, &r).map(|_| ()).unwrap_err();
             assert_eq!(e.code(), tonic::Code::InvalidArgument, "{choice}");
         }
+    }
+
+    #[test]
+    fn the_models_own_calls_are_held_where_a_tool_is_strict() {
+        use aie_constrain::CallSyntax;
+        let tool = |name: &str, parameters: serde_json::Value| {
+            serde_json::json!({ "type": "function",
+                "function": { "name": name, "parameters": parameters } })
+        };
+        let text =
+            serde_json::json!({ "type": "object", "properties": { "a": { "type": "string" } } });
+        let mut r = chat::Rendered {
+            prompt: String::new(),
+            thinking_open: false,
+            tools: true,
+            tool_specs: vec![tool("f", text.clone()), tool("g", text)],
+            call_syntax: Some(CallSyntax::Xml),
+        };
+        let strict = |r: &chat::Rendered, req: &str| {
+            matches!(call_grammar(req, r).unwrap().0, Grammar::Strict(_))
+        };
+        assert!(strict(&r, r#"{"strict_tools":["f"]}"#));
+        assert!(strict(&r, r#"{"tool_choice":"auto","strict_tools":["g"]}"#));
+        assert!(!strict(&r, "{}"));
+        assert!(!strict(&r, r#"{"strict_tools":["other"]}"#));
+        // a template whose calls aren't known: nothing to hold them with
+        r.call_syntax = None;
+        assert!(!strict(&r, r#"{"strict_tools":["f"]}"#));
+        // a strict tool that can't be held is refused
+        r.call_syntax = Some(CallSyntax::Json);
+        r.tool_specs = vec![tool(
+            "f",
+            serde_json::json!({ "type": "object", "not": {} }),
+        )];
+        let e = call_grammar(r#"{"strict_tools":["f"]}"#, &r)
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::InvalidArgument, "{e}");
     }
 
     /// Under `tool_choice` `auto` with parallel calls off, nothing holds the

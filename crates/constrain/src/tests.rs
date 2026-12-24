@@ -30,7 +30,7 @@ fn json_object_takes_any_object_and_nothing_else() {
         json!({ "type": "object" }),
         &[
             "{}",
-            "{ \"a\" : [1, -2.5e+3, true, false, null, {\"b\":\"c\"}] }",
+            "{ \"a\": [1, -2.5e+3, true, false, null, {\"b\":\"c\"}] }",
             "{\"é\":\"日本 \\u00e9 \\ud83d\\ude00 \\n\",\"\":[]}",
         ],
         &[
@@ -223,11 +223,49 @@ fn nesting_refs_and_any_of() {
 
 #[test]
 fn whitespace_and_depth_are_bounded() {
+    check(
+        json!({ "type": "object" }),
+        &[
+            "{ \"a\": 1 , \"b\":[ 1, 2 ] }",
+            "{\n  \"a\": {\n    \"b\": [\n      1\n    ]\n  }\n}",
+            "{\n    \"a\": 1\n}",
+        ],
+        &[
+            "{\"a\" :1}",
+            "{\"a\"\n:1}",
+            "{\"a\":  1}",
+            "{\"a\":\n1}",
+            "{\"a\": \n1}",
+            "{\"a\":\t1}",
+            "{\t}",
+            "{\r\n}",
+            "{  }",
+            "{ \n}",
+            "{\n\n}",
+            "[1,  2]",
+        ],
+    );
+    // after a newline, four spaces for each open container
     let mut m = matcher(&json!({ "type": "object" }));
-    assert!(m.advance(b"{"));
-    assert!(m.advance(b"\n") && m.advance(&[b' '; 32]));
+    assert!(m.advance(b"{\n    ") && !m.advance(b" "));
+    assert!(m.advance(b"\"a\": [\n        ") && !m.advance(b" "));
+    assert!(m.advance(b"1\n      ,\n      2]}") && m.finished());
+    // the frames of a tool call are no containers
+    let tools = [Tool {
+        name: "f",
+        parameters: &Value::Null,
+        strict: false,
+    }];
+    let mut m = Matcher::new(Schema::tool_calls(CallSyntax::Json, &tools, true).unwrap());
+    assert!(m.advance(b"<tool_call>\n{\"name\": \"f\", \"arguments\": {\n    "));
     assert!(!m.advance(b" "));
-    assert!(m.advance(b"}") && m.finished());
+    // a number always has room to end
+    for text in ["1".repeat(39), "1".repeat(38) + "e"] {
+        let mut m = matcher(&json!({ "type": "number" }));
+        assert!(m.advance(text.as_bytes()));
+        assert!(!m.advance(b".") && !m.advance(b"+"));
+        assert!(m.advance(b"1") && m.complete());
+    }
 
     let mut m = matcher(&json!({}));
     assert!(m.advance(&[b'['; 100]));
@@ -262,9 +300,9 @@ fn unsupported_or_impossible_schemas_are_refused() {
         json!(3),
         json!(false),
         json!({ "type": "strin" }),
-        json!({ "type": "string", "pattern": "a" }),
-        json!({ "type": "string", "maxLength": 3 }),
-        json!({ "type": "integer", "minimum": 0 }),
+        json!({ "type": "string", "pattern": "(?<!a)b" }),
+        json!({ "type": "string", "maxLength": -1 }),
+        json!({ "type": "integer", "minimum": "0" }),
         json!({ "oneOf": [{ "type": "string" }] }),
         json!({ "allOf": [{}, {}] }),
         json!({ "type": "object", "anyOf": [{}] }),
@@ -449,10 +487,12 @@ fn calls(syntax: CallSyntax, parallel: bool) -> Matcher {
         Tool {
             name: "get_weather",
             parameters: &w,
+            strict: false,
         },
         Tool {
             name: "get_time",
             parameters: &t,
+            strict: false,
         },
     ];
     Matcher::new(Schema::tool_calls(syntax, &tools, parallel).unwrap())
@@ -532,6 +572,7 @@ fn a_forced_call_starts_the_answer_after_any_reasoning() {
     let tools = [Tool {
         name: "name",
         parameters: &Value::Null,
+        strict: false,
     }];
     let grammar = Schema::tool_calls(CallSyntax::Json, &tools, true).unwrap();
     let mut seed = 5;
@@ -584,7 +625,7 @@ fn no_space_before_the_value_and_little_inside() {
         "{ }",
         "{\n}",
         "{\n    \"a\": [\n        1, 2\n    ]\n}",
-        "{\"a\" : 1 }",
+        "{\"a\": 1 }",
     ] {
         assert!(whole(&m, good), "{good:?}");
     }
@@ -599,6 +640,7 @@ fn huge_tool_schemas_are_refused_or_built_quickly() {
         Tool {
             name: "f",
             parameters,
+            strict: false,
         }
     }
     let names: Vec<String> = (0..50_000).map(|i| format!("p{i}")).collect();
@@ -624,7 +666,7 @@ fn huge_tool_schemas_are_refused_or_built_quickly() {
         .collect();
     let big: serde_json::Map<String, Value> = (0..900)
         .map(|i| (format!("k{i}"), json!({ "enum": ["v".repeat(100)] })))
-        .chain([("zz".to_string(), json!({ "pattern": "x" }))])
+        .chain([("zz".to_string(), json!({ "not": {} }))])
         .collect();
     let bad = json!({ "$defs": { "d": { "type": "object", "properties": big } },
                       "properties": props, "required": names[..1000] });
@@ -642,6 +684,7 @@ fn a_part_that_fails_to_compile_leaves_nothing_behind() {
     let tools = [Tool {
         name: "f",
         parameters: &p,
+        strict: false,
     }];
     let m = Matcher::new(Schema::tool_calls(CallSyntax::Xml, &tools, false).unwrap());
     let call = |k: &str, v: &str| {
@@ -659,6 +702,7 @@ fn a_forced_call_cannot_close_itself_inside_an_argument() {
     let tools = [Tool {
         name: "f",
         parameters: &p,
+        strict: false,
     }];
     let new = |s| Matcher::new(Schema::tool_calls(s, &tools, false).unwrap());
 
@@ -712,4 +756,64 @@ fn a_forced_call_cannot_close_itself_inside_an_argument() {
         assert!(!c.allowed().contains(&t) && !c.allows(t));
     }
     assert!(c.allowed().contains(&Token::from(b' ')));
+}
+
+#[test]
+fn a_tool_that_must_write_a_closing_tag_is_refused() {
+    let null = Value::Null;
+    let error = |syntax, name: &str, parameters: &Value, strict| {
+        let tools = [Tool {
+            name,
+            parameters,
+            strict,
+        }];
+        Schema::tool_calls(syntax, &tools, false).err()
+    };
+    let object = |p: Value| json!({ "type": "object", "properties": p });
+    let both = [CallSyntax::Json, CallSyntax::Xml];
+    for strict in [false, true] {
+        for syntax in both {
+            let refused = |name: &str, parameters: &Value, what: &str| {
+                let e = error(syntax, name, parameters, strict).expect("refused");
+                let want = format!("{what} contains </tool_call>, which");
+                assert!(e.contains(&want), "{syntax:?}: {e}");
+            };
+            refused("a</tool_call>", &null, "the name");
+            let key = if syntax == CallSyntax::Xml {
+                "a parameter name"
+            } else {
+                "a property name"
+            };
+            let p = object(json!({ "</tool_call>": { "type": "string" } }));
+            refused("f", &p, key);
+            let p = json!({ "type": "object", "required": ["</tool_call>"] });
+            refused("f", &p, key);
+            for p in [
+                json!({ "const": "x</tool_call>" }),
+                json!({ "type": "string", "enum": ["ok", "</tool_call>"] }),
+                json!({ "type": "array", "items": { "const": "</tool_call>" } }),
+            ] {
+                refused("f", &object(json!({ "a": p })), "an enum or const value");
+            }
+        }
+        // the XML style's own tags, which JSON calls can hold
+        let p = object(json!({ "a": { "const": "</parameter>" } }));
+        let e = error(CallSyntax::Xml, "f", &p, strict).expect("refused");
+        assert!(
+            e.starts_with("tool \"f\": ") && e.contains("</parameter>"),
+            "{e}"
+        );
+        assert_eq!(error(CallSyntax::Json, "f", &p, strict), None);
+        let p = object(json!({ "</function>": { "type": "string" } }));
+        assert!(error(CallSyntax::Xml, "f", &p, strict).is_some());
+        assert!(error(CallSyntax::Xml, "</function>", &null, strict).is_some());
+        // as a value it ends nothing
+        let p = object(json!({ "a": { "const": "</function>" } }));
+        assert_eq!(error(CallSyntax::Xml, "f", &p, strict), None);
+    }
+    // arguments left free need not write any of it
+    let p = json!({ "type": "object", "not": {}, "properties": { "</tool_call>": {} } });
+    assert_eq!(error(CallSyntax::Json, "f", &p, false), None);
+    // and a schema for an answer has no tags to keep clear of
+    assert!(Schema::new(&json!({ "const": "</tool_call>" })).is_ok());
 }

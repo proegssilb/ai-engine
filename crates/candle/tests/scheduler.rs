@@ -742,3 +742,61 @@ fn a_panicking_done_while_cancelling_queued_requests_loses_no_other_done() {
 fn a_panicking_done_while_failing_requests_loses_no_other_done() {
     panicking_done(Stage::Die);
 }
+
+/// Allows nothing: a grammar at a dead end.
+struct DeadEnd;
+
+impl aie_backend::Constraint for DeadEnd {
+    fn active(&self) -> bool {
+        true
+    }
+    fn finished(&self) -> bool {
+        false
+    }
+    fn allows(&mut self, _: Token) -> bool {
+        false
+    }
+    fn allowed(&mut self) -> Vec<Token> {
+        Vec::new()
+    }
+    fn accept(&mut self, _: Token) {}
+}
+
+#[test]
+fn a_dead_end_ends_the_answer_as_cut_off() {
+    let _serial = serial();
+    let model = load(Kind::Qwen3);
+    let p = prompt(&model, 8, 0);
+
+    let g = model
+        .new_session(256)
+        .generate_constrained(
+            &p,
+            8,
+            &Sampling::greedy(),
+            Some(Box::new(DeadEnd)),
+            &mut |_| true,
+        )
+        .unwrap();
+    assert_eq!((g.stop, g.tokens.len()), (Stop::Length, 0));
+
+    let engine = model.batcher(options(2, 16)).unwrap();
+    let (tx, rx) = mpsc::channel();
+    engine
+        .submit(Request {
+            prompt: p,
+            max_tokens: 8,
+            sampling: Sampling::greedy(),
+            constraint: Some(Box::new(DeadEnd)),
+            cache_key: None,
+            retain: false,
+            cancel: Arc::default(),
+            on_token: Box::new(|_| true),
+            done: Box::new(move |r| {
+                let _ = tx.send(r);
+            }),
+        })
+        .unwrap();
+    let g = rx.recv_timeout(WAIT).unwrap().unwrap();
+    assert_eq!((g.stop, g.tokens.len()), (Stop::Length, 0));
+}
