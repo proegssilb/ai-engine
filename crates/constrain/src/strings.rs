@@ -14,10 +14,16 @@ pub(crate) const MAX_LENGTH: u32 = 1_000_000;
 const MAX_TABLE: usize = 1 << 20;
 /// Longest `pattern`, in bytes.
 const MAX_PATTERN: usize = 2_048;
+/// The longest `email`, `hostname` and `uri`, and an email's local part.
+const MAX_EMAIL: u32 = 254;
+const MAX_HOSTNAME: u32 = 253;
+const MAX_URI: u32 = 2_048;
+const MAX_LOCAL: u32 = 64;
 /// Compiling work for all the rules of one request.
 const BUDGET: usize = 20_000_000;
 
-const DATE: &str = r"(?:\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\d|30)|02-(?:0[1-9]|1\d|2[0-8]))|(?:\d\d(?:0[48]|[2468][048]|[13579][26])|(?:[02468][048]|[13579][26])00)-02-29)";
+/// Years 0001 to 9999: many parsers have no year 0.
+const DATE: &str = r"(?:(?:000[1-9]|00[1-9]\d|0[1-9]\d\d|[1-9]\d{3})-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\d|30)|02-(?:0[1-9]|1\d|2[0-8]))|(?:\d\d(?:0[48]|[2468][048]|[13579][26])|(?:0[48]|[2468][048]|[13579][26])00)-02-29)";
 const TIME: &str =
     r"(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)";
 const IPV4: &str =
@@ -38,7 +44,19 @@ pub(crate) const FORMATS: &[&str] = &[
     "uuid",
 ];
 
-/// The expression a `format` stands for, matching the whole string.
+/// The most characters a string of this `format` may have, where its
+/// expression alone doesn't say.
+fn format_max(format: &str) -> u32 {
+    match format {
+        "email" => MAX_EMAIL,
+        "hostname" => MAX_HOSTNAME,
+        "uri" => MAX_URI,
+        _ => NO_MAX,
+    }
+}
+
+/// The expression a `format` stands for, matching the whole string. No run
+/// of characters in one is without a limit, its own or [`format_max`]'s.
 fn format_pattern(format: &str) -> String {
     match format {
         "date" => DATE.into(),
@@ -46,8 +64,9 @@ fn format_pattern(format: &str) -> String {
         "date-time" => format!("{DATE}[Tt]{TIME}"),
         // RFC 3339 appendix A
         "duration" => {
-            let time = r"T(?:\d+H(?:\d+M(?:\d+S)?)?|\d+M(?:\d+S)?|\d+S)";
-            format!(r"P(?:\d+W|(?:\d+Y(?:\d+M(?:\d+D)?)?|\d+M(?:\d+D)?|\d+D)(?:{time})?|{time})")
+            let n = r"\d{1,9}";
+            let time = format!("T(?:{n}H(?:{n}M(?:{n}S)?)?|{n}M(?:{n}S)?|{n}S)");
+            format!("P(?:{n}W|(?:{n}Y(?:{n}M(?:{n}D)?)?|{n}M(?:{n}D)?|{n}D)(?:{time})?|{time})")
         }
         // an unquoted local part, and a domain with a dot
         "email" => {
@@ -60,8 +79,8 @@ fn format_pattern(format: &str) -> String {
             let pct = "%[0-9A-Fa-f]{2}";
             let plain = r"A-Za-z0-9\-._~!$&'()*+,;=";
             let segment = format!("(?:[{plain}:@]|{pct})*");
-            let host = format!(r"(?:\[[0-9A-Fa-f:.]+\]|(?:[{plain}]|{pct})*)");
-            let authority = format!(r"(?:(?:[{plain}:]|{pct})*@)?{host}(?::\d*)?");
+            let host = format!(r"(?:\[[0-9A-Fa-f:.]{{1,45}}\]|(?:[{plain}]|{pct})*)");
+            let authority = format!(r"(?:(?:[{plain}:]|{pct})*@)?{host}(?::\d{{0,5}})?");
             let query = format!("(?:[{plain}:@/?]|{pct})*");
             format!(
                 r"[A-Za-z][A-Za-z0-9+.-]*:(?://{authority}(?:/{segment})*|/?(?:(?:[{plain}:@]|{pct})+(?:/{segment})*)?)(?:\?{query})?(?:#{query})?"
@@ -337,10 +356,18 @@ impl Rules {
         if pattern.is_some_and(|p| p.len() > MAX_PATTERN) {
             return Err(format!("the pattern is over {MAX_PATTERN} bytes"));
         }
+        let cap = format.map_or(NO_MAX, format_max);
+        if min > cap {
+            return Err(format!("minLength is over the {cap} this format may have"));
+        }
+        let max = max.min(cap);
+        // an email's local part has a limit of its own
+        let local = (format == Some("email")).then(|| format!("[^@]{{1,{MAX_LOCAL}}}@[^@]*"));
         let format = format.map(format_pattern);
         let mut parts: Vec<(&str, bool)> = Vec::new();
         parts.extend(pattern.map(|p| (p, false)));
         parts.extend(format.as_deref().map(|f| (f, true)));
+        parts.extend(local.as_deref().map(|l| (l, true)));
         let shape = if parts.is_empty() {
             None
         } else {

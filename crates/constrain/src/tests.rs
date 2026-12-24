@@ -30,7 +30,7 @@ fn json_object_takes_any_object_and_nothing_else() {
         json!({ "type": "object" }),
         &[
             "{}",
-            "{ \"a\" : [1, -2.5e+3, true, false, null, {\"b\":\"c\"}] }",
+            "{ \"a\": [1, -2.5e+3, true, false, null, {\"b\":\"c\"}] }",
             "{\"é\":\"日本 \\u00e9 \\ud83d\\ude00 \\n\",\"\":[]}",
         ],
         &[
@@ -223,11 +223,49 @@ fn nesting_refs_and_any_of() {
 
 #[test]
 fn whitespace_and_depth_are_bounded() {
+    check(
+        json!({ "type": "object" }),
+        &[
+            "{ \"a\": 1 , \"b\":[ 1, 2 ] }",
+            "{\n  \"a\": {\n    \"b\": [\n      1\n    ]\n  }\n}",
+            "{\n    \"a\": 1\n}",
+        ],
+        &[
+            "{\"a\" :1}",
+            "{\"a\"\n:1}",
+            "{\"a\":  1}",
+            "{\"a\":\n1}",
+            "{\"a\": \n1}",
+            "{\"a\":\t1}",
+            "{\t}",
+            "{\r\n}",
+            "{  }",
+            "{ \n}",
+            "{\n\n}",
+            "[1,  2]",
+        ],
+    );
+    // after a newline, four spaces for each open container
     let mut m = matcher(&json!({ "type": "object" }));
-    assert!(m.advance(b"{"));
-    assert!(m.advance(b"\n") && m.advance(&[b' '; 32]));
+    assert!(m.advance(b"{\n    ") && !m.advance(b" "));
+    assert!(m.advance(b"\"a\": [\n        ") && !m.advance(b" "));
+    assert!(m.advance(b"1\n      ,\n      2]}") && m.finished());
+    // the frames of a tool call are no containers
+    let tools = [Tool {
+        name: "f",
+        parameters: &Value::Null,
+        strict: false,
+    }];
+    let mut m = Matcher::new(Schema::tool_calls(CallSyntax::Json, &tools, true).unwrap());
+    assert!(m.advance(b"<tool_call>\n{\"name\": \"f\", \"arguments\": {\n    "));
     assert!(!m.advance(b" "));
-    assert!(m.advance(b"}") && m.finished());
+    // a number always has room to end
+    for text in ["1".repeat(39), "1".repeat(38) + "e"] {
+        let mut m = matcher(&json!({ "type": "number" }));
+        assert!(m.advance(text.as_bytes()));
+        assert!(!m.advance(b".") && !m.advance(b"+"));
+        assert!(m.advance(b"1") && m.complete());
+    }
 
     let mut m = matcher(&json!({}));
     assert!(m.advance(&[b'['; 100]));
@@ -587,7 +625,7 @@ fn no_space_before_the_value_and_little_inside() {
         "{ }",
         "{\n}",
         "{\n    \"a\": [\n        1, 2\n    ]\n}",
-        "{\"a\" : 1 }",
+        "{\"a\": 1 }",
     ] {
         assert!(whole(&m, good), "{good:?}");
     }

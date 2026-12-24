@@ -13,9 +13,6 @@ use crate::numbers::Digits;
 use crate::schema::{Compiled, Kind, KindId, NodeId, Object, Schema, Then, can_end};
 use crate::strings::{NO_MAX, Rule};
 
-/// Indentation after a newline: enough for indented JSON, too little for a
-/// model to pad its output for ever. Without a newline, one space.
-const MAX_SPACE: u8 = 32;
 /// Bytes of a parameter's name, where any is taken.
 const MAX_NAME: usize = 128;
 /// The kind that is the literal newline, in a grammar of XML calls.
@@ -294,6 +291,7 @@ pub(crate) struct State {
     top: Option<Frame>,
     below: Stack,
     depth: u16,
+    /// Spaces in the whitespace just read.
     space: u8,
     /// The whitespace just read has a newline.
     newline: bool,
@@ -312,6 +310,22 @@ impl State {
             }
             None => self.top = None,
         }
+    }
+
+    /// The spaces that may follow a newline here: four for each open object
+    /// or array, as the widest common indentation has.
+    fn indent(&self) -> u8 {
+        let mut open = 0u8;
+        let mut frame = self.top.as_ref();
+        let mut below = self.below.as_deref();
+        while let Some(f) = frame {
+            if matches!(f, Frame::Object { .. } | Frame::Array { .. }) {
+                open = open.saturating_add(1);
+            }
+            frame = below.map(|b| &b.frame);
+            below = below.and_then(|b| b.next.as_deref());
+        }
+        open.saturating_mul(4)
     }
 
     fn push(&mut self, parent: Frame, child: Frame) {
@@ -404,35 +418,41 @@ pub(crate) fn step_all(c: &Compiled, states: &[State], b: u8, out: &mut Vec<Stat
 
 fn step(c: &Compiled, mut s: State, b: u8, out: &mut Vec<State>) {
     let Some(top) = s.top.take() else { return };
+    // Whitespace is only what indented or spaced JSON needs, so a model
+    // can't spend its tokens on it: one space after a key's `:`; around `,`
+    // and brackets, one space, or a newline and its indentation.
     let space = matches!(b, b' ' | b'\n' | b'\t' | b'\r');
-    let between = match &top {
-        // only after an object's `:`: none before the whole value
-        Frame::Value(_) => matches!(
-            s.below.as_deref(),
-            Some(Below {
-                frame: Frame::Object { .. },
-                ..
-            })
-        ),
-        Frame::Array { .. } => true,
-        Frame::Object { at, .. } => !matches!(at, ObjectAt::Key(..)),
-        _ => false,
+    let (between, after_colon) = match &top {
+        // none before the whole value
+        Frame::Value(_) => {
+            let keyed = matches!(
+                s.below.as_deref(),
+                Some(Below {
+                    frame: Frame::Object { .. },
+                    ..
+                })
+            );
+            (keyed, keyed)
+        }
+        Frame::Array { .. } => (true, false),
+        // and none before a key's `:`
+        Frame::Object { at, .. } => (!matches!(at, ObjectAt::Key(..) | ObjectAt::Colon(_)), false),
+        _ => (false, false),
     };
     if space && between {
+        s.top = Some(top);
         let ok = match b {
-            b'\n' if !s.newline => {
+            b'\n' if !after_colon && !s.newline && s.space == 0 => {
                 s.newline = true;
-                s.space = 0;
                 true
             }
-            b' ' | b'\t' if s.space < if s.newline { MAX_SPACE } else { 1 } => {
+            b' ' if s.space < if s.newline { s.indent() } else { 1 } => {
                 s.space += 1;
                 true
             }
             _ => false,
         };
         if ok {
-            s.top = Some(top);
             add(out, s);
         }
         return;
@@ -504,7 +524,11 @@ fn step(c: &Compiled, mut s: State, b: u8, out: &mut Vec<State>) {
             Str::Inside(_) | Str::Invalid => {}
         },
         Frame::Number { integer, at, len } => match at.next(b, integer) {
-            Some(at) if len < if integer { MAX_INTEGER } else { MAX_NUMBER } => {
+            // room is kept for the digit a `.` or an exponent still needs
+            Some(at)
+                if len + u8::from(!at.complete())
+                    < if integer { MAX_INTEGER } else { MAX_NUMBER } =>
+            {
                 s.top = Some(Frame::Number {
                     integer,
                     at,

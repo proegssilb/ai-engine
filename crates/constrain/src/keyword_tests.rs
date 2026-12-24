@@ -221,7 +221,20 @@ fn formats() {
             "2026-13-01",
             "2026-1-01",
             "2026-12-24T00:00:00Z",
+            "0000-01-01",
+            "0000-02-29",
         ],
+    );
+    strings(
+        of("date"),
+        &[
+            "0001-01-01",
+            "9999-12-31",
+            "0004-02-29",
+            "0400-02-29",
+            "2400-02-29",
+        ],
+        &["0100-02-29"],
     );
     strings(
         of("time"),
@@ -231,7 +244,12 @@ fn formats() {
     strings(
         of("date-time"),
         &["2026-12-24T10:11:12Z", "2026-12-24t10:11:12.5+01:00"],
-        &["2026-12-24 10:11:12Z", "2026-12-24T10:11:12", "2026-12-24"],
+        &[
+            "2026-12-24 10:11:12Z",
+            "2026-12-24T10:11:12",
+            "2026-12-24",
+            "0000-01-01T00:00:00Z",
+        ],
     );
     strings(
         of("duration"),
@@ -302,6 +320,67 @@ fn formats() {
         &["{\"format\":\"x\"}"],
         &[],
     );
+}
+
+/// The longest run of `fill` after `open` that some string of this format
+/// takes.
+fn longest_run(format: &str, open: &str, fill: &str) -> usize {
+    let mut m = Matcher::new(Schema::new(&json!({ "format": format })).unwrap());
+    assert!(m.advance(format!("\"{open}").as_bytes()), "{format} {open}");
+    let mut n = 0;
+    while n < 10_000 && m.advance(fill.as_bytes()) {
+        n += 1;
+    }
+    n
+}
+
+#[test]
+fn no_format_lets_a_run_go_on_for_ever() {
+    for (format, open, fill, most) in [
+        ("duration", "P", "1", 9),
+        ("duration", "PT", "1", 9),
+        ("duration", "P1Y", "1", 9),
+        ("time", "00:00:00.", "1", 9),
+        ("date-time", "2026-01-01T00:00:00.", "1", 9),
+        ("email", "", "a", 64),
+        ("email", "a@", "a", 63),
+        // 64 before the `@`, and 254 in all
+        ("email", "", "a.", 31),
+        ("email", "a@", "a.", 125),
+        ("hostname", "", "a", 63),
+        ("hostname", "", "a.", 126),
+        ("uri", "a:", "a", 2046),
+        ("uri", "http://h/", "/", 2039),
+        ("uri", "http://u@h:", "1", 5),
+        ("uri", "http://[", "1", 45),
+        ("ipv6", "", "1", 4),
+        ("uuid", "", "1", 8),
+    ] {
+        assert_eq!(
+            longest_run(format, open, fill),
+            most,
+            "{format} {open}{fill}"
+        );
+    }
+    let local = "a".repeat(64);
+    let label = "b".repeat(63);
+    let domain = format!("{label}.{label}.{}", "c".repeat(61));
+    let email = format!("{local}@{domain}");
+    assert_eq!(email.len(), 254);
+    let host = format!("{label}.{label}.{label}.{}", "c".repeat(61));
+    assert_eq!(host.len(), 253);
+    strings(
+        json!({ "format": "email" }),
+        &[&email],
+        &[&format!("{email}c"), &format!("a{local}@b.co")],
+    );
+    strings(
+        json!({ "format": "hostname" }),
+        &[&host],
+        &[&format!("{host}c")],
+    );
+    let over = json!({ "type": "string", "format": "hostname", "minLength": 254 });
+    assert!(Schema::new(&over).is_err());
 }
 
 #[test]
