@@ -23,6 +23,11 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [dev-dependencies]
+aie-backend = { path = "../backend" }
+aie-candle = { path = "../candle" }
+aie-gguf = { path = "../gguf" }
+aie-llama = { path = "../llama" }
+aie-plan = { path = "../plan" }
 reqwest = { version = "0.13", features = ["json"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

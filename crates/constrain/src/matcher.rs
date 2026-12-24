@@ -8,15 +8,23 @@
 
 use std::sync::Arc;
 
-use crate::schema::{Compiled, Kind, KindId, NodeId, Object, Schema, can_end};
+use crate::calls::{FUNCTION_CLOSE, PARAMETER_CLOSE, PARAMETER_OPEN};
+use crate::schema::{Compiled, Kind, KindId, NodeId, Object, Schema, Then, can_end};
 
-/// Whitespace in a row: enough for indented JSON, too little for a model to
-/// pad its output for ever.
+/// Indentation after a newline: enough for indented JSON, too little for a
+/// model to pad its output for ever. Without a newline, one space.
 const MAX_SPACE: u8 = 32;
+/// Bytes of a parameter's name, where any is taken.
+const MAX_NAME: usize = 128;
+/// The kind that is the literal newline, in a grammar of XML calls.
+pub(crate) const NEWLINE: KindId = 0;
 /// Containers within containers.
 const MAX_DEPTH: u16 = 100;
 /// Bytes of one number.
 const MAX_NUMBER: u8 = 40;
+/// Bytes of one integer: more would not fit 64 bits, and parsers read such
+/// a number as a float.
+const MAX_INTEGER: u8 = 18;
 /// Alternatives held at once; any that survive are valid, so dropping some
 /// only narrows the choice.
 const MAX_STATES: usize = 64;
@@ -152,6 +160,23 @@ impl Num {
     }
 }
 
+/// How much of each of [`Compiled::forbidden`] the text just read spells.
+type Tags = [u8; 2];
+
+/// Read `b` into `matched`; false if it completes one of `tags`, each of
+/// which has its `<` only at the start.
+fn avoids(tags: &[&str], matched: &mut Tags, b: u8) -> bool {
+    tags.iter().zip(matched).all(|(tag, n)| {
+        let tag = tag.as_bytes();
+        *n = if tag.get(usize::from(*n)) == Some(&b) {
+            *n + 1
+        } else {
+            u8::from(b == tag[0])
+        };
+        usize::from(*n) < tag.len()
+    })
+}
+
 /// Which properties an object already has.
 type Seen = Vec<u64>;
 
@@ -190,7 +215,7 @@ enum Frame {
         hi: u32,
         pos: u32,
     },
-    String(Text),
+    String(Text, Tags),
     Number {
         integer: bool,
         at: Num,
@@ -205,6 +230,33 @@ enum Frame {
         kind: KindId,
         at: ArrayAt,
         count: u32,
+    },
+    /// The first `pos` bytes of the opening texts `lo..hi` of a tool call
+    /// have been read.
+    Choice {
+        kind: KindId,
+        lo: u32,
+        hi: u32,
+        pos: u32,
+    },
+    /// After a tool call: the output may end, or another call follow.
+    More {
+        kind: KindId,
+        newline: bool,
+    },
+    /// Between an XML call's parameters: `tag` is what has been read of the
+    /// next one, or of the call's end.
+    Params {
+        kind: KindId,
+        seen: Seen,
+        tag: Vec<u8>,
+    },
+    /// A parameter's free text, up to and including `</parameter>`, of which
+    /// `matched` bytes have just been read.
+    Raw {
+        matched: u8,
+        text: Text,
+        tags: Tags,
     },
 }
 
@@ -224,6 +276,8 @@ pub(crate) struct State {
     below: Stack,
     depth: u16,
     space: u8,
+    /// The whitespace just read has a newline.
+    newline: bool,
 }
 
 impl State {
@@ -254,7 +308,7 @@ impl State {
     fn complete(&self, c: &Compiled) -> bool {
         self.below.is_none()
             && match &self.top {
-                None => true,
+                None | Some(Frame::More { .. }) => true,
                 Some(Frame::Number { at, .. }) => at.complete(),
                 // `1`, where `10` is allowed too
                 Some(Frame::Literal { kind, lo, pos, .. }) => matches!(
@@ -278,7 +332,7 @@ fn add(out: &mut Vec<State>, s: State) {
 /// the walk over the vocabulary need not try those one by one.
 pub(crate) fn takes_any_text(c: &Compiled, s: &State) -> bool {
     match &s.top {
-        Some(Frame::String(Text::Plain)) => true,
+        Some(Frame::String(Text::Plain, _)) => true,
         Some(Frame::Object {
             kind,
             at: ObjectAt::Key(_, Text::Plain),
@@ -303,13 +357,32 @@ fn step(c: &Compiled, mut s: State, b: u8, out: &mut Vec<State>) {
     let Some(top) = s.top.take() else { return };
     let space = matches!(b, b' ' | b'\n' | b'\t' | b'\r');
     let between = match &top {
-        Frame::Value(_) | Frame::Array { .. } => true,
+        // only after an object's `:`: none before the whole value
+        Frame::Value(_) => matches!(
+            s.below.as_deref(),
+            Some(Below {
+                frame: Frame::Object { .. },
+                ..
+            })
+        ),
+        Frame::Array { .. } => true,
         Frame::Object { at, .. } => !matches!(at, ObjectAt::Key(..)),
         _ => false,
     };
     if space && between {
-        if s.space < MAX_SPACE {
-            s.space += 1;
+        let ok = match b {
+            b'\n' if !s.newline => {
+                s.newline = true;
+                s.space = 0;
+                true
+            }
+            b' ' | b'\t' if s.space < if s.newline { MAX_SPACE } else { 1 } => {
+                s.space += 1;
+                true
+            }
+            _ => false,
+        };
+        if ok {
             s.top = Some(top);
             add(out, s);
         }
@@ -317,7 +390,7 @@ fn step(c: &Compiled, mut s: State, b: u8, out: &mut Vec<State>) {
     }
     match top {
         Frame::Value(node) => {
-            s.space = 0;
+            (s.space, s.newline) = (0, false);
             for &k in &c.nodes[node] {
                 start(c, s.clone(), k, b, out);
             }
@@ -345,19 +418,19 @@ fn step(c: &Compiled, mut s: State, b: u8, out: &mut Vec<State>) {
                 step(c, s, b, out);
             }
         }
-        Frame::String(t) => match string_byte(t, b) {
-            Str::Inside(t) => {
-                s.top = Some(Frame::String(t));
+        Frame::String(t, mut tags) => match string_byte(t, b) {
+            Str::Inside(t) if avoids(c.forbidden, &mut tags, b) => {
+                s.top = Some(Frame::String(t, tags));
                 add(out, s);
             }
             Str::Closed => {
                 s.pop();
                 add(out, s);
             }
-            Str::Invalid => {}
+            Str::Inside(_) | Str::Invalid => {}
         },
         Frame::Number { integer, at, len } => match at.next(b, integer) {
-            Some(at) if len < MAX_NUMBER => {
+            Some(at) if len < if integer { MAX_INTEGER } else { MAX_NUMBER } => {
                 s.top = Some(Frame::Number {
                     integer,
                     at,
@@ -372,11 +445,58 @@ fn step(c: &Compiled, mut s: State, b: u8, out: &mut Vec<State>) {
             _ => {}
         },
         Frame::Object { kind, at, seen } => {
-            s.space = 0;
+            (s.space, s.newline) = (0, false);
             object(c, s, kind, at, seen, b, out);
         }
+        Frame::Choice { kind, lo, hi, pos } => choice(c, s, kind, (lo, hi), pos, b, out),
+        Frame::More { kind, newline } => match b {
+            b'\n' if !newline => {
+                s.top = Some(Frame::More {
+                    kind,
+                    newline: true,
+                });
+                add(out, s);
+            }
+            _ => start(c, s, kind, b, out),
+        },
+        Frame::Params { kind, seen, tag } => params(c, s, kind, seen, tag, b, out),
+        Frame::Raw {
+            matched,
+            text,
+            mut tags,
+        } => {
+            // the parameter's own tag ends the text; the call's may not be in it
+            let call = &c.forbidden[..c.forbidden.len().min(1)];
+            if !avoids(call, &mut tags, b) {
+                return;
+            }
+            let text = match (text, b) {
+                (Text::Plain, 0..0x80) => Text::Plain,
+                _ => match string_byte(text, b) {
+                    Str::Inside(t) => t,
+                    _ => return,
+                },
+            };
+            // `<` is only at the start of the closing tag
+            let close = PARAMETER_CLOSE.as_bytes();
+            let matched = if close.get(usize::from(matched)) == Some(&b) {
+                matched + 1
+            } else {
+                u8::from(b == close[0])
+            };
+            if usize::from(matched) == close.len() {
+                s.pop();
+            } else {
+                s.top = Some(Frame::Raw {
+                    matched,
+                    text,
+                    tags,
+                });
+            }
+            add(out, s);
+        }
         Frame::Array { kind, at, count } => {
-            s.space = 0;
+            (s.space, s.newline) = (0, false);
             let Kind::Array { items, min, max } = c.kinds[kind] else {
                 return;
             };
@@ -425,7 +545,7 @@ fn start(c: &Compiled, mut s: State, k: KindId, b: u8, out: &mut Vec<State>) {
             step(c, s, b, out);
         }
         Kind::String if b == b'"' => {
-            s.top = Some(Frame::String(Text::Plain));
+            s.top = Some(Frame::String(Text::Plain, Tags::default()));
             add(out, s);
         }
         Kind::Number { integer } => {
@@ -450,6 +570,10 @@ fn start(c: &Compiled, mut s: State, k: KindId, b: u8, out: &mut Vec<State>) {
             });
             add(out, s);
         }
+        Kind::Calls { calls, .. } => {
+            let all = (0, calls.len() as u32);
+            choice(c, s, k, all, 0, b, out);
+        }
         Kind::Array { .. } if b == b'[' && s.depth < MAX_DEPTH => {
             s.top = Some(Frame::Array {
                 kind: k,
@@ -460,6 +584,182 @@ fn start(c: &Compiled, mut s: State, k: KindId, b: u8, out: &mut Vec<State>) {
         }
         _ => {}
     }
+}
+
+/// A literal about to be read.
+fn literal(kind: KindId) -> Frame {
+    Frame::Literal {
+        kind,
+        lo: 0,
+        hi: 1,
+        pos: 0,
+    }
+}
+
+/// The next byte of a tool call's opening text, and what follows the whole.
+fn choice(
+    c: &Compiled,
+    mut s: State,
+    kind: KindId,
+    (lo, hi): (u32, u32),
+    pos: u32,
+    b: u8,
+    out: &mut Vec<State>,
+) {
+    let Kind::Calls {
+        ref calls,
+        parallel,
+    } = c.kinds[kind]
+    else {
+        return;
+    };
+    let range = &calls[lo as usize..hi as usize];
+    let at = pos as usize;
+    let from = range.partition_point(|t| t.0.get(at).is_none_or(|&x| x < b));
+    let to = range.partition_point(|t| t.0.get(at).is_none_or(|&x| x <= b));
+    if from >= to {
+        return;
+    }
+    let (lo, hi, pos) = (lo + from as u32, lo + to as u32, pos + 1);
+    let (text, then) = &calls[lo as usize];
+    if hi - lo > 1 || text.len() != pos as usize {
+        s.top = Some(Frame::Choice { kind, lo, hi, pos });
+        return add(out, s);
+    }
+    // the call is named: stack what is left of it, last first
+    let more = Frame::More {
+        kind,
+        newline: false,
+    };
+    let after = |s: &mut State, child: Frame| {
+        if parallel {
+            s.push(more.clone(), child);
+        } else {
+            s.top = Some(child);
+        }
+    };
+    match *then {
+        Then::Json { args, close } => {
+            after(&mut s, literal(close));
+            let close = s.top.take().expect("just set");
+            s.push(close, Frame::Value(args));
+        }
+        Then::Xml { params } => after(
+            &mut s,
+            Frame::Params {
+                kind: params,
+                seen: Vec::new(),
+                tag: Vec::new(),
+            },
+        ),
+    }
+    add(out, s);
+}
+
+fn params(
+    c: &Compiled,
+    mut s: State,
+    kind: KindId,
+    mut seen: Seen,
+    mut tag: Vec<u8>,
+    b: u8,
+    out: &mut Vec<State>,
+) {
+    let Kind::Params {
+        ref params,
+        ref required,
+        open,
+    } = c.kinds[kind]
+    else {
+        return;
+    };
+    seen.resize(params.len().div_ceil(64), 0);
+    tag.push(b);
+    let end = FUNCTION_CLOSE.as_bytes();
+    if end.starts_with(&tag) && required.iter().zip(&seen).all(|(r, s)| r & !s == 0) {
+        if tag.len() == end.len() {
+            s.pop();
+        } else {
+            s.top = Some(Frame::Params { kind, seen, tag });
+        }
+        return add(out, s);
+    }
+    // the tags that start with `tag` are together
+    let from = params.partition_point(|p| p.tag < tag);
+    let declared = (from..params.len())
+        .take_while(|&i| params[i].tag.starts_with(&tag))
+        .find(|&i| !has(&seen, i));
+    if let Some(i) = declared {
+        let p = &params[i];
+        if p.tag.len() > tag.len() {
+            s.top = Some(Frame::Params { kind, seen, tag });
+            return add(out, s);
+        }
+        seen[i / 64] |= 1 << (i % 64);
+        let next = Frame::Params {
+            kind,
+            seen,
+            tag: Vec::new(),
+        };
+        match p.value {
+            Some((node, close)) => {
+                s.push(next, literal(close));
+                let close = s.top.take().expect("just pushed");
+                s.push(close, Frame::Value(node));
+            }
+            None => raw(&mut s, next),
+        }
+        return add(out, s);
+    }
+    if !open {
+        return;
+    }
+    // `<parameter=`, a name, `>` and a newline
+    let start = PARAMETER_OPEN.as_bytes();
+    let ok = match tag.strip_prefix(start) {
+        None => start.starts_with(&tag),
+        Some(name) => match name.iter().position(|&x| x == b'>') {
+            None => name.len() <= MAX_NAME && !matches!(b, b'<' | b'\n'),
+            Some(0) => false,
+            Some(at) if at + 1 == name.len() => true,
+            Some(_) if b == b'\n' => {
+                let next = Frame::Params {
+                    kind,
+                    seen,
+                    tag: Vec::new(),
+                };
+                raw(&mut s, next);
+                return add(out, s);
+            }
+            Some(_) => false,
+        },
+    };
+    if ok {
+        s.top = Some(Frame::Params { kind, seen, tag });
+        add(out, s);
+    }
+}
+
+/// Free text, then the newline after `</parameter>`, then `next`.
+fn raw(s: &mut State, next: Frame) {
+    s.push(
+        next,
+        Frame::Literal {
+            kind: NEWLINE,
+            lo: 0,
+            hi: 1,
+            pos: 0,
+        },
+    );
+    let newline = s.top.take().expect("just pushed");
+    s.push(
+        newline,
+        Frame::Raw {
+            matched: 0,
+            text: Text::Plain,
+            tags: Tags::default(),
+        },
+    );
 }
 
 /// Whether another key can still be written.
@@ -510,6 +810,9 @@ fn object(
             match string_byte(text, b) {
                 Str::Inside(text) => {
                     key.push(b);
+                    if c.forbidden.iter().any(|t| key.ends_with(t.as_bytes())) {
+                        return;
+                    }
                     let declared =
                         o.props.iter().enumerate().any(|(i, p)| {
                             !has(&seen, i) && c.productive[p.1] && p.0.starts_with(&key)
@@ -567,6 +870,7 @@ impl Matcher {
             below: None,
             depth: 0,
             space: 0,
+            newline: false,
         };
         Matcher {
             schema,
