@@ -10,6 +10,12 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Fixed
 
+- Qwen 4 reread the whole conversation (minutes, for a long one) after a
+  reply was cancelled and the chat went on with another message. It now
+  goes back to a point shortly before the end of the earlier prompt. The
+  saved copies of its recurrent state (up to four per conversation) are in
+  host memory, no longer on the GPU, and the memory report counts them
+  there.
 - Security: special token names in a chat (`<|im_end|>`, `<tool_call>`,
   `<think>` and the like) in messages, tool results, tool calls or tool
   definitions were read as the tokens themselves, so a file or web page

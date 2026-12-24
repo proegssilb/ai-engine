@@ -294,7 +294,7 @@ fn vocab_size(shards: &[aie_gguf::Shard]) -> u64 {
         .unwrap_or(0)
 }
 
-/// How many sequences hold recurrent state (and a snapshot of it) at once:
+/// How many sequences hold recurrent state (and snapshots of it) at once:
 /// the batcher's running and retained ones (`aie_candle::max_state_seqs`), or
 /// the one of a session. Only matters for models with recurrent layers.
 fn state_seqs(ctx: &aie_llama::ContextParams, batched: bool) -> u64 {
@@ -314,7 +314,8 @@ fn state_seqs(ctx: &aie_llama::ContextParams, batched: bool) -> u64 {
 /// (the daemon ignores a device row whose total is 0) and the engine's
 /// scratch estimate as `compute`: candle allocates its temporaries as it
 /// goes (and candle's fused expert kernel its buffers), so `scratch` is an
-/// estimate, not a measurement. The host row has `host_scratch` (the buffers
+/// estimate, not a measurement. The host row has, as context, the snapshots
+/// of recurrent state, and `host_scratch` (the buffers
 /// that read experts from disk, zero when none are); experts on disk are in no
 /// row: they are not in memory (the status carries them as `disk_tier_bytes`).
 fn memory_rows(
@@ -326,8 +327,8 @@ fn memory_rows(
     gpu_mem: impl Fn(usize) -> Option<(u64, u64)>,
 ) -> Vec<aie_llama::fit::Measured> {
     let kv = a.kv_pool_bytes(n_ctx);
-    // recurrent state of every sequence that can be alive, each with its
-    // snapshot (none for most models)
+    // recurrent state of every sequence that can be alive, and the snapshots
+    // of it in host memory (none for most models)
     let recurrent = a.recurrent_pool_bytes(n_seqs);
     a.places()
         .into_iter()
@@ -792,15 +793,20 @@ mod tests {
             max_batch: 4,
             ..Default::default()
         };
-        // batched: 4 running and 4 retained, each with a snapshot: 8 * 2 copies
+        // batched: 4 running and 4 retained, one state each on the GPU and up
+        // to 4 snapshots each on the host
         let n = state_seqs(&ctx, true);
         assert_eq!(n, 8);
         let rows = memory_rows(&a, 16, n, 0, 0, |_| None);
-        assert_eq!(rows[0].context, 128 + 16_000);
-        // one session: its state and a snapshot
+        assert_eq!((rows[0].name.as_str(), rows[0].context), ("Host", 32_000));
+        assert_eq!(
+            (rows[1].name.as_str(), rows[1].context),
+            ("CUDA1", 128 + 8000)
+        );
+        // one session: its state and its snapshots
         assert_eq!(state_seqs(&ctx, false), 1);
         let rows = memory_rows(&a, 16, 1, 0, 0, |_| None);
-        assert_eq!(rows[0].context, 128 + 2000);
+        assert_eq!((rows[0].context, rows[1].context), (4000, 128 + 1000));
     }
 
     #[test]
