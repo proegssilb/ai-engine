@@ -4,6 +4,7 @@
 //!
 //! - [`Schema`] compiles the supported subset of JSON Schema, and refuses
 //!   what it can't enforce.
+//! - [`Schema::tool_calls`] compiles a forced tool call (`tool_choice`).
 //! - [`Matcher`] is the byte-level automaton for one output.
 //! - [`Vocab`] and [`TokenConstraint`] turn it into a token mask that any
 //!   backend's sampler can use through [`aie_backend::Constraint`].
@@ -13,10 +14,14 @@
 
 #![forbid(unsafe_code)]
 
+mod calls;
 mod matcher;
 mod schema;
 mod tokens;
 
+pub use calls::{
+    CALL_CLOSE, CALL_OPEN, CallSyntax, FUNCTION_OPEN, PARAMETER_CLOSE, PARAMETER_OPEN, Tool,
+};
 pub use matcher::Matcher;
 pub use schema::Schema;
 pub use tokens::{Start, TokenConstraint, Vocab};

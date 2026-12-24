@@ -143,10 +143,14 @@ tools, `tool_choice`, `stop_sequences`, streaming, `thinking`,
 backend only). Where it differs from Anthropic's:
 
 - Images, documents, server tools and prefilling the answer are refused.
-- A tool's `strict` is ignored: tool input is not constrained to its schema.
-- `tool_choice` `any` and `tool` are not enforced. They reach the chat
-  template, and `tool` offers only that tool, but the model may still answer
-  in text.
+- A tool's `strict` is ignored: with `auto`, tool input is not constrained to
+  its schema.
+- `tool_choice` `any` and `tool` (and OpenAI's `required` and named function
+  on `/v1/chat/completions`) are enforced: after any reasoning the model can
+  only write a tool call, in its template's own syntax, with arguments held to
+  the tool's schema as far as it is supported. `auto` is left to the model.
+  This needs the candle backend and a template with Qwen or Hermes style
+  `<tool_call>` blocks; otherwise the request is refused with a 400.
 - The model has effort levels, not budgets: a `budget_tokens` under 4096 is
   `low`, under 16384 `medium`, else `high`; `output_config.effort` wins.
   Without `thinking`, thinking is off.

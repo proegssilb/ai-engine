@@ -1046,6 +1046,8 @@ impl Worker for Service {
             start: aie_constrain::Start::Answer { may_think: false },
             tools: false,
         };
+        // the call `tool_choice` demands, and the grammar it must follow
+        let mut calls: Option<aie_constrain::Schema> = None;
         let text = match req.input {
             Some(Input::Prompt(p)) => p,
             // plain role and content messages: the same path, without tools
@@ -1070,6 +1072,7 @@ impl Worker for Service {
             }
             Some(Input::ChatJson(j)) => {
                 let r = self.render_chat_json(&j).await?;
+                calls = forced_grammar(&j, &r)?;
                 shape = Shape::of_chat(&r);
                 chat = Some(ChatStream {
                     parser: chat::Parser::new(&r),
@@ -1098,9 +1101,11 @@ impl Worker for Service {
             req.max_tokens as usize
         };
         let sampling = sampling(req.sampling);
-        let constraint = match &req.json_schema {
-            Some(s) => Some(constraint(&self.0, s, shape).await?),
-            None => None,
+        // a forced call leaves no answer for a JSON schema to hold
+        let constraint = match (calls, &req.json_schema) {
+            (Some(calls), _) => Some(constraint(&self.0, Holds::Calls(calls), shape).await?),
+            (None, Some(s)) => Some(constraint(&self.0, Holds::Json(s), shape).await?),
+            (None, None) => None,
         };
         let stops = req.stop;
         let cache_key = req.cache_key;
@@ -1167,20 +1172,71 @@ impl Shape {
     }
 }
 
-/// The token mask that holds a request's answer to `schema`.
+/// The grammar of the tool calls a chat's `tool_choice` demands, if it does.
+fn forced_grammar(
+    chat_json: &str,
+    r: &chat::Rendered,
+) -> Result<Option<aie_constrain::Schema>, Status> {
+    let req: serde_json::Value = serde_json::from_str(chat_json)
+        .map_err(|e| Status::invalid_argument(format!("chat request: {e}")))?;
+    let Some(forced) = chat::forced_call(&req).map_err(Status::invalid_argument)? else {
+        return Ok(None);
+    };
+    let tools: Vec<aie_constrain::Tool<'_>> = r
+        .tool_specs
+        .iter()
+        .filter_map(|t| {
+            let f = t.get("function").unwrap_or(t);
+            Some(aie_constrain::Tool {
+                name: f["name"].as_str()?,
+                parameters: &f["parameters"],
+            })
+        })
+        .filter(|t| forced.name.is_none_or(|n| n == t.name))
+        .collect();
+    if tools.is_empty() {
+        return Err(Status::invalid_argument(match forced.name {
+            Some(n) => format!("tool_choice names no tool: {n:?}"),
+            None => "tool_choice required needs tools".to_string(),
+        }));
+    }
+    let syntax = r.call_syntax.ok_or_else(|| {
+        Status::invalid_argument("tool_choice required is not supported for this model's template")
+    })?;
+    aie_constrain::Schema::tool_calls(syntax, &tools, forced.parallel)
+        .map(Some)
+        .map_err(|e| Status::invalid_argument(format!("tool_choice: {e}")))
+}
+
+/// What a constraint holds the answer to.
+enum Holds<'a> {
+    Json(&'a str),
+    Calls(aie_constrain::Schema),
+}
+
+/// The token mask that holds a request's answer.
 async fn constraint(
     loaded: &Arc<Loaded>,
-    schema: &str,
+    holds: Holds<'_>,
     shape: Shape,
 ) -> Result<Box<dyn aie_backend::Constraint>, Status> {
     let Some(candle) = loaded.candle.clone() else {
-        return Err(Status::invalid_argument(
-            "structured output (format / response_format) is not supported on this backend \
-             (llama.cpp)",
-        ));
+        return Err(Status::invalid_argument(match holds {
+            Holds::Json(_) => {
+                "structured output (format / response_format) is not supported on this \
+                 backend (llama.cpp)"
+            }
+            Holds::Calls(_) => "tool_choice required is not supported on this backend (llama.cpp)",
+        }));
     };
-    let schema = aie_constrain::Schema::parse(schema)
-        .map_err(|e| Status::invalid_argument(format!("unsupported JSON schema: {e}")))?;
+    let (schema, calls) = match holds {
+        Holds::Json(s) => {
+            let s = aie_constrain::Schema::parse(s)
+                .map_err(|e| Status::invalid_argument(format!("unsupported JSON schema: {e}")))?;
+            (s, false)
+        }
+        Holds::Calls(s) => (s, true),
+    };
     let loaded = loaded.clone();
     let vocab = tokio::task::spawn_blocking(move || {
         loaded
@@ -1196,12 +1252,11 @@ async fn constraint(
     })
     .await
     .map_err(|e| Status::internal(format!("reading the vocabulary: {e}")))?;
-    Ok(Box::new(aie_constrain::TokenConstraint::new(
-        vocab,
-        schema,
-        shape.start,
-        shape.tools,
-    )))
+    Ok(Box::new(if calls {
+        aie_constrain::TokenConstraint::tool_calls(vocab, schema, shape.start)
+    } else {
+        aie_constrain::TokenConstraint::new(vocab, schema, shape.start, shape.tools)
+    }))
 }
 
 /// A request ready to run: the prompt is tokenized and the options read.

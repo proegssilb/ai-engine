@@ -23,6 +23,11 @@ stage of [docs/vision.md](docs/vision.md)).
   `json_schema` `format`, #66), and `POST /v1/messages/count_tokens`. API
   keys can be sent as `x-api-key`. A tool's `strict` is accepted but not yet
   enforced; see the README for the other differences.
+- A `tool_choice` that demands a call (Anthropic's `any` and `tool`, OpenAI's
+  `required` and named function) is now enforced, on the candle backend; where
+  it can't be, the request is refused.
+- Structured output no longer starts with whitespace, and has at most one
+  newline and its indent between tokens.
 - Structured output on the candle backend (#63, #64): Ollama's `format`
   (`"json"` or a JSON Schema) on `/api/generate` and `/api/chat`, and
   OpenAI's `response_format` (`json_object`, `json_schema`) on

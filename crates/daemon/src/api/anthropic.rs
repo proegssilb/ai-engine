@@ -667,8 +667,18 @@ fn message_id() -> String {
     format!("msg_{:016x}{:016x}", r(), r())
 }
 
+/// A name that is no model reference (`claude-...`) is a model this server
+/// doesn't have, like any other: 404, as Anthropic answers.
+fn known(model: &str) -> Result<(), ApiError> {
+    match aie_store::ModelRef::parse(model) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(ApiError::not_found(format!("model {model} not found"))),
+    }
+}
+
 async fn answer(st: State, headers: HeaderMap, t: Translated) -> Result<Response, ApiError> {
     let max_tokens = t.max_tokens.ok_or_else(|| bad("max_tokens is required"))?;
+    known(&t.model)?;
     let o = GenOptions {
         sampling: t.sampling,
         max_tokens,
@@ -722,6 +732,9 @@ pub async fn count_tokens(
         Ok(t) => t,
         Err(e) => return err(e),
     };
+    if let Err(e) = known(&t.model) {
+        return err(e);
+    }
     let session = session(&headers, t.user_id);
     match st
         .0

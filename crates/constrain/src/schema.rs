@@ -36,6 +36,41 @@ pub(crate) enum Kind {
         min: u32,
         max: u32,
     },
+    /// Tool calls (see [`crate::calls`]): one of these, each by the text it
+    /// opens with (sorted, none the start of another), and with `parallel`
+    /// any number more.
+    Calls {
+        calls: Vec<(Vec<u8>, Then)>,
+        parallel: bool,
+    },
+    /// An XML-style call's parameters and its end.
+    Params {
+        params: Vec<Param>,
+        /// Parameters of any name are taken too.
+        open: bool,
+    },
+}
+
+/// What follows a call's opening text.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Then {
+    /// The arguments' JSON value, then this literal.
+    Json {
+        args: NodeId,
+        close: KindId,
+    },
+    Xml {
+        params: KindId,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct Param {
+    /// `<parameter=NAME>` and its newline.
+    pub tag: Vec<u8>,
+    /// The value's schema and the literal after it; `None`: free text.
+    pub value: Option<(NodeId, KindId)>,
+    pub required: bool,
 }
 
 #[derive(Debug)]
@@ -94,27 +129,18 @@ impl Schema {
         if schema.to_string().len() > MAX_SCHEMA_BYTES {
             return Err(format!("the schema is over {} KiB", MAX_SCHEMA_BYTES >> 10));
         }
-        let mut b = Builder {
-            root: schema,
-            kinds: Vec::new(),
-            raw: Vec::new(),
-            refs: HashMap::new(),
-            any: None,
-            nesting: 0,
-        };
+        let mut b = Builder::new(schema);
         let root = b.node(schema, "#")?;
         b.refs.entry("#".into()).or_insert(root);
-        let nodes: Vec<Node> = (0..b.raw.len()).map(|i| flatten(&b.raw, i)).collect();
-        let productive = productive(&b.kinds, &nodes);
-        if !productive[root] {
-            return Err("no JSON value can satisfy this schema".into());
-        }
-        Ok(Schema(Arc::new(Compiled {
-            kinds: b.kinds,
-            nodes,
-            root,
-            productive,
-        })))
+        b.finish(root)
+    }
+
+    /// Whether every value the schema accepts is an object.
+    pub(crate) fn only_objects(&self) -> bool {
+        let c = self.compiled();
+        c.nodes[c.root]
+            .iter()
+            .all(|&k| matches!(c.kinds[k], Kind::Object(_)))
     }
 }
 
@@ -190,18 +216,57 @@ const SHAPE: &[&str] = &[
     "maxItems",
 ];
 
-struct Builder<'a> {
-    root: &'a Value,
+pub(crate) struct Builder<'a> {
+    /// What `$ref`s are resolved in.
+    pub(crate) root: &'a Value,
     kinds: Vec<Kind>,
     raw: Vec<Raw>,
     /// `$ref` targets already given a node.
-    refs: HashMap<String, NodeId>,
+    pub(crate) refs: HashMap<String, NodeId>,
     /// The node for "any JSON value".
     any: Option<NodeId>,
     nesting: usize,
 }
 
 impl<'a> Builder<'a> {
+    pub(crate) fn new(root: &'a Value) -> Builder<'a> {
+        Builder {
+            root,
+            kinds: Vec::new(),
+            raw: Vec::new(),
+            refs: HashMap::new(),
+            any: None,
+            nesting: 0,
+        }
+    }
+
+    /// The compiled schema whose values start at `root`.
+    pub(crate) fn finish(self, root: NodeId) -> Result<Schema, String> {
+        let nodes: Vec<Node> = (0..self.raw.len()).map(|i| flatten(&self.raw, i)).collect();
+        let productive = productive(&self.kinds, &nodes);
+        if !productive[root] {
+            return Err("no JSON value can satisfy this schema".into());
+        }
+        Ok(Schema(Arc::new(Compiled {
+            kinds: self.kinds,
+            nodes,
+            root,
+            productive,
+        })))
+    }
+
+    /// A node accepting one kind.
+    pub(crate) fn single(&mut self, k: Kind) -> Result<NodeId, String> {
+        let k = self.kind(k);
+        self.node_of(k)
+    }
+
+    pub(crate) fn node_of(&mut self, k: KindId) -> Result<NodeId, String> {
+        let n = self.reserve()?;
+        self.raw[n].kinds.push(k);
+        Ok(n)
+    }
+
     fn reserve(&mut self) -> Result<NodeId, String> {
         if self.raw.len() >= MAX_NODES {
             return Err("the schema has too many parts".into());
@@ -210,19 +275,19 @@ impl<'a> Builder<'a> {
         Ok(self.raw.len() - 1)
     }
 
-    fn kind(&mut self, k: Kind) -> KindId {
+    pub(crate) fn kind(&mut self, k: Kind) -> KindId {
         self.kinds.push(k);
         self.kinds.len() - 1
     }
 
-    fn literal(&mut self, texts: Vec<String>) -> KindId {
+    pub(crate) fn literal(&mut self, texts: Vec<String>) -> KindId {
         let mut t: Vec<Vec<u8>> = texts.into_iter().map(String::into_bytes).collect();
         t.sort();
         t.dedup();
         self.kind(Kind::Literal(t))
     }
 
-    fn any(&mut self) -> Result<NodeId, String> {
+    pub(crate) fn any(&mut self) -> Result<NodeId, String> {
         if let Some(n) = self.any {
             return Ok(n);
         }
@@ -246,7 +311,7 @@ impl<'a> Builder<'a> {
         Ok(n)
     }
 
-    fn node(&mut self, schema: &'a Value, at: &str) -> Result<NodeId, String> {
+    pub(crate) fn node(&mut self, schema: &'a Value, at: &str) -> Result<NodeId, String> {
         if self.nesting >= MAX_NESTING {
             return Err("the schema is nested too deeply".into());
         }

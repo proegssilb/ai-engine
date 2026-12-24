@@ -30,7 +30,7 @@ fn json_object_takes_any_object_and_nothing_else() {
         json!({ "type": "object" }),
         &[
             "{}",
-            "\n\n{ \"a\" : [1, -2.5e+3, true, false, null, {\"b\":\"c\"}] }",
+            "{ \"a\" : [1, -2.5e+3, true, false, null, {\"b\":\"c\"}] }",
             "{\"é\":\"日本 \\u00e9 \\ud83d\\ude00 \\n\",\"\":[]}",
         ],
         &[
@@ -225,7 +225,7 @@ fn nesting_refs_and_any_of() {
 fn whitespace_and_depth_are_bounded() {
     let mut m = matcher(&json!({ "type": "object" }));
     assert!(m.advance(b"{"));
-    assert!(m.advance(&[b' '; 32]));
+    assert!(m.advance(b"\n") && m.advance(&[b' '; 32]));
     assert!(!m.advance(b" "));
     assert!(m.advance(b"}") && m.finished());
 
@@ -329,8 +329,12 @@ fn pieces() -> Vec<Vec<u8>> {
 const EOS: &[u8] = b"<eos>";
 
 fn vocab() -> (Arc<Vocab>, Vec<Vec<u8>>) {
+    vocab_with(&["<tool_call>"])
+}
+
+fn vocab_with(tags: &[&str]) -> (Arc<Vocab>, Vec<Vec<u8>>) {
     let mut p = pieces();
-    for s in ["<eos>", "<think>", "</think>", "<tool_call>"] {
+    for s in ["<eos>", "<think>", "</think>"].iter().chain(tags) {
         p.push(s.as_bytes().to_vec());
     }
     let v = Vocab::new(
@@ -420,7 +424,7 @@ fn think_and_tool_calls_only_open_the_answer() {
     let mut c = new(false, false);
     assert!(!c.allows(id(&p, "<think>")) && !c.allows(id(&p, "<tool_call>")));
     let mut c = new(true, true);
-    c.accept(id(&p, "\n\n"));
+    assert!(!c.allows(id(&p, "\n\n")));
     assert!(c.allows(id(&p, "<think>")) && c.allows(id(&p, "<tool_call>")));
     c.accept(id(&p, "{"));
     assert!(!c.allows(id(&p, "<think>")) && !c.allows(id(&p, "<tool_call>")));
@@ -431,4 +435,157 @@ fn think_and_tool_calls_only_open_the_answer() {
     assert!(c.active());
     c.accept(id(&p, "<tool_call>"));
     assert!(!c.active() && !c.finished() && c.allows(id(&p, "```")));
+}
+
+fn weather() -> Value {
+    json!({ "type": "object", "properties": { "city": { "type": "string" },
+        "days": { "type": "integer" }, "unit": { "enum": ["c", "cf"] } },
+        "required": ["city"], "additionalProperties": false })
+}
+
+fn calls(syntax: CallSyntax, parallel: bool) -> Matcher {
+    let (w, t) = (weather(), Value::Null);
+    let tools = [
+        Tool {
+            name: "get_weather",
+            parameters: &w,
+        },
+        Tool {
+            name: "get_time",
+            parameters: &t,
+        },
+    ];
+    Matcher::new(Schema::tool_calls(syntax, &tools, parallel).unwrap())
+}
+
+/// Whether the matcher takes `text`, and ends whole.
+fn whole(m: &Matcher, text: &str) -> bool {
+    let mut m = m.clone();
+    m.advance(text.as_bytes()) && m.complete()
+}
+
+#[test]
+fn forced_json_calls() {
+    let one = calls(CallSyntax::Json, false);
+    let call = |name: &str, args: &str| {
+        format!("<tool_call>\n{{\"name\": \"{name}\", \"arguments\": {args}}}\n</tool_call>")
+    };
+    let good = call("get_weather", r#"{"city": "Paris", "days": 2}"#);
+    assert!(whole(&one, &good));
+    assert!(whole(&one, &call("get_time", r#"{"any": [1]}"#)));
+    let mut m = one.clone();
+    assert!(m.advance(good.as_bytes()) && m.finished());
+    for bad in [
+        "Hi".to_string(),
+        " <tool_call>".to_string(),
+        call("rm", "{}"),
+        call("get_weather", "{}"),
+        call("get_weather", r#" {"city": "P"}"#),
+        call("get_weather", r#"{"city": 1}"#),
+        call("get_time", "[1]"),
+        format!("{good}\n{good}"),
+    ] {
+        assert!(!whole(&one, &bad), "{bad}");
+    }
+    let many = calls(CallSyntax::Json, true);
+    let mut m = many.clone();
+    assert!(m.advance(good.as_bytes()) && m.complete() && !m.finished());
+    assert!(whole(&many, &format!("{good}\n{good}{good}")));
+    assert!(!whole(&many, &format!("{good}ok")));
+    assert!(!whole(&many, &format!("{good}\n\n{good}")));
+}
+
+#[test]
+fn forced_xml_calls() {
+    let one = calls(CallSyntax::Xml, false);
+    let call = |name: &str, params: &str| {
+        format!("<tool_call>\n<function={name}>\n{params}</function>\n</tool_call>")
+    };
+    let p = |k: &str, v: &str| format!("<parameter={k}>\n{v}\n</parameter>\n");
+    let city = p("city", "São <b>\nPaulo </par");
+    assert!(whole(&one, &call("get_weather", &city)));
+    let all = format!("{}{}{city}", p("unit", "cf"), p("days", "3"));
+    assert!(whole(&one, &call("get_weather", &all)));
+    assert!(whole(&one, &call("get_weather", &(p("unit", "c") + &city))));
+    // no schema: no parameters, or any
+    assert!(whole(&one, &call("get_time", "")));
+    assert!(whole(
+        &one,
+        &call("get_time", &(p("zone", "x") + &p("a.b", "")))
+    ));
+    for bad in [
+        call("rm", ""),
+        call("get_weather", ""),
+        call("get_weather", &(city.clone() + &city)),
+        call("get_weather", &(city.clone() + &p("other", "1"))),
+        call("get_weather", &(city.clone() + &p("days", "three"))),
+        call("get_weather", &(city.clone() + &p("unit", "k"))),
+        call("get_time", "<parameter=>\nx\n</parameter>\n"),
+    ] {
+        assert!(!whole(&one, &bad), "{bad}");
+    }
+}
+
+#[test]
+fn a_forced_call_starts_the_answer_after_any_reasoning() {
+    let (v, p) = vocab_with(&["<tool_call>", "</tool_call>"]);
+    let tools = [Tool {
+        name: "name",
+        parameters: &Value::Null,
+    }];
+    let grammar = Schema::tool_calls(CallSyntax::Json, &tools, true).unwrap();
+    let mut seed = 5;
+    for round in 0..30 {
+        let start = if round % 2 == 0 {
+            Start::Reasoning
+        } else {
+            Start::Answer { may_think: false }
+        };
+        let mut c = TokenConstraint::tool_calls(v.clone(), grammar.clone(), start);
+        if start == Start::Reasoning {
+            assert!(!c.active() && !c.allows(id(&p, "<eos>")));
+            c.accept(id(&p, "</think>"));
+        }
+        assert!(c.active() && !c.allows(id(&p, "<eos>")) && !c.allows(id(&p, "a")));
+        assert!(c.allows(id(&p, "<tool_call>")) && c.allows(id(&p, "<")));
+        for _ in 0..300 {
+            if c.finished() {
+                break;
+            }
+            let allowed = c.allowed();
+            let one_by_one: Vec<Token> = (0..p.len() as Token).filter(|&t| c.allows(t)).collect();
+            assert_eq!(allowed, one_by_one);
+            assert!(!allowed.is_empty(), "no way on");
+            // the tag at once, to get into the arguments
+            let t = [id(&p, "<tool_call>"), id(&p, "</tool_call>")]
+                .into_iter()
+                .find(|t| allowed.contains(t))
+                .unwrap_or_else(|| allowed[next(&mut seed) % allowed.len()]);
+            c.accept(t);
+        }
+    }
+}
+
+#[test]
+fn no_space_before_the_value_and_little_inside() {
+    let m = Matcher::new(Schema::json_object());
+    for bad in [
+        " {}",
+        "\n{}",
+        "  \n\t\t{}",
+        "{\n\n}",
+        "{  }",
+        "{ \n\n\"a\": 1}",
+        "{\"a\":  1}",
+    ] {
+        assert!(!whole(&m, bad), "{bad:?}");
+    }
+    for good in [
+        "{ }",
+        "{\n}",
+        "{\n    \"a\": [\n        1, 2\n    ]\n}",
+        "{\"a\" : 1 }",
+    ] {
+        assert!(whole(&m, good), "{good:?}");
+    }
 }

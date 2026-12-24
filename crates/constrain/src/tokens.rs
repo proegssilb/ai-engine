@@ -4,12 +4,12 @@ use std::sync::Arc;
 
 use aie_backend::{Constraint, Token};
 
+use crate::calls::{CALL_CLOSE, CALL_OPEN};
 use crate::matcher::{Matcher, State, step_all, takes_any_text};
 use crate::schema::Schema;
 
 const THINK_OPEN: &[u8] = b"<think>";
 const THINK_CLOSE: &[u8] = b"</think>";
-const CALL_OPEN: &[u8] = b"<tool_call>";
 
 struct Sorted {
     token: Token,
@@ -32,6 +32,7 @@ pub struct Vocab {
     think_open: Option<Token>,
     think_close: Option<Token>,
     call_open: Option<Token>,
+    call_close: Option<Token>,
 }
 
 impl Vocab {
@@ -43,7 +44,8 @@ impl Vocab {
     ) -> Vocab {
         let mut bytes = Vec::with_capacity(n_vocab);
         let mut eog = Vec::with_capacity(n_vocab);
-        let (mut think_open, mut think_close, mut call_open) = (None, None, None);
+        let (mut think_open, mut think_close) = (None, None);
+        let (mut call_open, mut call_close) = (None, None);
         let mut order = Vec::new();
         for t in 0..n_vocab as Token {
             let mut b = piece(t, false);
@@ -55,7 +57,8 @@ impl Vocab {
             let tag = match shown.as_slice() {
                 THINK_OPEN => Some(&mut think_open),
                 THINK_CLOSE => Some(&mut think_close),
-                CALL_OPEN => Some(&mut call_open),
+                x if x == CALL_OPEN.as_bytes() => Some(&mut call_open),
+                x if x == CALL_CLOSE.as_bytes() => Some(&mut call_close),
                 _ => None,
             };
             let is_tag = tag.is_some();
@@ -95,6 +98,7 @@ impl Vocab {
             think_open,
             think_close,
             call_open,
+            call_close,
         }
     }
 }
@@ -125,6 +129,8 @@ pub struct TokenConstraint {
     may_think: bool,
     /// The request offers tools, so the answer may be a tool call instead.
     tools: bool,
+    /// The answer must be tool calls, so their tags are part of the grammar.
+    forced: bool,
     /// Whether any byte of the answer but whitespace has been read.
     begun: bool,
     /// The end of the reasoning so far, to find `</think>` across tokens.
@@ -148,11 +154,28 @@ impl TokenConstraint {
             },
             may_think: start == Start::Answer { may_think: true },
             tools,
+            forced: false,
             begun: false,
             tail: Vec::new(),
             last: Default::default(),
             walk: Vec::new(),
         }
+    }
+
+    /// The constraint that makes the answer (after any reasoning) a call:
+    /// `calls` is from [`Schema::tool_calls`].
+    pub fn tool_calls(vocab: Arc<Vocab>, calls: Schema, start: Start) -> TokenConstraint {
+        TokenConstraint {
+            forced: true,
+            ..TokenConstraint::new(vocab, calls, start, false)
+        }
+    }
+
+    /// The tool call tags, which the walk over the vocabulary leaves out.
+    fn call_tags(&self) -> impl Iterator<Item = Token> {
+        [self.vocab.call_open, self.vocab.call_close]
+            .into_iter()
+            .flatten()
     }
 
     /// The tokens whose bytes the matcher takes.
@@ -253,12 +276,8 @@ impl Constraint for TokenConstraint {
             return true;
         }
         let b = &self.vocab.bytes[i];
-        let tag = [
-            self.vocab.think_open,
-            self.vocab.think_close,
-            self.vocab.call_open,
-        ]
-        .contains(&Some(t));
+        let tag = [self.vocab.think_open, self.vocab.think_close].contains(&Some(t))
+            || (!self.forced && self.call_tags().any(|c| c == t));
         !b.is_empty() && !tag && self.matcher.clone().advance(b)
     }
 
@@ -279,6 +298,13 @@ impl Constraint for TokenConstraint {
         // answer may open with
         if self.matcher.complete() {
             out.extend_from_slice(&self.vocab.eog_ids);
+        }
+        if self.forced {
+            let tags: Vec<Token> = self
+                .call_tags()
+                .filter(|&t| self.matcher.clone().advance(&self.vocab.bytes[t as usize]))
+                .collect();
+            out.extend(tags);
         }
         let tags = [self.vocab.think_open, self.vocab.call_open];
         out.extend(
