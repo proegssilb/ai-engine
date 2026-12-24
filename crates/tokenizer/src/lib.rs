@@ -358,6 +358,71 @@ fn eog_ids(g: &Gguf, texts: &[String], eos: Option<Token>) -> HashSet<Token> {
     eog
 }
 
+/// Every token's text and attribute bits, with llama.cpp's corrections.
+fn token_table(g: &Gguf) -> Result<(Vec<String>, Vec<u32>)> {
+    let mut texts: Vec<String> = g
+        .get("tokenizer.ggml.tokens")
+        .and_then(Value::as_array)
+        .ok_or_else(|| err("the model has no token list (tokenizer.ggml.tokens)"))?
+        .iter()
+        .map(|v| v.as_str().map(str::to_string))
+        .collect::<Option<_>>()
+        .ok_or_else(|| err("tokenizer.ggml.tokens holds something other than text"))?;
+    if texts.is_empty() || Token::try_from(texts.len()).is_err() {
+        return Err(err(format!("a vocabulary of {} tokens", texts.len())));
+    }
+    // llama.cpp names an empty token by its id
+    for (i, t) in texts.iter_mut().enumerate() {
+        if t.is_empty() {
+            *t = format!("[EMPTY_{i}]");
+        }
+    }
+    let mut attrs = match g.get("tokenizer.ggml.token_type").and_then(Value::as_array) {
+        None => vec![attr::NORMAL; texts.len()],
+        Some(types) if types.len() == texts.len() => types
+            .iter()
+            .map(|v| v.as_u64().map_or(0, attr_of_type))
+            .collect(),
+        Some(types) => {
+            return Err(err(format!(
+                "{} token types for {} tokens",
+                types.len(),
+                texts.len()
+            )));
+        }
+    };
+    correct_attrs(g, &texts, &mut attrs);
+    Ok((texts, attrs))
+}
+
+/// The texts of the model's special tokens (control, unknown and
+/// user-defined, such as `<|im_end|>` or `<think>`): what text from a client
+/// must not be read as. Whitespace-only ones (Gemma's runs of newlines) are
+/// left out: they're ordinary text. Works for tokenizers [`Tokenizer`]
+/// doesn't support too.
+pub fn markup_texts(g: &Gguf) -> Result<Vec<String>> {
+    let (texts, attrs) = token_table(g)?;
+    Ok(texts
+        .into_iter()
+        .zip(attrs)
+        .filter(|(t, a)| {
+            a & SPECIAL != 0 && !t.chars().all(|c| c.is_whitespace() || c == '\u{2581}')
+        })
+        .map(|(t, _)| t)
+        .collect())
+}
+
+/// The attributes of tokens split out of text whole.
+const SPECIAL: u32 = attr::CONTROL | attr::USER_DEFINED | attr::UNKNOWN;
+
+/// Whether the text `start..end` runs across one of `breaks` (sorted): a
+/// break at `p` is between bytes `p - 1` and `p`, and a token that holds
+/// byte `p - 1` and started before `p` counts as across it.
+fn crosses(breaks: &[usize], start: usize, end: usize) -> bool {
+    let i = breaks.partition_point(|&p| p <= start);
+    breaks.get(i).is_some_and(|&p| p <= end)
+}
+
 /// A tokenizer built from one GGUF's metadata.
 pub struct Tokenizer {
     /// How text between special tokens becomes tokens.
@@ -431,38 +496,7 @@ impl Tokenizer {
             return Err(err("Phi-3's tokenizer isn't supported yet"));
         }
 
-        let mut texts: Vec<String> = g
-            .get("tokenizer.ggml.tokens")
-            .and_then(Value::as_array)
-            .ok_or_else(|| err("the model has no token list (tokenizer.ggml.tokens)"))?
-            .iter()
-            .map(|v| v.as_str().map(str::to_string))
-            .collect::<Option<_>>()
-            .ok_or_else(|| err("tokenizer.ggml.tokens holds something other than text"))?;
-        if texts.is_empty() || Token::try_from(texts.len()).is_err() {
-            return Err(err(format!("a vocabulary of {} tokens", texts.len())));
-        }
-        // llama.cpp names an empty token by its id
-        for (i, t) in texts.iter_mut().enumerate() {
-            if t.is_empty() {
-                *t = format!("[EMPTY_{i}]");
-            }
-        }
-        let mut attrs = match g.get("tokenizer.ggml.token_type").and_then(Value::as_array) {
-            None => vec![attr::NORMAL; texts.len()],
-            Some(types) if types.len() == texts.len() => types
-                .iter()
-                .map(|v| v.as_u64().map_or(0, attr_of_type))
-                .collect(),
-            Some(types) => {
-                return Err(err(format!(
-                    "{} token types for {} tokens",
-                    types.len(),
-                    texts.len()
-                )));
-            }
-        };
-        correct_attrs(g, &texts, &mut attrs);
+        let (texts, attrs) = token_table(g)?;
 
         // llama.cpp refuses (asserts on) a text listed twice, so this does too
         let mut ids: HashMap<String, Token> = HashMap::with_capacity(texts.len());
@@ -479,7 +513,7 @@ impl Tokenizer {
         };
 
         let mut specials: Vec<Token> = (0..texts.len())
-            .filter(|&i| attrs[i] & (attr::CONTROL | attr::USER_DEFINED | attr::UNKNOWN) != 0)
+            .filter(|&i| attrs[i] & SPECIAL != 0)
             .filter(|&i| !texts[i].is_empty())
             .map(|i| i as Token)
             .collect();
@@ -549,11 +583,24 @@ impl Tokenizer {
     /// themselves. User-defined tokens (Qwen 3's `<think>`) are always read
     /// as themselves, as in llama.cpp and Hugging Face.
     pub fn tokenize(&self, text: &str, special: bool) -> Result<Vec<Token>> {
+        self.encode(text, special, &[])
+    }
+
+    /// `tokenize(text, true)` for text that holds a client's words among a
+    /// template's markup: no special token, user-defined ones included, is
+    /// read across any of `breaks` (sorted byte offsets). A break inside
+    /// each special token's name in the client's part leaves it plain text,
+    /// while the template's own are still read.
+    pub fn tokenize_guarded(&self, text: &str, breaks: &[usize]) -> Result<Vec<Token>> {
+        self.encode(text, true, breaks)
+    }
+
+    fn encode(&self, text: &str, special: bool, breaks: &[usize]) -> Result<Vec<Token>> {
         let mut out = Vec::new();
         if special && self.add_bos {
             out.extend(self.bos);
         }
-        let frags = self.partition(text, special);
+        let frags = self.partition(text, special, breaks);
         match &self.kind {
             Kind::Bpe(bpe) => {
                 for frag in frags {
@@ -579,11 +626,32 @@ impl Tokenizer {
                             prepend = spm.add_space_prefix && !spm.prepend_first;
                         }
                         Fragment::Text(s) => {
-                            let mut text = s.replace(' ', SPM_SPACE);
-                            if prepend && (!spm.prepend_first || !text.starts_with(SPM_SPACE)) {
-                                text.insert_str(0, SPM_SPACE);
+                            let base = s.as_ptr() as usize - text.as_ptr() as usize;
+                            let mut spaced = s.replace(' ', SPM_SPACE);
+                            let mut prefix = 0;
+                            if prepend && (!spm.prepend_first || !spaced.starts_with(SPM_SPACE)) {
+                                spaced.insert_str(0, SPM_SPACE);
+                                prefix = SPM_SPACE.len();
                             }
-                            spm.encode(&text, &mut out)?;
+                            // the breaks inside this stretch, where they are
+                            // once its spaces are "▁"
+                            let (mut at, mut spaces) = (0, 0);
+                            let local: Vec<usize> = breaks
+                                .iter()
+                                .filter(|&&p| p > base && p <= base + s.len())
+                                .map(|&p| {
+                                    let p = p - base;
+                                    spaces +=
+                                        s.as_bytes()[at..p].iter().filter(|&&b| b == b' ').count();
+                                    at = p;
+                                    prefix + p + spaces * (SPM_SPACE.len() - 1)
+                                })
+                                .collect();
+                            // never merge the client's words into a special
+                            let refused = |t: Token, start: usize, end: usize| {
+                                self.attrs[t as usize] & SPECIAL != 0 && crosses(&local, start, end)
+                            };
+                            spm.encode(&spaced, &refused, &mut out)?;
                             prepend = false;
                         }
                     }
@@ -600,7 +668,12 @@ impl Tokenizer {
     /// `tokenizer_st_partition`: each special token in turn, longest first,
     /// is cut out of every stretch of text not yet cut. Control and unknown
     /// tokens only when `parse_special`.
-    fn partition<'t>(&self, text: &'t str, parse_special: bool) -> Vec<Fragment<'t>> {
+    fn partition<'t>(
+        &self,
+        text: &'t str,
+        parse_special: bool,
+        breaks: &[usize],
+    ) -> Vec<Fragment<'t>> {
         let mut frags = if text.is_empty() {
             Vec::new()
         } else {
@@ -624,7 +697,15 @@ impl Tokenizer {
                     next.push(f);
                     continue;
                 };
-                while let Some(at) = rest.find(needle) {
+                let mut from = 0;
+                while let Some(found) = rest[from..].find(needle) {
+                    let at = from + found;
+                    let start = rest.as_ptr() as usize - text.as_ptr() as usize + at;
+                    if crosses(breaks, start, start + needle.len()) {
+                        from = at + needle.chars().next().map_or(1, char::len_utf8);
+                        continue;
+                    }
+                    from = 0;
                     if at > 0 {
                         next.push(Fragment::Text(&rest[..at]));
                     }
@@ -858,7 +939,12 @@ impl Spm {
     }
 
     /// Tokenize `text` (spaces already "▁") onto `out`.
-    fn encode(&self, text: &str, out: &mut Vec<Token>) -> Result<()> {
+    fn encode(
+        &self,
+        text: &str,
+        refused: &dyn Fn(Token, usize, usize) -> bool,
+        out: &mut Vec<Token>,
+    ) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
@@ -884,7 +970,9 @@ impl Spm {
             };
             let (a, b) = (syms[l], syms[r]);
             let joined = &text[a.start..b.start + b.len];
-            if let Some(&t) = self.ids.get(joined) {
+            if let Some(&t) = self.ids.get(joined)
+                && !refused(t, a.start, b.start + b.len)
+            {
                 queue.push(Bigram {
                     score: self.scores[t as usize],
                     left: l,
@@ -917,9 +1005,9 @@ impl Spm {
             let s = syms[k];
             let piece = &text[s.start..s.start + s.len];
             match self.ids.get(piece) {
-                Some(&t) => out.push(t),
+                Some(&t) if !refused(t, s.start, s.start + s.len) => out.push(t),
                 // a character that isn't a token: its bytes
-                None => {
+                _ => {
                     for b in piece.bytes() {
                         let t = self.bytes[b as usize].ok_or_else(|| {
                             err(format!("the vocabulary has no token for byte 0x{b:02X}"))

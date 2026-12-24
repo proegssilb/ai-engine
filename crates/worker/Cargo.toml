@@ -19,6 +19,7 @@ aie-gguf = { path = "../gguf" }
 aie-llama = { path = "../llama" }
 aie-plan = { path = "../plan" }
 aie-proto = { path = "../proto" }
+aie-tokenizer = { path = "../tokenizer" }
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 aie-sys = { path = "../sys" }

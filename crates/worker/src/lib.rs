@@ -395,6 +395,10 @@ struct ChatMeta {
     tool_template: Option<Arc<chat::Template>>,
     /// The BOS token's id, if the file names one.
     bos: Option<aie_backend::Token>,
+    /// For llama.cpp, whose tokenizer can't be told where a client's text is:
+    /// ours, which reads text the same. `None` with candle (it has this one
+    /// already) or if it doesn't support the model's.
+    tokenizer: Option<aie_tokenizer::Tokenizer>,
 }
 
 impl ChatMeta {
@@ -405,6 +409,7 @@ impl ChatMeta {
             bos: meta
                 .get_u64("tokenizer.ggml.bos_token_id")
                 .and_then(|id| aie_backend::Token::try_from(id).ok()),
+            tokenizer: None,
         }
     }
 }
@@ -429,12 +434,14 @@ fn chat_template(g: &aie_gguf::Gguf, variant: Option<&str>) -> Result<Arc<chat::
             .unwrap_or("")
             .to_string()
     };
+    // without the token list, nothing could be kept out of the prompt
+    let special = aie_tokenizer::markup_texts(g).map_err(|e| e.to_string())?;
     chat::Template::new(
         source,
         &text("tokenizer.ggml.bos_token_id"),
         &text("tokenizer.ggml.eos_token_id"),
     )
-    .map(Arc::new)
+    .map(|t| Arc::new(t.guard(&special)))
 }
 
 /// Render a chat template off the async runtime: a costly template can take
@@ -943,9 +950,62 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
         topo,
         threads,
         host_alloc,
-        chat: ChatMeta::read(meta),
+        chat: ChatMeta {
+            tokenizer: aie_tokenizer::Tokenizer::from_gguf(meta).ok(),
+            ..ChatMeta::read(meta)
+        },
         vocab: Default::default(),
     })
+}
+
+impl Loaded {
+    /// A prompt's tokens. `breaks` are a rendered chat's
+    /// ([`chat::Rendered::breaks`]): with none, the whole text is read with
+    /// its special tokens, which a raw prompt's sender writes on purpose.
+    fn tokenize_prompt(
+        &self,
+        text: &str,
+        breaks: &[usize],
+    ) -> Result<Vec<aie_backend::Token>, Status> {
+        let ours = match &self.candle {
+            Some(m) => Some(m.tokenizer()),
+            None => self.chat.tokenizer.as_ref(),
+        };
+        let tokens = match ours {
+            _ if breaks.is_empty() => self.model.tokenize(text, true),
+            Some(t) => t.tokenize_guarded(text, breaks),
+            None => tokenize_apart(self.model.as_ref(), self.chat.bos, text, breaks),
+        };
+        tokens.map_err(|e| Status::invalid_argument(e.to_string()))
+    }
+}
+
+/// [`aie_tokenizer::Tokenizer::tokenize_guarded`] by way of a tokenizer that
+/// takes no breaks: the text is cut at each and the pieces tokenized one by
+/// one, so no token is read across a cut. The tokens beside a cut may differ
+/// from those of the whole text.
+fn tokenize_apart(
+    model: &dyn aie_backend::Model,
+    bos: Option<aie_backend::Token>,
+    text: &str,
+    breaks: &[usize],
+) -> aie_backend::Result<Vec<aie_backend::Token>> {
+    // what the model puts around every text, to keep only around the whole
+    let around = model.tokenize("", true)?;
+    let before = usize::from(bos.is_some() && around.first() == bos.as_ref());
+    let after = around.len() - before;
+    let mut out = Vec::new();
+    let mut start = 0;
+    let ends = breaks.iter().copied().chain([text.len()]);
+    for (i, end) in ends.enumerate() {
+        let tokens = model.tokenize(&text[start..end], true)?;
+        let from = if i == 0 { 0 } else { before };
+        // a break may be at the very end, leaving an empty last piece
+        let to = tokens.len() - if i == breaks.len() { 0 } else { after };
+        out.extend_from_slice(&tokens[from..to]);
+        start = end;
+    }
+    Ok(out)
 }
 
 #[derive(Clone)]
@@ -1048,16 +1108,15 @@ impl Worker for Service {
     ) -> Result<Response<pb::TokenizeReply>, Status> {
         let req = r.into_inner();
         let chat = req.chat_json.is_some();
-        let text = match req.chat_json {
-            // rendered as `generate` would render it
-            Some(j) => self.render_chat_json(&j).await?.prompt,
-            None => req.text,
+        let (text, breaks) = match req.chat_json {
+            // rendered and tokenized as `generate` would
+            Some(j) => {
+                let r = self.render_chat_json(&j).await?;
+                (r.prompt, r.breaks)
+            }
+            None => (req.text, Vec::new()),
         };
-        let mut tokens = self
-            .0
-            .model
-            .tokenize(&text, true)
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let mut tokens = self.0.tokenize_prompt(&text, &breaks)?;
         if chat {
             dedupe_bos(&mut tokens, self.0.chat.bos);
         }
@@ -1071,7 +1130,6 @@ impl Worker for Service {
         r: Request<pb::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
         let req = r.into_inner();
-        let model = self.0.model.clone();
         let mut chat: Option<ChatStream> = None;
         // a raw prompt's answer starts at once
         let mut shape = Shape {
@@ -1080,8 +1138,9 @@ impl Worker for Service {
         };
         // the grammar of the tool calls, where one holds them
         let mut calls = Grammar::Free;
-        let text = match req.input {
-            Some(Input::Prompt(p)) => p,
+        let (text, breaks) = match req.input {
+            // used as is: whoever sends it writes the template's markup too
+            Some(Input::Prompt(p)) => (p, Vec::new()),
             // plain role and content messages: the same path, without tools
             Some(Input::Chat(c)) => {
                 let messages: Vec<serde_json::Value> = c
@@ -1101,7 +1160,7 @@ impl Worker for Service {
                     parser: chat::Parser::new(&r),
                     one_call: false,
                 });
-                r.prompt
+                (r.prompt, r.breaks)
             }
             Some(Input::ChatJson(j)) => {
                 let r = self.render_chat_json(&j).await?;
@@ -1116,13 +1175,11 @@ impl Worker for Service {
                     parser: chat::Parser::new(&r),
                     one_call,
                 });
-                r.prompt
+                (r.prompt, r.breaks)
             }
             None => return Err(Status::invalid_argument("no prompt or chat given")),
         };
-        let mut prompt = model
-            .tokenize(&text, true)
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let mut prompt = self.0.tokenize_prompt(&text, &breaks)?;
         // A template that writes `{{ bos_token }}` (Llama 3, Gemma, Mistral)
         // plus the tokenizer adding the model's BOS gives two: keep one.
         if chat.is_some() {
@@ -1969,6 +2026,7 @@ mod tests {
     fn a_forced_call_with_no_tools_is_refused() {
         let r = chat::Rendered {
             prompt: String::new(),
+            breaks: Vec::new(),
             thinking_open: false,
             tools: false,
             tool_specs: Vec::new(),
@@ -1996,6 +2054,7 @@ mod tests {
         let mut r = chat::Rendered {
             prompt: String::new(),
             thinking_open: false,
+            breaks: Vec::new(),
             tools: true,
             tool_specs: vec![tool("f", text.clone()), tool("g", text)],
             call_syntax: Some(CallSyntax::Xml),
@@ -2035,6 +2094,7 @@ mod tests {
         let run = |one_call: bool, pieces: &[&str]| {
             let r = chat::Rendered {
                 prompt: String::new(),
+                breaks: Vec::new(),
                 thinking_open: false,
                 tools: true,
                 tool_specs: Vec::new(),
@@ -2077,5 +2137,41 @@ mod tests {
                     .starts_with(&format!("prompt is {len} tokens, context is 8"))
             );
         }
+    }
+
+    /// Reads "<e>" as one token, and puts BOS (1) and EOS (2) around a text.
+    struct Words;
+
+    impl aie_backend::Model for Words {
+        fn tokenize(&self, text: &str, _: bool) -> aie_backend::Result<Vec<aie_backend::Token>> {
+            let mut out = vec![1];
+            for (i, part) in text.split("<e>").enumerate() {
+                if i > 0 {
+                    out.push(3);
+                }
+                out.extend(part.bytes().map(aie_backend::Token::from));
+            }
+            out.push(2);
+            Ok(out)
+        }
+
+        fn piece(&self, _: aie_backend::Token, _: bool) -> Vec<u8> {
+            Vec::new()
+        }
+    }
+
+    /// Without a tokenizer that takes breaks, a chat is still answered, with
+    /// no token read across one.
+    #[test]
+    fn a_prompt_is_tokenized_in_pieces_around_its_breaks() {
+        let ids = |s: &str| s.bytes().map(aie_backend::Token::from).collect::<Vec<_>>();
+        let apart = |text, breaks: &[usize]| tokenize_apart(&Words, Some(1), text, breaks).unwrap();
+        // ordinary text ending in the start of a name
+        assert_eq!(apart("a <", &[3]), [vec![1], ids("a <"), vec![2]].concat());
+        // the template's "<e>", then the client's, broken after its "<"
+        assert_eq!(
+            apart("<e><e>x", &[4]),
+            [vec![1, 3], ids("<e>x"), vec![2]].concat()
+        );
     }
 }
