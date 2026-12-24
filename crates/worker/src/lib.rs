@@ -394,6 +394,10 @@ struct ChatMeta {
     tool_template: Option<Arc<chat::Template>>,
     /// The BOS token's id, if the file names one.
     bos: Option<aie_backend::Token>,
+    /// For llama.cpp, whose tokenizer can't keep a client's text apart from
+    /// the template's: ours, which reads text the same. `None` with candle
+    /// (it has this one already) or if it doesn't support the model's.
+    tokenizer: Option<aie_tokenizer::Tokenizer>,
 }
 
 impl ChatMeta {
@@ -404,6 +408,7 @@ impl ChatMeta {
             bos: meta
                 .get_u64("tokenizer.ggml.bos_token_id")
                 .and_then(|id| aie_backend::Token::try_from(id).ok()),
+            tokenizer: None,
         }
     }
 }
@@ -428,12 +433,14 @@ fn chat_template(g: &aie_gguf::Gguf, variant: Option<&str>) -> Result<Arc<chat::
             .unwrap_or("")
             .to_string()
     };
+    // without the token list, nothing could be kept out of the prompt
+    let special = aie_tokenizer::markup_texts(g).map_err(|e| e.to_string())?;
     chat::Template::new(
         source,
         &text("tokenizer.ggml.bos_token_id"),
         &text("tokenizer.ggml.eos_token_id"),
     )
-    .map(Arc::new)
+    .map(|t| Arc::new(t.guard(&special)))
 }
 
 /// Render a chat template off the async runtime: a costly template can take
@@ -910,9 +917,39 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
         topo,
         threads,
         host_alloc,
-        chat: ChatMeta::read(meta),
+        chat: ChatMeta {
+            tokenizer: aie_tokenizer::Tokenizer::from_gguf(meta).ok(),
+            ..ChatMeta::read(meta)
+        },
         vocab: Default::default(),
     })
+}
+
+impl Loaded {
+    /// A prompt's tokens. `breaks` are a rendered chat's
+    /// ([`chat::Rendered::breaks`]): with none, the whole text is read with
+    /// its special tokens, which a raw prompt's sender writes on purpose.
+    fn tokenize_prompt(
+        &self,
+        text: &str,
+        breaks: &[usize],
+    ) -> Result<Vec<aie_backend::Token>, Status> {
+        let ours = match &self.candle {
+            Some(m) => Some(m.tokenizer()),
+            None => self.chat.tokenizer.as_ref(),
+        };
+        let tokens = match ours {
+            _ if breaks.is_empty() => self.model.tokenize(text, true),
+            Some(t) => t.tokenize_guarded(text, breaks),
+            None => {
+                return Err(Status::invalid_argument(
+                    "the request's text holds special token names, which this model's \
+                     tokenizer can't be kept from reading as such",
+                ));
+            }
+        };
+        tokens.map_err(|e| Status::invalid_argument(e.to_string()))
+    }
 }
 
 #[derive(Clone)]
@@ -1028,15 +1065,15 @@ impl Worker for Service {
         r: Request<pb::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
         let req = r.into_inner();
-        let model = self.0.model.clone();
         let mut chat: Option<ChatStream> = None;
         // a raw prompt's answer starts at once
         let mut shape = Shape {
             start: aie_constrain::Start::Answer { may_think: false },
             tools: false,
         };
-        let text = match req.input {
-            Some(Input::Prompt(p)) => p,
+        let (text, breaks) = match req.input {
+            // used as is: whoever sends it writes the template's markup too
+            Some(Input::Prompt(p)) => (p, Vec::new()),
             // plain role and content messages: the same path, without tools
             Some(Input::Chat(c)) => {
                 let messages: Vec<serde_json::Value> = c
@@ -1055,7 +1092,7 @@ impl Worker for Service {
                 chat = Some(ChatStream {
                     parser: chat::Parser::new(&r),
                 });
-                r.prompt
+                (r.prompt, r.breaks)
             }
             Some(Input::ChatJson(j)) => {
                 let v: serde_json::Value = serde_json::from_str(&j)
@@ -1076,13 +1113,11 @@ impl Worker for Service {
                 chat = Some(ChatStream {
                     parser: chat::Parser::new(&r),
                 });
-                r.prompt
+                (r.prompt, r.breaks)
             }
             None => return Err(Status::invalid_argument("no prompt or chat given")),
         };
-        let mut prompt = model
-            .tokenize(&text, true)
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let mut prompt = self.0.tokenize_prompt(&text, &breaks)?;
         // A template that writes `{{ bos_token }}` (Llama 3, Gemma, Mistral)
         // plus the tokenizer adding the model's BOS gives two: keep one.
         if chat.is_some() {

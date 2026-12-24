@@ -199,6 +199,7 @@ dependencies = [
  "aie-plan",
  "aie-proto",
  "aie-sys",
+ "aie-tokenizer",
  "hyper-util",
  "libc",
  "minijinja",
