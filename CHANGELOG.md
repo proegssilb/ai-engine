@@ -18,6 +18,11 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
+- Anthropic's Messages API (#65): `POST /v1/messages`, streamed or not, with
+  tools, thinking, stop sequences and `output_config` (`effort`, and
+  `json_schema` `format`, #66), and `POST /v1/messages/count_tokens`. API
+  keys can be sent as `x-api-key`. A tool's `strict` is accepted but not yet
+  enforced; see the README for the other differences.
 - Structured output on the candle backend (#63, #64): Ollama's `format`
   (`"json"` or a JSON Schema) on `/api/generate` and `/api/chat`, and
   OpenAI's `response_format` (`json_object`, `json_schema`) on

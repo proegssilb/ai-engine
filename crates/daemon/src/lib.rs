@@ -16,7 +16,7 @@ pub mod workers;
 pub use config::Config;
 
 use aie_plan::Intent;
-use aie_proto::worker::{GenerateEvent, GenerateRequest, generate_request::Input};
+use aie_proto::worker::{GenerateEvent, GenerateRequest, TokenizeRequest, generate_request::Input};
 use aie_store::ModelRef;
 use aie_worker::Placement;
 use futures_util::{Stream, StreamExt};
@@ -272,6 +272,32 @@ impl Daemon {
             placement,
             n_ctx,
         })
+    }
+
+    /// Load (if needed) and count the tokens of the prompt a chat request
+    /// renders to.
+    pub async fn count_tokens(
+        &self,
+        model: &str,
+        chat_json: String,
+        session: Option<&str>,
+    ) -> Result<usize, ApiError> {
+        let r = self.resolve(model)?;
+        let spec = self.load_spec(&r, None)?;
+        let lease = self
+            .workers
+            .lease_for(&spec, Some(self.cfg.keep_alive), session)
+            .await
+            .map_err(ApiError::internal)?;
+        let reply = lease
+            .client()
+            .tokenize(TokenizeRequest {
+                text: String::new(),
+                chat_json: Some(chat_json),
+            })
+            .await
+            .map_err(|s| ApiError::from_worker(&s))?;
+        Ok(reply.into_inner().tokens.len())
     }
 
     /// Load (if needed) and stream a generation. The worker stays leased

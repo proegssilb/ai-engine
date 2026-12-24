@@ -1,6 +1,7 @@
 //! HTTP routes.
 
 pub mod aie;
+pub mod anthropic;
 pub mod auth;
 pub mod chat;
 pub mod ollama;
@@ -9,6 +10,7 @@ pub mod ui;
 
 use crate::{ApiError, Daemon};
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -63,6 +65,16 @@ fn inference_routes() -> Router<Arc<Daemon>> {
         .route("/v1/models", get(openai::models))
         .route("/v1/chat/completions", post(openai::chat))
         .route("/v1/completions", post(openai::completions))
+        // Anthropic-compatible; its clients send long conversations, so the
+        // body limit is Anthropic's 32 MB rather than axum's 2 MB
+        .route(
+            "/v1/messages",
+            post(anthropic::messages).layer(DefaultBodyLimit::max(anthropic::MAX_BODY)),
+        )
+        .route(
+            "/v1/messages/count_tokens",
+            post(anthropic::count_tokens).layer(DefaultBodyLimit::max(anthropic::MAX_BODY)),
+        )
 }
 
 /// Changing what the server holds and where, machine stats, and the web

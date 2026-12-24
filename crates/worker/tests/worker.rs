@@ -157,6 +157,7 @@ async fn serves_a_model_over_a_unix_socket() {
 
     let toks = client
         .tokenize(aie_proto::worker::TokenizeRequest {
+            chat_json: None,
             text: "hello world".into(),
         })
         .await

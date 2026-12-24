@@ -84,7 +84,7 @@ fn check_roles(messages: &[Value]) -> Result<(), ApiError> {
 
 /// The schema to hold the answer to, as text for the worker, or why it
 /// can't be.
-fn checked_schema(schema: &Value) -> Result<String, ApiError> {
+pub fn checked_schema(schema: &Value) -> Result<String, ApiError> {
     aie_constrain::Schema::new(schema)
         .map_err(|e| ApiError::bad_request(format!("unsupported JSON schema: {e}")))?;
     Ok(schema.to_string())

@@ -29,7 +29,12 @@ dependencies = [
 name = "ai-engine"
 version = "0.1.0"
 dependencies = [
+ "aie-backend",
+ "aie-candle",
  "aie-daemon",
+ "aie-gguf",
+ "aie-llama",
+ "aie-plan",
  "aie-sys",
  "aie-worker",
  "clap",

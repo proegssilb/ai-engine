@@ -583,6 +583,7 @@ impl RequestStream {
         }
         pb::Done {
             reason: reason as i32,
+            stop_sequence: self.scan.matched().unwrap_or_default().to_string(),
             prompt_tokens: g.prompt_tokens as u32,
             cached_tokens: g.reused_tokens as u32,
             completion_tokens: g.tokens.len() as u32,
@@ -1013,11 +1014,21 @@ impl Worker for Service {
         &self,
         r: Request<pb::TokenizeRequest>,
     ) -> Result<Response<pb::TokenizeReply>, Status> {
-        let tokens = self
+        let req = r.into_inner();
+        let chat = req.chat_json.is_some();
+        let text = match req.chat_json {
+            // rendered as `generate` would render it
+            Some(j) => self.render_chat_json(&j).await?.prompt,
+            None => req.text,
+        };
+        let mut tokens = self
             .0
             .model
-            .tokenize(&r.into_inner().text, true)
+            .tokenize(&text, true)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        if chat {
+            dedupe_bos(&mut tokens, self.0.chat.bos);
+        }
         Ok(Response::new(pb::TokenizeReply { tokens }))
     }
 
@@ -1058,20 +1069,7 @@ impl Worker for Service {
                 r.prompt
             }
             Some(Input::ChatJson(j)) => {
-                let v: serde_json::Value = serde_json::from_str(&j)
-                    .map_err(|e| Status::invalid_argument(format!("chat request: {e}")))?;
-                let offers_tools = v["tools"].as_array().is_some_and(|t| !t.is_empty())
-                    && v["tool_choice"] != "none";
-                let t = match &self.0.chat.tool_template {
-                    Some(t) if offers_tools => t.clone(),
-                    _ => self
-                        .0
-                        .chat
-                        .template
-                        .clone()
-                        .map_err(Status::invalid_argument)?,
-                };
-                let r = render(t, v).await?;
+                let r = self.render_chat_json(&j).await?;
                 shape = Shape::of_chat(&r);
                 chat = Some(ChatStream {
                     parser: chat::Parser::new(&r),
@@ -1123,6 +1121,26 @@ impl Worker for Service {
             }
             Serving::Batch(engine) => self.serve_batched(engine, job).map(Response::new),
         }
+    }
+}
+
+impl Service {
+    /// Render a `chat_json` request with the template it calls for.
+    async fn render_chat_json(&self, j: &str) -> Result<chat::Rendered, Status> {
+        let v: serde_json::Value = serde_json::from_str(j)
+            .map_err(|e| Status::invalid_argument(format!("chat request: {e}")))?;
+        let offers_tools =
+            v["tools"].as_array().is_some_and(|t| !t.is_empty()) && v["tool_choice"] != "none";
+        let t = match &self.0.chat.tool_template {
+            Some(t) if offers_tools => t.clone(),
+            _ => self
+                .0
+                .chat
+                .template
+                .clone()
+                .map_err(Status::invalid_argument)?,
+        };
+        render(t, v).await
     }
 }
 

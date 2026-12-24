@@ -110,6 +110,7 @@ the management port separately:
 | `/`, `GET /api/version`, `GET /api/tags`, `GET /api/ps`, `POST /api/show` | yes | yes |
 | `POST /api/chat`, `POST /api/generate` | yes | yes |
 | `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions` | yes | yes |
+| `POST /v1/messages`, `POST /v1/messages/count_tokens` | yes | yes |
 | `POST /api/pull`, `DELETE /api/delete` | no | yes |
 | everything under `/api/aie/` (add, placement, machine, stats) | no | yes |
 | the web UI, `/ui/` | no | yes |
@@ -131,12 +132,40 @@ address, and the gateway's clients can only run models. The two addresses
 must not overlap (the same address, or the same port with either one
 `0.0.0.0` / `::`), and the daemon won't start if either can't be bound.
 
+### Anthropic Messages API
+
+`POST /v1/messages` and `/v1/messages/count_tokens` serve Anthropic's API, so
+its SDKs and Claude Code can use a local model: set `ANTHROPIC_BASE_URL` to
+the server's address (no `/v1`), any `ANTHROPIC_API_KEY`, and the model's
+name. It covers `system`, text, `tool_use` and `tool_result` blocks, custom
+tools, `tool_choice`, `stop_sequences`, streaming, `thinking`,
+`output_config.effort`, and `output_config.format` (`json_schema`, candle
+backend only). Where it differs from Anthropic's:
+
+- Images, documents, server tools and prefilling the answer are refused.
+- A tool's `strict` is ignored: tool input is not constrained to its schema.
+- `tool_choice` `any` and `tool` are not enforced. They reach the chat
+  template, and `tool` offers only that tool, but the model may still answer
+  in text.
+- The model has effort levels, not budgets: a `budget_tokens` under 4096 is
+  `low`, under 16384 `medium`, else `high`; `output_config.effort` wins.
+  Without `thinking`, thinking is off.
+- A thinking block's `signature` is a fixed placeholder.
+- A stream's `message_start` has zero `input_tokens`; `message_delta` has the
+  real counts.
+- The prompt cache is per session: the `X-Session-Id` header, else
+  `metadata.user_id`. `cache_control` is ignored (caching is automatic).
+
+Claude Code puts a line that changes with every request at the start of its
+system prompt, which defeats the prompt cache; set
+`CLAUDE_CODE_ATTRIBUTION_HEADER=0` to turn it off.
+
 ### API keys
 
 With no key set, every endpoint is open, as in ollama; the server listens on
 localhost by default. Once at least one key is set (`api_keys = ["..."]` in
 config.toml, and/or `AIE_API_KEY`), the endpoints that change what the
-server holds need `Authorization: Bearer <key>` and answer 401 without it:
+server holds need `Authorization: Bearer <key>` (or `x-api-key: <key>`) and answer 401 without it:
 `POST /api/pull`, `DELETE /api/delete`, `POST /api/aie/add`,
 `PUT /api/aie/placement` and `POST /api/aie/placement/apply`. Reading and
 inference stay open, but without a key ollama's `keep_alive` is ignored and
@@ -146,8 +175,8 @@ in its environment. The web UI asks for the key the first time it needs
 it and keeps it in the browser. Anything listening beyond localhost should
 set a key; access control for inference belongs in a gateway in front.
 
-Requests without a session id (`prompt_cache_key`, or an `X-Session-Id`
-header) share one prompt cache per model copy, so on a shared server one
+Requests without a session id (`prompt_cache_key`, an `X-Session-Id`
+header, or `metadata.user_id` on `/v1/messages`) share one prompt cache per model copy, so on a shared server one
 client's `cached_tokens` can show how much of its prompt matched another's.
 A real deployment should have its gateway require a session id, set
 `anonymous_cache = false`, or both.
