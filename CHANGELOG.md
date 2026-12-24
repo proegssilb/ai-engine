@@ -21,11 +21,21 @@ stage of [docs/vision.md](docs/vision.md)).
 - Anthropic's Messages API (#65): `POST /v1/messages`, streamed or not, with
   tools, thinking, stop sequences and `output_config` (`effort`, and
   `json_schema` `format`, #66), and `POST /v1/messages/count_tokens`. API
-  keys can be sent as `x-api-key`. A tool's `strict` is accepted but not yet
-  enforced; see the README for the other differences.
+  keys can be sent as `x-api-key`. The README lists the differences from the
+  spec.
+- `model_aliases` in config.toml: names (`claude-sonnet-*`, `gpt-*`) that
+  run a model here.
+- OpenAI's `stream_options.include_usage`; `disable_parallel_tool_use` and
+  `parallel_tool_calls: false` are enforced; silent OpenAI and ollama streams
+  are kept alive.
 - A `tool_choice` that demands a call (Anthropic's `any` and `tool`, OpenAI's
   `required` and named function) is now enforced, on the candle backend; where
   it can't be, the request is refused.
+- Request fields that would change the answer and aren't supported (images,
+  penalties, `logit_bias`, `logprobs`, `strict` tools under `auto`, string
+  `format`s in schemas, ...) are now refused rather than ignored.
+- The OpenAI and ollama routes take bodies up to 32 MB, not 2 MB.
+- A tool call cut off by `max_tokens` no longer appears as text.
 - Structured output no longer starts with whitespace, and has at most one
   newline and its indent between tokens.
 - Structured output on the candle backend (#63, #64): Ollama's `format`

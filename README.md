@@ -140,29 +140,105 @@ the server's address (no `/v1`), any `ANTHROPIC_API_KEY`, and the model's
 name. It covers `system`, text, `tool_use` and `tool_result` blocks, custom
 tools, `tool_choice`, `stop_sequences`, streaming, `thinking`,
 `output_config.effort`, and `output_config.format` (`json_schema`, candle
-backend only). Where it differs from Anthropic's:
+backend only). `GET /v1/models` answers in Anthropic's shape to a request with
+an `anthropic-version` header.
 
-- Images, documents, server tools and prefilling the answer are refused.
-- A tool's `strict` is ignored: with `auto`, tool input is not constrained to
-  its schema.
-- `tool_choice` `any` and `tool` (and OpenAI's `required` and named function
-  on `/v1/chat/completions`) are enforced: after any reasoning the model can
-  only write a tool call, in its template's own syntax, with arguments held to
-  the tool's schema as far as it is supported. `auto` is left to the model.
-  This needs the candle backend and a template with Qwen or Hermes style
-  `<tool_call>` blocks; otherwise the request is refused with a 400.
+### Claude Code
+
+Claude Code asks for `claude-*` models. Either name a local one with its model
+variables:
+
+```sh
+export ANTHROPIC_BASE_URL=http://127.0.0.1:11435
+export ANTHROPIC_API_KEY=local
+export ANTHROPIC_MODEL=hf.co/Qwen/Qwen3-0.6B-GGUF:Q8_0
+export ANTHROPIC_DEFAULT_OPUS_MODEL=$ANTHROPIC_MODEL
+export ANTHROPIC_DEFAULT_SONNET_MODEL=$ANTHROPIC_MODEL
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=$ANTHROPIC_MODEL
+export CLAUDE_CODE_ATTRIBUTION_HEADER=0
+```
+
+or give the server aliases in config.toml, and set only the first two
+variables (and the last):
+
+```toml
+# the default context, 4096 tokens, is far too small for a coding agent
+n_ctx = 131072
+
+[model_aliases]
+"claude-opus-*"   = "hf.co/Qwen/Qwen3-0.6B-GGUF:Q8_0"
+"claude-sonnet-*" = "hf.co/Qwen/Qwen3-0.6B-GGUF:Q8_0"
+"claude-haiku-*"  = "hf.co/Qwen/Qwen3-0.6B-GGUF:Q8_0"
+"gpt-*"           = "hf.co/Qwen/Qwen3-0.6B-GGUF:Q8_0"
+```
+
+Aliases work on every API for running a model (not for deleting or placing
+one). `*` is any text; a model installed under the very name asked for wins,
+then an alias of that exact name, then the pattern with the most other
+characters. `CLAUDE_CODE_ATTRIBUTION_HEADER=0` removes a line that changes
+with every request at the start of Claude Code's system prompt, which defeats
+the prompt cache.
+
+### Differences from the API specs
+
+These apply to the Anthropic, OpenAI (`/v1/chat/completions`,
+`/v1/completions`) and ollama (`/api/chat`, `/api/generate`) APIs.
+
+Refused with a 400, because following them would change the answer and nothing
+here does:
+
+- Images, documents and audio; ollama `images`.
+- Server tools (`web_search`, ...), OpenAI `web_search_options` and custom
+  tools, `mcp_servers`, `container`, OpenAI `functions` (use `tools`).
+- A `strict` tool with `tool_choice` `auto` (or none given), and a forced
+  `strict` tool whose schema can't be enforced.
+- A structured-output schema with a keyword that isn't supported, including
+  the string `format`s (`date-time`, `email`, `uri`, `uuid`, ...).
+- Penalties, `logit_bias`, `logprobs`, `suffix`, `echo`, `best_of` over 1;
+  ollama `template` and `context`. Defaults (0, false, empty, and
+  `repeat_penalty` 1.0 or ollama's 1.1, which has no effect) are accepted.
+- Prefilling the answer.
+
+Accepted and ignored: `store`, `metadata` (but `metadata.user_id` names the
+session), `user`, `service_tier`, `verbosity`, `speed`, `inference_geo`,
+`cache_control` (caching is automatic), `context_management` (nothing is
+cleared or compacted), the `anthropic-version` and `anthropic-beta` headers,
+`thinking.display` (the whole thinking is returned), `output_config.effort`
+without `thinking`, a tool's `eager_input_streaming`, `input_examples` and
+`defer_loading`, ollama's `truncate` and `shift` (an over-long prompt is an
+error), and fields this server doesn't know.
+
+Different:
+
+- `tool_choice` `any` and `tool` (OpenAI's `required` and named function) are
+  enforced: after any reasoning the model can only write a tool call, in its
+  template's own syntax, with arguments held to the tool's schema as far as it
+  is supported; a tool not marked `strict` falls back to free arguments past
+  that. `auto` is left to the model. This needs the candle backend and a
+  template with Qwen or Hermes style `<tool_call>` blocks; otherwise the
+  request is refused with a 400.
+- With Qwen 4's XML call syntax a string parameter is free text unless it is
+  an enum, and nothing can be escaped: a forced call cannot write
+  `</parameter>` or `</tool_call>` in an argument, so text asking for them is
+  lost.
+- Without a forced call, a tool's input arrives in one piece, when the call is
+  complete. A call cut off by `max_tokens`, a full context or a stop string is
+  dropped.
+- `disable_parallel_tool_use` and `parallel_tool_calls: false` end the answer
+  after its first call.
 - The model has effort levels, not budgets: a `budget_tokens` under 4096 is
   `low`, under 16384 `medium`, else `high`; `output_config.effort` wins.
-  Without `thinking`, thinking is off.
+  Without `thinking`, `/v1/messages` doesn't think; `between_tools` is the
+  same as that.
 - A thinking block's `signature` is a fixed placeholder.
-- A stream's `message_start` has zero `input_tokens`; `message_delta` has the
-  real counts.
+- A stream's `message_start` counts the whole prompt in `input_tokens`;
+  `message_delta` splits off what came from the cache.
+- A system message after the first turn reaches the model as the user's.
 - The prompt cache is per session: the `X-Session-Id` header, else
-  `metadata.user_id`. `cache_control` is ignored (caching is automatic).
-
-Claude Code puts a line that changes with every request at the start of its
-system prompt, which defeats the prompt cache; set
-`CLAUDE_CODE_ATTRIBUTION_HEADER=0` to turn it off.
+  `metadata.user_id` or `prompt_cache_key`.
+- A silent stream is kept open: `ping` events on `/v1/messages`, `: keep-alive`
+  comments on the OpenAI API, and on ollama's, lines with an empty `content` (or
+  `response`).
 
 ### API keys
 

@@ -2,10 +2,11 @@
 //! /v1/messages/count_tokens, translated onto the same worker chat request
 //! as the other APIs.
 //!
-//! Fields this server has no use for (`cache_control`, `metadata` beyond the
-//! session, `service_tier`, a tool's `strict`, the `anthropic-version` and
-//! `anthropic-beta` headers, ...) are accepted and ignored. Content it can't
-//! show the model (images, documents, server tools) is refused.
+//! Fields this server has no use for and that don't change the answer
+//! (`cache_control`, `metadata` beyond the session, `service_tier`, the
+//! `anthropic-beta` header, ...) are accepted and ignored. What it can't do
+//! (images, documents, server tools, MCP servers, a `strict` tool it can't
+//! enforce) is refused.
 
 use super::{State, session_header};
 use crate::{ApiError, CONTEXT_LENGTH_EXCEEDED, GenOptions};
@@ -26,10 +27,8 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasher;
 use std::time::Duration;
 
-/// The largest request body: Anthropic's own limit.
-pub const MAX_BODY: usize = 32 << 20;
-
-/// How long a stream stays silent (a long prefill) before it sends a `ping`.
+/// How long a stream stays silent (a long prefill, a tool call being written,
+/// thinking that isn't shown) before it sends a `ping`.
 const PING_EVERY: Duration = Duration::from_secs(10);
 
 /// What a thinking block carries as its `signature`. Nothing is signed here:
@@ -104,6 +103,10 @@ struct Req {
     /// The older spelling of `output_config.format`.
     #[serde(default)]
     output_format: Value,
+    #[serde(default)]
+    mcp_servers: Value,
+    #[serde(default)]
+    container: Value,
 }
 
 /// A request, translated.
@@ -127,6 +130,15 @@ fn translate(body: &[u8]) -> Result<Translated, ApiError> {
     if r.max_tokens == Some(0) {
         return Err(bad("max_tokens must be at least 1"));
     }
+    if super::unsupported::set(&r.mcp_servers) {
+        return Err(bad(
+            "mcp_servers isn't supported: this server connects to no MCP server",
+        ));
+    }
+    if super::unsupported::set(&r.container) {
+        return Err(bad("container isn't supported: there is no code execution"));
+    }
+    let mut strict = Vec::new();
     let mut chat = Map::new();
     chat.insert(
         "messages".into(),
@@ -138,6 +150,11 @@ fn translate(body: &[u8]) -> Result<Translated, ApiError> {
         return Err(bad("tool_choice any and tool need tools"));
     }
     if let Some(tools) = offered {
+        strict = tools
+            .iter()
+            .filter(|t| t["strict"] == true)
+            .filter_map(|t| t["name"].as_str().map(String::from))
+            .collect();
         let mut tools = tools.iter().map(tool).collect::<Result<Vec<_>, _>>()?;
         let choice = &r.tool_choice;
         if !choice.is_null() {
@@ -159,6 +176,7 @@ fn translate(body: &[u8]) -> Result<Translated, ApiError> {
                 _ => return Err(bad("tool_choice.type must be auto, any, tool or none")),
             };
             chat.insert("tool_choice".into(), json!(choice_type));
+            // held under auto too: the answer ends with the first call
             if choice["disable_parallel_tool_use"] == true {
                 chat.insert("parallel_tool_calls".into(), json!(false));
             }
@@ -184,7 +202,9 @@ fn translate(body: &[u8]) -> Result<Translated, ApiError> {
     let budget_effort = match r.thinking.get("type").map(|t| t.as_str()) {
         // as Anthropic: no `thinking` means no thinking
         None if r.thinking.is_null() => None,
-        Some(Some("disabled")) => None,
+        // "between_tools" asks for no thinking before the answer, only
+        // between tool calls, which this server can't do: none, then
+        Some(Some("disabled" | "between_tools")) => None,
         Some(Some("enabled")) => {
             let budget = r.thinking["budget_tokens"]
                 .as_u64()
@@ -196,7 +216,7 @@ fn translate(body: &[u8]) -> Result<Translated, ApiError> {
                 _ => "high",
             }))
         }
-        Some(Some("adaptive" | "between_tools")) => Some(None),
+        Some(Some("adaptive")) => Some(None),
         _ => {
             return Err(bad(
                 "thinking.type must be enabled, disabled, adaptive or between_tools",
@@ -227,9 +247,12 @@ fn translate(body: &[u8]) -> Result<Translated, ApiError> {
         }
     };
 
+    let mut chat = Value::Object(chat);
+    super::chat::strict_tools(&mut chat, strict)?;
+
     Ok(Translated {
         model: r.model,
-        chat: Value::Object(chat),
+        chat,
         max_tokens: r.max_tokens,
         stream: r.stream,
         stop: r.stop_sequences.unwrap_or_default(),
@@ -452,6 +475,9 @@ struct Answer {
     /// Whitespace not yet known to begin a text block.
     space: String,
     called: bool,
+    /// The prompt's length, for `message_start`; how much of it the cache
+    /// had is only known at the end.
+    prompt_tokens: u32,
     /// `stop_reason`, `stop_sequence` and `usage`, once done.
     end: Option<(&'static str, Value, Value)>,
 }
@@ -467,6 +493,7 @@ impl Answer {
             open: None,
             space: String::new(),
             called: false,
+            prompt_tokens: 0,
             end: None,
         }
     }
@@ -477,7 +504,7 @@ impl Answer {
             None => (
                 Value::Null,
                 Value::Null,
-                json!({ "input_tokens": 0, "output_tokens": 0 }),
+                json!({ "input_tokens": self.prompt_tokens, "output_tokens": 0 }),
             ),
         };
         json!({
@@ -589,7 +616,8 @@ impl Answer {
                 let (reason, sequence) = match reason {
                     // the client has to act on a finished call either way
                     _ if self.called => ("tool_use", Value::Null),
-                    Reason::Length | Reason::ContextFull => ("max_tokens", Value::Null),
+                    Reason::Length => ("max_tokens", Value::Null),
+                    Reason::ContextFull => ("model_context_window_exceeded", Value::Null),
                     // not one the model's own stop list added
                     Reason::StopString if self.stops.contains(&d.stop_sequence) => {
                         ("stop_sequence", json!(d.stop_sequence))
@@ -617,17 +645,31 @@ where
     S: Stream<Item = Result<aie_proto::worker::GenerateEvent, ApiError>>,
 {
     let first = VecDeque::from([answer.start(), json!({ "type": "ping" })]);
-    let state = (first, answer, Some(Box::pin(events)));
+    // the last time the client was sent something: events that give it
+    // nothing (hidden thinking) don't count
+    let sent = tokio::time::Instant::now();
+    let state = (first, answer, Some(Box::pin(events)), sent);
     futures_util::stream::unfold(
         state,
-        move |(mut queue, mut answer, mut events)| async move {
+        move |(mut queue, mut answer, mut events, mut sent)| async move {
             loop {
                 if let Some(v) = queue.pop_front() {
-                    return Some((v, (queue, answer, events)));
+                    sent = tokio::time::Instant::now();
+                    return Some((v, (queue, answer, events, sent)));
                 }
                 let source = events.as_mut()?;
-                let Ok(next) = tokio::time::timeout(ping, source.next()).await else {
-                    return Some((json!({ "type": "ping" }), (queue, answer, events)));
+                // `timeout_at` polls first: a source that is always ready
+                // wouldn't be interrupted, so look at the clock too
+                let next = if sent.elapsed() >= ping {
+                    None
+                } else {
+                    tokio::time::timeout_at(sent + ping, source.next())
+                        .await
+                        .ok()
+                };
+                let Some(next) = next else {
+                    sent = tokio::time::Instant::now();
+                    return Some((json!({ "type": "ping" }), (queue, answer, events, sent)));
                 };
                 let pushed = match next {
                     Some(Ok(e)) => match e.event {
@@ -673,16 +715,47 @@ fn message_id() -> String {
 
 /// A name that is no model reference (`claude-...`) is a model this server
 /// doesn't have, like any other: 404, as Anthropic answers.
-fn known(model: &str) -> Result<(), ApiError> {
+fn known(cfg: &crate::Config, model: &str) -> Result<(), ApiError> {
     match aie_store::ModelRef::parse(model) {
         Ok(_) => Ok(()),
+        Err(_) if cfg.alias_for(model).is_some() => Ok(()),
         Err(_) => Err(ApiError::not_found(format!("model {model} not found"))),
     }
 }
 
+/// `GET /v1/models` in Anthropic's shape: the models here, and the aliases
+/// that are plain names.
+pub fn models(st: State) -> Response {
+    let list = match st.0.stores.list() {
+        Ok(ms) => ms,
+        Err(e) => return err(ApiError::internal(e.to_string())),
+    };
+    let aliases = st.0.cfg.model_aliases.keys().filter(|a| !a.contains('*'));
+    let data: Vec<Value> = aliases
+        .map(|a| (a.clone(), 0))
+        .chain(
+            list.iter()
+                .map(|m| (m.manifest.name.clone(), m.manifest.pulled_at)),
+        )
+        .map(|(id, at)| {
+            let created = std::time::UNIX_EPOCH + Duration::from_secs(at);
+            json!({ "type": "model", "id": id, "display_name": id,
+                "created_at": crate::rfc3339(created) })
+        })
+        .collect();
+    let end = |m: Option<&Value>| m.map_or(Value::Null, |m| m["id"].clone());
+    Json(json!({
+        "first_id": end(data.first()),
+        "last_id": end(data.last()),
+        "has_more": false,
+        "data": data,
+    }))
+    .into_response()
+}
+
 async fn answer(st: State, headers: HeaderMap, t: Translated) -> Result<Response, ApiError> {
     let max_tokens = t.max_tokens.ok_or_else(|| bad("max_tokens is required"))?;
-    known(&t.model)?;
+    known(&st.0.cfg, &t.model)?;
     let o = GenOptions {
         sampling: t.sampling,
         max_tokens,
@@ -694,8 +767,9 @@ async fn answer(st: State, headers: HeaderMap, t: Translated) -> Result<Response
         json_schema: t.json_schema,
     };
     let input = Input::ChatJson(t.chat.to_string());
-    let (resolved, events) = st.0.generate(&t.model, input, o).await?;
-    let mut answer = Answer::new(message_id(), resolved.name, t.thinking, t.stop);
+    let (started, events) = st.0.generate(&t.model, input, o).await?;
+    let mut answer = Answer::new(message_id(), started.name, t.thinking, t.stop);
+    answer.prompt_tokens = started.prompt_tokens;
     if t.stream {
         let sse = stream_events(answer, events, PING_EVERY).map(|v| {
             let name = v["type"].as_str().unwrap_or_default().to_string();
@@ -736,7 +810,7 @@ pub async fn count_tokens(
         Ok(t) => t,
         Err(e) => return err(e),
     };
-    if let Err(e) = known(&t.model) {
+    if let Err(e) = known(&st.0.cfg, &t.model) {
         return err(e);
     }
     let session = session(&headers, t.user_id);

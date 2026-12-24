@@ -2,6 +2,7 @@
 //! overridden by the environment.
 
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -72,6 +73,9 @@ pub struct Config {
     pub api_keys: Vec<String>,
     /// The executable to start workers with (`<exe> worker ...`); the daemon's own by default.
     pub worker_exe: PathBuf,
+    /// Names clients use for models here (`claude-sonnet-*`), `*` standing
+    /// for any text. See [`Config::alias_for`].
+    pub model_aliases: BTreeMap<String, String>,
 }
 
 /// The `config.toml` file; every field optional.
@@ -95,6 +99,7 @@ struct File {
     candle_drop_page_cache: Option<bool>,
     routing_profiles: Option<bool>,
     api_keys: Option<Vec<String>>,
+    model_aliases: Option<BTreeMap<String, String>>,
 }
 
 pub const DEFAULT_PORT: u16 = 11435;
@@ -121,6 +126,7 @@ impl Config {
             routing_profiles: true,
             api_keys: Vec::new(),
             worker_exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ai-engine")),
+            model_aliases: BTreeMap::new(),
         }
     }
 
@@ -194,6 +200,9 @@ impl Config {
                 }
                 c.api_keys = v.into_iter().map(|k| k.trim().to_string()).collect();
             }
+            if let Some(v) = f.model_aliases {
+                c.model_aliases = v;
+            }
             if let Some(v) = f.load_timeout {
                 c.load_timeout =
                     parse_duration(&v).ok_or(format!("load_timeout: bad duration {v:?}"))?;
@@ -240,6 +249,40 @@ impl Config {
         }
         Ok(c)
     }
+}
+
+impl Config {
+    /// The model `name` is an alias for: the entry of that exact name, else
+    /// the matching pattern with the most letters outside its `*`s.
+    pub fn alias_for(&self, name: &str) -> Option<&str> {
+        if let Some(target) = self.model_aliases.get(name) {
+            return Some(target);
+        }
+        self.model_aliases
+            .iter()
+            .filter(|(pattern, _)| glob(pattern, name))
+            .max_by_key(|(pattern, _)| pattern.chars().filter(|c| *c != '*').count())
+            .map(|(_, target)| target.as_str())
+    }
+}
+
+/// Whether `name` matches `pattern`, in which `*` is any text.
+fn glob(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = name.strip_prefix(first) else {
+        return false;
+    };
+    let Some(last) = parts.next_back() else {
+        return rest.is_empty();
+    };
+    for part in parts {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
 }
 
 /// Whether two listen addresses would take the same socket: equal, or on
@@ -329,6 +372,24 @@ fn check_max_batch(n: usize) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_aliases_match_by_name_then_pattern() {
+        let f: File = toml::from_str(
+            "[model_aliases]\n\"claude-*\" = \"a\"\n\"claude-haiku-*\" = \"b\"\n\"gpt-4\" = \"c\"\n",
+        )
+        .unwrap();
+        let mut c = Config::new("x".into());
+        c.model_aliases = f.model_aliases.unwrap();
+        assert_eq!(c.alias_for("claude-sonnet-4-5"), Some("a"));
+        assert_eq!(c.alias_for("claude-haiku-4-5"), Some("b"));
+        assert_eq!(c.alias_for("gpt-4"), Some("c"));
+        assert_eq!(c.alias_for("gpt-4o"), None);
+        assert_eq!(c.alias_for("my-claude-x"), None);
+        assert!(glob("a*c*e", "abcde"));
+        assert!(!glob("a*a", "a"));
+        assert!(glob("*", ""));
+    }
 
     #[test]
     fn prefill_chunk_from_file_and_environment_text() {

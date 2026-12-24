@@ -50,7 +50,7 @@ fn system_and_content_blocks_become_openai_messages() {
 }
 
 fn weather() -> Value {
-    json!({ "name": "weather", "description": "look it up", "strict": true,
+    json!({ "name": "weather", "description": "look it up",
         "input_schema": { "type": "object", "properties": { "city": { "type": "string" } } } })
 }
 
@@ -387,4 +387,69 @@ fn stop_reasons_and_hidden_thinking() {
         end(Reason::StopString, "<|x|>"),
         (json!("end_turn"), Value::Null)
     );
+}
+
+#[test]
+fn what_cannot_be_honoured_is_refused() {
+    let mut strict = weather();
+    strict["strict"] = json!(true);
+    for bad in [
+        json!({ "mcp_servers": [{ "type": "url", "url": "https://x", "name": "x" }] }),
+        json!({ "container": "c_1" }),
+        // strict under auto, which holds nothing
+        json!({ "tools": [strict] }),
+        json!({ "output_config": { "format": { "type": "json_schema",
+            "schema": { "type": "string", "format": "email" } } } }),
+    ] {
+        assert_eq!(tr(request(bad.clone())).unwrap_err().0, 400, "{bad}");
+    }
+    let t = tr(request(
+        json!({ "tools": [strict], "tool_choice": { "type": "any" } }),
+    ))
+    .unwrap();
+    assert_eq!(t.chat["strict_tools"], json!(["weather"]));
+    // the template doesn't see it
+    assert!(t.chat["tools"][0]["function"].get("strict").is_none());
+    for ok in [
+        json!({ "tools": [strict], "tool_choice": { "type": "none" } }),
+        json!({ "mcp_servers": [], "container": null, "context_management": { "edits": [] },
+            "service_tier": "auto", "speed": "fast", "output_config": { "effort": "high" } }),
+    ] {
+        assert!(tr(request(ok.clone())).is_ok(), "{ok}");
+    }
+}
+
+#[test]
+fn between_tools_is_no_thinking_up_front() {
+    let t = tr(request(json!({ "thinking": { "type": "between_tools" } }))).unwrap();
+    assert!(!t.thinking);
+    assert_eq!(t.chat["enable_thinking"], false);
+}
+
+#[test]
+fn message_start_counts_the_prompt_and_a_full_context_says_so() {
+    let mut a = Answer::new("msg_1".into(), "m".into(), false, vec![]);
+    a.prompt_tokens = 17;
+    assert_eq!(a.start()["message"]["usage"]["input_tokens"], 17);
+    a.push(done(Reason::ContextFull)).unwrap();
+    assert_eq!(a.message()["stop_reason"], "model_context_window_exceeded");
+}
+
+#[tokio::test]
+async fn hidden_thinking_still_pings() {
+    // a source that never stops and never says anything a client gets
+    let hidden = futures_util::stream::unfold((), |()| async {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let e = GenerateEvent {
+            event: Some(Event::Reasoning("hm".into())),
+        };
+        Some((Ok(e), ()))
+    });
+    let answer = Answer::new("msg_1".into(), "m".into(), false, vec![]);
+    let got: Vec<Value> = stream_events(answer, hidden, Duration::from_millis(20))
+        .take(4)
+        .collect()
+        .await;
+    assert_eq!(got[2]["type"], "ping", "{got:?}");
+    assert_eq!(got[3]["type"], "ping", "{got:?}");
 }

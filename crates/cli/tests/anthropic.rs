@@ -42,8 +42,10 @@ async fn messages_and_count_tokens() {
     std::fs::write(
         home.join("config.toml"),
         format!(
-            "stores = [{:?}]\nn_ctx = 256\nthreads = 2\n",
-            home.join("store")
+            "stores = [{:?}]\nn_ctx = 256\nthreads = 2\n\n\
+             [model_aliases]\n\"claude-haiku-*\" = {:?}\n",
+            home.join("store"),
+            model.0
         ),
     )
     .unwrap();
@@ -138,6 +140,44 @@ async fn messages_and_count_tokens() {
     .await;
     assert_eq!(code, 400, "{text}");
     assert!(text.contains("prompt is too long: "), "{text}");
+
+    // an alias serves the model it names
+    let mut aliased = ask.clone();
+    aliased["model"] = json!("claude-haiku-4-5");
+    let (code, text) = post("/v1/messages", aliased.clone()).await;
+    assert_eq!(code, 200, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["model"], name, "{v}");
+    let (code, text) = post("/v1/messages/count_tokens", aliased).await;
+    assert_eq!(code, 200, "{text}");
+
+    // the stream's first event already has the prompt's size
+    let mut streamed = ask.clone();
+    streamed["stream"] = json!(true);
+    let (_, text) = post("/v1/messages", streamed).await;
+    let start = text
+        .lines()
+        .find_map(|l| l.strip_prefix("data: "))
+        .map(|d| serde_json::from_str::<Value>(d).unwrap())
+        .unwrap();
+    assert_eq!(start["message"]["usage"]["input_tokens"], counted, "{text}");
+
+    // usage on a chunk of its own, last
+    let openai = json!({ "model": name, "max_tokens": 4, "stream": true,
+        "stream_options": { "include_usage": true }, "messages": ask["messages"] });
+    let (code, text) = post("/v1/chat/completions", openai).await;
+    assert_eq!(code, 200, "{text}");
+    let chunks: Vec<Value> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str(l.strip_prefix("data: ")?).ok())
+        .collect();
+    let (last, rest) = chunks.split_last().unwrap();
+    assert_eq!(last["choices"], json!([]), "{text}");
+    assert!(
+        last["usage"]["prompt_tokens"].as_u64().unwrap() > 3,
+        "{text}"
+    );
+    assert!(rest.iter().all(|c| c["usage"].is_null()), "{text}");
 
     for model in ["hf.co/nobody/nothing:Q4_K_M", "claude-sonnet-4-5"] {
         let mut unknown = ask.clone();

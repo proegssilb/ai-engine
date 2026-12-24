@@ -9,7 +9,7 @@ use aie_proto::worker::generate_request::Input;
 use axum::Json;
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
-use axum::response::sse::{Event as SseEvent, Sse};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -60,7 +60,11 @@ fn finish_reason(r: i32, tool_calls: bool) -> &'static str {
     }
 }
 
-pub async fn models(st: State) -> Response {
+pub async fn models(st: State, headers: HeaderMap) -> Response {
+    // Anthropic's SDKs list models on the same path, and say who they are
+    if headers.contains_key("anthropic-version") {
+        return super::anthropic::models(st);
+    }
     match st.0.stores.list() {
         Ok(ms) => Json(json!({
             "object": "list",
@@ -139,19 +143,33 @@ fn options(d: &crate::Daemon, r: &Req, headers: &HeaderMap) -> GenOptions {
     }
 }
 
-pub async fn chat(st: State, headers: HeaderMap, Body(body): Body<Value>) -> Response {
-    let r: Req = match serde_json::from_value(body.clone()) {
-        Ok(r) => r,
-        Err(e) => return err(ApiError::bad_request(format!("invalid request: {e}"))),
+type Parsed = Result<Body<Value>, ApiError>;
+
+/// A body this server can serve: the request's fields, and the body itself.
+fn parse(body: Parsed) -> Result<(Req, Value), ApiError> {
+    let Body(body) = body?;
+    super::unsupported::openai(&body)?;
+    let r: Req = serde_json::from_value(body.clone())
+        .map_err(|e| ApiError::bad_request(format!("invalid request: {e}")))?;
+    check(&r)?;
+    Ok((r, body))
+}
+
+/// What only a stream is asked: whether its usage comes on its own, last.
+fn include_usage(body: &Value) -> bool {
+    body["stream_options"]["include_usage"] == true
+}
+
+pub async fn chat(st: State, headers: HeaderMap, body: Parsed) -> Response {
+    let (r, body) = match parse(body) {
+        Ok(x) => x,
+        Err(e) => return err(e),
     };
     // The model's own template, with tools and thinking (issue #11).
     let req = match super::chat::from_openai(body.as_object().unwrap_or(&Default::default())) {
         Ok(v) => v,
         Err(e) => return err(e),
     };
-    if let Err(e) = check(&r) {
-        return err(e);
-    }
     let mut o = options(&st.0, &r, &headers);
     o.json_schema = match super::chat::openai_response_format(body.get("response_format")) {
         Ok(f) => f,
@@ -163,12 +181,17 @@ pub async fn chat(st: State, headers: HeaderMap, Body(body): Body<Value>) -> Res
         Input::ChatJson(req.to_string()),
         o,
         r.stream,
+        include_usage(&body),
         true,
     )
     .await
 }
 
-pub async fn completions(st: State, headers: HeaderMap, Body(r): Body<Req>) -> Response {
+pub async fn completions(st: State, headers: HeaderMap, body: Parsed) -> Response {
+    let (r, body) = match parse(body) {
+        Ok(x) => x,
+        Err(e) => return err(e),
+    };
     let prompt = match &r.prompt {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(a)) if a.len() == 1 && a[0].is_string() => {
@@ -176,11 +199,33 @@ pub async fn completions(st: State, headers: HeaderMap, Body(r): Body<Req>) -> R
         }
         _ => return err(ApiError::bad_request("prompt must be a string")),
     };
-    if let Err(e) = check(&r) {
-        return err(e);
-    }
     let o = options(&st.0, &r, &headers);
-    respond(st, r.model, Input::Prompt(prompt), o, r.stream, false).await
+    respond(
+        st,
+        r.model,
+        Input::Prompt(prompt),
+        o,
+        r.stream,
+        include_usage(&body),
+        false,
+    )
+    .await
+}
+
+/// A stream's response: a comment whenever it has been silent for `every`,
+/// so that neither the client nor a proxy gives up on it.
+fn sse<S>(chunks: S, every: std::time::Duration) -> Response
+where
+    S: futures_util::Stream<Item = Value> + Send + 'static,
+{
+    let events = chunks
+        .map(|v| Ok::<_, std::convert::Infallible>(SseEvent::default().data(v.to_string())))
+        .chain(futures_util::stream::once(async {
+            Ok(SseEvent::default().data("[DONE]"))
+        }));
+    Sse::new(events)
+        .keep_alive(KeepAlive::new().interval(every).text("keep-alive"))
+        .into_response()
 }
 
 async fn respond(
@@ -189,6 +234,7 @@ async fn respond(
     input: Input,
     o: GenOptions,
     stream: bool,
+    usage_last: bool,
     chat: bool,
 ) -> Response {
     let (resolved, events) = match st.0.generate(&model, input, o).await {
@@ -214,8 +260,14 @@ async fn respond(
         let mut called = false;
         let chunks = events.flat_map(move |ev| {
             let mut out: Vec<Value> = Vec::new();
+            let object = if chat { "chat.completion.chunk" } else { "text_completion" };
             let chunk = |choice: Value| {
-                json!({ "id": id2, "object": if chat { "chat.completion.chunk" } else { "text_completion" }, "created": created, "model": name2, "choices": [choice] })
+                let mut c = json!({ "id": id2, "object": object, "created": created, "model": name2, "choices": [choice] });
+                // with `include_usage`, every chunk has the field
+                if usage_last {
+                    c["usage"] = Value::Null;
+                }
+                c
             };
             let mut delta = |mut d: Value| {
                 if first {
@@ -257,8 +309,13 @@ async fn respond(
                         } else {
                             chunk(json!({ "index": 0, "text": "", "finish_reason": fin }))
                         };
-                        c["usage"] = usage(&d);
-                        out.push(c);
+                        if usage_last {
+                            out.push(c);
+                            out.push(json!({ "id": id2, "object": object, "created": created, "model": name2, "choices": [], "usage": usage(&d) }));
+                        } else {
+                            c["usage"] = usage(&d);
+                            out.push(c);
+                        }
                     }
                     None => {}
                 },
@@ -266,12 +323,7 @@ async fn respond(
             }
             futures_util::stream::iter(out)
         });
-        let sse = chunks
-            .map(|v| Ok::<_, std::convert::Infallible>(SseEvent::default().data(v.to_string())))
-            .chain(futures_util::stream::once(async {
-                Ok(SseEvent::default().data("[DONE]"))
-            }));
-        return Sse::new(sse).into_response();
+        return sse(chunks, super::KEEP_ALIVE);
     }
 
     let mut text = String::new();
@@ -333,6 +385,24 @@ mod tests {
             "Error, decoded message length too large: found 9 bytes, the limit is: 8 bytes",
         ));
         assert_eq!((e.0, e.2), (413, None));
+    }
+
+    #[tokio::test]
+    async fn a_silent_stream_gets_comments() {
+        let quiet = futures_util::stream::once(async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            json!({ "a": 1 })
+        });
+        let r = sse(quiet, std::time::Duration::from_millis(10));
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.starts_with(": keep-alive\n\n"), "{body}");
+        assert!(
+            body.ends_with("data: {\"a\":1}\n\ndata: [DONE]\n\n"),
+            "{body}"
+        );
     }
 
     #[test]

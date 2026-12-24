@@ -136,6 +136,8 @@ pub struct Options {
     num_predict: Option<i64>,
     num_ctx: Option<u32>,
     stop: Option<Vec<String>>,
+    #[serde(flatten)]
+    rest: serde_json::Map<String, Value>,
 }
 
 /// ollama's `keep_alive`: a duration string or seconds; negative = forever.
@@ -162,6 +164,7 @@ fn gen_options(
     ka: &Option<Value>,
 ) -> Result<GenOptions, ApiError> {
     let o = o.unwrap_or_default();
+    super::unsupported::ollama_options(&o.rest)?;
     let s = crate::sampling::Requested {
         temperature: o.temperature,
         top_k: o.top_k,
@@ -194,6 +197,28 @@ fn done_reason(r: i32) -> &'static str {
     }
 }
 
+/// `lines`, with `idle`'s line whenever they have been silent for `every`.
+/// ollama has no comment or ping; an empty piece of the answer is one of its
+/// ordinary lines (it sends them itself), which clients add up to nothing.
+fn keep_alive_lines<S>(
+    lines: S,
+    every: Duration,
+    idle: impl Fn() -> Value + Send + 'static,
+) -> impl futures_util::Stream<Item = Value> + Send + 'static
+where
+    S: futures_util::Stream<Item = Value> + Send + 'static,
+{
+    futures_util::stream::unfold(
+        (Box::pin(lines), idle),
+        move |(mut lines, idle)| async move {
+            match tokio::time::timeout(every, lines.next()).await {
+                Ok(line) => line.map(|l| (l, (lines, idle))),
+                Err(_) => Some((idle(), (lines, idle))),
+            }
+        },
+    )
+}
+
 fn ndjson(stream: impl futures_util::Stream<Item = Value> + Send + 'static) -> Response {
     let body =
         HttpBody::from_stream(stream.map(|v| Ok::<_, std::convert::Infallible>(format!("{v}\n"))));
@@ -215,8 +240,8 @@ async fn run(
     wrap: Wrap,
 ) -> Result<Response, ApiError> {
     let t0 = std::time::Instant::now();
-    let (resolved, events) = st.0.generate(&model, input, o).await?;
-    let name = resolved.name;
+    let (started, events) = st.0.generate(&model, input, o).await?;
+    let name = started.name;
     let load_ns = t0.elapsed().as_nanos() as u64;
     let finish = move |d: &aie_proto::worker::Done, total_ns: u64| {
         json!({
@@ -258,7 +283,8 @@ async fn run(
             };
             std::future::ready(line)
         });
-        return Ok(ndjson(lines));
+        let idle = move || wrap(&name, &json!({ "content": "" }), None);
+        return Ok(ndjson(keep_alive_lines(lines, super::KEEP_ALIVE, idle)));
     }
     let mut text = String::new();
     let mut thinking = String::new();
@@ -303,6 +329,8 @@ pub struct ChatReq {
     think: Option<Value>,
     /// Structured output: "json" or a JSON schema.
     format: Option<Value>,
+    #[serde(flatten)]
+    rest: serde_json::Map<String, Value>,
 }
 
 pub async fn chat(
@@ -312,13 +340,15 @@ pub async fn chat(
 ) -> Result<Response, ApiError> {
     // without a key (when keys are set), keep_alive can't unload or pin
     let may_keep = super::auth::authorized(&st.0.cfg.api_keys, &headers);
+    super::unsupported::ollama(&r.rest)?;
+    super::unsupported::ollama_messages(&r.messages)?;
     if r.messages.is_empty() {
         // ollama: an empty chat just loads the model
         if !may_keep && r.keep_alive.is_some() {
             return Ok(super::auth::unauthorized(&headers));
         }
         let d = &st.0;
-        let res = d.resolve(&r.model)?;
+        let res = d.resolve_model(&r.model)?;
         let spec = d.load_spec(&res, None)?;
         let ka = keep_alive(&r.keep_alive, d.cfg.keep_alive)?;
         if ka == Some(Duration::ZERO) {
@@ -375,6 +405,8 @@ pub struct GenerateReq {
     think: Option<Value>,
     /// Structured output: "json" or a JSON schema.
     format: Option<Value>,
+    #[serde(flatten)]
+    rest: serde_json::Map<String, Value>,
 }
 
 pub async fn generate(
@@ -382,6 +414,7 @@ pub async fn generate(
     headers: HeaderMap,
     Body(r): Body<GenerateReq>,
 ) -> Result<Response, ApiError> {
+    super::unsupported::ollama(&r.rest)?;
     if r.prompt.is_empty() {
         return chat(
             st,
@@ -395,6 +428,7 @@ pub async fn generate(
                 tools: None,
                 think: None,
                 format: None,
+                rest: r.rest,
             }),
         )
         .await;
@@ -510,7 +544,7 @@ pub struct ModelReq {
 }
 
 pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, ApiError> {
-    let res = st.0.resolve(&r.model)?;
+    let res = st.0.resolve_model(&r.model)?;
     let g =
         aie_gguf::Gguf::open_header(&res.path).map_err(|e| ApiError::internal(e.to_string()))?;
     let mut info = serde_json::Map::new();
@@ -532,6 +566,13 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
         .get_str("tokenizer.chat_template")
         .unwrap_or("")
         .to_string();
+    // when it was pulled, else when the file was last written
+    let modified = res
+        .manifest
+        .as_ref()
+        .map(|m| SystemTime::UNIX_EPOCH + Duration::from_secs(m.pulled_at))
+        .or_else(|| std::fs::metadata(&res.path).ok()?.modified().ok())
+        .unwrap_or(SystemTime::UNIX_EPOCH);
     Ok(Json(json!({
         "modelfile": "",
         "parameters": parameters,
@@ -539,7 +580,7 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
         "details": details(&res.path),
         "model_info": info,
         "capabilities": capabilities(chat_templates(&g)),
-        "modified_at": rfc3339(SystemTime::now()),
+        "modified_at": rfc3339(modified),
     })))
 }
 
@@ -742,12 +783,18 @@ pub async fn ps(st: State) -> Json<Value> {
     let mut list = Vec::new();
     for w in st.0.workers.list().await {
         let vram = super::aie::gpu_bytes(&w);
+        // as /api/tags gives it
+        let digest =
+            st.0.resolve(&w.name)
+                .ok()
+                .and_then(|r| r.manifest?.files.first().map(|f| f.sha256.clone()))
+                .unwrap_or_default();
         list.push(json!({
             "name": w.name,
             "model": w.name,
             "size": w.status.weight_bytes,
             "size_vram": vram,
-            "digest": "",
+            "digest": digest,
             "details": details(&w.model_path),
             "expires_at": w.expires_at().map(rfc3339).unwrap_or_else(|| "9999-12-31T23:59:59Z".into()),
             "context_length": w.n_ctx,
@@ -780,6 +827,21 @@ mod tests {
             .tensor("blk.0.attn_q.weight", GgmlType::Q4_K, &[256, 16]);
         w.write(std::fs::File::create(&path).unwrap()).unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn a_silent_stream_gets_empty_lines() {
+        let quiet = futures_util::stream::once(async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            json!({ "done": true })
+        });
+        let idle = || json!({ "done": false });
+        let got: Vec<Value> = keep_alive_lines(quiet, Duration::from_millis(10), idle)
+            .collect()
+            .await;
+        assert!(got.len() > 2, "{got:?}");
+        assert_eq!(got[0], json!({ "done": false }));
+        assert_eq!(got.last(), Some(&json!({ "done": true })));
     }
 
     #[test]

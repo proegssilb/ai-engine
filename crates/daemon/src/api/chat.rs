@@ -82,9 +82,52 @@ fn check_roles(messages: &[Value]) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// `strict` tools: their calls are held to their schema, or the request is
+/// refused. Only a call that `tool_choice` demands is held to anything, so
+/// with `auto` it can't be done. The names go to the worker, which knows the
+/// model's call syntax and checks again.
+pub fn strict_tools(req: &mut Value, strict: Vec<String>) -> Result<(), ApiError> {
+    if strict.is_empty() || req["tool_choice"] == "none" {
+        return Ok(());
+    }
+    let choice = &req["tool_choice"];
+    let named = choice["function"]["name"].as_str();
+    if named.is_none() && choice != "required" {
+        return Err(ApiError::bad_request(
+            "strict tools aren't enforced with tool_choice auto; drop `strict`, or force the call",
+        ));
+    }
+    for t in req["tools"].as_array().into_iter().flatten() {
+        let name = t["function"]["name"].as_str().unwrap_or_default();
+        if strict.iter().any(|s| s == name) && named.is_none_or(|n| n == name) {
+            aie_constrain::check_strict(&t["function"]["parameters"], None).map_err(|e| {
+                ApiError::bad_request(format!("strict tool {name:?} can't be enforced: {e}"))
+            })?;
+        }
+    }
+    req["strict_tools"] = json!(strict);
+    Ok(())
+}
+
+/// The names of the tools of an OpenAI request marked `strict`.
+pub fn openai_strict(req: &Value) -> Vec<String> {
+    req["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["function"]["strict"] == true)
+        .filter_map(|t| t["function"]["name"].as_str().map(String::from))
+        .collect()
+}
+
 /// The schema to hold the answer to, as text for the worker, or why it
 /// can't be.
 pub fn checked_schema(schema: &Value) -> Result<String, ApiError> {
+    if let Some(f) = aie_constrain::unenforced_format(schema) {
+        return Err(ApiError::bad_request(format!(
+            "unsupported JSON schema: format {f:?} isn't enforced"
+        )));
+    }
     aie_constrain::Schema::new(schema)
         .map_err(|e| ApiError::bad_request(format!("unsupported JSON schema: {e}")))?;
     Ok(schema.to_string())
@@ -171,7 +214,10 @@ pub fn from_openai(body: &Map<String, Value>) -> Result<Value, ApiError> {
         Some(Value::String(e)) => check_effort(e)?,
         Some(_) => return Err(ApiError::bad_request("reasoning_effort must be a string")),
     }
-    Ok(Value::Object(out))
+    let mut out = Value::Object(out);
+    let strict = openai_strict(&out);
+    strict_tools(&mut out, strict)?;
+    Ok(out)
 }
 
 /// The worker's chat request from an ollama /api/chat body: its messages
@@ -205,6 +251,9 @@ pub fn from_ollama(
         );
         if let Some(t) = m.get("thinking").and_then(Value::as_str) {
             o.insert("reasoning_content".into(), json!(t));
+        }
+        if let Some(id) = m.get("tool_call_id").and_then(Value::as_str) {
+            o.insert("tool_call_id".into(), json!(id));
         }
         if let Some(n) = m.get("tool_name").and_then(Value::as_str) {
             o.insert("name".into(), json!(n));
@@ -298,6 +347,28 @@ mod tests {
         ] }] });
         let r = from_openai(parts.as_object().unwrap()).unwrap();
         assert_eq!(r["messages"][0]["content"], "ab");
+    }
+
+    #[test]
+    fn strict_tools_are_enforced_or_refused() {
+        let body = |choice: Value, parameters: Value| {
+            json!({ "messages": [{ "role": "user", "content": "hi" }], "tool_choice": choice,
+                "tools": [{ "type": "function", "function": { "name": "f", "strict": true, "parameters": parameters } }] })
+        };
+        let get = |v: Value| from_openai(v.as_object().unwrap());
+        let ok = json!({ "type": "object", "properties": { "a": { "type": "string" } } });
+        let pattern = json!({ "type": "object", "properties": { "a": { "type": "string", "pattern": "x" } } });
+        let named = json!({ "type": "function", "function": { "name": "f" } });
+        for choice in [json!("required"), named] {
+            let r = get(body(choice.clone(), ok.clone())).unwrap();
+            assert_eq!(r["strict_tools"], json!(["f"]));
+            assert!(get(body(choice, pattern.clone())).is_err());
+        }
+        for choice in [Value::Null, json!("auto")] {
+            assert!(get(body(choice, ok.clone())).is_err());
+        }
+        let r = get(body(json!("none"), pattern)).unwrap();
+        assert!(r.get("strict_tools").is_none());
     }
 
     #[test]

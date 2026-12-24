@@ -10,3 +10,6 @@ pub const MAX_MESSAGE_BYTES: usize = 64 << 20;
 pub mod worker {
     tonic::include_proto!("aie.worker.v1");
 }
+
+/// gRPC response metadata of `Generate`: the prompt's length in tokens.
+pub const PROMPT_TOKENS: &str = "aie-prompt-tokens";

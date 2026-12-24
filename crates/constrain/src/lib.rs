@@ -17,6 +17,7 @@
 mod calls;
 mod matcher;
 mod schema;
+mod strict;
 mod tokens;
 
 pub use calls::{
@@ -25,6 +26,7 @@ pub use calls::{
 };
 pub use matcher::Matcher;
 pub use schema::Schema;
+pub use strict::{check_strict, unenforced_format};
 pub use tokens::{Start, TokenConstraint, Vocab};
 
 #[cfg(test)]

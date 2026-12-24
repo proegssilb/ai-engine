@@ -93,6 +93,14 @@ pub struct Resolved {
     pub manifest: Option<aie_store::Manifest>,
 }
 
+/// A generation that has begun.
+pub struct Started {
+    /// The model's canonical name.
+    pub name: String,
+    /// The prompt's length in tokens.
+    pub prompt_tokens: u32,
+}
+
 /// How a request wants to generate.
 pub struct GenOptions {
     /// What the request set; the rest comes from the model ([`sampling`]).
@@ -279,6 +287,17 @@ impl Daemon {
         })
     }
 
+    /// [`Daemon::resolve`], for running a model: a name that is no model
+    /// here may be an alias for one (`model_aliases`). A model of that very
+    /// name wins; management (delete, placement) never follows aliases.
+    pub fn resolve_model(&self, name: &str) -> Result<Resolved, ApiError> {
+        self.resolve(name)
+            .or_else(|e| match self.cfg.alias_for(name) {
+                Some(target) => self.resolve(target),
+                None => Err(e),
+            })
+    }
+
     /// Load (if needed) and count the tokens of the prompt a chat request
     /// renders to.
     pub async fn count_tokens(
@@ -287,7 +306,7 @@ impl Daemon {
         chat_json: String,
         session: Option<&str>,
     ) -> Result<usize, ApiError> {
-        let r = self.resolve(model)?;
+        let r = self.resolve_model(model)?;
         let spec = self.load_spec(&r, None)?;
         let lease = self
             .workers
@@ -314,12 +333,12 @@ impl Daemon {
         o: GenOptions,
     ) -> Result<
         (
-            Resolved,
+            Started,
             impl Stream<Item = Result<GenerateEvent, ApiError>> + Send + 'static,
         ),
         ApiError,
     > {
-        let r = self.resolve(model)?;
+        let r = self.resolve_model(model)?;
         let defaults = self.defaults.get(&r).await;
         let sampling = defaults.apply(&o.sampling);
         // an omitted stop list takes the model's; an explicit [] means none
@@ -351,8 +370,15 @@ impl Daemon {
             json_schema: o.json_schema,
         };
         let unload_after = o.keep_alive == Some(Duration::ZERO);
-        let stream = match client.generate(req).await {
-            Ok(s) => s.into_inner(),
+        let (prompt_tokens, stream) = match client.generate(req).await {
+            Ok(s) => {
+                let prompt_tokens = s
+                    .metadata()
+                    .get(aie_proto::PROMPT_TOKENS)
+                    .and_then(|v| v.to_str().ok()?.parse().ok())
+                    .unwrap_or(0);
+                (prompt_tokens, s.into_inner())
+            }
             Err(s) => {
                 // Refused before streaming (e.g. the prompt doesn't fit):
                 // release the worker as the stream's end would have,
@@ -373,7 +399,10 @@ impl Daemon {
             on_end: unload_after.then_some((workers, copy)),
         };
         Ok((
-            r,
+            Started {
+                name: r.name,
+                prompt_tokens,
+            },
             guarded.map(|item| item.map_err(|s| ApiError::from_worker(&s))),
         ))
     }

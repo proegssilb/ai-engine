@@ -693,6 +693,13 @@ fn partial_tag(s: &str, tags: &[&str]) -> usize {
         .unwrap_or(0)
 }
 
+/// Whether what follows `<tool_call>` reads as the start of a call, rather
+/// than an answer that mentions the tag.
+fn starts_a_call(body: &str) -> bool {
+    let body = body.trim_start();
+    body.starts_with('{') || body.starts_with(FUNCTION_OPEN) || FUNCTION_OPEN.starts_with(body)
+}
+
 /// The JSON Schema type a tool declares for one of its parameters.
 fn param_type<'a>(tools: &'a [Json], function: &str, param: &str) -> Option<&'a str> {
     tools
@@ -866,13 +873,28 @@ impl Parser {
         }
     }
 
+    /// Whether a whole tool call has been read.
+    pub fn called(&self) -> bool {
+        !self.calls.is_empty()
+    }
+
     /// The end of the output: release what's held, and the tool calls.
-    pub fn finish(&mut self) -> (Vec<Out>, Vec<ToolCall>) {
+    /// `cut_off` says the model didn't end it (max tokens, a full context, a
+    /// stop string): then a call that was still being written is dropped,
+    /// not shown as text.
+    pub fn finish(&mut self, cut_off: bool) -> (Vec<Out>, Vec<ToolCall>) {
         let held = std::mem::take(&mut self.held);
         let mut out = Vec::new();
         match self.state {
-            // cut off mid-call (max tokens, or no closing tag): use it if it parses
+            State::Call
+                if cut_off
+                    && starts_a_call(&held)
+                    && parse_call(&held, &self.tool_specs).is_none() => {}
+            // no closing tag: use it if it parses
             State::Call => self.end_call(&held, false, &mut out),
+            // the start of `<tool_call>` itself
+            State::Content
+                if cut_off && self.tools && held.len() > 2 && CALL_OPEN.starts_with(&held) => {}
             _ => self.push_out(&mut out, &held),
         }
         (out, std::mem::take(&mut self.calls))
@@ -1151,7 +1173,7 @@ mod tests {
         for piece in pieces {
             take(p.feed(piece));
         }
-        let (outs, calls) = p.finish();
+        let (outs, calls) = p.finish(false);
         take(outs);
         (content, reasoning, calls)
     }
@@ -1209,6 +1231,44 @@ mod tests {
         );
         assert!(calls.is_empty());
         assert_eq!(c, "<tool_call>\n<function=grep>\nfoo");
+    }
+
+    #[test]
+    fn a_call_cut_off_is_dropped_not_shown() {
+        let cut = |pieces: &[&str]| {
+            let mut p = Parser::new(&rendered(false, true));
+            let mut outs: Vec<Out> = pieces.iter().flat_map(|s| p.feed(s)).collect();
+            let (rest, calls) = p.finish(true);
+            outs.extend(rest);
+            let text: String = outs
+                .into_iter()
+                .map(|o| match o {
+                    Out::Content(t) | Out::Reasoning(t) => t,
+                })
+                .collect();
+            (text, calls.len())
+        };
+        for half in [
+            "{\"name\": \"f\", \"argu",
+            "\n<function=f>\n<parameter=a>\nlong",
+            "\n<func",
+            "",
+        ] {
+            assert_eq!(
+                cut(&["ok ", "<tool_call>", half]),
+                ("ok ".into(), 0),
+                "{half}"
+            );
+        }
+        // the calls before it stay
+        let whole = "<tool_call>{\"name\": \"f\", \"arguments\": {}}</tool_call>";
+        assert_eq!(cut(&[whole, "<tool_call>{\"na"]), (String::new(), 1));
+        // whole but for the closing tag
+        assert_eq!(cut(&["<tool_call>{\"name\": \"f\"}"]), (String::new(), 1));
+        // the tag itself half written
+        assert_eq!(cut(&["ok <tool_c"]), ("ok ".into(), 0));
+        // an answer that only mentions the tag is kept
+        assert_eq!(cut(&["see <tool_call> tags"]).0, "see <tool_call> tags");
     }
 
     #[test]

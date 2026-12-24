@@ -192,7 +192,7 @@ fn productive(kinds: &[Kind], nodes: &[Node]) -> Vec<bool> {
 
 /// Keywords that only describe: they don't limit what is valid. (`format` is
 /// an annotation unless a validator is told otherwise, JSON Schema 2020-12.)
-const ANNOTATIONS: &[&str] = &[
+pub(crate) const ANNOTATIONS: &[&str] = &[
     "title",
     "description",
     "default",

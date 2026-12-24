@@ -460,6 +460,8 @@ fn dedupe_bos(prompt: &mut Vec<aie_backend::Token>, bos: Option<aie_backend::Tok
 /// Streams a chat's parsed output as events.
 struct ChatStream {
     parser: chat::Parser,
+    /// `parallel_tool_calls: false`: generation ends with the first call.
+    one_call: bool,
 }
 
 impl ChatStream {
@@ -486,6 +488,8 @@ struct RequestStream {
     send: Box<dyn FnMut(Event) -> bool + Send>,
     hit_stop: bool,
     cancelled: bool,
+    /// Ended here: the one call allowed has been made.
+    one_call_made: bool,
 }
 
 impl RequestStream {
@@ -503,6 +507,7 @@ impl RequestStream {
             send: Box::new(send),
             hit_stop: false,
             cancelled: false,
+            one_call_made: false,
         }
     }
 
@@ -540,13 +545,17 @@ impl RequestStream {
             return false;
         }
         self.hit_stop = hit;
-        !hit
+        self.one_call_made = self
+            .chat
+            .as_ref()
+            .is_some_and(|c| c.one_call && c.parser.called());
+        !hit && !self.one_call_made
     }
 
     /// The request is over: flush what is held back, send a chat's tool
     /// calls, count the request in the worker's totals, and say how it went.
     fn finish(mut self, g: &aie_backend::Generation) -> pb::Done {
-        if !self.hit_stop && !self.cancelled {
+        if !self.hit_stop && !self.cancelled && !self.one_call_made {
             let (rest, _) = self.scan.push(&self.utf8.finish());
             let rest = rest + &self.scan.finish();
             self.emit(rest);
@@ -554,7 +563,11 @@ impl RequestStream {
         if let Some(c) = self.chat.as_mut()
             && !self.cancelled
         {
-            let (outs, calls) = c.parser.finish();
+            let cut_off = self.hit_stop || matches!(g.stop, Stop::Length | Stop::ContextFull);
+            let (outs, mut calls) = c.parser.finish(cut_off && !self.one_call_made);
+            if c.one_call {
+                calls.truncate(1);
+            }
             for e in ChatStream::events(outs) {
                 (self.send)(e);
             }
@@ -565,6 +578,7 @@ impl RequestStream {
         }
         let reason = match (g.stop, self.hit_stop, self.cancelled) {
             (_, _, true) => Reason::Cancelled,
+            _ if self.one_call_made => Reason::EndOfText,
             (_, true, _) => Reason::StopString,
             (Stop::EndOfText, ..) => Reason::EndOfText,
             (Stop::Length, ..) => Reason::Length,
@@ -1068,13 +1082,14 @@ impl Worker for Service {
                 shape = Shape::of_chat(&r);
                 chat = Some(ChatStream {
                     parser: chat::Parser::new(&r),
+                    one_call: false,
                 });
                 r.prompt
             }
             Some(Input::ChatJson(j)) => {
                 let r = self.render_chat_json(&j).await?;
                 // building the grammar walks every tool's schema
-                let (grammar, r) =
+                let ((grammar, one_call), r) =
                     tokio::task::spawn_blocking(move || forced_grammar(&j, &r).map(|g| (g, r)))
                         .await
                         .map_err(|e| Status::internal(format!("tool_choice: {e}")))??;
@@ -1082,6 +1097,7 @@ impl Worker for Service {
                 shape = Shape::of_chat(&r);
                 chat = Some(ChatStream {
                     parser: chat::Parser::new(&r),
+                    one_call,
                 });
                 r.prompt
             }
@@ -1126,12 +1142,17 @@ impl Worker for Service {
             retain: !req.no_retain,
             chat,
         };
-        match &self.0.serving {
-            Serving::Queue { ctx, cache_owner } => {
-                Ok(Response::new(self.serve_queued(ctx, cache_owner, job)))
-            }
-            Serving::Batch(engine) => self.serve_batched(engine, job).map(Response::new),
-        }
+        // known before anything is generated, for a stream's first event
+        let prompt_tokens = job.prompt.len() as u64;
+        let events = match &self.0.serving {
+            Serving::Queue { ctx, cache_owner } => self.serve_queued(ctx, cache_owner, job),
+            Serving::Batch(engine) => self.serve_batched(engine, job)?,
+        };
+        let mut response = Response::new(events);
+        response
+            .metadata_mut()
+            .insert(aie_proto::PROMPT_TOKENS, prompt_tokens.into());
+        Ok(response)
     }
 }
 
@@ -1178,15 +1199,17 @@ impl Shape {
     }
 }
 
-/// The grammar of the tool calls a chat's `tool_choice` demands, if it does.
+/// The grammar of the tool calls a chat's `tool_choice` demands, if it does,
+/// and whether only one call may be made.
 fn forced_grammar(
     chat_json: &str,
     r: &chat::Rendered,
-) -> Result<Option<aie_constrain::Schema>, Status> {
+) -> Result<(Option<aie_constrain::Schema>, bool), Status> {
     let req: serde_json::Value = serde_json::from_str(chat_json)
         .map_err(|e| Status::invalid_argument(format!("chat request: {e}")))?;
+    let one_call = req["parallel_tool_calls"] == false;
     let Some(forced) = chat::forced_call(&req).map_err(Status::invalid_argument)? else {
-        return Ok(None);
+        return Ok((None, one_call));
     };
     let tools: Vec<aie_constrain::Tool<'_>> = r
         .tool_specs
@@ -1209,8 +1232,16 @@ fn forced_grammar(
     let syntax = r.call_syntax.ok_or_else(|| {
         Status::invalid_argument("tool_choice required is not supported for this model's template")
     })?;
+    // the daemon has checked what it can without knowing the syntax
+    let strict = req["strict_tools"].as_array();
+    for t in &tools {
+        if strict.is_some_and(|s| s.iter().any(|n| n == t.name)) {
+            aie_constrain::check_strict(t.parameters, Some(syntax))
+                .map_err(|e| Status::invalid_argument(format!("strict tool {:?}: {e}", t.name)))?;
+        }
+    }
     aie_constrain::Schema::tool_calls(syntax, &tools, forced.parallel)
-        .map(Some)
+        .map(|g| (Some(g), one_call))
         .map_err(|e| Status::invalid_argument(format!("tool_choice: {e}")))
 }
 
