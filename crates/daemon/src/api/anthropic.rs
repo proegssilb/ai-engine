@@ -262,6 +262,8 @@ fn translate(body: &[u8]) -> Result<Translated, ApiError> {
             top_p: r.top_p,
             min_p: None,
             seed: None,
+            // Anthropic has no penalties: only the model's defaults
+            ..Default::default()
         },
         json_schema,
         thinking,

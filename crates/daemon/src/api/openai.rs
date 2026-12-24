@@ -91,6 +91,10 @@ pub struct Req {
     min_p: Option<f32>,
     seed: Option<i64>,
     stop: Option<Value>,
+    presence_penalty: Option<f32>,
+    frequency_penalty: Option<f32>,
+    /// Not OpenAI's, but vLLM's.
+    repetition_penalty: Option<f32>,
     /// Choices to return; only 1 is supported. Signed, so that a negative
     /// one gets the same 400 as any other.
     n: Option<i64>,
@@ -110,6 +114,23 @@ fn check(r: &Req) -> Result<(), ApiError> {
         )));
     }
     stop_list(r.stop.as_ref()).map_err(ApiError::bad_request)?;
+    for (name, v) in [
+        ("presence_penalty", r.presence_penalty),
+        ("frequency_penalty", r.frequency_penalty),
+    ] {
+        if v.is_some_and(|v| !(-2.0..=2.0).contains(&v)) {
+            return Err(ApiError::bad_request(format!(
+                "{name} must be between -2 and 2"
+            )));
+        }
+    }
+    if r.repetition_penalty
+        .is_some_and(|v| !(v.is_finite() && v > 0.0))
+    {
+        return Err(ApiError::bad_request(
+            "repetition_penalty must be a number above 0",
+        ));
+    }
     Ok(())
 }
 
@@ -123,6 +144,10 @@ fn options(d: &crate::Daemon, r: &Req, headers: &HeaderMap) -> GenOptions {
         // -1): llama.cpp's u32::MAX, not "unset", which a model's own seed
         // would fill
         seed: r.seed.map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
+        presence_penalty: r.presence_penalty,
+        frequency_penalty: r.frequency_penalty,
+        repeat_penalty: r.repetition_penalty,
+        ..Default::default()
     };
     GenOptions {
         sampling: s,
@@ -403,6 +428,25 @@ mod tests {
             body.ends_with("data: {\"a\":1}\n\ndata: [DONE]\n\n"),
             "{body}"
         );
+    }
+
+    #[test]
+    fn penalties_reach_the_sampling_request() {
+        let d = crate::Config::new(
+            std::env::temp_dir().join(format!("aie-openai-penalties-{}", std::process::id())),
+        );
+        let home = d.home.clone();
+        let d = crate::Daemon::new(d).unwrap();
+        let body = json!({ "model": "m", "presence_penalty": 1.5, "frequency_penalty": -0.5,
+            "repetition_penalty": 1.2 });
+        let (r, _) = parse(Ok(Body(body))).unwrap();
+        let s = options(&d, &r, &HeaderMap::new()).sampling;
+        assert_eq!(
+            (s.presence_penalty, s.frequency_penalty, s.repeat_penalty),
+            (Some(1.5), Some(-0.5), Some(1.2))
+        );
+        assert!(!s.windowed && s.repeat_last_n.is_none());
+        std::fs::remove_dir_all(&home).ok();
     }
 
     #[test]

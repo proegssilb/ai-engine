@@ -118,6 +118,32 @@ message Sampling {
   float top_p = 3;
   float min_p = 4;
   uint32 seed = 5;
+  // Taken off the logit of a token count_scope holds: once, and for each
+  // time it holds it. 0 = off.
+  float presence_penalty = 6;
+  float frequency_penalty = 7;
+  // Divides the logit of a token repetition_scope holds. 0 (unset) and
+  // 1 = off.
+  float repetition_penalty = 8;
+  // Unset: the reply's tokens.
+  PenaltyScope count_scope = 9;
+  // Unset: the prompt and the reply.
+  PenaltyScope repetition_scope = 10;
+  // A penalty came from the request, not only from a model's defaults: a
+  // backend without penalties refuses those and ignores the rest.
+  bool penalties_requested = 11;
+}
+
+// Which tokens a penalty counts.
+message PenaltyScope {
+  oneof scope {
+    // The reply's tokens.
+    bool output = 1;
+    // The prompt and the reply.
+    bool all = 2;
+    // The last n tokens of prompt and reply; 0 = none.
+    uint32 last = 3;
+  }
 }
 
 message GenerateRequest {

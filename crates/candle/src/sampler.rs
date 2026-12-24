@@ -2,11 +2,14 @@
 //!
 //! The chain is llama.cpp's, in its order (see `aie-llama`'s `Sampler::new`):
 //! greedy when the temperature is 0 or less; otherwise top-k, top-p, min-p,
-//! temperature, then a random draw from what is left.
+//! temperature, then a random draw from what is left. Penalties change the
+//! logits before all of that, greedy included.
 
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
-use aie_backend::{Constraint, Sampling, Token};
+use aie_backend::{Constraint, PenaltyScope, Sampling, Token};
 
 /// A small seeded random number generator (xorshift64*): the same seed gives
 /// the same draws, which is all a sampler needs.
@@ -40,22 +43,158 @@ impl Rng {
     }
 }
 
+/// How often each token occurs in a penalty's scope.
+struct History {
+    counts: HashMap<Token, u32>,
+    /// For [`PenaltyScope::Last`]: the tokens counted, oldest first, and how
+    /// many of them there may be.
+    window: Option<(VecDeque<Token>, usize)>,
+}
+
+impl History {
+    /// The history as it is before the first token of the reply.
+    fn new(scope: PenaltyScope, prompt: &[Token]) -> History {
+        let (window, seen) = match scope {
+            PenaltyScope::Output => (None, &prompt[..0]),
+            PenaltyScope::All => (None, prompt),
+            PenaltyScope::Last(n) => {
+                let n = n as usize;
+                let seen = &prompt[prompt.len().saturating_sub(n)..];
+                (Some((VecDeque::new(), n)), seen)
+            }
+        };
+        let mut history = History {
+            counts: HashMap::new(),
+            window,
+        };
+        for &t in seen {
+            history.push(t);
+        }
+        history
+    }
+
+    fn push(&mut self, t: Token) {
+        if let Some((window, n)) = &mut self.window {
+            if *n == 0 {
+                return;
+            }
+            if window.len() == *n
+                && let Some(old) = window.pop_front()
+                && let Some(count) = self.counts.get_mut(&old)
+            {
+                *count -= 1;
+                if *count == 0 {
+                    self.counts.remove(&old);
+                }
+            }
+            window.push_back(t);
+        }
+        *self.counts.entry(t).or_insert(0) += 1;
+    }
+}
+
+/// The penalties of one generation, and what they have counted.
+struct Penalties {
+    presence: f32,
+    frequency: f32,
+    repetition: f32,
+    /// For presence and frequency; `None` when both are off.
+    counted: Option<History>,
+    /// For repetition; `None` when it is off.
+    repeated: Option<History>,
+    /// Tokens never penalised.
+    exempt: Arc<HashSet<Token>>,
+}
+
+impl Penalties {
+    /// `None` when `cfg` penalises nothing.
+    fn new(cfg: &Sampling, prompt: &[Token], exempt: &Arc<HashSet<Token>>) -> Option<Penalties> {
+        if !cfg.penalised() {
+            return None;
+        }
+        let counts = cfg.presence_penalty != 0.0 || cfg.frequency_penalty != 0.0;
+        Some(Penalties {
+            presence: cfg.presence_penalty,
+            frequency: cfg.frequency_penalty,
+            repetition: cfg.repetition_penalty,
+            counted: counts.then(|| History::new(cfg.count_scope, prompt)),
+            repeated: (cfg.repetition_penalty != 1.0)
+                .then(|| History::new(cfg.repetition_scope, prompt)),
+            exempt: exempt.clone(),
+        })
+    }
+
+    /// A copy of `logits` with the penalties taken, as llama.cpp and vLLM
+    /// take them: repetition first, then frequency and presence.
+    fn apply(&self, logits: &[f32]) -> Vec<f32> {
+        let mut out = logits.to_vec();
+        let penalised = |h: &'_ Option<History>| {
+            h.iter()
+                .flat_map(|h| &h.counts)
+                .filter(|(t, _)| !self.exempt.contains(t))
+                .map(|(&t, &n)| (t as usize, n))
+                .collect::<Vec<_>>()
+        };
+        for (t, _) in penalised(&self.repeated) {
+            if let Some(l) = out.get_mut(t) {
+                *l = if *l <= 0.0 {
+                    *l * self.repetition
+                } else {
+                    *l / self.repetition
+                };
+            }
+        }
+        for (t, n) in penalised(&self.counted) {
+            if let Some(l) = out.get_mut(t) {
+                *l -= n as f32 * self.frequency + self.presence;
+            }
+        }
+        out
+    }
+
+    fn push(&mut self, t: Token) {
+        for h in self.counted.iter_mut().chain(&mut self.repeated) {
+            h.push(t);
+        }
+    }
+}
+
 /// Chooses tokens for one generation.
 pub struct Sampler {
     cfg: Sampling,
     rng: Rng,
+    /// `None` when nothing is penalised: the logits are used as they are.
+    penalties: Option<Penalties>,
 }
 
 impl Sampler {
-    pub fn new(cfg: &Sampling) -> Sampler {
+    /// A sampler for the reply to `prompt` (the whole of it, cached or not).
+    /// `exempt` are the tokens no penalty touches.
+    pub fn new(cfg: &Sampling, prompt: &[Token], exempt: &Arc<HashSet<Token>>) -> Sampler {
         Sampler {
             cfg: cfg.clone(),
             rng: Rng::new(cfg.seed),
+            penalties: Penalties::new(cfg, prompt, exempt),
         }
     }
 
     /// The next token, given the logits of the last position.
     pub fn sample(&mut self, logits: &[f32]) -> Token {
+        let penalised = self.penalties.as_ref().map(|p| p.apply(logits));
+        let t = self.pick(penalised.as_deref().unwrap_or(logits));
+        self.record(t);
+        t
+    }
+
+    /// Count a chosen token for the penalties.
+    fn record(&mut self, t: Token) {
+        if let Some(p) = &mut self.penalties {
+            p.push(t);
+        }
+    }
+
+    /// The chain over the whole vocabulary.
+    fn pick(&mut self, logits: &[f32]) -> Token {
         let s = &self.cfg;
         if s.temperature <= 0.0 {
             return argmax(logits);
@@ -94,6 +233,9 @@ impl Sampler {
             return Some(self.sample(logits));
         };
         let t = if c.active() {
+            // penalised first, then masked
+            let penalised = self.penalties.as_ref().map(|p| p.apply(logits));
+            let logits = penalised.as_deref().unwrap_or(logits);
             let Some(t) = self.sample_within(logits, c) else {
                 eprintln!(
                     "error: the output constraint allows no next token; \
@@ -101,6 +243,7 @@ impl Sampler {
                 );
                 return None;
             };
+            self.record(t);
             t
         } else {
             self.sample(logits)
@@ -109,7 +252,7 @@ impl Sampler {
         Some(t)
     }
 
-    /// The same chain as [`Sampler::sample`], over the allowed tokens only.
+    /// The same chain as [`Sampler::pick`], over the allowed tokens only.
     ///
     /// Checking every token is slow when most are allowed (inside a string),
     /// and then the likeliest ones are enough. So those are checked first,
@@ -296,7 +439,18 @@ fn softmax(cand: &[(Token, f32)]) -> Vec<f32> {
 }
 
 #[cfg(test)]
+mod test_sampler {
+    use super::*;
+
+    /// A sampler with no prompt and no exempt tokens.
+    pub fn plain(cfg: &Sampling) -> Sampler {
+        Sampler::new(cfg, &[], &Arc::default())
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_sampler::plain;
     use super::*;
 
     fn sampling(temperature: f32, top_k: i32, top_p: f32, min_p: f32, seed: u32) -> Sampling {
@@ -306,15 +460,16 @@ mod tests {
             top_p,
             min_p,
             seed,
+            ..Sampling::default()
         }
     }
 
     #[test]
     fn greedy_takes_the_first_largest() {
-        let mut s = Sampler::new(&Sampling::greedy());
+        let mut s = plain(&Sampling::greedy());
         assert_eq!(s.sample(&[0.1, 3.0, 2.0, 3.0]), 1);
         // a temperature of zero or less is greedy whatever the rest says
-        let mut s = Sampler::new(&sampling(-1.0, 5, 0.5, 0.5, 7));
+        let mut s = plain(&sampling(-1.0, 5, 0.5, 0.5, 7));
         assert_eq!(s.sample(&[0.1, 3.0, 2.0]), 1);
     }
 
@@ -322,7 +477,7 @@ mod tests {
     fn same_seed_same_tokens() {
         let logits: Vec<f32> = (0..50).map(|i| ((i * 7) % 11) as f32 * 0.3).collect();
         let draw = |seed| {
-            let mut s = Sampler::new(&sampling(1.0, 0, 1.0, 0.0, seed));
+            let mut s = plain(&sampling(1.0, 0, 1.0, 0.0, seed));
             (0..40).map(|_| s.sample(&logits)).collect::<Vec<_>>()
         };
         assert_eq!(draw(5), draw(5));
@@ -332,7 +487,7 @@ mod tests {
     #[test]
     fn top_k_limits_the_choice() {
         let logits = [5.0, 4.0, 3.0, 2.0, 1.0];
-        let mut s = Sampler::new(&sampling(5.0, 2, 1.0, 0.0, 1));
+        let mut s = plain(&sampling(5.0, 2, 1.0, 0.0, 1));
         for _ in 0..200 {
             assert!(s.sample(&logits) < 2);
         }
@@ -342,7 +497,7 @@ mod tests {
     fn top_p_keeps_the_smallest_set_reaching_p() {
         // probabilities about 0.64, 0.24, 0.09, 0.03: p = 0.7 needs two tokens
         let logits = [3.0f32, 2.0, 1.0, 0.0];
-        let mut s = Sampler::new(&sampling(1.0, 0, 0.7, 0.0, 3));
+        let mut s = plain(&sampling(1.0, 0, 0.7, 0.0, 3));
         let seen: std::collections::HashSet<_> = (0..300).map(|_| s.sample(&logits)).collect();
         assert_eq!(seen, [0, 1].into_iter().collect());
     }
@@ -351,7 +506,7 @@ mod tests {
     fn min_p_drops_unlikely_tokens() {
         // token 2 is e^-3 (about 0.05) times as likely as the best: gone at 0.1
         let logits = [3.0f32, 2.9, 0.0, 0.0];
-        let mut s = Sampler::new(&sampling(1.0, 0, 1.0, 0.1, 9));
+        let mut s = plain(&sampling(1.0, 0, 1.0, 0.1, 9));
         for _ in 0..300 {
             assert!(s.sample(&logits) < 2);
         }
@@ -360,7 +515,7 @@ mod tests {
     #[test]
     fn low_temperature_approaches_greedy() {
         let logits = [1.0f32, 1.5, 1.2, 0.3];
-        let mut s = Sampler::new(&sampling(0.01, 0, 1.0, 0.0, 2));
+        let mut s = plain(&sampling(0.01, 0, 1.0, 0.0, 2));
         for _ in 0..50 {
             assert_eq!(s.sample(&logits), 1);
         }
@@ -370,7 +525,7 @@ mod tests {
     fn draws_follow_the_probabilities() {
         // two tokens, 3:1
         let logits = [(3.0f32).ln(), 0.0];
-        let mut s = Sampler::new(&sampling(1.0, 0, 1.0, 0.0, 11));
+        let mut s = plain(&sampling(1.0, 0, 1.0, 0.0, 11));
         let first = (0..4000).filter(|_| s.sample(&logits) == 0).count();
         assert!((2800..3200).contains(&first), "{first} of 4000");
     }
@@ -500,7 +655,7 @@ mod tests {
                 bits(&reference_candidates(&cfg, &logits)),
                 "case {case}: {cfg:?}, {n} logits"
             );
-            let mut new = Sampler::new(&cfg);
+            let mut new = plain(&cfg);
             let mut old = Rng::new(cfg.seed);
             for draw in 0..8 {
                 assert_eq!(
@@ -545,7 +700,7 @@ mod tests {
                 .map(|_| reference_sample(&cfg, &mut old, std::hint::black_box(&logits)))
                 .collect();
             let old_ms = start.elapsed().as_secs_f64() * 1e3 / f64::from(DRAWS);
-            let mut new = Sampler::new(&cfg);
+            let mut new = plain(&cfg);
             let start = Instant::now();
             let after: Vec<Token> = (0..DRAWS)
                 .map(|_| new.sample(std::hint::black_box(&logits)))
@@ -558,6 +713,200 @@ mod tests {
 }
 
 #[cfg(test)]
+mod penalty_tests {
+    use super::*;
+
+    /// Greedy, with the given penalties.
+    fn greedy(presence: f32, frequency: f32, repetition: f32) -> Sampling {
+        Sampling {
+            presence_penalty: presence,
+            frequency_penalty: frequency,
+            repetition_penalty: repetition,
+            ..Sampling::greedy()
+        }
+    }
+
+    fn scoped(scope: PenaltyScope) -> Sampling {
+        Sampling {
+            count_scope: scope,
+            repetition_scope: scope,
+            ..greedy(0.5, 0.25, 2.0)
+        }
+    }
+
+    fn sampler(cfg: &Sampling, prompt: &[Token], exempt: &[Token]) -> Sampler {
+        Sampler::new(cfg, prompt, &Arc::new(exempt.iter().copied().collect()))
+    }
+
+    /// The logits `s` would choose from, `logits` being the model's.
+    fn after(s: &Sampler, logits: &[f32]) -> Vec<f32> {
+        s.penalties.as_ref().expect("penalties").apply(logits)
+    }
+
+    #[test]
+    fn each_penalty_by_hand() {
+        let logits = [4.0, -4.0, 0.0, 6.0];
+        // the prompt holds tokens 0, 1 and 2 twice each
+        let prompt = [0, 1, 2, 0, 1, 2];
+        let all = |p, f, r| Sampling {
+            count_scope: PenaltyScope::All,
+            ..greedy(p, f, r)
+        };
+        let of = |cfg| after(&sampler(&cfg, &prompt, &[]), &logits);
+        assert_eq!(of(all(1.5, 0.0, 1.0)), [2.5, -5.5, -1.5, 6.0]);
+        assert_eq!(of(all(0.0, 0.5, 1.0)), [3.0, -5.0, -1.0, 6.0]);
+        // a positive logit is divided, one of 0 or less multiplied
+        assert_eq!(of(all(0.0, 0.0, 2.0)), [2.0, -8.0, 0.0, 6.0]);
+        // repetition first, then frequency and presence
+        assert_eq!(of(all(1.5, 0.5, 2.0)), [-0.5, -10.5, -2.5, 6.0]);
+        // below 1 and below 0, they reward
+        assert_eq!(of(all(-1.0, -0.5, 0.5)), [10.0, 0.0, 2.0, 6.0]);
+    }
+
+    #[test]
+    fn each_scope_counts_its_own_tokens() {
+        let logits = [8.0; 6];
+        let prompt = [0, 1, 2];
+        let of = |scope| {
+            let mut s = sampler(&scoped(scope), &prompt, &[]);
+            // the reply so far: 3, 3
+            s.record(3);
+            s.record(3);
+            after(&s, &logits)
+        };
+        // once: 8 / 2 - 0.25 - 0.5; twice: 8 / 2 - 0.5 - 0.5
+        assert_eq!(of(PenaltyScope::Output), [8.0, 8.0, 8.0, 3.0, 8.0, 8.0]);
+        assert_eq!(of(PenaltyScope::All), [3.25, 3.25, 3.25, 3.0, 8.0, 8.0]);
+        assert_eq!(of(PenaltyScope::Last(3)), [8.0, 8.0, 3.25, 3.0, 8.0, 8.0]);
+        assert_eq!(of(PenaltyScope::Last(0)), [8.0; 6]);
+        assert_eq!(
+            of(PenaltyScope::Last(u32::MAX)),
+            [3.25, 3.25, 3.25, 3.0, 8.0, 8.0]
+        );
+    }
+
+    #[test]
+    fn the_two_scopes_are_separate() {
+        let cfg = Sampling {
+            count_scope: PenaltyScope::Output,
+            repetition_scope: PenaltyScope::All,
+            ..greedy(1.0, 0.0, 2.0)
+        };
+        let mut s = sampler(&cfg, &[0], &[]);
+        s.record(1);
+        assert_eq!(after(&s, &[8.0, 8.0]), [4.0, 3.0]);
+    }
+
+    #[test]
+    fn the_window_forgets_the_oldest_token_one_at_a_time() {
+        let cfg = Sampling {
+            count_scope: PenaltyScope::Last(3),
+            ..greedy(0.0, 1.0, 1.0)
+        };
+        // the prompt is longer than the window: only 1, 0, 1 are in it
+        let mut s = sampler(&cfg, &[2, 1, 0, 1], &[]);
+        assert_eq!(after(&s, &[9.0; 3]), [8.0, 7.0, 9.0]);
+        // the first 1 leaves; the other stays counted
+        s.record(2);
+        assert_eq!(after(&s, &[9.0; 3]), [8.0, 8.0, 8.0]);
+        s.record(2);
+        assert_eq!(after(&s, &[9.0; 3]), [9.0, 8.0, 7.0]);
+        s.record(2);
+        assert_eq!(after(&s, &[9.0; 3]), [9.0, 9.0, 6.0]);
+    }
+
+    #[test]
+    fn exempt_tokens_are_never_penalised() {
+        let cfg = scoped(PenaltyScope::All);
+        let mut s = sampler(&cfg, &[0, 1], &[0]);
+        s.record(0);
+        assert_eq!(after(&s, &[8.0, 8.0]), [8.0, 3.25]);
+        // they still take their places in a window
+        let mut s = sampler(&scoped(PenaltyScope::Last(1)), &[1], &[0]);
+        s.record(0);
+        assert_eq!(after(&s, &[8.0, 8.0]), [8.0, 8.0]);
+    }
+
+    #[test]
+    fn greedy_is_penalised_and_counts_its_choices() {
+        let mut s = sampler(&greedy(1.5, 0.0, 1.0), &[0, 1], &[]);
+        let logits = [3.0, 2.0, 1.0];
+        // the prompt is not in the output's scope
+        assert_eq!(s.sample(&logits), 0);
+        assert_eq!(s.sample(&logits), 1);
+        // 1.5, 0.5, 1.0: presence is taken once, however often seen
+        assert_eq!(s.sample(&logits), 0);
+        // a token not yet seen can win, until it has been
+        assert_eq!(s.next(&[3.0, 2.0, 2.5], None), Some(2));
+        assert_eq!(s.next(&[3.0, 2.0, 2.5], None), Some(0));
+    }
+
+    #[test]
+    fn neutral_penalties_change_nothing() {
+        let logits: Vec<f32> = (0..50).map(|i| ((i * 7) % 11) as f32 * 0.3).collect();
+        let cfg = Sampling {
+            seed: 5,
+            temperature: 1.0,
+            ..Sampling::default()
+        };
+        let scoped = Sampling {
+            count_scope: PenaltyScope::Last(9),
+            repetition_scope: PenaltyScope::Output,
+            ..cfg.clone()
+        };
+        let mut a = sampler(&cfg, &[], &[]);
+        let mut b = sampler(&scoped, &[1, 2, 3], &[4]);
+        assert!(a.penalties.is_none() && b.penalties.is_none());
+        for _ in 0..100 {
+            assert_eq!(a.sample(&logits), b.sample(&logits));
+        }
+        assert_eq!(a.rng.0, b.rng.0);
+    }
+
+    /// Penalties so strong that every token already seen loses, under a
+    /// constraint: the output is still within it, and what it chose counts.
+    #[test]
+    fn a_constraint_still_holds_under_strong_penalties() {
+        struct Two {
+            left: u32,
+        }
+        impl Constraint for Two {
+            fn active(&self) -> bool {
+                true
+            }
+            fn finished(&self) -> bool {
+                self.left == 0
+            }
+            fn allows(&mut self, t: Token) -> bool {
+                t < 2
+            }
+            fn allowed(&mut self) -> Vec<Token> {
+                vec![0, 1]
+            }
+            fn accept(&mut self, _: Token) {
+                self.left -= 1;
+            }
+        }
+        for temperature in [0.0, 0.001] {
+            let cfg = Sampling {
+                temperature,
+                seed: 3,
+                ..greedy(100.0, 100.0, 1.0)
+            };
+            let mut s = sampler(&cfg, &[], &[]);
+            let mut c = Two { left: 6 };
+            let mut logits = [1.0; 300];
+            logits[1] = 0.5;
+            let out: Vec<_> = (0..6)
+                .map(|_| s.next(&logits, Some(&mut c)).unwrap())
+                .collect();
+            // the penalties take turns between the two it allows
+            assert_eq!(out, [0, 1, 0, 1, 0, 1], "temperature {temperature}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod constrained_tests {
     use std::sync::Arc;
     use std::time::Instant;
@@ -565,6 +914,7 @@ mod constrained_tests {
     use aie_constrain::{CallSyntax, Schema, Start, TokenConstraint, Tool, Vocab};
     use serde_json::{Value, json};
 
+    use super::test_sampler::plain;
     use super::*;
 
     const EOS: usize = 0;
@@ -648,8 +998,9 @@ mod constrained_tests {
                 top_p,
                 min_p,
                 seed: seed as u32,
+                ..Sampling::default()
             };
-            let mut sampler = Sampler::new(&cfg);
+            let mut sampler = plain(&cfg);
             let mut c = TokenConstraint::new(
                 v.clone(),
                 Schema::new(&schema()).unwrap(),
@@ -712,7 +1063,7 @@ mod constrained_tests {
                 seed,
                 ..Sampling::default()
             };
-            let mut sampler = Sampler::new(&cfg);
+            let mut sampler = plain(&cfg);
             let mut c = TokenConstraint::strict_calls(v.clone(), calls.clone(), Start::Reasoning);
             let mut rng = Rng::new(seed + 50);
             // the model closes no reasoning it didn't open here
@@ -769,7 +1120,7 @@ mod constrained_tests {
                 temperature,
                 ..Sampling::default()
             };
-            let mut sampler = Sampler::new(&cfg);
+            let mut sampler = plain(&cfg);
             let mut c = TokenConstraint::tool_calls(vocab(&p), calls.clone(), start);
             let mut rng = Rng::new(1);
             let mut text = Vec::new();
@@ -794,7 +1145,7 @@ mod constrained_tests {
             seed: 3,
             ..Sampling::default()
         };
-        let (mut a, mut b) = (Sampler::new(&cfg), Sampler::new(&cfg));
+        let (mut a, mut b) = (plain(&cfg), plain(&cfg));
         let logits = random(&mut Rng::new(2), p.len());
         for _ in 0..20 {
             // reasoning: nothing is masked, and EOS (id 0) is left to chance
@@ -836,7 +1187,7 @@ mod constrained_tests {
                 c.accept(id(s) as Token);
             }
             let time = |c: &mut TokenConstraint, logits: &[f32]| {
-                let mut s = Sampler::new(&cfg);
+                let mut s = plain(&cfg);
                 let start = Instant::now();
                 for _ in 0..100 {
                     s.sample_within(std::hint::black_box(logits), c).unwrap();
@@ -845,7 +1196,7 @@ mod constrained_tests {
             };
             let typical = time(&mut c, &logits);
             let free = {
-                let mut s = Sampler::new(&cfg);
+                let mut s = plain(&cfg);
                 let start = Instant::now();
                 for _ in 0..100 {
                     s.sample(std::hint::black_box(&logits));

@@ -95,6 +95,7 @@ fn greedy() -> Option<Sampling> {
         top_p: 1.0,
         min_p: 0.0,
         seed: 0,
+        ..Default::default()
     })
 }
 
@@ -842,5 +843,54 @@ async fn a_chats_special_token_names_are_plain_text() {
         // a raw prompt's sender writes the markup, so it's read
         let (_, raw) = collect(&mut c, prompt(evil, 1)).await;
         assert_eq!(raw.prompt_tokens as usize, raw_tokens, "{name}");
+    }
+}
+
+/// Penalties on both backends: candle applies them; llama.cpp refuses those
+/// a request asks for, and ignores a model's own and the usual 1.1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn penalties_by_backend() {
+    let _serial = serial();
+    let Some(model) = model_file(Kind::Qwen3) else {
+        return;
+    };
+    let with = |presence: f32, repetition: f32, requested: bool| {
+        let mut r = prompt(TEXT, 12);
+        let s = r.sampling.as_mut().unwrap();
+        s.presence_penalty = presence;
+        s.repetition_penalty = repetition;
+        s.penalties_requested = requested;
+        r
+    };
+    for (name, cfg) in [
+        ("penalty-queue", config(model.0.clone(), candle_intent(256))),
+        ("penalty-batch", batched(model.0.clone(), 256, 2)),
+    ] {
+        let (mut client, _socket) = start(cfg, name).await;
+        // unset (0) on the wire is 1.0
+        let (plain, _) = collect(&mut client, prompt(TEXT, 12)).await;
+        let (unset, _) = collect(&mut client, with(0.0, 0.0, false)).await;
+        let (one, _) = collect(&mut client, with(0.0, 1.0, false)).await;
+        assert_eq!((&plain, &plain), (&unset, &one), "{name}");
+        // a reward this large for a token already written repeats it
+        let (penalised, done) = collect(&mut client, with(-1e6, 0.0, true)).await;
+        assert_eq!(done.completion_tokens, 12);
+        assert_ne!(plain, penalised, "{name}");
+    }
+
+    let llama = config(model.0.clone(), Intent::all_on(Tier::Ram, 256));
+    let (mut client, _socket) = start(llama, "penalty-llama").await;
+    let (plain, _) = collect(&mut client, prompt(TEXT, 12)).await;
+    for r in [with(1.5, 0.0, true), with(0.0, 1.5, true)] {
+        let err = client.generate(r).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+        assert!(
+            err.message().contains("penalties are not supported"),
+            "{err}"
+        );
+    }
+    for r in [with(0.0, 1.1, true), with(1.5, 1.2, false)] {
+        let (text, _) = collect(&mut client, r).await;
+        assert_eq!(text, plain);
     }
 }

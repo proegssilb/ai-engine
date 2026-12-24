@@ -2,6 +2,8 @@
 //! overridden by the environment.
 
 use serde::Deserialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -70,6 +72,9 @@ pub struct Config {
     /// `api::auth`). Empty: they are open. From `api_keys` in config.toml
     /// plus `AIE_API_KEY`.
     pub api_keys: Vec<String>,
+    /// Sampling defaults by model name, in ollama's option names
+    /// (`[model_defaults."NAME"]`). They override the model's own.
+    pub model_defaults: ModelSettings,
     /// The executable to start workers with (`<exe> worker ...`); the daemon's own by default.
     pub worker_exe: PathBuf,
 }
@@ -95,6 +100,23 @@ struct File {
     candle_drop_page_cache: Option<bool>,
     routing_profiles: Option<bool>,
     api_keys: Option<Vec<String>>,
+    model_defaults: Option<ModelSettings>,
+}
+
+/// `model_defaults`: each model's settings by name.
+pub type ModelSettings = BTreeMap<String, BTreeMap<String, Value>>;
+
+/// Refuse a model name that is no reference, and a setting that is unknown
+/// or out of range.
+fn check_model_defaults(all: &ModelSettings) -> Result<(), String> {
+    for (name, settings) in all {
+        let at = |e: String| format!("model_defaults.{name:?}: {e}");
+        aie_store::ModelRef::parse(name).map_err(|e| at(e.to_string()))?;
+        for (key, v) in settings {
+            crate::sampling::check_setting(key, v).map_err(at)?;
+        }
+    }
+    Ok(())
 }
 
 pub const DEFAULT_PORT: u16 = 11435;
@@ -120,6 +142,7 @@ impl Config {
             candle_drop_page_cache: true,
             routing_profiles: true,
             api_keys: Vec::new(),
+            model_defaults: BTreeMap::new(),
             worker_exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ai-engine")),
         }
     }
@@ -193,6 +216,10 @@ impl Config {
                     return Err(format!("{}: api_keys has a blank key", path.display()));
                 }
                 c.api_keys = v.into_iter().map(|k| k.trim().to_string()).collect();
+            }
+            if let Some(v) = f.model_defaults {
+                check_model_defaults(&v).map_err(|e| format!("{}: {e}", path.display()))?;
+                c.model_defaults = v;
             }
             if let Some(v) = f.load_timeout {
                 c.load_timeout =
@@ -341,6 +368,46 @@ mod tests {
             let e = parse_prefill_chunk(bad).unwrap_err();
             assert!(e.starts_with("AIE_PREFILL_CHUNK_TOKENS"), "{e}");
         }
+    }
+
+    #[test]
+    fn model_defaults_are_read_and_checked() {
+        let parse = |text: &str| {
+            let f: File = toml::from_str(text).map_err(|e| e.to_string())?;
+            let all = f.model_defaults.unwrap_or_default();
+            check_model_defaults(&all).map(|()| all)
+        };
+        assert!(Config::new("/x".into()).model_defaults.is_empty());
+        let all = parse(
+            "[model_defaults.\"hf.co/a/b:Q8_0\"]\n\
+             temperature = 0.6\ntop_k = 20\ntop_p = 0.9\nmin_p = 0\nseed = -1\n\
+             stop = [\"x\"]\nrepeat_penalty = 1.1\nrepeat_last_n = -1\n\
+             presence_penalty = 1.5\nfrequency_penalty = -0.5\n",
+        )
+        .unwrap();
+        assert_eq!(all["hf.co/a/b:Q8_0"]["presence_penalty"], 1.5);
+        assert_eq!(all["hf.co/a/b:Q8_0"].len(), 10);
+        for bad in [
+            "presence_penalti = 1",
+            "presence_penalty = \"1\"",
+            "presence_penalty = nan",
+            "frequency_penalty = inf",
+            "repeat_penalty = -1.0",
+            "temperature = -0.1",
+            "top_p = 1.5",
+            "min_p = 2",
+            "top_k = -1",
+            "top_k = 1.5",
+            "seed = -2",
+            "repeat_last_n = 1.5",
+            "stop = 3",
+            "num_ctx = 4096",
+        ] {
+            let e = parse(&format!("[model_defaults.\"local/m\"]\n{bad}")).unwrap_err();
+            assert!(e.contains("local/m"), "{bad}: {e}");
+        }
+        // a name no request could use
+        assert!(parse("[model_defaults.\"qwen3\"]\ntop_k = 1").is_err());
     }
 
     #[test]

@@ -319,6 +319,7 @@ fn sampling_with_a_seed_repeats() {
             top_p: 0.9,
             min_p: 0.02,
             seed,
+            ..Sampling::default()
         };
         model
             .new_session(256)

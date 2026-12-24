@@ -4,7 +4,9 @@
 
 mod common;
 
-use aie_backend::{Engine, Generation, Request, Result, Sampling, Session as _, Stop, Token};
+use aie_backend::{
+    Engine, Generation, PenaltyScope, Request, Result, Sampling, Session as _, Stop, Token,
+};
 use aie_candle::{BatchOptions, Batcher, LoadOptions, Model, ModelCode};
 use common::{Kind, Remove, serial, tiny};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -799,4 +801,74 @@ fn a_dead_end_ends_the_answer_as_cut_off() {
         .unwrap();
     let g = rx.recv_timeout(WAIT).unwrap().unwrap();
     assert_eq!((g.stop, g.tokens.len()), (Stop::Length, 0));
+}
+
+/// Penalties count the same tokens batched as alone, the whole prompt
+/// included when its start is already cached.
+#[test]
+fn penalties_are_the_same_batched_and_alone() {
+    let _serial = serial();
+    let strong = Sampling {
+        presence_penalty: 1e6,
+        count_scope: PenaltyScope::All,
+        ..Sampling::greedy()
+    };
+    let mild = Sampling {
+        presence_penalty: 0.3,
+        frequency_penalty: 0.4,
+        repetition_penalty: 1.3,
+        repetition_scope: PenaltyScope::Last(8),
+        ..Sampling::greedy()
+    };
+    let mut changed = false;
+    for kind in [Kind::Qwen3, Kind::Llama] {
+        let model = load(kind);
+        let engine = model.batcher(options(2, 64)).unwrap();
+        for sampling in [&mild, &strong] {
+            let batched = |prompt: &[Token]| {
+                let (tx, rx) = mpsc::channel();
+                let request = Request {
+                    prompt: prompt.to_vec(),
+                    max_tokens: 12,
+                    sampling: sampling.clone(),
+                    constraint: None,
+                    cache_key: Some(1),
+                    retain: true,
+                    cancel: Default::default(),
+                    on_token: Box::new(|_| true),
+                    done: reporting(tx),
+                };
+                engine.submit(request).unwrap();
+                rx.recv_timeout(WAIT).expect("finished").unwrap()
+            };
+            let mut session = model.new_session(256);
+            let generate = |s: &mut aie_candle::Session, prompt: &[Token], cfg: &Sampling| {
+                s.generate(prompt, 12, cfg, &mut |_| true).unwrap()
+            };
+            let mut p = prompt(&model, 9, 2);
+            for turn in 0..2 {
+                let alone = generate(&mut session, &p, sampling);
+                let got = batched(&p);
+                assert_eq!(got.tokens, alone.tokens, "{kind:?} turn {turn}");
+                let fresh = generate(&mut model.new_session(256), &p, sampling);
+                assert_eq!(fresh.tokens, alone.tokens, "{kind:?} turn {turn}");
+                if turn == 1 {
+                    assert!(got.reused_tokens > 0 && alone.reused_tokens > 0);
+                }
+                if sampling.presence_penalty > 1.0 {
+                    let repeats = got
+                        .tokens
+                        .iter()
+                        .any(|t| p.contains(t) && !model.tokenizer().is_special(*t));
+                    assert!(!repeats, "{kind:?}: {p:?} {:?}", got.tokens);
+                }
+                let plain = generate(&mut model.new_session(256), &p, &Sampling::greedy());
+                changed |= plain.tokens != got.tokens;
+                // the next turn's prompt starts with all of this one
+                p.extend(&got.tokens);
+                p.extend(prompt(&model, 3, 5));
+            }
+        }
+    }
+    assert!(changed, "the penalties never changed a choice");
 }

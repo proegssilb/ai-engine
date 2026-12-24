@@ -39,6 +39,7 @@ fn chat(text: &str, max: u32, stop: Vec<String>) -> GenerateRequest {
             top_p: 1.0,
             min_p: 0.0,
             seed: 0,
+            ..Default::default()
         }),
         max_tokens: max,
         stop,

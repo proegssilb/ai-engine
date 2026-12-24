@@ -136,8 +136,33 @@ pub struct Options {
     num_predict: Option<i64>,
     num_ctx: Option<u32>,
     stop: Option<Vec<String>>,
-    #[serde(flatten)]
-    rest: serde_json::Map<String, Value>,
+    repeat_penalty: Option<f32>,
+    presence_penalty: Option<f32>,
+    frequency_penalty: Option<f32>,
+    repeat_last_n: Option<i64>,
+}
+
+/// The penalty options must be numbers a logit can take.
+fn check_penalties(o: &Options) -> Result<(), ApiError> {
+    for (name, v) in [
+        ("presence_penalty", o.presence_penalty),
+        ("frequency_penalty", o.frequency_penalty),
+    ] {
+        if v.is_some_and(|v| !v.is_finite()) {
+            return Err(ApiError::bad_request(format!(
+                "options.{name} must be a finite number"
+            )));
+        }
+    }
+    // 0 is off, as 1 is
+    if o.repeat_penalty
+        .is_some_and(|v| !(v.is_finite() && v >= 0.0))
+    {
+        return Err(ApiError::bad_request(
+            "options.repeat_penalty must be a number, 0 or more",
+        ));
+    }
+    Ok(())
 }
 
 /// ollama's `keep_alive`: a duration string or seconds; negative = forever.
@@ -164,7 +189,7 @@ fn gen_options(
     ka: &Option<Value>,
 ) -> Result<GenOptions, ApiError> {
     let o = o.unwrap_or_default();
-    super::unsupported::ollama_options(&o.rest)?;
+    check_penalties(&o)?;
     let s = crate::sampling::Requested {
         temperature: o.temperature,
         top_k: o.top_k,
@@ -174,6 +199,11 @@ fn gen_options(
         // -1): llama.cpp's u32::MAX, not "unset", which a model's own seed
         // would fill
         seed: o.seed.map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
+        presence_penalty: o.presence_penalty,
+        frequency_penalty: o.frequency_penalty,
+        repeat_penalty: o.repeat_penalty,
+        repeat_last_n: o.repeat_last_n,
+        windowed: true,
     };
     Ok(GenOptions {
         sampling: s,
@@ -561,7 +591,9 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
         info.insert(k.clone(), jv);
     }
     // from the header read above, not a second read
-    let parameters = crate::sampling::with_header(&res, &g).ollama_text();
+    let mut defaults = crate::sampling::with_header(&res, &g);
+    defaults.config = st.0.configured(&res);
+    let parameters = defaults.ollama_text();
     let template = g
         .get_str("tokenizer.chat_template")
         .unwrap_or("")
@@ -896,5 +928,22 @@ mod tests {
         w.write(&mut buf).unwrap();
         let g = aie_gguf::Gguf::from_reader(&buf[..]).unwrap();
         assert_eq!(chat_templates(&g), vec!["{{ messages }}", "{% if tools %}"]);
+    }
+
+    #[test]
+    fn penalty_options_reach_the_sampling_request() {
+        let home =
+            std::env::temp_dir().join(format!("aie-ollama-penalties-{}", std::process::id()));
+        let d = crate::Daemon::new(crate::Config::new(home.clone())).unwrap();
+        let o: Options = serde_json::from_value(json!({ "repeat_penalty": 1.3,
+            "presence_penalty": 1, "frequency_penalty": 0.5, "repeat_last_n": 128 }))
+        .unwrap();
+        let s = gen_options(&d, Some(o), &None).unwrap().sampling;
+        assert_eq!(
+            (s.presence_penalty, s.frequency_penalty, s.repeat_penalty),
+            (Some(1.0), Some(0.5), Some(1.3))
+        );
+        assert_eq!((s.repeat_last_n, s.windowed), (Some(128), true));
+        std::fs::remove_dir_all(&home).ok();
     }
 }

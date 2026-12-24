@@ -20,6 +20,8 @@ use aie_proto::worker::{GenerateEvent, GenerateRequest, TokenizeRequest, generat
 use aie_store::ModelRef;
 use aie_worker::Placement;
 use futures_util::{Stream, StreamExt};
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -212,6 +214,21 @@ impl Daemon {
         }
     }
 
+    /// config.toml's `model_defaults` for a model: every entry whose name
+    /// resolves to it, as a request's would, with the full name's last.
+    pub fn configured(&self, r: &Resolved) -> BTreeMap<String, Value> {
+        let mut out = BTreeMap::new();
+        for (name, settings) in &self.cfg.model_defaults {
+            if *name != r.name && self.resolve(name).is_ok_and(|m| m.name == r.name) {
+                out.extend(settings.clone());
+            }
+        }
+        if let Some(exact) = self.cfg.model_defaults.get(&r.name) {
+            out.extend(exact.clone());
+        }
+        out
+    }
+
     fn placement_path(&self, name: &str) -> PathBuf {
         let safe: String = name
             .chars()
@@ -328,7 +345,8 @@ impl Daemon {
         ApiError,
     > {
         let r = self.resolve(model)?;
-        let defaults = self.defaults.get(&r).await;
+        let mut defaults = self.defaults.get(&r).await;
+        defaults.config = self.configured(&r);
         let sampling = defaults.apply(&o.sampling);
         // an omitted stop list takes the model's; an explicit [] means none
         let stop = o.stop.unwrap_or_else(|| defaults.stop());
@@ -603,5 +621,45 @@ mod tests {
             super::rfc3339(std::time::UNIX_EPOCH),
             "1970-01-01T00:00:00.000000Z"
         );
+    }
+
+    #[tokio::test]
+    async fn model_defaults_match_names_as_requests_do() {
+        use super::{BTreeMap, Config, Daemon, Value};
+        let home = std::env::temp_dir().join(format!("aie-configured-{}", std::process::id()));
+        std::fs::remove_dir_all(&home).ok();
+        std::fs::create_dir_all(&home).unwrap();
+        let file = home.join("m.gguf");
+        aie_gguf::write::Writer::new()
+            .str("general.architecture", "llama")
+            .write_file(&file)
+            .unwrap();
+        let mut cfg = Config::new(home.join("aie"));
+        let added = aie_store::Store::open(&cfg.stores[0])
+            .unwrap()
+            .add(
+                &file,
+                &aie_store::LocalRef::new("m", None).unwrap(),
+                aie_store::AddMode::Copy,
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        let set = |k: &str, v: i64| BTreeMap::from([(k.to_string(), Value::from(v))]);
+        cfg.model_defaults = BTreeMap::from([
+            // the tag left out, as a request may
+            ("local/m".to_string(), set("top_k", 1)),
+            ("local/other".to_string(), set("seed", 2)),
+        ]);
+        let d = Daemon::new(cfg.clone()).unwrap();
+        let r = d.resolve("local/m:latest").unwrap();
+        assert_eq!(r.name, added.manifest.name);
+        assert_eq!(d.configured(&r), set("top_k", 1));
+        // the full name wins
+        cfg.model_defaults
+            .insert("local/m:latest".to_string(), set("top_k", 3));
+        let d = Daemon::new(cfg).unwrap();
+        assert_eq!(d.configured(&r), set("top_k", 3));
+        std::fs::remove_dir_all(&home).ok();
     }
 }

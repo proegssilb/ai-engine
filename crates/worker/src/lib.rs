@@ -16,7 +16,7 @@ pub use aie_llama::fit::Measured;
 pub mod ram_tier;
 pub mod stop;
 
-use aie_backend::Sampling;
+use aie_backend::{PenaltyScope, Sampling};
 pub use aie_backend::{Stop, Utf8Stream};
 pub use aie_llama::ContextParams;
 pub use aie_llama::pinned::PinOptions;
@@ -381,6 +381,8 @@ struct Loaded {
     /// The vocabulary as structured output's token mask needs it, built on
     /// the first such request.
     vocab: std::sync::OnceLock<Arc<aie_constrain::Vocab>>,
+    /// Set once the log has said that penalties are ignored.
+    penalties_warned: std::sync::Once,
 }
 
 /// What the serving path needs from a GGUF's metadata to render chats.
@@ -955,6 +957,7 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
             ..ChatMeta::read(meta)
         },
         vocab: Default::default(),
+        penalties_warned: std::sync::Once::new(),
     })
 }
 
@@ -1020,7 +1023,59 @@ fn sampling(s: Option<pb::Sampling>) -> Sampling {
             top_p: s.top_p,
             min_p: s.min_p,
             seed: s.seed,
+            presence_penalty: s.presence_penalty,
+            frequency_penalty: s.frequency_penalty,
+            count_scope: penalty_scope(s.count_scope, PenaltyScope::Output),
+            // unset is 0 on the wire, and means off
+            repetition_penalty: if s.repetition_penalty == 0.0 {
+                1.0
+            } else {
+                s.repetition_penalty
+            },
+            repetition_scope: penalty_scope(s.repetition_scope, PenaltyScope::All),
         },
+    }
+}
+
+fn penalty_scope(s: Option<pb::PenaltyScope>, unset: PenaltyScope) -> PenaltyScope {
+    use pb::penalty_scope::Scope;
+    match s.and_then(|s| s.scope) {
+        None => unset,
+        Some(Scope::Output(_)) => PenaltyScope::Output,
+        Some(Scope::All(_)) => PenaltyScope::All,
+        Some(Scope::Last(n)) => PenaltyScope::Last(n),
+    }
+}
+
+impl Loaded {
+    /// What the backend can do with a request's penalties. llama.cpp applies
+    /// none: it refuses those the request asked for, apart from the
+    /// `repeat_penalty` of 1.1 that clients send unasked, and ignores a
+    /// model's defaults with one warning.
+    fn penalties(&self, sampling: &mut Sampling, requested: bool) -> Result<(), Status> {
+        if self.candle.is_some() || !sampling.penalised() {
+            return Ok(());
+        }
+        let usual = sampling.presence_penalty == 0.0
+            && sampling.frequency_penalty == 0.0
+            && (sampling.repetition_penalty - 1.1).abs() < 1e-6;
+        if !usual {
+            if requested {
+                return Err(Status::invalid_argument(
+                    "penalties are not supported on this backend (llama.cpp)",
+                ));
+            }
+            self.penalties_warned.call_once(|| {
+                eprintln!(
+                    "warning: penalties are not supported on this backend (llama.cpp); \
+                     ignoring them"
+                );
+            });
+        }
+        sampling.presence_penalty = 0.0;
+        sampling.frequency_penalty = 0.0;
+        sampling.repetition_penalty = 1.0;
+        Ok(())
     }
 }
 
@@ -1196,7 +1251,9 @@ impl Worker for Service {
         } else {
             req.max_tokens as usize
         };
-        let sampling = sampling(req.sampling);
+        let requested = req.sampling.as_ref().is_some_and(|s| s.penalties_requested);
+        let mut sampling = sampling(req.sampling);
+        self.0.penalties(&mut sampling, requested)?;
         // a forced call leaves no answer for a JSON schema to hold
         let constraint = match (calls, &req.json_schema) {
             (Grammar::Forced(calls), _) => {

@@ -211,6 +211,27 @@ pub struct Sampling {
     pub top_p: f32,
     pub min_p: f32,
     pub seed: u32,
+    /// Taken off the logit of a token `count_scope` holds, once. 0 = off.
+    pub presence_penalty: f32,
+    /// Taken off for each time `count_scope` holds the token. 0 = off.
+    pub frequency_penalty: f32,
+    pub count_scope: PenaltyScope,
+    /// Divides the positive logit (multiplies the negative one) of a token
+    /// `repetition_scope` holds. 1 = off.
+    pub repetition_penalty: f32,
+    pub repetition_scope: PenaltyScope,
+}
+
+/// Which tokens a penalty counts. The engine never penalises the tokens
+/// that end generation or the model's special tokens (`<think>`, say).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PenaltyScope {
+    /// The reply's tokens so far, thinking and tool calls included.
+    Output,
+    /// The whole prompt and the reply.
+    All,
+    /// The last `n` tokens of prompt and reply; `Last(0)` counts none.
+    Last(u32),
 }
 
 impl Sampling {
@@ -221,12 +242,20 @@ impl Sampling {
             top_p: 1.0,
             min_p: 0.0,
             seed: 0,
+            ..Sampling::default()
         }
+    }
+
+    /// Whether any penalty changes anything.
+    pub fn penalised(&self) -> bool {
+        self.presence_penalty != 0.0
+            || self.frequency_penalty != 0.0
+            || self.repetition_penalty != 1.0
     }
 }
 
 impl Default for Sampling {
-    /// llama.cpp's CLI defaults.
+    /// llama.cpp's CLI defaults: no penalties.
     fn default() -> Self {
         Sampling {
             temperature: 0.8,
@@ -234,6 +263,11 @@ impl Default for Sampling {
             top_p: 0.95,
             min_p: 0.05,
             seed: 0xFFFF_FFFF,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            count_scope: PenaltyScope::Output,
+            repetition_penalty: 1.0,
+            repetition_scope: PenaltyScope::All,
         }
     }
 }

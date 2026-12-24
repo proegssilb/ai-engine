@@ -349,8 +349,9 @@ mod tests {
         let chat = r#""model":"local/x","messages":[{"role":"user","content":"hi"}]"#;
         let tool = r#""tools":[{"type":"function","function":{"name":"f","strict":true,"parameters":{"type":"object"}}}]"#;
         for (path, field) in [
-            ("/v1/chat/completions", r#""presence_penalty":0.5"#),
-            ("/v1/chat/completions", r#""frequency_penalty":-1"#),
+            ("/v1/chat/completions", r#""presence_penalty":2.5"#),
+            ("/v1/chat/completions", r#""frequency_penalty":-3"#),
+            ("/v1/chat/completions", r#""repetition_penalty":0"#),
             ("/v1/chat/completions", r#""logit_bias":{"5":-100}"#),
             ("/v1/chat/completions", r#""logprobs":true"#),
             ("/v1/chat/completions", r#""top_logprobs":3"#),
@@ -365,8 +366,9 @@ mod tests {
                 "/v1/chat/completions",
                 r#""response_format":{"type":"json_schema","json_schema":{"name":"n","schema":{"type":"string","pattern":"(?=a)"}}}"#,
             ),
-            ("/api/chat", r#""options":{"repeat_penalty":1.5}"#),
-            ("/api/chat", r#""options":{"presence_penalty":1}"#),
+            ("/api/chat", r#""options":{"repeat_penalty":-1}"#),
+            ("/api/chat", r#""options":{"presence_penalty":1e39}"#),
+            ("/api/chat", r#""options":{"repeat_last_n":"all"}"#),
             ("/api/chat", r#""logprobs":true"#),
             ("/api/chat", r#""format":{"not":{}}"#),
         ] {
@@ -420,6 +422,25 @@ mod tests {
         // far as looking the model up
         let (code, text) = post("/v1/chat/completions", format!("{{{chat},{tool}}}")).await;
         assert_eq!(code, 404, "strict under auto: {text}");
+        // penalties are followed
+        for (path, field) in [
+            (
+                "/v1/chat/completions",
+                r#""presence_penalty":2,"frequency_penalty":-2,"repetition_penalty":1.2"#,
+            ),
+            (
+                "/v1/chat/completions",
+                r#""presence_penalty":null,"repetition_penalty":null"#,
+            ),
+            (
+                "/api/chat",
+                r#""options":{"repeat_penalty":1.5,"presence_penalty":3,"frequency_penalty":1,"repeat_last_n":-1}"#,
+            ),
+            ("/api/chat", r#""options":{"repeat_penalty":0}"#),
+        ] {
+            let (code, text) = post(path, format!("{{{chat},{field}}}")).await;
+            assert_eq!(code, 404, "{path} {field} {text}");
+        }
         let harmless = r#""presence_penalty":0,"frequency_penalty":0.0,"logit_bias":{},"logprobs":false,"top_logprobs":0,"store":false,"metadata":{},"user":"u","service_tier":"auto","stream_options":{"include_usage":true},"parallel_tool_calls":true,"modalities":["text"],"tools":[{"type":"function","function":{"name":"f","strict":false}}]"#;
         let (code, text) = post("/v1/chat/completions", format!("{{{chat},{harmless}}}")).await;
         assert_eq!(code, 404, "{text}");
