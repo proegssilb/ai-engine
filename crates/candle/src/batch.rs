@@ -45,9 +45,9 @@
 //! # Recurrent state
 //!
 //! A model with recurrent layers (see [`crate::recurrent`]) also keeps state
-//! for each sequence, in slots allocated with the pool, and a snapshot of it
-//! (allocated when taken). KV blocks are bounded by the pool; the state is
-//! bounded by a count: at most [`max_state_seqs`] sequences are alive, which
+//! for each sequence, in slots allocated with the pool, and a few snapshots of
+//! it in host memory (allocated when taken). KV blocks are bounded by the pool;
+//! the state is bounded by a count: at most [`max_state_seqs`] sequences are alive, which
 //! is `max_batch` running ones plus `max_batch` retained ones
 //! ([`max_retained`]). Admission needs no extra check, because a request that
 //! runs takes the place of a running slot, and retaining a sequence past the
@@ -56,9 +56,13 @@
 //! the GPU cannot run out of state memory halfway through a step. A model
 //! without recurrent state has no cap on retained sequences, as before.
 //!
-//! Its snapshot is taken one token before the end of the prompt, which is the
+//! One snapshot is taken one token before the end of the prompt, which is the
 //! longest start a later prompt can reuse; so the last prompt token is a step
-//! of its own.
+//! of its own. A later prompt can also differ a few tokens before that (a
+//! cancelled reply followed by another message: the chat template's opening of
+//! the assistant's turn gives way to a user's turn). So another snapshot is
+//! taken where the last chunk of the prompt before that point starts, and that
+//! chunk is at least `MIN_TAIL` tokens where the step has room for it.
 //!
 //! # Timing
 //!
@@ -87,8 +91,10 @@
 //!
 //! The engine dies after all if [`MAX_OOM_IN_A_ROW`] steps in a row run out
 //! of memory, or [`MAX_OOM_WITHOUT_TOKEN`] steps with no token generated in
-//! between (prefills that succeed and fail in turn for ever). A new process
-//! gets the memory back.
+//! between, or a prefill in the smallest steps can't get past the same place
+//! ([`MAX_OOM_STUCK`]). A new process gets the memory back. So that a long
+//! prefill does get further each time, it keeps a snapshot of recurrent state
+//! every [`RECOVERY_SNAPSHOT`] tokens while steps are held small.
 //!
 //! A snapshot that cannot be taken is only logged: without one, more tokens
 //! are fed again later.
@@ -126,6 +132,12 @@ use std::time::{Duration, Instant};
 const MAX_OOM_IN_A_ROW: u32 = 4;
 /// Out-of-memory steps with no token generated between that kill the engine.
 const MAX_OOM_WITHOUT_TOKEN: u32 = 16;
+/// Failures of the smallest step, with one request, that came no further than
+/// an earlier one: this many kill the engine.
+const MAX_OOM_STUCK: u32 = 3;
+/// While steps are held small, a prefill keeps a snapshot of recurrent state
+/// every so many tokens, so that another failure doesn't send it to its start.
+const RECOVERY_SNAPSHOT: usize = 512;
 /// Tokens generated after a first out-of-memory step before the next step
 /// back towards whole batches and chunks, and the most after more of them.
 const RECOVERY_TOKENS: usize = 16;
@@ -176,6 +188,9 @@ struct Shared {
     /// Test hooks: how many of the next steps run out of memory, and whether
     /// the next snapshot fails.
     oom_faults: AtomicU32,
+    /// Test hook: `oom_faults` count only for steps that take a sequence past
+    /// this length.
+    oom_past: AtomicUsize,
     snapshot_fault: AtomicBool,
     opts: BatchOptions,
     n_vocab: usize,
@@ -203,11 +218,49 @@ pub fn max_retained(max_batch: usize) -> usize {
     max_batch
 }
 
-/// The most sequences that hold recurrent state (and a snapshot of it) at
+/// The most sequences that hold recurrent state (and snapshots of it) at
 /// once in a batcher of `max_batch`: the running ones and the retained ones.
 /// The memory report counts this many (`Allocated::recurrent_pool_bytes`).
 pub fn max_state_seqs(max_batch: usize) -> usize {
     max_batch.saturating_add(max_retained(max_batch))
+}
+
+/// How far before the end of a prompt the last chunk of its prefill should
+/// start, for the snapshot taken there (see the module docs).
+const MIN_TAIL: usize = 64;
+
+/// Where the prefill chunk that starts at `next` ends, with room for `room`
+/// tokens, on the way to the snapshot point `stop`: a chunk that would leave
+/// only a few tokens (fewer than [`MIN_TAIL`]) is cut to leave that many.
+pub(crate) fn chunk_end(next: usize, stop: usize, room: usize) -> usize {
+    let end = next.saturating_add(room).min(stop);
+    let cut = stop.saturating_sub(MIN_TAIL);
+    if end < stop && end > cut && cut > next {
+        cut
+    } else {
+        end
+    }
+}
+
+/// Whether a snapshot is wanted before the chunk from `next` to `end`, in a
+/// prefill that began at `from`, for a prompt that differs a little before the
+/// snapshot point `stop`: where the last chunk starts, if that is far enough
+/// from `stop` or the prefill began there, and else where [`chunk_end`] cut.
+fn wants_early_snapshot(from: usize, next: usize, end: usize, stop: usize) -> bool {
+    let cut = stop.saturating_sub(MIN_TAIL);
+    next > 0 && (next == cut || end >= stop && (next < cut || next == from))
+}
+
+/// Where the last of the chunks from `from` to `stop` starts.
+pub(crate) fn last_chunk_start(from: usize, stop: usize, room: usize) -> usize {
+    let mut at = from;
+    loop {
+        let end = chunk_end(at, stop, room);
+        if end >= stop {
+            return at;
+        }
+        at = end;
+    }
 }
 
 fn blocks_for(tokens: usize) -> usize {
@@ -240,6 +293,7 @@ impl Model {
             total_blocks,
             fault: AtomicU8::new(0),
             oom_faults: AtomicU32::new(0),
+            oom_past: AtomicUsize::new(0),
             snapshot_fault: AtomicBool::new(false),
             n_vocab: self.tokenizer().n_vocab(),
             opts,
@@ -257,6 +311,8 @@ impl Model {
             recovery: None,
             oom_in_a_row: 0,
             oom_without_token: 0,
+            oom_reach: 0,
+            oom_stuck: 0,
         };
         std::thread::Builder::new()
             .name("aie-candle-batcher".into())
@@ -280,6 +336,20 @@ impl Batcher {
     #[doc(hidden)]
     pub fn inject_oom(&self, n: u32) {
         self.shared.oom_faults.store(n, Ordering::SeqCst);
+    }
+
+    /// For tests: like [`inject_oom`](Self::inject_oom), for the next `n`
+    /// steps that take a sequence past `len` tokens.
+    #[doc(hidden)]
+    pub fn inject_oom_past(&self, len: usize, n: u32) {
+        self.shared.oom_past.store(len, Ordering::SeqCst);
+        self.inject_oom(n);
+    }
+
+    /// For tests: how many of the injected out-of-memory steps are left.
+    #[doc(hidden)]
+    pub fn oom_left(&self) -> u32 {
+        self.shared.oom_faults.load(Ordering::SeqCst)
     }
 
     /// For tests: make the next snapshot fail.
@@ -487,6 +557,10 @@ struct Scheduler {
     /// generated token.
     oom_in_a_row: u32,
     oom_without_token: u32,
+    /// How far the oldest request had come at the furthest failure of the
+    /// smallest step, and the failures since that came no further.
+    oom_reach: usize,
+    oom_stuck: u32,
 }
 
 impl Scheduler {
@@ -581,6 +655,11 @@ impl Scheduler {
             }
         }
         self.running = keep;
+        if !self.ending.is_empty() {
+            // another request may be the oldest now
+            self.oom_reach = 0;
+            self.oom_stuck = 0;
+        }
         if self.running.is_empty() {
             // whatever ran short of memory is gone
             self.recovery = None;
@@ -697,12 +776,11 @@ impl Scheduler {
                     let total = a.prompt.len() + a.out.len();
                     // a model with recurrent state stops one token short of
                     // the prompt's end, for a snapshot (see `step`)
-                    let stop = if has_state && next + 1 < a.prompt.len() {
-                        a.prompt.len() - 1
+                    let end = if has_state && next + 1 < a.prompt.len() {
+                        chunk_end(next, a.prompt.len() - 1, room)
                     } else {
-                        total
+                        (next + room).min(total)
                     };
-                    let end = (next + room).min(stop);
                     let tokens = a.prompt.iter().chain(&a.out);
                     Some(Feed {
                         tokens: tokens.skip(next).take(end - next).copied().collect(),
@@ -723,13 +801,33 @@ impl Scheduler {
             _ => {}
         }
         let oom = &self.shared.oom_faults;
-        if oom
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
+        let past = self.shared.oom_past.load(Ordering::SeqCst);
+        let longest = self
+            .running
+            .iter()
+            .zip(&feeds)
+            .filter_map(|(a, f)| Some(a.seq.len() + f.as_ref()?.tokens.len()));
+        if longest.max() > Some(past)
+            && oom
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
         {
             self.pool.fail_next_step();
         }
         let t0 = Instant::now();
+        // a little before the snapshot point: a later prompt that differs
+        // before that point goes back to here
+        if self.has_state {
+            for (a, f) in self.running.iter_mut().zip(&feeds) {
+                if let (Phase::Prefill { next }, Some(f)) = (&a.phase, f)
+                    && let stop = a.prompt.len() - 1
+                    && wants_early_snapshot(a.reused, *next, next + f.tokens.len(), stop)
+                    && *next < stop
+                {
+                    self.pool.try_snapshot(&mut a.seq);
+                }
+            }
+        }
         let mut work: Vec<_> = self
             .running
             .iter_mut()
@@ -765,6 +863,14 @@ impl Scheduler {
             {
                 snapshot(&mut self.pool, &self.shared, &mut self.running[i].seq);
             }
+            // held small: keep what a long prefill has done
+            if self.has_state && self.recovery.is_some() && f.tokens.len() > 1 {
+                let seq = &mut self.running[i].seq;
+                let last = self.pool.last_snapshot(seq);
+                if seq.len() >= last + RECOVERY_SNAPSHOT {
+                    self.pool.try_snapshot(seq);
+                }
+            }
             let l = logits.next().expect("one result per sequence");
             let a = &mut self.running[i];
             let before = a.out.len();
@@ -773,6 +879,7 @@ impl Scheduler {
         }
         if generated > 0 {
             self.oom_without_token = 0;
+            self.oom_stuck = 0;
             let full = self.shared.opts.step_tokens;
             self.recovery = self
                 .recovery
@@ -789,7 +896,25 @@ impl Scheduler {
     fn recover(&mut self, e: Error, feeds: &[Option<Feed>]) -> Result<()> {
         self.oom_in_a_row += 1;
         self.oom_without_token += 1;
-        if self.oom_in_a_row >= MAX_OOM_IN_A_ROW || self.oom_without_token >= MAX_OOM_WITHOUT_TOKEN
+        let floor = MIN_RECOVERY_CHUNK.min(self.shared.opts.step_tokens);
+        if let Some(r) = &self.recovery
+            && r.alone
+            && r.step_tokens <= floor
+            && let Some(Active {
+                phase: Phase::Prefill { next },
+                ..
+            }) = self.running.first()
+        {
+            if *next > self.oom_reach {
+                self.oom_reach = *next;
+                self.oom_stuck = 0;
+            } else {
+                self.oom_stuck += 1;
+            }
+        }
+        if self.oom_in_a_row >= MAX_OOM_IN_A_ROW
+            || self.oom_without_token >= MAX_OOM_WITHOUT_TOKEN
+            || self.oom_stuck >= MAX_OOM_STUCK
         {
             return Err(e);
         }
@@ -852,7 +977,7 @@ impl Scheduler {
             if let Some(mut old) = self.retained.insert(key, entry) {
                 self.pool.release(&mut old.seq);
             }
-            // each retained sequence holds state and a snapshot: keep few
+            // each retained sequence holds state and snapshots: keep few
             while self.has_state && self.retained.len() > max_retained(self.shared.opts.max_batch) {
                 let oldest = self
                     .retained
@@ -992,5 +1117,46 @@ mod tests {
         assert_eq!(r.after_tokens(32, full), None);
         // a step below the floor stays as it is
         assert_eq!(Recovery::after_failure(None, 8).step_tokens, 8);
+    }
+
+    #[test]
+    fn a_chunk_that_would_leave_a_short_tail_is_cut() {
+        // far from the stop point, and reaching it
+        assert_eq!(chunk_end(0, 5000, 1024), 1024);
+        assert_eq!(chunk_end(4000, 5000, 1024), 5000);
+        // would leave 1 to 63 tokens
+        assert_eq!(chunk_end(0, 1025, 1024), 961);
+        assert_eq!(chunk_end(0, 1087, 1024), 1023);
+        // would leave 64
+        assert_eq!(chunk_end(0, 1088, 1024), 1024);
+        // cutting would leave nothing of the chunk
+        assert_eq!(chunk_end(961, 1025, 8), 969);
+        assert_eq!(chunk_end(0, 60, 8), 8);
+        assert_eq!(last_chunk_start(0, 1025, 1024), 961);
+        assert_eq!(last_chunk_start(7, 40, 1024), 7);
+    }
+
+    #[test]
+    fn one_early_snapshot_far_enough_from_the_end_whatever_the_room() {
+        for (from, stop, room, want) in [
+            (0, 5000, 1024, vec![4096]),
+            (0, 1025, 1024, vec![961]),
+            // a decoding request leaves less room than the tail
+            (0, 999, 63, vec![935]),
+            (0, 999, 10, vec![935]),
+            // continues a finished reply near the end
+            (980, 999, 1024, vec![980]),
+            (0, 30, 1024, vec![]),
+        ] {
+            let (mut next, mut taken) = (from, Vec::new());
+            while next < stop {
+                let end = chunk_end(next, stop, room);
+                if wants_early_snapshot(from, next, end, stop) {
+                    taken.push(next);
+                }
+                next = end;
+            }
+            assert_eq!(taken, want, "from {from} to {stop}, room {room}");
+        }
     }
 }

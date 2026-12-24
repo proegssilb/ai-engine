@@ -168,6 +168,7 @@ async fn a_worker_killed_mid_stream_gives_an_error_event() {
             1,
             "{path}: one error:\n{end}"
         );
+        assert!(end.contains("process stopped before"), "{path}: {end}");
         match path {
             "/api/chat" => assert!(error["error"].is_string(), "{error}"),
             "/v1/messages" => {

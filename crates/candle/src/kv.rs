@@ -162,11 +162,13 @@ pub struct BlockPool {
     /// model that has none).
     state: StateSlabs,
     /// How many copies of a sequence's whole state are alive: one for each
-    /// sequence that has state, one more for each that has a snapshot.
+    /// sequence that has state, one more for each snapshot it has.
     state_copies: u64,
     /// Test hooks: fail the next step after its work, or the next snapshot.
     pub(crate) fail_after_step: bool,
     pub(crate) fail_snapshot: bool,
+    /// A failed optional snapshot was logged.
+    snapshot_failed: bool,
 }
 
 impl BlockPool {
@@ -242,6 +244,7 @@ impl BlockPool {
             state_copies: 0,
             fail_after_step: false,
             fail_snapshot: false,
+            snapshot_failed: false,
         })
     }
 
@@ -326,16 +329,13 @@ impl BlockPool {
 
     /// How many positions of `seq` [`truncate`](Self::truncate) would keep
     /// if asked for `n`: `n` (or the length, if shorter), except that a
-    /// sequence with recurrent state can only go back to its snapshot (see
-    /// [`crate::recurrent`]). That is the snapshot's length if it is not past
-    /// `n`, and 0 (start over) if there is none.
+    /// sequence with recurrent state can only go back to a snapshot (see
+    /// [`crate::recurrent`]). That is the longest one not past `n`, and 0
+    /// (start over) if there is none.
     pub fn reusable_len(&self, seq: &SeqKv, n: usize) -> usize {
         let n = n.min(seq.len);
         match &seq.state {
-            Some(st) if n < st.len => match &st.snapshot {
-                Some(snap) if snap.len <= n => snap.len,
-                _ => 0,
-            },
+            Some(st) if n < st.len => st.snapshot_lens().rev().find(|&l| l <= n).unwrap_or(0),
             _ => n,
         }
     }
@@ -365,18 +365,19 @@ impl BlockPool {
     ///
     /// The live recurrent state can't be trusted then, whatever length it
     /// says it is at (so [`truncate`](Self::truncate) won't do): it is
-    /// restored from the snapshot, if there is one at or before `len`, and
-    /// dropped (length 0) otherwise. The snapshot is kept. Keys and values
+    /// restored from the longest snapshot at or before `len`, if there is one,
+    /// and dropped (length 0) otherwise. The snapshot is kept. Keys and values
     /// before `len` were not touched by the step.
     pub(crate) fn roll_back_dirty(&mut self, seq: &mut SeqKv, len: usize) -> usize {
         if !self.has_state() {
             return self.truncate(seq, len);
         }
         let restored = seq.state.as_mut().and_then(|st| {
-            let snap = st.snapshot.take_if(|s| s.len <= len)?;
-            let ok = st.restore(&snap).is_ok();
-            let at = snap.len;
-            st.snapshot = Some(snap);
+            let at = st.snapshot_lens().rev().find(|&l| l <= len)?;
+            let before = st.n_snapshots();
+            let ok = st.restore(at).is_ok();
+            // (there should be none longer, but a restore drops them)
+            self.state_copies -= (before - st.n_snapshots()) as u64;
             ok.then_some(at)
         });
         match restored {
@@ -403,8 +404,8 @@ impl BlockPool {
     }
 
     /// Put the state of `seq` back at `kept` positions, which
-    /// [`reusable_len`](Self::reusable_len) chose: the snapshot's length
-    /// (the snapshot is copied into the sequence's slot and used up), or 0
+    /// [`reusable_len`](Self::reusable_len) chose: a snapshot's length
+    /// (the snapshot is copied into the sequence's slot and stays), or 0
     /// (state dropped, to be made again, zeroed, by the next step). Returns
     /// where the sequence ends up: 0 if the copy back failed.
     fn roll_back_state(&mut self, seq: &mut SeqKv, kept: usize) -> usize {
@@ -414,20 +415,21 @@ impl BlockPool {
         if kept >= st.len {
             return kept;
         }
-        if let Some(snap) = st.snapshot.take_if(|s| s.len == kept) {
-            self.state_copies -= 1; // the snapshot is used up
-            if st.restore(&snap).is_ok() {
-                return kept;
-            }
+        let before = st.n_snapshots();
+        let restored = st.restore(kept).is_ok();
+        // the longer snapshots are gone, also if the copy failed
+        self.state_copies -= (before - st.n_snapshots()) as u64;
+        if restored {
+            return kept;
         }
         self.drop_state(seq);
         0
     }
 
-    /// Free the recurrent state of `seq`, snapshot included.
+    /// Free the recurrent state of `seq`, snapshots included.
     fn drop_state(&mut self, seq: &mut SeqKv) {
         if let Some(st) = seq.state.take() {
-            self.state_copies -= 1 + u64::from(st.snapshot.is_some());
+            self.state_copies -= 1 + st.n_snapshots() as u64;
         }
     }
 
@@ -458,9 +460,12 @@ impl BlockPool {
     }
 
     /// Keep a copy of the recurrent state of `seq` as it is now, for
-    /// [`truncate`](Self::truncate) to go back to. Replaces the previous
-    /// snapshot (a sequence has one). Does nothing for a model without
-    /// recurrent state, or a sequence that has not run.
+    /// [`truncate`](Self::truncate) to go back to. Replaces one at the same
+    /// length; a sequence holds at most [`MAX_SNAPSHOTS`], the shortest goes
+    /// first. Does nothing for a model without recurrent state, or a
+    /// sequence that has not run.
+    ///
+    /// [`MAX_SNAPSHOTS`]: crate::recurrent::MAX_SNAPSHOTS
     pub fn snapshot(&mut self, seq: &mut SeqKv) -> Result<()> {
         let Some(st) = seq.state.as_mut() else {
             return Ok(());
@@ -468,17 +473,33 @@ impl BlockPool {
         if std::mem::take(&mut self.fail_snapshot) {
             return Err(Error::msg("injected snapshot failure"));
         }
-        let snap = st.copy()?;
-        if st.snapshot.replace(snap).is_none() {
-            self.state_copies += 1;
-        }
+        let before = st.n_snapshots();
+        st.snapshot()?;
+        self.state_copies += (st.n_snapshots() - before) as u64;
         Ok(())
     }
 
-    /// The length at which `seq` has a snapshot, if it does.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn snapshot_len(&self, seq: &SeqKv) -> Option<usize> {
-        seq.state.as_ref()?.snapshot.as_ref().map(|s| s.len)
+    /// [`snapshot`](Self::snapshot) where a later request can do without it:
+    /// nothing if there is one at this length, and a failure is only logged
+    /// (once per pool).
+    pub(crate) fn try_snapshot(&mut self, seq: &mut SeqKv) {
+        let len = seq.len;
+        if self.snapshot_lens(seq).contains(&len) {
+            return;
+        }
+        if let Err(e) = self.snapshot(seq)
+            && !self.snapshot_failed
+        {
+            self.snapshot_failed = true;
+            eprintln!("aie-candle: no snapshot of the recurrent state at {len} tokens: {e}");
+        }
+    }
+
+    /// The lengths at which `seq` has snapshots, shortest first.
+    pub fn snapshot_lens(&self, seq: &SeqKv) -> Vec<usize> {
+        seq.state
+            .as_ref()
+            .map_or_else(Vec::new, |st| st.snapshot_lens().collect())
     }
 
     /// A copy of the buffer `name` of `layer`'s state of `seq`, flat

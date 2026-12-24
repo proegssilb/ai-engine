@@ -413,6 +413,9 @@ impl Daemon {
     }
 }
 
+/// The error for a reply whose worker went away.
+const CUT_OFF: &str = "the model process stopped before the reply was finished; try again";
+
 /// A worker's event stream that keeps the worker leased until it ends. One
 /// that ends with neither `Done` nor an error gets an error, so that no API
 /// passes a cut-off reply for a whole one. Nothing follows an error.
@@ -456,7 +459,14 @@ where
             self.finish();
             return std::task::Poll::Ready(None);
         }
-        let r = std::pin::Pin::new(&mut self.inner).poll_next(cx);
+        let mut r = std::pin::Pin::new(&mut self.inner).poll_next(cx);
+        if let std::task::Poll::Ready(Some(Err(s))) = &mut r
+            && std::error::Error::source(s).is_some()
+        {
+            // the connection broke; how (`h2 protocol error: ...`) says
+            // nothing to a client
+            *s = tonic::Status::internal(CUT_OFF);
+        }
         match &r {
             std::task::Poll::Ready(Some(Ok(e))) => {
                 self.answered |= matches!(e.event, Some(Event::Done(_)));
@@ -468,9 +478,7 @@ where
             std::task::Poll::Ready(None) => {
                 self.finish();
                 if !std::mem::replace(&mut self.answered, true) {
-                    return std::task::Poll::Ready(Some(Err(tonic::Status::internal(
-                        "the worker stopped before the reply was finished",
-                    ))));
+                    return std::task::Poll::Ready(Some(Err(tonic::Status::internal(CUT_OFF))));
                 }
             }
             std::task::Poll::Pending => {}

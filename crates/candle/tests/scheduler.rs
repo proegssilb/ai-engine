@@ -1041,3 +1041,34 @@ fn a_failed_snapshot_costs_nothing_but_reuse() {
     let again = submit(&engine, s).wait().unwrap();
     assert_eq!((again.reused_tokens, again.tokens), (0, first.tokens));
 }
+
+/// A long prompt that runs out of memory at one length: it goes on from where
+/// it was once there is memory, and is given up soon if there never is.
+#[test]
+fn a_prefill_stuck_for_memory_keeps_its_progress_and_is_given_up_soon() {
+    let _serial = serial();
+    for (name, model) in oom_models() {
+        let opts = || BatchOptions {
+            max_batch: 1,
+            kv_tokens: 1600,
+            step_tokens: 128,
+            n_ctx: 1600,
+        };
+        let p = prompt(&model, 1400, 5);
+        let engine = model.batcher(opts()).unwrap();
+        engine.inject_oom_past(1100, 3);
+        let got = submit(&engine, spec(p.clone(), 6)).wait().unwrap();
+        assert_eq!(engine.oom_left(), 0, "{name}");
+        let calm = model.batcher(opts()).unwrap();
+        let want = submit(&calm, spec(p.clone(), 6)).wait().unwrap();
+        assert_eq!(got.tokens, want.tokens, "{name}");
+
+        engine.inject_oom_past(1100, 100);
+        let mut s = spec(prompt(&model, 1400, 6), 6);
+        s.key = Some(9);
+        assert!(submit(&engine, s).wait().is_err(), "{name}");
+        assert!(engine.failed().is_some(), "{name}");
+        // once at 128, then at 64: the first, and three no further
+        assert_eq!(engine.oom_left(), 95, "{name}");
+    }
+}
