@@ -415,7 +415,7 @@ impl Scheduler {
                 inbox = sh.wake.wait(inbox).unwrap_or_else(|e| e.into_inner());
             }
         }
-        self.waiting.extend(inbox.queue.drain(..));
+        self.waiting.append(&mut inbox.queue);
         !(inbox.closed && self.running.is_empty() && self.waiting.is_empty())
     }
 
