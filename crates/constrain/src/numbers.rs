@@ -150,7 +150,8 @@ impl Bounds {
             a <= b && ceil(a, step) <= b
         };
         if d.int == 0 {
-            return lo <= hi;
+            // a "-" alone: some digit must be able to follow
+            return (b'0'..=b'9').any(|b| self.step(*d, b).is_some());
         }
         let int = u32::from(d.int);
         if let Some(n) = d.fraction {

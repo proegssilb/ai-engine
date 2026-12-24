@@ -600,6 +600,7 @@ fn pieces() -> Vec<Vec<u8>> {
         "_call>",
         "_call>\n",
         "_call>x",
+        "_call>{",
         "</",
         "parameter",
         ">\n",
@@ -755,8 +756,8 @@ fn a_call_the_model_chooses_is_held_and_the_answer_goes_on() {
         }
         // and inside a call only what keeps the schema
         c.accept(id(&p, "<tool_call>"));
-        assert!(c.active() && !c.allows(id(&p, "<eos>")) && !c.allows(id(&p, "a")));
         write(&mut c, &p, &bad[..bad.len() - 1]);
+        assert!(c.active() && !c.allows(id(&p, "<eos>")));
         assert!(!c.allows(Token::from(b'b')) && c.allows(Token::from(b'a')));
     }
 }
@@ -769,12 +770,13 @@ fn a_call_tag_spelled_out_in_parts_is_held_too() {
     c.accept(id(&p, "<tool"));
     assert!(c.active());
     // what would complete the tag and not go on as a call is refused
-    assert!(!c.allows(id(&p, "_call>x")) && c.allows(id(&p, "_call>\n")));
-    assert!(!c.allowed().contains(&id(&p, "_call>x")));
+    assert!(!c.allows(id(&p, "_call>{")) && c.allows(id(&p, "_call>\n")));
+    assert!(!c.allowed().contains(&id(&p, "_call>{")));
     // anything else is still free
     assert!(c.allows(id(&p, "ab")) && c.allows(id(&p, "<eos>")));
     c.accept(id(&p, "_call>"));
-    assert!(c.active() && !c.allows(id(&p, "x")) && c.allows(Token::from(b'\n')));
+    write(&mut c, &p, "\n{");
+    assert!(c.active() && !c.allows(id(&p, "x")) && !c.allows(id(&p, "<eos>")));
 }
 
 #[test]
@@ -822,8 +824,13 @@ fn random_strict_calls_are_valid() {
                 grammar.clone(),
                 Start::Answer { may_think: false },
             );
+            let opening = match syntax {
+                CallSyntax::Json => "<tool_call>\n{",
+                CallSyntax::Xml => "<tool_call>\n<function=",
+            };
             c.accept(id(&p, "<tool_call>"));
-            let mut text = String::from("<tool_call>").into_bytes();
+            write(&mut c, &p, &opening["<tool_call>".len()..]);
+            let mut text = opening.as_bytes().to_vec();
             for _ in 0..600 {
                 if !c.active() {
                     break;
@@ -885,5 +892,339 @@ fn random_strict_calls_are_valid() {
             checked += 1;
         }
         assert!(checked > 20, "{syntax:?}: only {checked}");
+    }
+}
+
+#[test]
+fn untyped_xml_parameters_are_free_text() {
+    let parameters = json!({ "type": "object", "required": ["a"], "properties": {
+        "a": {}, "b": { "description": "d" }, "c": true,
+        "d": { "anyOf": [{ "type": "string" }, {}] } } });
+    for strict in [false, true] {
+        let tools = [Tool {
+            name: "f",
+            parameters: &parameters,
+            strict,
+        }];
+        let grammar = Schema::tool_calls(CallSyntax::Xml, &tools, false).unwrap();
+        let whole = |params: &[(&str, &str)]| {
+            let mut m = Matcher::new(grammar.clone());
+            m.advance(xml_call("f", params).as_bytes()) && m.complete()
+        };
+        // optional ones skipped, and written
+        assert!(whole(&[("a", "x")]));
+        assert!(whole(&[("a", "1"), ("b", "<i>"), ("c", "{}"), ("d", "y")]));
+        // the required one is not
+        assert!(!whole(&[("b", "x")]));
+    }
+}
+
+#[test]
+fn a_minus_is_taken_only_if_a_digit_can_follow() {
+    let schema = |minimum: i32| json!({ "type": "integer", "minimum": minimum, "maximum": 100, "multipleOf": 10 });
+    check(schema(-5), &["0", "10", "100"], &["-0", "-10"]);
+    let mut m = Matcher::new(Schema::new(&schema(-5)).unwrap());
+    assert!(!m.advance(b"-"));
+    check(schema(-10), &["-10", "0"], &["-20"]);
+}
+
+#[test]
+fn a_call_tag_only_mentioned_is_not_held() {
+    let (v, p) = vocab();
+    for (syntax, call) in [
+        (CallSyntax::Json, "\n{\"name\": "),
+        (CallSyntax::Xml, "\n<function="),
+    ] {
+        let new = || {
+            TokenConstraint::strict_calls(
+                v.clone(),
+                strict_grammar(syntax),
+                Start::Answer { may_think: false },
+            )
+        };
+        let mut c = new();
+        for mention in ["<tool_call> tags", "<tool_call>\n<b>", "<tool_call></"] {
+            write(&mut c, &p, mention);
+            assert!(!c.active(), "{mention}");
+            assert!(c.allows(id(&p, "a")) && c.allows(id(&p, "<eos>")));
+        }
+        // and a call after mentions is still held
+        write(&mut c, &p, "<tool_call>");
+        write(&mut c, &p, call);
+        assert!(c.active() && !c.allows(id(&p, "<eos>")));
+        // what the parser would read as a call, but the grammar doesn't take
+        for space in ["", " ", "\n\n\n\n\n", "\u{a0}"] {
+            let mut c = new();
+            write(&mut c, &p, "<tool_call>");
+            for b in space.bytes() {
+                c.accept(Token::from(b));
+            }
+            assert!(!c.allows(Token::from(b'{')), "{space:?}");
+            assert!(c.allows(id(&p, "a")) && c.allows(id(&p, "<eos>")));
+        }
+    }
+}
+
+/// A schema of a few random keywords; some can't be satisfied.
+fn random_schema(seed: &mut u64, depth: usize) -> Value {
+    fn pick(seed: &mut u64, from: Value) -> Value {
+        let from = from.as_array().unwrap();
+        from[next(seed) % from.len()].clone()
+    }
+    let kinds = if depth < 2 { 9 } else { 6 };
+    let mut s = serde_json::Map::new();
+    let maybe = |s: &mut serde_json::Map<String, Value>, seed: &mut u64, k: &str, v: Value| {
+        if next(seed).is_multiple_of(2) {
+            s.insert(k.into(), pick(seed, v));
+        }
+    };
+    match next(seed) % kinds {
+        kind @ (0 | 1) => {
+            let integer = kind == 0;
+            s.insert(
+                "type".into(),
+                json!(if integer { "integer" } else { "number" }),
+            );
+            let limits = json!([
+                -100, -11, -10, -5, -1, -0.5, 0, 0.001, 0.5, 1, 5, 9, 10, 11, 99, 100, 1e15, 1e18
+            ]);
+            for k in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
+                if next(seed).is_multiple_of(2) {
+                    maybe(&mut s, seed, k, limits.clone());
+                }
+            }
+            if integer {
+                maybe(&mut s, seed, "multipleOf", json!([1, 3, 7, 10, 25, 1000]));
+            }
+        }
+        2 => {
+            s.insert("type".into(), json!("string"));
+            let patterns = json!([
+                "^a+$",
+                "^(ab)*c$",
+                "b",
+                "^[0-9]{2,3}$",
+                "^é|😀$",
+                "^\"\\\\$",
+                "^a\nb$",
+                "^x{3}$"
+            ]);
+            maybe(&mut s, seed, "pattern", patterns);
+            maybe(&mut s, seed, "minLength", json!([0, 1, 2, 3, 5]));
+            maybe(&mut s, seed, "maxLength", json!([0, 1, 2, 3, 5, 9]));
+            if next(seed).is_multiple_of(5) {
+                maybe(
+                    &mut s,
+                    seed,
+                    "format",
+                    json!(["date", "ipv4", "email", "duration"]),
+                );
+            }
+        }
+        3 => return pick(seed, json!([{}, true, false, { "description": "d" }])),
+        4 => {
+            return pick(
+                seed,
+                json!([{ "enum": [1, 10, 100, "1", null] }, { "const": "a\u{1}" }]),
+            );
+        }
+        5 => {
+            return pick(
+                seed,
+                json!([{ "type": "boolean" }, { "type": ["null", "integer"] }]),
+            );
+        }
+        6 => {
+            s.insert("type".into(), json!("array"));
+            s.insert("items".into(), random_schema(seed, depth + 1));
+            maybe(&mut s, seed, "minItems", json!([0, 1, 2]));
+            maybe(&mut s, seed, "maxItems", json!([0, 1, 2, 3]));
+        }
+        7 => {
+            let list = [
+                random_schema(seed, depth + 1),
+                random_schema(seed, depth + 1),
+            ];
+            s.insert("anyOf".into(), json!(list));
+        }
+        _ => return random_object(seed, depth),
+    }
+    Value::Object(s)
+}
+
+fn random_object(seed: &mut u64, depth: usize) -> Value {
+    let mut properties = serde_json::Map::new();
+    let mut required = Vec::new();
+    for name in ["a", "ab", "c\u{1}", "d\"/"] {
+        if next(seed).is_multiple_of(3) {
+            properties.insert(name.into(), random_schema(seed, depth + 1));
+            if next(seed).is_multiple_of(2) {
+                required.push(name);
+            }
+        }
+    }
+    let mut s = json!({ "type": "object", "properties": properties, "required": required });
+    match next(seed) % 3 {
+        0 => s["additionalProperties"] = json!(false),
+        1 => s["additionalProperties"] = random_schema(seed, depth + 1),
+        _ => {}
+    }
+    s
+}
+
+/// A state without what a number's value or a character half read is: the
+/// search tries only so many of each, not all the numbers there are.
+fn shape_of(state: &str) -> String {
+    let mut shape = state.to_string();
+    for field in ["value: ", "code: "] {
+        let mut parts = shape.split(field);
+        let mut without = parts.next().unwrap_or("").to_string();
+        for p in parts {
+            without.push_str(p.trim_start_matches(|c: char| c.is_ascii_digit()));
+        }
+        shape = without;
+    }
+    shape
+}
+
+/// Whether some bytes finish the value: a search of the states, trying first
+/// what closes things.
+fn can_finish(from: &Matcher) -> bool {
+    let mut order: Vec<u8> = b"}]\"\n</>:, {[0123456789.-".to_vec();
+    let rest = 0..=255u8;
+    order.extend(rest.filter(|b| !order.contains(b)).collect::<Vec<_>>());
+    let mut seen = std::collections::HashSet::new();
+    let mut shapes = std::collections::HashMap::new();
+    let mut todo = vec![from.clone()];
+    while let Some(m) = todo.pop() {
+        if m.complete() {
+            return true;
+        }
+        let state = format!("{:?}", m.states());
+        if m.depth() > from.depth() + 10 || !seen.insert(state.clone()) {
+            continue;
+        }
+        let tried = shapes.entry(shape_of(&state)).or_insert(0);
+        *tried += 1;
+        if *tried > 40 {
+            continue;
+        }
+        assert!(
+            seen.len() < 50_000,
+            "the search gave up: {:?}",
+            from.states()
+        );
+        // the characters some patterns here need, whole: a search byte by
+        // byte would be lost among all the others
+        for c in ["é", "😀"] {
+            let mut n = m.clone();
+            if m.worth_trying(c.as_bytes()[0]) && n.advance(c.as_bytes()) {
+                todo.push(n);
+            }
+        }
+        // the last pushed is tried first
+        for &b in order.iter().rev() {
+            let mut n = m.clone();
+            if m.worth_trying(b) && n.advance(&[b]) {
+                todo.push(n);
+            }
+        }
+    }
+    false
+}
+
+/// Whatever byte is taken, the value can still be finished.
+#[test]
+fn every_state_reached_can_be_finished() {
+    let mut seed = 5;
+    let mut grammars = 0;
+    for round in 0..900 {
+        let grammar = match round % 3 {
+            0 => Schema::new(&random_schema(&mut seed, 0)),
+            n => {
+                let syntax = if n == 1 {
+                    CallSyntax::Json
+                } else {
+                    CallSyntax::Xml
+                };
+                let parameters = random_object(&mut seed, 0);
+                let tools = [Tool {
+                    name: "f",
+                    parameters: &parameters,
+                    strict: next(&mut seed).is_multiple_of(2),
+                }];
+                Schema::tool_calls(syntax, &tools, next(&mut seed).is_multiple_of(2))
+            }
+        };
+        let Ok(grammar) = grammar else {
+            continue;
+        };
+        grammars += 1;
+        // a state that can't be finished leads only to others that can't,
+        // so it is enough to look at where each walk ends
+        for _ in 0..3 {
+            let mut m = Matcher::new(grammar.clone());
+            let mut text = Vec::new();
+            let length = next(&mut seed) % 120;
+            while text.len() < length {
+                let taken: Vec<u8> = (0..=255).filter(|&b| m.clone().advance(&[b])).collect();
+                if taken.is_empty() || (m.complete() && next(&mut seed).is_multiple_of(3)) {
+                    break;
+                }
+                let b = taken[next(&mut seed) % taken.len()];
+                m.advance(&[b]);
+                text.push(b);
+            }
+            assert!(
+                can_finish(&m),
+                "round {round}: {:?} after {:?}\n{grammar:?}",
+                m.states(),
+                String::from_utf8_lossy(&text)
+            );
+        }
+    }
+    assert!(grammars > 400, "only {grammars}");
+}
+
+/// Every start of a number that is taken, for many small bounds.
+#[test]
+fn every_start_of_a_bounded_number_can_be_finished() {
+    let ends = [
+        -100.0, -11.0, -5.0, -1.0, -0.5, 0.0, 0.5, 1.0, 5.0, 10.0, 99.0,
+    ];
+    for (integer, multiple) in [(false, 1), (true, 1), (true, 3), (true, 10), (true, 25)] {
+        for lo in ends {
+            for hi in ends.into_iter().filter(|&hi| hi >= lo) {
+                for exclusive in [false, true] {
+                    let mut schema = json!({ "type": if integer { "integer" } else { "number" } });
+                    let (min, max) = if exclusive {
+                        ("exclusiveMinimum", "exclusiveMaximum")
+                    } else {
+                        ("minimum", "maximum")
+                    };
+                    schema[min] = json!(lo);
+                    schema[max] = json!(hi);
+                    if integer {
+                        schema["multipleOf"] = json!(multiple);
+                    }
+                    let Ok(compiled) = Schema::new(&schema) else {
+                        continue;
+                    };
+                    let mut starts = vec![(Matcher::new(compiled), String::new())];
+                    while let Some((m, text)) = starts.pop() {
+                        assert!(can_finish(&m), "{schema} after {text:?}");
+                        if text.len() == 4 {
+                            continue;
+                        }
+                        for c in "-.0123456789".chars() {
+                            let mut n = m.clone();
+                            if n.advance(&[c as u8]) {
+                                starts.push((n, format!("{text}{c}")));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -214,12 +214,17 @@ fn value<'a>(b: &mut Builder<'a>, p: &'a Value) -> Result<Option<NodeId>, String
     let (nullable, strings) = match xml::shape(b.root, p) {
         Shape::Json => return b.node(p, "#").map(Some),
         Shape::Mixed => return Ok(None),
-        Shape::Text { nullable, strings } => (nullable, strings),
+        Shape::Any => (false, None),
+        Shape::Text { nullable, strings } => (nullable, Some(strings)),
     };
     // the schema as a whole must be one that can be enforced
     let mark = b.mark();
     b.node(p, "#")?;
     b.rollback(mark);
+    // nothing says what it is: free text
+    let Some(strings) = strings else {
+        return Ok(None);
+    };
     let mut kinds = Vec::new();
     for leaf in strings {
         let rule = b.string_rule(leaf, "#")?;

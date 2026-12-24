@@ -716,7 +716,14 @@ mod constrained_tests {
             let mut logits = random(&mut rng, p.len());
             logits[open] = 100.0;
             assert_eq!(sampler.next(&logits, Some(&mut c)), Some(open as Token));
-            let mut text = Vec::new();
+            // and starts the call, which holds it from here
+            for b in b"\n{" {
+                let mut logits = random(&mut rng, p.len());
+                let t = Token::from(*b) + 1;
+                logits[t as usize] = 100.0;
+                assert_eq!(sampler.next(&logits, Some(&mut c)), Some(t));
+            }
+            let mut text = b"{".to_vec();
             loop {
                 let mut logits = random(&mut rng, p.len());
                 logits[close] = 100.0;

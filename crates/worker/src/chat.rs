@@ -808,6 +808,13 @@ impl Parser {
         self.held.push_str(text);
         let mut out = Vec::new();
         loop {
+            // a tag that no call follows is only mentioned: it is text, and
+            // what comes after it is read as any other. The constraint on
+            // `strict` calls reads it the same way.
+            if self.state == State::Call && !starts_a_call(&self.held) {
+                self.state = State::Content;
+                self.push_out(&mut out, CALL_OPEN);
+            }
             let tags = self.tags();
             let found = tags
                 .iter()
@@ -1269,6 +1276,9 @@ mod tests {
         assert_eq!(cut(&["ok <tool_c"]), ("ok ".into(), 0));
         // an answer that only mentions the tag is kept
         assert_eq!(cut(&["see <tool_call> tags"]).0, "see <tool_call> tags");
+        // a call after a mention is still a call
+        let text = format!("see <tool_call> tags. {whole}");
+        assert_eq!(cut(&[&text]), ("see <tool_call> tags. ".into(), 1));
     }
 
     #[test]

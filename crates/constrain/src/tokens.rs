@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use aie_backend::{Constraint, Token};
 
-use crate::calls::{CALL_CLOSE, CALL_OPEN};
+use crate::calls::{CALL_CLOSE, CALL_OPEN, FUNCTION_OPEN};
 use crate::matcher::{Matcher, State, step_all, takes_any_text};
 use crate::schema::Schema;
 
@@ -125,8 +125,9 @@ enum Phase {
     Answer,
     /// A tool call: not constrained.
     Call,
-    /// Free answer, watched for the tool call tag: what follows it is held
-    /// to the call grammar.
+    /// Free answer, watched for the start of a tool call (the tag, then
+    /// what the output parser reads as a call): it is held to the call
+    /// grammar.
     Open,
 }
 
@@ -209,7 +210,7 @@ impl TokenConstraint {
         self
     }
 
-    /// The call tag has just been written: hold the rest of the call.
+    /// A call has just been started: hold the rest of the call.
     fn enter_call(&mut self, rest: &[u8]) {
         let Some(calls) = &self.calls else {
             self.phase = Phase::Call;
@@ -255,13 +256,31 @@ impl TokenConstraint {
             }
             self.begun = !text.is_empty() && !THINK_OPEN.starts_with(text);
         }
-        if let Some(at) = find(&self.tail, CALL_OPEN.as_bytes()) {
-            let rest = self.tail[at + CALL_OPEN.len()..].to_vec();
-            self.enter_call(&rest);
-        } else {
-            // whitespace before `<think>` doesn't matter
-            let keep = self.tail.len().saturating_sub(CALL_OPEN.len() - 1);
-            self.tail.drain(..keep);
+        match find_call(&self.tail) {
+            Found::Call(at) => {
+                let rest = self.tail[at..].to_vec();
+                self.enter_call(&rest);
+            }
+            // the tag, and not yet enough to say what it is: keep both
+            Found::Maybe(at) => {
+                let mut rest = self.tail.split_off(at);
+                // the grammar takes one newline there, so a longer run of
+                // whitespace need not be kept to be refused
+                let space = match std::str::from_utf8(&rest) {
+                    Ok(s) => s.len() - s.trim_start().len(),
+                    Err(_) => 0,
+                };
+                if space > 2 {
+                    rest.splice(..space, *b"  ");
+                }
+                self.tail.drain(..at - CALL_OPEN.len());
+                self.tail.extend(rest);
+            }
+            Found::Not(after) => {
+                // whitespace before `<think>` doesn't matter
+                let keep = self.tail.len().saturating_sub(CALL_OPEN.len() - 1);
+                self.tail.drain(..keep.max(after));
+            }
         }
     }
 
@@ -292,19 +311,25 @@ impl TokenConstraint {
         (1..CALL_OPEN.len()).any(|n| self.tail.ends_with(&CALL_OPEN.as_bytes()[..n]))
     }
 
-    /// In the free answer: whether `bytes`, if they complete the call tag,
-    /// go on as a call may.
+    /// Whether the call tag was the last thing written, but for what may
+    /// yet make it a call.
+    fn tag_written(&self) -> bool {
+        self.tail.starts_with(CALL_OPEN.as_bytes())
+    }
+
+    /// In the free answer: whether `bytes`, if they start a call, go on as
+    /// one may.
     fn goes_on(&self, bytes: &[u8]) -> bool {
-        // the tag ends with a `>`
-        if !bytes.contains(&b'>') {
+        // without the tag already, only a `>` can complete it
+        if !self.tag_written() && !bytes.contains(&b'>') {
             return true;
         }
         let text = [&self.tail[..], bytes].concat();
-        let (Some(at), Some(calls)) = (find(&text, CALL_OPEN.as_bytes()), &self.calls) else {
+        let (Found::Call(at), Some(calls)) = (find_call(&text), &self.calls) else {
             return true;
         };
         let mut m = Matcher::new(calls.clone());
-        m.advance(CALL_OPEN.as_bytes()) && m.advance(&text[at + CALL_OPEN.len()..])
+        m.advance(CALL_OPEN.as_bytes()) && m.advance(&text[at..])
     }
 
     /// The tool call tags, which the walk over the vocabulary leaves out.
@@ -397,8 +422,8 @@ impl Constraint for TokenConstraint {
     fn active(&self) -> bool {
         match self.phase {
             Phase::Answer => true,
-            // only where the token could end the tag
-            Phase::Open => self.tag_begun(),
+            // only where the token could end the tag, or start the call
+            Phase::Open => self.tag_written() || self.tag_begun(),
             Phase::Reasoning | Phase::Call => false,
         }
     }
@@ -491,4 +516,42 @@ impl Constraint for TokenConstraint {
 
 fn find(text: &[u8], tag: &[u8]) -> Option<usize> {
     text.windows(tag.len()).position(|w| w == tag)
+}
+
+/// What the free answer holds of a call.
+enum Found {
+    /// One starts: the tag ends here, and what follows reads as a call.
+    Call(usize),
+    /// The tag ends here, and it is too soon to say.
+    Maybe(usize),
+    /// None; tags that are only mentioned end by here.
+    Not(usize),
+}
+
+/// Read `text` as the output parser does: the call tag is only text unless
+/// `{` or `<function=` follows, after any whitespace.
+fn find_call(text: &[u8]) -> Found {
+    let mut from = 0;
+    while let Some(i) = find(&text[from..], CALL_OPEN.as_bytes()) {
+        let at = from + i + CALL_OPEN.len();
+        let rest = &text[at..];
+        let (valid, cut) = match std::str::from_utf8(rest) {
+            Ok(s) => (s, false),
+            Err(e) => (
+                std::str::from_utf8(&rest[..e.valid_up_to()]).unwrap_or(""),
+                // part of a character, which may be a space
+                e.error_len().is_none(),
+            ),
+        };
+        let body = valid.trim_start();
+        let whole = valid.len() == rest.len();
+        if body.starts_with('{') || body.starts_with(FUNCTION_OPEN) {
+            return Found::Call(at);
+        }
+        if (whole && FUNCTION_OPEN.starts_with(body)) || (cut && body.is_empty()) {
+            return Found::Maybe(at);
+        }
+        from = at;
+    }
+    Found::Not(from)
 }

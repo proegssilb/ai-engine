@@ -24,6 +24,8 @@ pub enum XmlValue {
 
 pub(crate) enum Shape<'a> {
     Json,
+    /// Not said (`{}`, `true`): read as text.
+    Any,
     /// A string (or `null`), by any of the schemas in `strings`; none of
     /// them: any string.
     Text {
@@ -126,10 +128,7 @@ pub(crate) fn shape<'a>(root: &'a Value, p: &'a Value) -> Shape<'a> {
     look(root, p, 0, &mut found);
     let string = !found.strings.is_empty();
     if found.any {
-        Shape::Text {
-            nullable: false,
-            strings: Vec::new(),
-        }
+        Shape::Any
     } else if string && found.other {
         Shape::Mixed
     } else if string {
@@ -155,6 +154,6 @@ pub fn xml_value(parameters: &Value, name: &str) -> XmlValue {
     match shape(parameters, p) {
         Shape::Json => XmlValue::Json,
         Shape::Text { nullable: true, .. } => XmlValue::NullableText,
-        Shape::Text { .. } | Shape::Mixed => XmlValue::Text,
+        Shape::Text { .. } | Shape::Any | Shape::Mixed => XmlValue::Text,
     }
 }

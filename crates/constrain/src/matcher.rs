@@ -993,6 +993,17 @@ fn raw(s: &mut State, next: Frame) {
     );
 }
 
+/// Whether a key, as written, has a `\u` escape.
+fn has_unicode_escape(key: &[u8]) -> bool {
+    let mut bytes = key.iter();
+    while let Some(&b) = bytes.next() {
+        if b == b'\\' && bytes.next() == Some(&b'u') {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether another key can still be written.
 fn more_keys(c: &Compiled, o: &Object, seen: &Seen) -> bool {
     o.extra.is_some_and(|n| c.productive[n])
@@ -1033,11 +1044,13 @@ fn object(
         ObjectAt::After if b == b',' && more_keys(c, o, &seen) => ObjectAt::NextKey,
         ObjectAt::Key(mut key, text) => {
             // \u and \/ would let a second spelling of a declared key pass
-            // as an undeclared one
-            if text == Text::Escape && matches!(b, b'u' | b'/') {
+            // as an undeclared one; a `\u` is taken only as part of a
+            // declared key that is written with one (a control character)
+            if text == Text::Escape && b == b'/' {
                 return;
             }
-            let extra = o.extra.filter(|&n| c.productive[n]);
+            let unicode = (text == Text::Escape && b == b'u') || has_unicode_escape(&key);
+            let extra = o.extra.filter(|&n| c.productive[n] && !unicode);
             match string_byte(text, b) {
                 Str::Inside(text) => {
                     key.push(b);
@@ -1142,5 +1155,81 @@ impl Matcher {
     /// Whether it is whole and nothing can follow.
     pub fn finished(&self) -> bool {
         self.states.iter().all(|s| s.top.is_none())
+    }
+}
+
+#[cfg(test)]
+impl Matcher {
+    /// Whether a search for a way to finish need try `b`: within a key or a
+    /// parameter's tag, only what goes on with a required one (no other is
+    /// ever needed to finish), or else what ends it soonest.
+    pub(crate) fn worth_trying(&self, b: u8) -> bool {
+        let c = self.schema.compiled();
+        self.states.iter().any(|s| match &s.top {
+            Some(Frame::Object {
+                kind,
+                at: ObjectAt::Key(key, text),
+                seen,
+            }) => {
+                let Kind::Object(o) = &c.kinds[*kind] else {
+                    return false;
+                };
+                let next = [&key[..], &[b]].concat();
+                let props = || o.props.iter().enumerate();
+                let wanted = || props().filter(|(i, p)| p.2 && !has(seen, *i)).map(|p| p.1);
+                if wanted().any(|p| p.0.starts_with(key)) {
+                    wanted().any(|p| p.0.starts_with(&next) || (b == b'"' && p.0 == *key))
+                } else {
+                    // in an escape or a character: whatever finishes it
+                    let finish = match *text {
+                        Text::Plain => b == b'"',
+                        Text::Utf8(_, lo, _) => b == lo,
+                        _ => b"n0u\\dc".contains(&b),
+                    };
+                    finish || props().any(|(_, p)| p.0.starts_with(&next))
+                }
+            }
+            Some(Frame::Params { kind, seen, tag }) => {
+                let Kind::Params {
+                    params, required, ..
+                } = &c.kinds[*kind]
+                else {
+                    return false;
+                };
+                let next = [&tag[..], &[b]].concat();
+                let end = FUNCTION_CLOSE.as_bytes();
+                let done = required
+                    .iter()
+                    .enumerate()
+                    .all(|(i, r)| r & !seen.get(i).copied().unwrap_or(0) == 0);
+                if done && end.starts_with(tag) {
+                    return end.starts_with(&next);
+                }
+                let wanted = || {
+                    let all = params.iter().enumerate();
+                    all.filter(|(i, _)| has(required, *i) && !has(seen, *i))
+                };
+                if wanted().any(|(_, p)| p.tag.starts_with(tag)) {
+                    wanted().any(|(_, p)| p.tag.starts_with(&next))
+                } else {
+                    // a declared one, or else the shortest name there is
+                    params.iter().any(|p| p.tag.starts_with(&next))
+                        || PARAMETER_OPEN.as_bytes().starts_with(&next)
+                        || match tag.strip_prefix(PARAMETER_OPEN.as_bytes()) {
+                            Some(name) => {
+                                b == if name.is_empty() { b'a' } else { b'>' }
+                                    || (b == b'\n' && name.ends_with(b">"))
+                            }
+                            None => false,
+                        }
+                }
+            }
+            _ => true,
+        })
+    }
+
+    /// Containers open in the least nested state.
+    pub(crate) fn depth(&self) -> u16 {
+        self.states.iter().map(|s| s.depth).min().unwrap_or(0)
     }
 }
