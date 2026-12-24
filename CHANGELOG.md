@@ -13,10 +13,15 @@ stage of [docs/vision.md](docs/vision.md)).
 - Security: special token names in a chat (`<|im_end|>`, `<tool_call>`,
   `<think>` and the like) in messages, tool results, tool calls or tool
   definitions were read as the tokens themselves, so a file or web page
-  passed to the model could end its turn and forge a system turn or a tool
-  call. They're now plain text; only the chat template's own are tokens.
-  Raw prompts (Ollama `raw: true`, `/v1/completions`) still read them: their
+  passed to the model could end its turn and start a forged one, such as a
+  system turn. They're now plain text; only the chat template's own are
+  tokens. This doesn't stop a model from being talked into a tool call:
+  its output is still parsed as text, so a model that repeats a file's
+  `<tool_call>` block in its answer still makes that call. Raw prompts
+  (Ollama `raw: true`, `/v1/completions`) still read special tokens: their
   sender writes the template.
+- A chat message's role must now be `system`, `developer`, `user`,
+  `assistant`, `tool` or `function`; others are refused.
 - Qwen 4 on the candle backend ran out of GPU memory on prompts of about
   28,000 tokens or more: each step of prefill held scores over the whole
   context. Past the length where the indexer starts dropping blocks, prefill
