@@ -383,6 +383,10 @@ struct Loaded {
     vocab: std::sync::OnceLock<Arc<aie_constrain::Vocab>>,
     /// Set once the log has said that penalties are ignored.
     penalties_warned: std::sync::Once,
+    /// The tokens that end reasoning, read on the first thinking budget.
+    think_close: std::sync::OnceLock<Option<Arc<aie_constrain::ThinkClose>>>,
+    /// Set once the log has said that thinking budgets are ignored.
+    budget_warned: std::sync::Once,
 }
 
 /// What the serving path needs from a GGUF's metadata to render chats.
@@ -958,6 +962,8 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
         },
         vocab: Default::default(),
         penalties_warned: std::sync::Once::new(),
+        think_close: Default::default(),
+        budget_warned: std::sync::Once::new(),
     })
 }
 
@@ -1077,6 +1083,32 @@ impl Loaded {
         sampling.repetition_penalty = 1.0;
         Ok(())
     }
+
+    /// Whether to cap this reply's thinking. llama.cpp can't, nor can a
+    /// template with other tags: a budget the request insists on is then
+    /// refused, any other ignored with one warning.
+    fn can_budget(&self, shape: &Shape, requested: bool) -> Result<bool, Status> {
+        // thinking is switched off: nothing to cap
+        if shape.start == (aie_constrain::Start::Answer { may_think: false }) {
+            return Ok(false);
+        }
+        let why = if self.candle.is_none() {
+            "this backend (llama.cpp)"
+        } else if !shape.think_tags {
+            "a model whose chat template doesn't use <think>...</think>"
+        } else {
+            return Ok(true);
+        };
+        if requested {
+            return Err(Status::invalid_argument(format!(
+                "thinking_token_budget is not supported on {why}"
+            )));
+        }
+        self.budget_warned.call_once(|| {
+            eprintln!("warning: thinking budgets are not supported on {why}; ignoring them");
+        });
+        Ok(false)
+    }
 }
 
 #[tonic::async_trait]
@@ -1190,6 +1222,7 @@ impl Worker for Service {
         let mut shape = Shape {
             start: aie_constrain::Start::Answer { may_think: false },
             tools: false,
+            think_tags: false,
         };
         // the grammar of the tool calls, where one holds them
         let mut calls = Grammar::Free;
@@ -1254,6 +1287,15 @@ impl Worker for Service {
         let requested = req.sampling.as_ref().is_some_and(|s| s.penalties_requested);
         let mut sampling = sampling(req.sampling);
         self.0.penalties(&mut sampling, requested)?;
+        // a raw prompt's reply isn't read for reasoning, so has no cap
+        let budget = match req.thinking_budget {
+            Some(n) if chat.is_some() => self
+                .0
+                .can_budget(&shape, req.thinking_budget_requested)?
+                .then_some(n),
+            _ => None,
+        };
+        let start = shape.start;
         // a forced call leaves no answer for a JSON schema to hold
         let constraint = match (calls, &req.json_schema) {
             (Grammar::Forced(calls), _) => {
@@ -1268,6 +1310,10 @@ impl Worker for Service {
                 None
             }
             (Grammar::Free, None) => None,
+        };
+        let constraint = match budget {
+            Some(n) => budgeted(&self.0, constraint, start, n).await?,
+            None => constraint,
         };
         let stops = req.stop;
         let cache_key = req.cache_key;
@@ -1320,6 +1366,8 @@ impl Service {
 struct Shape {
     start: aie_constrain::Start,
     tools: bool,
+    /// The template writes reasoning as `<think>...</think>`.
+    think_tags: bool,
 }
 
 impl Shape {
@@ -1335,6 +1383,7 @@ impl Shape {
         Shape {
             start,
             tools: r.tools,
+            think_tags: r.think_tags,
         }
     }
 }
@@ -1417,6 +1466,52 @@ enum Holds<'a> {
     Strict(Option<&'a str>, aie_constrain::Schema),
 }
 
+/// The model's tokens as constraints need them, read on first use.
+async fn vocab(
+    loaded: &Arc<Loaded>,
+    candle: Arc<aie_candle::Model>,
+) -> Result<Arc<aie_constrain::Vocab>, Status> {
+    let loaded = loaded.clone();
+    tokio::task::spawn_blocking(move || {
+        loaded
+            .vocab
+            .get_or_init(|| {
+                Arc::new(aie_constrain::Vocab::new(
+                    candle.tokenizer().n_vocab(),
+                    |t, special| loaded.model.piece(t, special),
+                    |t| candle.is_eog(t),
+                ))
+            })
+            .clone()
+    })
+    .await
+    .map_err(|e| Status::internal(format!("reading the vocabulary: {e}")))
+}
+
+/// `inner` with the reasoning held to `budget` tokens.
+async fn budgeted(
+    loaded: &Arc<Loaded>,
+    inner: Option<Box<dyn aie_backend::Constraint>>,
+    start: aie_constrain::Start,
+    budget: u32,
+) -> Result<Option<Box<dyn aie_backend::Constraint>>, Status> {
+    // no candle: `can_budget` has said no already
+    let Some(candle) = loaded.candle.clone() else {
+        return Ok(inner);
+    };
+    let vocab = vocab(loaded, candle).await?;
+    let close = loaded.think_close.get_or_init(|| {
+        aie_constrain::ThinkClose::new(&vocab, |s| loaded.model.tokenize(s, false).ok())
+            .map(Arc::new)
+    });
+    let close = close
+        .clone()
+        .ok_or_else(|| Status::internal("the model can't tokenize </think>"))?;
+    Ok(Some(Box::new(aie_constrain::ThinkingBudget::new(
+        vocab, close, inner, start, budget,
+    ))))
+}
+
 /// The token mask that holds a request's answer.
 async fn constraint(
     loaded: &Arc<Loaded>,
@@ -1441,23 +1536,9 @@ async fn constraint(
         Holds::Json(s) | Holds::Strict(Some(s), _) => Some(parse(s)?),
         _ => None,
     };
-    let loaded = loaded.clone();
-    let vocab = tokio::task::spawn_blocking(move || {
-        loaded
-            .vocab
-            .get_or_init(|| {
-                Arc::new(aie_constrain::Vocab::new(
-                    candle.tokenizer().n_vocab(),
-                    |t, special| loaded.model.piece(t, special),
-                    |t| candle.is_eog(t),
-                ))
-            })
-            .clone()
-    })
-    .await
-    .map_err(|e| Status::internal(format!("reading the vocabulary: {e}")))?;
+    let vocab = vocab(loaded, candle).await?;
     use aie_constrain::TokenConstraint;
-    let Shape { start, tools } = shape;
+    let Shape { start, tools, .. } = shape;
     Ok(Box::new(match (holds, answer) {
         (Holds::Calls(calls), _) => TokenConstraint::tool_calls(vocab, calls, start),
         (Holds::Strict(_, calls), Some(answer)) => {
@@ -2085,6 +2166,7 @@ mod tests {
             prompt: String::new(),
             breaks: Vec::new(),
             thinking_open: false,
+            think_tags: true,
             tools: false,
             tool_specs: Vec::new(),
             call_syntax: Some(aie_constrain::CallSyntax::Json),
@@ -2111,6 +2193,7 @@ mod tests {
         let mut r = chat::Rendered {
             prompt: String::new(),
             thinking_open: false,
+            think_tags: true,
             breaks: Vec::new(),
             tools: true,
             tool_specs: vec![tool("f", text.clone()), tool("g", text)],
@@ -2153,6 +2236,7 @@ mod tests {
                 prompt: String::new(),
                 breaks: Vec::new(),
                 thinking_open: false,
+                think_tags: true,
                 tools: true,
                 tool_specs: Vec::new(),
                 call_syntax: Some(aie_constrain::CallSyntax::Json),

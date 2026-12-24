@@ -237,6 +237,8 @@ pub struct Template {
     /// The effort levels the template names (from [`EFFORT_LEVELS`]), if
     /// it names two or more; empty if it takes any.
     efforts: Vec<&'static str>,
+    /// Whether the template writes reasoning as `<think>...</think>`.
+    think_tags: bool,
     /// See [`inline_reasoning_tags`].
     reasoning_tags: Option<(&'static str, &'static str)>,
     markup: Markup,
@@ -257,6 +259,8 @@ pub struct Rendered {
     /// The template opened a `<think>` block itself: the output starts
     /// inside it.
     pub thinking_open: bool,
+    /// Whether the template writes reasoning as `<think>...</think>`.
+    pub think_tags: bool,
     /// The request offered tools, so `<tool_call>` blocks are tool calls.
     pub tools: bool,
     /// The tools offered (OpenAI's shape), for their parameters' types.
@@ -737,6 +741,7 @@ impl Template {
             eos: eos.into(),
             effort_off,
             efforts,
+            think_tags: source.contains(THINK_CLOSE),
             reasoning_tags: inline_reasoning_tags(source),
             markup: Markup::default(),
             call_syntax: call_syntax(source),
@@ -858,6 +863,7 @@ impl Template {
             prompt,
             breaks,
             thinking_open,
+            think_tags: self.think_tags,
             tools: !tools.is_empty(),
             tool_specs: tools,
             call_syntax: self.call_syntax,
@@ -1524,6 +1530,7 @@ mod tests {
             prompt: String::new(),
             breaks: Vec::new(),
             thinking_open,
+            think_tags: true,
             tools,
             tool_specs: Vec::new(),
             call_syntax: None,

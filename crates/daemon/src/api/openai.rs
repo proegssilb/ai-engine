@@ -95,6 +95,8 @@ pub struct Req {
     frequency_penalty: Option<f32>,
     /// Not OpenAI's, but vLLM's.
     repetition_penalty: Option<f32>,
+    /// Not OpenAI's, but vLLM's: the most tokens reasoning may take.
+    thinking_token_budget: Option<Value>,
     /// Choices to return; only 1 is supported. Signed, so that a negative
     /// one gets the same 400 as any other.
     n: Option<i64>,
@@ -131,6 +133,14 @@ fn check(r: &Req) -> Result<(), ApiError> {
             "repetition_penalty must be a number above 0",
         ));
     }
+    if r.thinking_token_budget
+        .as_ref()
+        .is_some_and(|v| v.as_u64().is_none())
+    {
+        return Err(ApiError::bad_request(
+            "thinking_token_budget must be a whole number, 0 or more",
+        ));
+    }
     Ok(())
 }
 
@@ -165,6 +175,13 @@ fn options(d: &crate::Daemon, r: &Req, headers: &HeaderMap) -> GenOptions {
             .or_else(|| super::session_header(headers)),
         // chat only; set there
         json_schema: None,
+        // checked in `check`; one too large to count is no cap at all
+        thinking_budget: r
+            .thinking_token_budget
+            .as_ref()
+            .and_then(Value::as_u64)
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+        thinking_budget_required: true,
     }
 }
 
@@ -217,6 +234,12 @@ pub async fn completions(st: State, headers: HeaderMap, body: Parsed) -> Respons
         Ok(x) => x,
         Err(e) => return err(e),
     };
+    if r.thinking_token_budget.is_some() {
+        return err(ApiError::bad_request(
+            "thinking_token_budget isn't supported on /v1/completions: \
+             a raw prompt's reply isn't read for reasoning",
+        ));
+    }
     let prompt = match &r.prompt {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(a)) if a.len() == 1 && a[0].is_string() => {

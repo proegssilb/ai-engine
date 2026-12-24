@@ -111,7 +111,8 @@ temperature = 0.7
 
 The names are ollama's options: `temperature`, `top_k`, `top_p`, `min_p`,
 `seed`, `stop`, `repeat_penalty`, `repeat_last_n`, `presence_penalty` and
-`frequency_penalty`. An unknown name or a value out of range stops the daemon
+`frequency_penalty`, and `thinking_token_budget`
+([below](#thinking-budgets)). An unknown name or a value out of range stops the daemon
 from starting. A request's own field wins (an explicit 0 or 1.0 too), then
 `model_defaults`, then the model's registry params, then its GGUF
 `general.sampling.*` keys, then llama.cpp's defaults. `model_defaults` applies
@@ -146,6 +147,34 @@ Penalties need the candle backend. On llama.cpp a request that asks for one
 is refused (apart from a `repeat_penalty` of 1.1 alone, which many clients
 send unasked: it is ignored), and a model's own are ignored with a warning in
 the log.
+
+### Thinking budgets
+
+A budget caps how many tokens a reply's `<think>...</think>` block may take.
+At the budget the model is made to write a newline and `</think>`, and then
+goes on to its answer or tool call as usual. A model that closes the block
+sooner is left alone, and 0 closes it at once.
+
+| Set by | Value |
+| --- | --- |
+| OpenAI chat `thinking_token_budget` (vLLM's) | a whole number, 0 or more |
+| Anthropic `thinking.budget_tokens` | at least 1024 and under `max_tokens` (which it may pass with an `anthropic-beta: interleaved-thinking...` header) |
+| `model_defaults`' `thinking_token_budget` | a whole number, 0 or more |
+
+A request's own value wins over `model_defaults`, which covers chats on all
+three APIs; ollama has no field of its own. Raw prompts (`/v1/completions`,
+ollama `raw: true`) are never capped, and `/v1/completions` refuses the field.
+
+The count is of the tokens between the tags, whether the template or the model
+opened the block. The newline (left out if there is nothing before it or it is
+already there), the closing tag and the answer don't count against it. A
+character split over tokens is finished first, so the block can run up to 3
+tokens over. It has no effect with thinking switched off.
+
+Budgets need the candle backend and a chat template that uses
+`<think>...</think>`. Without them, a request with `thinking_token_budget` is
+refused, while `budget_tokens` (which clients such as Claude Code always send)
+and `model_defaults` are ignored with one warning in the log.
 
 ### A separate management address
 
@@ -271,10 +300,11 @@ Different:
   dropped.
 - `disable_parallel_tool_use` and `parallel_tool_calls: false` end the answer
   after its first call.
-- The model has effort levels, not budgets: a `budget_tokens` under 4096 is
-  `low`, under 16384 `medium`, else `high`; `output_config.effort` wins.
-  Without `thinking`, `/v1/messages` doesn't think; `between_tools` is the
-  same as that.
+- `budget_tokens` caps the thinking on the candle backend
+  ([how](#thinking-budgets)); on llama.cpp it is not a cap. It also picks an
+  effort level for templates that take one: under 4096 is `low`, under 16384
+  `medium`, else `high`; `output_config.effort` wins. Without `thinking`,
+  `/v1/messages` doesn't think; `between_tools` is the same as that.
 - A thinking block's `signature` is a fixed placeholder.
 - A stream's `message_start` counts the whole prompt in `input_tokens`;
   `message_delta` splits off what came from the cache.

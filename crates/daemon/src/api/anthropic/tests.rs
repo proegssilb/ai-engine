@@ -196,6 +196,32 @@ fn thinking_on_and_off() {
 }
 
 #[test]
+fn a_thinking_budget_is_checked_and_kept() {
+    let of = |budget: Value| {
+        tr(request(
+            json!({ "thinking": { "type": "enabled", "budget_tokens": budget } }),
+        ))
+        .map(|t| t.thinking_budget)
+    };
+    assert_eq!(of(json!(1024)).unwrap(), Some(1024));
+    assert_eq!(of(json!(5_000_000_000_u64)).unwrap(), Some(u32::MAX));
+    for bad in [
+        json!(1023),
+        json!(0),
+        json!(-1),
+        json!(2048.5),
+        json!("2048"),
+    ] {
+        let e = of(bad.clone()).unwrap_err();
+        assert!(e.1.contains("at least 1024"), "{bad}: {}", e.1);
+    }
+    assert!(of(Value::Null).unwrap_err().1.contains("missing"));
+    for off in [json!({}), json!({ "thinking": { "type": "adaptive" } })] {
+        assert_eq!(tr(request(off)).unwrap().thinking_budget, None);
+    }
+}
+
+#[test]
 fn output_format_is_a_checked_schema() {
     let schema = json!({ "type": "object", "properties": { "a": { "type": "string" } } });
     let format = json!({ "type": "json_schema", "schema": schema });

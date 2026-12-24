@@ -544,6 +544,8 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
         chat: ChatMeta::read(meta),
         vocab: Default::default(),
         penalties_warned: std::sync::Once::new(),
+        think_close: Default::default(),
+        budget_warned: std::sync::Once::new(),
     })
 }
 

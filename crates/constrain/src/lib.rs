@@ -9,12 +9,14 @@
 //! - [`Matcher`] is the byte-level automaton for one output.
 //! - [`Vocab`] and [`TokenConstraint`] turn it into a token mask that any
 //!   backend's sampler can use through [`aie_backend::Constraint`].
+//! - [`ThinkingBudget`] wraps one (or none) to cap the reasoning's tokens.
 //!
 //! Written here rather than taken from a crate: llguidance and outlines-core
 //! would both bring `unsafe` code (and outlines-core a C regex library).
 
 #![forbid(unsafe_code)]
 
+mod budget;
 mod calls;
 mod matcher;
 mod numbers;
@@ -25,6 +27,7 @@ mod strings;
 mod tokens;
 mod xml;
 
+pub use budget::{ThinkClose, ThinkingBudget};
 pub use calls::{
     CALL_CLOSE, CALL_OPEN, CallSyntax, FUNCTION_OPEN, MAX_TOOLS, PARAMETER_CLOSE, PARAMETER_OPEN,
     Tool,

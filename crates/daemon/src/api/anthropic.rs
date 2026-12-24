@@ -122,6 +122,8 @@ struct Translated {
     json_schema: Option<String>,
     /// Whether the client asked for thinking, and so gets thinking blocks.
     thinking: bool,
+    /// `thinking.budget_tokens`.
+    thinking_budget: Option<u32>,
     user_id: Option<String>,
 }
 
@@ -199,6 +201,7 @@ fn translate(body: &[u8]) -> Result<Translated, ApiError> {
         },
         _ => return Err(bad("output_config.effort must be a string")),
     };
+    let mut thinking_budget = None;
     let budget_effort = match r.thinking.get("type").map(|t| t.as_str()) {
         // as Anthropic: no `thinking` means no thinking
         None if r.thinking.is_null() => None,
@@ -206,10 +209,14 @@ fn translate(body: &[u8]) -> Result<Translated, ApiError> {
         // between tool calls, which this server can't do: none, then
         Some(Some("disabled" | "between_tools")) => None,
         Some(Some("enabled")) => {
-            let budget = r.thinking["budget_tokens"]
-                .as_u64()
-                .ok_or_else(|| bad("thinking.budget_tokens is missing"))?;
-            // the server has effort levels, not token budgets
+            let budget = match &r.thinking["budget_tokens"] {
+                Value::Null => return Err(bad("thinking.budget_tokens is missing")),
+                v => v.as_u64().filter(|n| *n >= 1024).ok_or_else(|| {
+                    bad("thinking.budget_tokens must be a whole number, at least 1024")
+                })?,
+            };
+            thinking_budget = Some(u32::try_from(budget).unwrap_or(u32::MAX));
+            // templates that take an effort level get one too
             Some(Some(match budget {
                 0..4096 => "low",
                 4096..16384 => "medium",
@@ -267,6 +274,7 @@ fn translate(body: &[u8]) -> Result<Translated, ApiError> {
         },
         json_schema,
         thinking,
+        thinking_budget,
         user_id: r.metadata["user_id"]
             .as_str()
             .map(str::trim)
@@ -774,6 +782,15 @@ pub fn models(st: State) -> Response {
 
 async fn answer(st: State, headers: HeaderMap, t: Translated) -> Result<Response, ApiError> {
     let max_tokens = t.max_tokens.ok_or_else(|| bad("max_tokens is required"))?;
+    // as Anthropic: the budget is part of max_tokens, except with
+    // interleaved thinking, where it spans a turn's tool calls
+    let interleaved = headers
+        .get_all("anthropic-beta")
+        .iter()
+        .any(|v| v.to_str().is_ok_and(|v| v.contains("interleaved-thinking")));
+    if t.thinking_budget.is_some_and(|n| n >= max_tokens) && !interleaved {
+        return Err(bad("thinking.budget_tokens must be less than max_tokens"));
+    }
     known(&t.model)?;
     let o = GenOptions {
         sampling: t.sampling,
@@ -784,6 +801,9 @@ async fn answer(st: State, headers: HeaderMap, t: Translated) -> Result<Response
         keep_alive: Some(st.0.cfg.keep_alive),
         session: session(&headers, t.user_id),
         json_schema: t.json_schema,
+        thinking_budget: t.thinking_budget,
+        // clients send it as a matter of course: ignored where it can't be
+        thinking_budget_required: false,
     };
     let input = Input::ChatJson(t.chat.to_string());
     let (started, events) = st.0.generate(&t.model, input, o).await?;

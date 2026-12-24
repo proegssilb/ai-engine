@@ -371,6 +371,9 @@ mod tests {
             ("/api/chat", r#""options":{"repeat_last_n":"all"}"#),
             ("/api/chat", r#""logprobs":true"#),
             ("/api/chat", r#""format":{"not":{}}"#),
+            ("/v1/chat/completions", r#""thinking_token_budget":-1"#),
+            ("/v1/chat/completions", r#""thinking_token_budget":1.5"#),
+            ("/v1/chat/completions", r#""thinking_token_budget":"100""#),
         ] {
             let (code, text) = post(path, format!("{{{chat},{field}}}")).await;
             assert_eq!(code, 400, "{path} {field} {text}");
@@ -379,6 +382,10 @@ mod tests {
             assert_eq!(v["error"]["message"].is_string(), openai, "{text}");
         }
         for (path, body) in [
+            (
+                "/v1/completions",
+                r#"{"model":"local/x","prompt":"a","thinking_token_budget":10}"#,
+            ),
             (
                 "/v1/completions",
                 r#"{"model":"local/x","prompt":"a","suffix":"b"}"#,
@@ -440,6 +447,38 @@ mod tests {
         ] {
             let (code, text) = post(path, format!("{{{chat},{field}}}")).await;
             assert_eq!(code, 404, "{path} {field} {text}");
+        }
+        // thinking budgets, as far as looking the model up
+        for field in [
+            r#""thinking_token_budget":0"#,
+            r#""thinking_token_budget":null"#,
+        ] {
+            let (code, text) = post("/v1/chat/completions", format!("{{{chat},{field}}}")).await;
+            assert_eq!(code, 404, "{field} {text}");
+        }
+        // Anthropic's: at least 1024, and under max_tokens unless thinking
+        // is interleaved
+        for (budget, max, beta, want) in [
+            (1023, 4096, None, 400),
+            (2048, 4096, None, 404),
+            (4096, 4096, None, 400),
+            (8192, 4096, Some("prompt-caching-2024-07-31"), 400),
+            (
+                8192,
+                4096,
+                Some("a-beta,interleaved-thinking-2025-05-14"),
+                404,
+            ),
+        ] {
+            let body = format!(
+                r#"{{{chat},"max_tokens":{max},"thinking":{{"type":"enabled","budget_tokens":{budget}}}}}"#
+            );
+            let mut r = c.post(format!("{base}/v1/messages")).body(body);
+            if let Some(b) = beta {
+                r = r.header("anthropic-beta", b);
+            }
+            let r = r.send().await.unwrap();
+            assert_eq!(r.status().as_u16(), want, "{budget} {max} {beta:?}");
         }
         let harmless = r#""presence_penalty":0,"frequency_penalty":0.0,"logit_bias":{},"logprobs":false,"top_logprobs":0,"store":false,"metadata":{},"user":"u","service_tier":"auto","stream_options":{"include_usage":true},"parallel_tool_calls":true,"modalities":["text"],"tools":[{"type":"function","function":{"name":"f","strict":false}}]"#;
         let (code, text) = post("/v1/chat/completions", format!("{{{chat},{harmless}}}")).await;
