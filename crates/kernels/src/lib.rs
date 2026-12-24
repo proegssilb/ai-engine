@@ -33,8 +33,8 @@
 //!
 //! # Where the `unsafe` is
 //!
-//! In two places only, both private and both with `SAFETY:` comments
-//! (enforced by the lints below):
+//! In these places only, each with `SAFETY:` comments (enforced by the lints
+//! below):
 //!
 //! - `launch.rs` holds the one generic launch helper: its two `unsafe`
 //!   blocks are the uninitialised allocation of output buffers and the
@@ -42,6 +42,8 @@
 //!   elements the kernel says this launch may touch before it does either.
 //!   (It also raises a function's dynamic shared memory limit, and can zero
 //!   an output buffer, both through safe calls.)
+//! - `gpumem.rs` reads the memory pool's counters, which cudarc has no safe
+//!   wrapper for (two read-only driver calls).
 //! - `cuda.rs` (with the modules under `cuda/`) has one short `unsafe impl Kernel` per kernel, saying in plain
 //!   words why its CUDA code stays inside those numbers and writes every
 //!   output element. These are the claims to review when a `.cu` file
@@ -54,6 +56,8 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 mod attention;
+mod gpumem;
+pub use gpumem::{GpuMemory, PoolStats, gpu_memory};
 #[cfg(feature = "cuda")]
 mod cuda;
 #[cfg(feature = "cuda")]

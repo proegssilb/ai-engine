@@ -236,6 +236,11 @@ What it reuses and what is new:
   rotations are separate launches. The step is launch-bound no more, but it
   is not yet a lean decode kernel set.
 
+Graphs hold GPU memory outside candle's memory pool, so at most 32 are kept
+(`AIE_OWNED_MAX_GRAPHS`), the least recently used going first.
+`AIE_GPU_MEM_LOG=<seconds>` logs the driver's and the pool's numbers and the
+graph count.
+
 ## Unsafe code
 
 `unsafe` is allowed in three crates only:
@@ -243,7 +248,7 @@ What it reuses and what is new:
 - **`aie-sys`** wraps the raw Linux calls the workspace needs (`statvfs`, `kill`, `getuid`, `getrlimit`, `sched_setaffinity`, `mbind`, `mincore`, `mmap`, `mlock`, and the like) behind safe functions. Mappings are an owned `AnonMap` that unmaps on drop; the only `unsafe fn` is `AnonMap::from_raw`, for taking back a mapping handed to llama.cpp. It denies `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`.
 - **`aie-llama`** is the llama.cpp boundary: the bindgen bindings, the C++ shim, and the ggml buffer type implemented in Rust.
 
-- **`aie-kernels`** holds our own fused CUDA kernels for the candle backend (CUDA C in `crates/kernels/cuda/`, compiled to PTX with the `cuda` feature). Its `unsafe` is confined to one generic launch helper (`launch.rs`: the uninitialised output allocation and the launch, run only after every buffer is checked against the kernel's stated extents) plus one short `unsafe impl` per kernel (`cuda.rs`) stating why its CUDA code stays inside those extents. Each public function is safe, checks the limits its kernel relies on, and has a reference version in plain candle ops that the tests compare against (`AIE_CANDLE_KERNELS=0` uses the reference everywhere). Chosen over upstreaming to candle (2026-12-15) to close the GPU gap with llama.cpp without waiting on upstream. The owned decode path adds output variants of the launch helper that write into caller-owned buffers (`Arg::Into*`, no allocation), one partially written f16 pool argument (`Arg::InOutF16`, for the KV pool a tensor owns), and `unsafe impl Send for Graph`; CUDA graph capture itself is cudarc's safe API.
+- **`aie-kernels`** holds our own fused CUDA kernels for the candle backend (CUDA C in `crates/kernels/cuda/`, compiled to PTX with the `cuda` feature). Its `unsafe` is confined to one generic launch helper (`launch.rs`: the uninitialised output allocation and the launch, run only after every buffer is checked against the kernel's stated extents) plus one short `unsafe impl` per kernel (`cuda.rs`) stating why its CUDA code stays inside those extents. Each public function is safe, checks the limits its kernel relies on, and has a reference version in plain candle ops that the tests compare against (`AIE_CANDLE_KERNELS=0` uses the reference everywhere). Chosen over upstreaming to candle (2026-12-15) to close the GPU gap with llama.cpp without waiting on upstream. The owned decode path adds output variants of the launch helper that write into caller-owned buffers (`Arg::Into*`, no allocation), one partially written f16 pool argument (`Arg::InOutF16`, for the KV pool a tensor owns), and `unsafe impl Send for Graph`, and two read-only driver calls for the memory pool's counters (`gpumem.rs`); CUDA graph capture itself is cudarc's safe API.
 
 Every `unsafe` block states in a `// SAFETY:` comment why it is sound: which invariant holds and what guarantees it. "Calls a C function" is not a reason. (`aie-llama` is being brought up to this standard; `aie-sys` already meets it.)
 

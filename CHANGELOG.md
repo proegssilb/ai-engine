@@ -10,6 +10,9 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Fixed
 
+- The owned decode path keeps at most 32 CUDA graphs (was up to 128), so the
+  GPU memory they hold stops growing sooner. `AIE_OWNED_MAX_GRAPHS` changes
+  the number.
 - Qwen 4 on the candle backend ran out of GPU memory on prompts of about
   28,000 tokens or more: each step of prefill held scores over the whole
   context. Past the length where the indexer starts dropping blocks, prefill
@@ -18,6 +21,8 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
+- `AIE_GPU_MEM_LOG=<seconds>` makes a candle worker log its GPUs' memory
+  (driver, memory pool, CUDA graphs, KV blocks) when it changes.
 - `strict` tools are enforced under `tool_choice` `auto` too (Anthropic's and
   OpenAI's): a call the model starts is held to the tool-call syntax, and a
   strict tool's arguments to its schema. A strict tool whose schema can't be
