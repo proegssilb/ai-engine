@@ -179,9 +179,8 @@ here does:
 - Images, documents and audio; ollama `images`.
 - Server tools (`web_search`, ...), OpenAI `web_search_options` and custom
   tools, `mcp_servers`, `container`, OpenAI `functions` (use `tools`).
-- A forced `strict` tool whose schema can't be enforced.
-- A structured-output schema with a keyword that isn't supported, including
-  the string `format`s (`date-time`, `email`, `uri`, `uuid`, ...).
+- A `strict` tool whose schema can't be enforced, and a structured-output
+  schema with a keyword that isn't supported (see below).
 - Penalties, `logit_bias`, `logprobs`, `suffix`, `echo`, `best_of` over 1;
   ollama `template` and `context`. Defaults (0, false, empty, and
   `repeat_penalty` 1.0 or ollama's 1.1, which has no effect) are accepted.
@@ -202,13 +201,18 @@ Different:
   enforced: after any reasoning the model can only write a tool call, in its
   template's own syntax, with arguments held to the tool's schema as far as it
   is supported; a tool not marked `strict` falls back to free arguments past
-  that. `auto` is left to the model. This needs the candle backend and a
+  that. This needs the candle backend and a
   template with Qwen or Hermes style `<tool_call>` blocks; otherwise the
   request is refused with a 400.
-- With Qwen 4's XML call syntax a string parameter is free text unless it is
-  an enum, and nothing can be escaped: a forced call cannot write
-  `</parameter>` or `</tool_call>` in an argument, so text asking for them is
-  lost.
+- Under `auto`, where some tool is `strict`, a call the model starts must be a
+  well-formed call of one of the offered tools: a `strict` one's arguments are
+  held to its schema, another's stay free, and the text around calls is free.
+  On the llama.cpp backend, or with a template whose call syntax isn't known,
+  `strict` is accepted and not enforced under `auto`.
+- With Qwen 4's XML call syntax nothing can be escaped: a constrained call
+  cannot write `</parameter>` or `</tool_call>` in an argument, so text asking
+  for them is lost. A `strict` parameter may be a string, a string or null, or
+  anything that isn't a string, but not a mix of strings and other types.
 - Without a forced call, a tool's input arrives in one piece, when the call is
   complete. A call cut off by `max_tokens`, a full context or a stop string is
   dropped.
@@ -223,8 +227,6 @@ Different:
   `message_delta` splits off what came from the cache.
 - A system message after the first turn reaches the model as the user's; one
   with no text is skipped.
-- `strict` is not enforced under `tool_choice` `auto` yet: it is accepted, and
-  the arguments of a call the model chooses to make may not match the schema.
 - A `tool_reference` in a tool result (Claude Code's tool search) reaches the
   model as a line naming the tool.
 - The prompt cache is per session: the `X-Session-Id` header, else
@@ -232,6 +234,35 @@ Different:
 - A silent stream is kept open: `ping` events on `/v1/messages`, `: keep-alive`
   comments on the OpenAI API, and on ollama's, lines with an empty `content` (or
   `response`).
+
+### JSON Schema
+
+Enforced, in structured output and in tool arguments: `type`, `properties`,
+`required`, `additionalProperties`, `items`, `minItems` and `maxItems` (up to
+1000), `enum` and `const` of plain values, `anyOf`, `allOf` of one schema,
+`$ref` within the schema (recursive too), and:
+
+- `pattern`, matched anywhere in the string unless anchored, as JSON Schema
+  has it. ECMA syntax: classes, `\d` `\w` `\s`, groups, alternation,
+  quantifiers, `^` and `$`. Lookarounds, backreferences, `\b` and `\p{...}`
+  are refused.
+- `format`: `date-time`, `date`, `time`, `duration`, `email`, `hostname`,
+  `uri`, `ipv4`, `ipv6`, `uuid`. Other values are accepted and ignored, as the
+  hosted APIs do. Narrower than the RFCs in places: no leap seconds, up to 9
+  fraction digits, email addresses with an unquoted local part and a dot in
+  the domain, absolute URIs.
+- `minLength`, `maxLength` (up to 1,000,000), counted in characters.
+- `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`: exact for
+  integers. A bounded `number` is written without an exponent and, with a
+  fraction, in no more than 15 significant digits, so that reading it as a
+  double doesn't move it past a bound.
+- `multipleOf`, a positive integer on an `integer`.
+
+A string with any of `pattern`, `format` or a length is written without `\u`
+escapes (other characters are written as they are). A request whose patterns
+and lengths would take too large an automaton is refused. Every other keyword
+that would limit the output (`oneOf`, `not`, `patternProperties`,
+`uniqueItems`, ...) is refused.
 
 ### API keys
 

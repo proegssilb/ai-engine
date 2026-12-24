@@ -747,7 +747,7 @@ impl Active {
         }
         let constraint = self.constraint.as_deref_mut();
         let Some(t) = self.sampler.next(logits, constraint) else {
-            return Some(Stop::EndOfText);
+            return Some(Stop::Length);
         };
         if model.is_eog(t) {
             return Some(Stop::EndOfText);

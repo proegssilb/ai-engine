@@ -30,6 +30,16 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
+- `strict` tools are enforced under `tool_choice` `auto` too (Anthropic's and
+  OpenAI's): a call the model starts is held to the tool-call syntax, and a
+  strict tool's arguments to its schema. A strict tool whose schema can't be
+  enforced is refused. So is a tool whose name, parameter names or `enum`
+  values hold a closing tag of the model's call syntax; an output that can
+  still go no further ends as cut off (`length`).
+- JSON Schema `pattern`, `format`, `minLength`, `maxLength`, `minimum`,
+  `maximum`, `exclusiveMinimum`, `exclusiveMaximum` and integer `multipleOf`
+  are enforced, in structured output and tool arguments (#66). Nullable and
+  other union parameters work with Qwen 4's XML call syntax.
 - Anthropic's Messages API (#65): `POST /v1/messages`, streamed or not, with
   tools, thinking, stop sequences and `output_config` (`effort`, and
   `json_schema` `format`, #66), and `POST /v1/messages/count_tokens`. API
@@ -42,9 +52,8 @@ stage of [docs/vision.md](docs/vision.md)).
   `required` and named function) is now enforced, on the candle backend; where
   it can't be, the request is refused.
 - Request fields that would change the answer and aren't supported (images,
-  penalties, `logit_bias`, `logprobs`, string `format`s in schemas, ...) are
-  now refused rather than ignored. `strict` tools under `tool_choice` `auto` are
-  accepted and not enforced yet.
+  penalties, `logit_bias`, `logprobs`, ...) are now refused rather than
+  ignored.
 - The OpenAI and ollama routes take bodies up to 32 MB, not 2 MB.
 - A tool call cut off by `max_tokens` no longer appears as text.
 - Structured output no longer starts with whitespace, and has at most one
@@ -56,8 +65,8 @@ stage of [docs/vision.md](docs/vision.md)).
   reasoning is left free, and so is a tool call. The schema is not added to
   the prompt. Supported: types, properties, required, additionalProperties,
   items, minItems, maxItems, enum and const of plain values, anyOf, and
-  `$ref` within the schema. Anything else that would limit the output
-  (`pattern`, `minimum`, `oneOf`, ...) is refused with a 400, as is
+  `$ref` within the schema (more keywords above). Anything else that would
+  limit the output (`oneOf`, `not`, ...) is refused with a 400, as is
   structured output on the llama.cpp backend.
 - `prefill_chunk_tokens` (config file, or `AIE_PREFILL_CHUNK_TOKENS`): prompt
   tokens the candle backend prefills in one model step, 64 to 8192, default

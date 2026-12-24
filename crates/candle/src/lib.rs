@@ -1181,7 +1181,7 @@ impl aie_backend::Session for Session {
         let mut pos = prompt.len();
         while out.len() < max_tokens {
             let Some(t) = sampler.next(&logits, constraint.as_deref_mut()) else {
-                stop = Stop::EndOfText;
+                stop = Stop::Length;
                 break;
             };
             if model.is_eog(t) {

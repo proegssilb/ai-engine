@@ -263,6 +263,45 @@ async fn output_is_held_to_a_json_schema() {
     }
 }
 
+/// `strict` tools under `tool_choice` `auto`: the request runs with the call
+/// grammar in place, one at a time and batched, and a schema that can't be
+/// held is refused. (A random model never writes a call; what the grammar
+/// does to one is tested with the sampler.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strict_tools_under_auto_are_served() {
+    let _serial = serial();
+    let template = "{% if tools %}<tool_call>\n{\"name\": x, \"arguments\": y}\n</tool_call>\n{% endif %}{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+    let tweak = Tweak {
+        chat_template: Some(template),
+        ..Default::default()
+    };
+    let Some(model) = tiny_with(Kind::Qwen3, Kind::Qwen3.default_vocab(), &tweak).map(Remove)
+    else {
+        return;
+    };
+    let chat = |parameters: serde_json::Value| {
+        let body = serde_json::json!({
+            "messages": [{ "role": "user", "content": TEXT }],
+            "strict_tools": ["f"],
+            "tools": [{ "type": "function", "function": { "name": "f", "parameters": parameters } }],
+        });
+        request(Input::ChatJson(body.to_string()), 8, vec![], None)
+    };
+    let held = serde_json::json!({ "type": "object", "additionalProperties": false,
+        "properties": { "day": { "type": "string", "format": "date" } } });
+    for (name, cfg) in [
+        ("strict-queue", config(model.0.clone(), candle_intent(1024))),
+        ("strict-batch", batched(model.0.clone(), 1024, 2)),
+    ] {
+        let (mut client, _socket) = start(cfg, name).await;
+        let (_, done) = collect(&mut client, chat(held.clone())).await;
+        assert!(done.completion_tokens > 0, "{name}: {done:?}");
+        let bad = serde_json::json!({ "type": "object", "not": {} });
+        let err = client.generate(chat(bad)).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn serves_a_dense_model() {
     serves(Kind::Qwen3).await;

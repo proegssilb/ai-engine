@@ -10,5 +10,9 @@ publish.workspace = true
 aie-backend = { path = "../backend" }
 serde_json = "1"
 
+[dev-dependencies]
+# an oracle for the `pattern` engine
+regex = "1"
+
 [lints]
 workspace = true

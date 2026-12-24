@@ -9,11 +9,10 @@
 use std::sync::Arc;
 
 use crate::calls::{FUNCTION_CLOSE, PARAMETER_CLOSE, PARAMETER_OPEN};
+use crate::numbers::Digits;
 use crate::schema::{Compiled, Kind, KindId, NodeId, Object, Schema, Then, can_end};
+use crate::strings::{NO_MAX, Rule};
 
-/// Indentation after a newline: enough for indented JSON, too little for a
-/// model to pad its output for ever. Without a newline, one space.
-const MAX_SPACE: u8 = 32;
 /// Bytes of a parameter's name, where any is taken.
 const MAX_NAME: usize = 128;
 /// The kind that is the literal newline, in a grammar of XML calls.
@@ -216,6 +215,23 @@ enum Frame {
         pos: u32,
     },
     String(Text, Tags),
+    /// A string that keeps a [`Rule`]: the rule's state, the characters so
+    /// far, and the one being written. `raw`: not a JSON string, but the
+    /// text itself, up to a newline.
+    Ruled {
+        kind: KindId,
+        q: u32,
+        count: u32,
+        text: Text,
+        code: u32,
+        raw: bool,
+        tags: Tags,
+    },
+    /// A number within bounds.
+    Bounded {
+        kind: KindId,
+        digits: Digits,
+    },
     Number {
         integer: bool,
         at: Num,
@@ -275,6 +291,7 @@ pub(crate) struct State {
     top: Option<Frame>,
     below: Stack,
     depth: u16,
+    /// Spaces in the whitespace just read.
     space: u8,
     /// The whitespace just read has a newline.
     newline: bool,
@@ -295,6 +312,22 @@ impl State {
         }
     }
 
+    /// The spaces that may follow a newline here: four for each open object
+    /// or array, as the widest common indentation has.
+    fn indent(&self) -> u8 {
+        let mut open = 0u8;
+        let mut frame = self.top.as_ref();
+        let mut below = self.below.as_deref();
+        while let Some(f) = frame {
+            if matches!(f, Frame::Object { .. } | Frame::Array { .. }) {
+                open = open.saturating_add(1);
+            }
+            frame = below.map(|b| &b.frame);
+            below = below.and_then(|b| b.next.as_deref());
+        }
+        open.saturating_mul(4)
+    }
+
     fn push(&mut self, parent: Frame, child: Frame) {
         self.below = Some(Arc::new(Below {
             frame: parent,
@@ -310,6 +343,10 @@ impl State {
             && match &self.top {
                 None | Some(Frame::More { .. }) => true,
                 Some(Frame::Number { at, .. }) => at.complete(),
+                Some(Frame::Bounded { kind, digits }) => matches!(
+                    &c.kinds[*kind],
+                    Kind::Number { bounds: Some(b), .. } if b.complete(digits)
+                ),
                 // `1`, where `10` is allowed too
                 Some(Frame::Literal { kind, lo, pos, .. }) => matches!(
                     &c.kinds[*kind],
@@ -326,13 +363,31 @@ fn add(out: &mut Vec<State>, s: State) {
     }
 }
 
-/// Whether the state is inside a string that takes any ordinary text: a
-/// value, or a key that need not be a declared one. Such a state takes every
-/// token that is whole UTF-8 with no quote, backslash or control byte, so
-/// the walk over the vocabulary need not try those one by one.
-pub(crate) fn takes_any_text(c: &Compiled, s: &State) -> bool {
-    match &s.top {
-        Some(Frame::String(Text::Plain, _)) => true,
+/// If the state is inside a string that takes any ordinary text (a value,
+/// or a key that need not be a declared one), how many characters more.
+/// Such a state takes every token that is whole UTF-8 with no quote,
+/// backslash or control byte and no longer than that, so the walk over the
+/// vocabulary need not try those one by one.
+pub(crate) fn takes_any_text(c: &Compiled, s: &State) -> Option<u32> {
+    let yes = match &s.top {
+        // free text ends only with a tag, which takes a `>`
+        Some(Frame::String(Text::Plain, _))
+        | Some(Frame::Raw {
+            text: Text::Plain, ..
+        }) => true,
+        Some(Frame::Ruled {
+            kind,
+            count,
+            text: Text::Plain,
+            ..
+        }) => {
+            return rule(c, *kind)
+                .filter(|r| r.any_text())
+                .map(|r| match r.max {
+                    NO_MAX => NO_MAX,
+                    max => max - count,
+                });
+        }
         Some(Frame::Object {
             kind,
             at: ObjectAt::Key(_, Text::Plain),
@@ -342,6 +397,14 @@ pub(crate) fn takes_any_text(c: &Compiled, s: &State) -> bool {
             Kind::Object(o) if o.extra.is_some_and(|n| c.productive[n])
         ),
         _ => false,
+    };
+    yes.then_some(NO_MAX)
+}
+
+fn rule(c: &Compiled, kind: KindId) -> Option<&Rule> {
+    match &c.kinds[kind] {
+        Kind::String(Some(r)) | Kind::Raw(r) => Some(r),
+        _ => None,
     }
 }
 
@@ -355,35 +418,41 @@ pub(crate) fn step_all(c: &Compiled, states: &[State], b: u8, out: &mut Vec<Stat
 
 fn step(c: &Compiled, mut s: State, b: u8, out: &mut Vec<State>) {
     let Some(top) = s.top.take() else { return };
+    // Whitespace is only what indented or spaced JSON needs, so a model
+    // can't spend its tokens on it: one space after a key's `:`; around `,`
+    // and brackets, one space, or a newline and its indentation.
     let space = matches!(b, b' ' | b'\n' | b'\t' | b'\r');
-    let between = match &top {
-        // only after an object's `:`: none before the whole value
-        Frame::Value(_) => matches!(
-            s.below.as_deref(),
-            Some(Below {
-                frame: Frame::Object { .. },
-                ..
-            })
-        ),
-        Frame::Array { .. } => true,
-        Frame::Object { at, .. } => !matches!(at, ObjectAt::Key(..)),
-        _ => false,
+    let (between, after_colon) = match &top {
+        // none before the whole value
+        Frame::Value(_) => {
+            let keyed = matches!(
+                s.below.as_deref(),
+                Some(Below {
+                    frame: Frame::Object { .. },
+                    ..
+                })
+            );
+            (keyed, keyed)
+        }
+        Frame::Array { .. } => (true, false),
+        // and none before a key's `:`
+        Frame::Object { at, .. } => (!matches!(at, ObjectAt::Key(..) | ObjectAt::Colon(_)), false),
+        _ => (false, false),
     };
     if space && between {
+        s.top = Some(top);
         let ok = match b {
-            b'\n' if !s.newline => {
+            b'\n' if !after_colon && !s.newline && s.space == 0 => {
                 s.newline = true;
-                s.space = 0;
                 true
             }
-            b' ' | b'\t' if s.space < if s.newline { MAX_SPACE } else { 1 } => {
+            b' ' if s.space < if s.newline { s.indent() } else { 1 } => {
                 s.space += 1;
                 true
             }
             _ => false,
         };
         if ok {
-            s.top = Some(top);
             add(out, s);
         }
         return;
@@ -418,6 +487,31 @@ fn step(c: &Compiled, mut s: State, b: u8, out: &mut Vec<State>) {
                 step(c, s, b, out);
             }
         }
+        Frame::Ruled {
+            kind,
+            q,
+            count,
+            text,
+            code,
+            raw,
+            tags,
+        } => ruled(c, s, (kind, q, count), (text, code, raw, tags), b, out),
+        Frame::Bounded { kind, digits } => {
+            let Kind::Number {
+                bounds: Some(bounds),
+                ..
+            } = &c.kinds[kind]
+            else {
+                return;
+            };
+            if let Some(digits) = bounds.step(digits, b) {
+                s.top = Some(Frame::Bounded { kind, digits });
+                add(out, s);
+            } else if bounds.complete(&digits) {
+                s.pop();
+                step(c, s, b, out);
+            }
+        }
         Frame::String(t, mut tags) => match string_byte(t, b) {
             Str::Inside(t) if avoids(c.forbidden, &mut tags, b) => {
                 s.top = Some(Frame::String(t, tags));
@@ -430,7 +524,11 @@ fn step(c: &Compiled, mut s: State, b: u8, out: &mut Vec<State>) {
             Str::Inside(_) | Str::Invalid => {}
         },
         Frame::Number { integer, at, len } => match at.next(b, integer) {
-            Some(at) if len < if integer { MAX_INTEGER } else { MAX_NUMBER } => {
+            // room is kept for the digit a `.` or an exponent still needs
+            Some(at)
+                if len + u8::from(!at.complete())
+                    < if integer { MAX_INTEGER } else { MAX_NUMBER } =>
+            {
                 s.top = Some(Frame::Number {
                     integer,
                     at,
@@ -544,11 +642,28 @@ fn start(c: &Compiled, mut s: State, k: KindId, b: u8, out: &mut Vec<State>) {
             });
             step(c, s, b, out);
         }
-        Kind::String if b == b'"' => {
+        Kind::String(None) if b == b'"' => {
             s.top = Some(Frame::String(Text::Plain, Tags::default()));
             add(out, s);
         }
-        Kind::Number { integer } => {
+        Kind::String(Some(_)) if b == b'"' => {
+            s.top = Some(ruled_start(k, false));
+            add(out, s);
+        }
+        Kind::Raw(_) => {
+            s.top = Some(ruled_start(k, true));
+            step(c, s, b, out);
+        }
+        Kind::Number {
+            bounds: Some(bounds),
+            ..
+        } => {
+            if let Some(digits) = bounds.step(Digits::default(), b) {
+                s.top = Some(Frame::Bounded { kind: k, digits });
+                add(out, s);
+            }
+        }
+        Kind::Number { integer, .. } => {
             let at = match b {
                 b'-' => Num::Minus,
                 b'0' => Num::Zero,
@@ -585,6 +700,121 @@ fn start(c: &Compiled, mut s: State, k: KindId, b: u8, out: &mut Vec<State>) {
         _ => {}
     }
 }
+
+/// A string with a rule, nothing of it read.
+fn ruled_start(kind: KindId, raw: bool) -> Frame {
+    Frame::Ruled {
+        kind,
+        q: 0,
+        count: 0,
+        text: Text::Plain,
+        code: 0,
+        raw,
+        tags: Tags::default(),
+    }
+}
+
+/// One byte of a string that keeps a rule.
+fn ruled(
+    c: &Compiled,
+    mut s: State,
+    (kind, q, count): (KindId, u32, u32),
+    (text, code, raw, mut tags): (Text, u32, bool, Tags),
+    b: u8,
+    out: &mut Vec<State>,
+) {
+    let Some(rule) = rule(c, kind) else { return };
+    // raw text ends where a newline is, or goes on with it
+    if raw && b == b'\n' && text == Text::Plain && rule.accepts(q, count) {
+        let mut end = s.clone();
+        end.pop();
+        step(c, end, b, out);
+    }
+    if !avoids(c.forbidden, &mut tags, b) {
+        return;
+    }
+    let mut push = |(q, count): (u32, u32), text: Text, code: u32| {
+        s.top = Some(Frame::Ruled {
+            kind,
+            q,
+            count,
+            text,
+            code,
+            raw,
+            tags,
+        });
+        add(out, s.clone());
+    };
+    match text {
+        Text::Plain if !raw && b == b'"' => {
+            if rule.accepts(q, count) {
+                s.pop();
+                add(out, s);
+            }
+        }
+        Text::Plain if !raw && b == b'\\' => {
+            if ESCAPED
+                .iter()
+                .any(|&(_, ch)| rule.step(q, count, ch.into()).is_some())
+            {
+                push((q, count), Text::Escape, 0);
+            }
+        }
+        Text::Plain if b < 0x80 => {
+            if (raw || b >= 0x20)
+                && let Some(next) = rule.step(q, count, b.into())
+            {
+                push(next, Text::Plain, 0);
+            }
+        }
+        Text::Escape => {
+            if let Some(&(_, ch)) = ESCAPED.iter().find(|e| e.0 == b)
+                && let Some(next) = rule.step(q, count, ch.into())
+            {
+                push(next, Text::Plain, 0);
+            }
+        }
+        // a UTF-8 character: its first byte, or one more
+        _ => {
+            let code = match (text, b) {
+                (Text::Plain, 0xc2..=0xdf) => u32::from(b & 0x1f),
+                (Text::Plain, 0xe0..=0xef) => u32::from(b & 0x0f),
+                (Text::Plain, _) => u32::from(b & 0x07),
+                _ => code << 6 | u32::from(b & 0x3f),
+            };
+            match string_byte(text, b) {
+                Str::Inside(Text::Plain) => {
+                    if let Some(next) = rule.step(q, count, code) {
+                        push(next, Text::Plain, 0);
+                    }
+                }
+                Str::Inside(Text::Utf8(left, lo, hi)) => {
+                    // the characters these first bytes can still become
+                    let shift = 6 * u32::from(left - 1);
+                    let first = (code << 6 | u32::from(lo & 0x3f)) << shift;
+                    let last = (code << 6 | u32::from(hi & 0x3f)) << shift | ((1 << shift) - 1);
+                    if rule.any_step(q, count, first, last) {
+                        push((q, count), Text::Utf8(left, lo, hi), code);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The short escapes, and what each writes. A string with a rule takes no
+/// `\u` escapes.
+const ESCAPED: &[(u8, u8)] = &[
+    (b'"', b'"'),
+    (b'\\', b'\\'),
+    (b'/', b'/'),
+    (b'b', 8),
+    (b'f', 12),
+    (b'n', b'\n'),
+    (b'r', b'\r'),
+    (b't', b'\t'),
+];
 
 /// A literal about to be read.
 fn literal(kind: KindId) -> Frame {
@@ -686,9 +916,10 @@ fn params(
     }
     // the tags that start with `tag` are together
     let from = params.partition_point(|p| p.tag < tag);
+    // (one no value could satisfy is never begun)
     let declared = (from..params.len())
         .take_while(|&i| params[i].tag.starts_with(&tag))
-        .find(|&i| !has(&seen, i));
+        .find(|&i| !has(&seen, i) && params[i].value.is_none_or(|v| c.productive[v.0]));
     if let Some(i) = declared {
         let p = &params[i];
         if p.tag.len() > tag.len() {
@@ -762,6 +993,17 @@ fn raw(s: &mut State, next: Frame) {
     );
 }
 
+/// Whether a key, as written, has a `\u` escape.
+fn has_unicode_escape(key: &[u8]) -> bool {
+    let mut bytes = key.iter();
+    while let Some(&b) = bytes.next() {
+        if b == b'\\' && bytes.next() == Some(&b'u') {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether another key can still be written.
 fn more_keys(c: &Compiled, o: &Object, seen: &Seen) -> bool {
     o.extra.is_some_and(|n| c.productive[n])
@@ -802,11 +1044,13 @@ fn object(
         ObjectAt::After if b == b',' && more_keys(c, o, &seen) => ObjectAt::NextKey,
         ObjectAt::Key(mut key, text) => {
             // \u and \/ would let a second spelling of a declared key pass
-            // as an undeclared one
-            if text == Text::Escape && matches!(b, b'u' | b'/') {
+            // as an undeclared one; a `\u` is taken only as part of a
+            // declared key that is written with one (a control character)
+            if text == Text::Escape && b == b'/' {
                 return;
             }
-            let extra = o.extra.filter(|&n| c.productive[n]);
+            let unicode = (text == Text::Escape && b == b'u') || has_unicode_escape(&key);
+            let extra = o.extra.filter(|&n| c.productive[n] && !unicode);
             match string_byte(text, b) {
                 Str::Inside(text) => {
                     key.push(b);
@@ -911,5 +1155,81 @@ impl Matcher {
     /// Whether it is whole and nothing can follow.
     pub fn finished(&self) -> bool {
         self.states.iter().all(|s| s.top.is_none())
+    }
+}
+
+#[cfg(test)]
+impl Matcher {
+    /// Whether a search for a way to finish need try `b`: within a key or a
+    /// parameter's tag, only what goes on with a required one (no other is
+    /// ever needed to finish), or else what ends it soonest.
+    pub(crate) fn worth_trying(&self, b: u8) -> bool {
+        let c = self.schema.compiled();
+        self.states.iter().any(|s| match &s.top {
+            Some(Frame::Object {
+                kind,
+                at: ObjectAt::Key(key, text),
+                seen,
+            }) => {
+                let Kind::Object(o) = &c.kinds[*kind] else {
+                    return false;
+                };
+                let next = [&key[..], &[b]].concat();
+                let props = || o.props.iter().enumerate();
+                let wanted = || props().filter(|(i, p)| p.2 && !has(seen, *i)).map(|p| p.1);
+                if wanted().any(|p| p.0.starts_with(key)) {
+                    wanted().any(|p| p.0.starts_with(&next) || (b == b'"' && p.0 == *key))
+                } else {
+                    // in an escape or a character: whatever finishes it
+                    let finish = match *text {
+                        Text::Plain => b == b'"',
+                        Text::Utf8(_, lo, _) => b == lo,
+                        _ => b"n0u\\dc".contains(&b),
+                    };
+                    finish || props().any(|(_, p)| p.0.starts_with(&next))
+                }
+            }
+            Some(Frame::Params { kind, seen, tag }) => {
+                let Kind::Params {
+                    params, required, ..
+                } = &c.kinds[*kind]
+                else {
+                    return false;
+                };
+                let next = [&tag[..], &[b]].concat();
+                let end = FUNCTION_CLOSE.as_bytes();
+                let done = required
+                    .iter()
+                    .enumerate()
+                    .all(|(i, r)| r & !seen.get(i).copied().unwrap_or(0) == 0);
+                if done && end.starts_with(tag) {
+                    return end.starts_with(&next);
+                }
+                let wanted = || {
+                    let all = params.iter().enumerate();
+                    all.filter(|(i, _)| has(required, *i) && !has(seen, *i))
+                };
+                if wanted().any(|(_, p)| p.tag.starts_with(tag)) {
+                    wanted().any(|(_, p)| p.tag.starts_with(&next))
+                } else {
+                    // a declared one, or else the shortest name there is
+                    params.iter().any(|p| p.tag.starts_with(&next))
+                        || PARAMETER_OPEN.as_bytes().starts_with(&next)
+                        || match tag.strip_prefix(PARAMETER_OPEN.as_bytes()) {
+                            Some(name) => {
+                                b == if name.is_empty() { b'a' } else { b'>' }
+                                    || (b == b'\n' && name.ends_with(b">"))
+                            }
+                            None => false,
+                        }
+                }
+            }
+            _ => true,
+        })
+    }
+
+    /// Containers open in the least nested state.
+    pub(crate) fn depth(&self) -> u16 {
+        self.states.iter().map(|s| s.depth).min().unwrap_or(0)
     }
 }

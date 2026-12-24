@@ -82,28 +82,25 @@ fn check_roles(messages: &[Value]) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// `strict` tools: a call that `tool_choice` demands is held to their
-/// schema, or the request is refused. A call the model chooses to make
-/// (`auto`) isn't held to anything yet, and `strict` is accepted there, as
-/// coding harnesses send it as a matter of course. The names go to the
-/// worker, which knows the model's call syntax and checks again.
+/// `strict` tools: every call of one, demanded by `tool_choice` or chosen by
+/// the model (`auto`), is held to its schema, so a schema that can't be is
+/// refused. The names go to the worker, which knows the model's call syntax
+/// and checks again.
 pub fn strict_tools(req: &mut Value, strict: Vec<String>) -> Result<(), ApiError> {
     if strict.is_empty() || req["tool_choice"] == "none" {
         return Ok(());
     }
-    let choice = &req["tool_choice"];
-    let named = choice["function"]["name"].as_str();
-    if named.is_none() && choice != "required" {
-        return Ok(());
-    }
-    for t in req["tools"].as_array().into_iter().flatten() {
-        let name = t["function"]["name"].as_str().unwrap_or_default();
-        if strict.iter().any(|s| s == name) && named.is_none_or(|n| n == name) {
-            aie_constrain::check_strict(&t["function"]["parameters"], None).map_err(|e| {
-                ApiError::bad_request(format!("strict tool {name:?} can't be enforced: {e}"))
-            })?;
-        }
-    }
+    let named = req["tool_choice"]["function"]["name"].as_str();
+    let held = req["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| {
+            let name = t["function"]["name"].as_str()?;
+            (strict.iter().any(|s| s == name) && named.is_none_or(|n| n == name))
+                .then_some((name, &t["function"]["parameters"]))
+        });
+    aie_constrain::check_strict_tools(held, None).map_err(ApiError::bad_request)?;
     req["strict_tools"] = json!(strict);
     Ok(())
 }
@@ -122,11 +119,6 @@ pub fn openai_strict(req: &Value) -> Vec<String> {
 /// The schema to hold the answer to, as text for the worker, or why it
 /// can't be.
 pub fn checked_schema(schema: &Value) -> Result<String, ApiError> {
-    if let Some(f) = aie_constrain::unenforced_format(schema) {
-        return Err(ApiError::bad_request(format!(
-            "unsupported JSON schema: format {f:?} isn't enforced"
-        )));
-    }
     aie_constrain::Schema::new(schema)
         .map_err(|e| ApiError::bad_request(format!("unsupported JSON schema: {e}")))?;
     Ok(schema.to_string())
@@ -356,19 +348,15 @@ mod tests {
         };
         let get = |v: Value| from_openai(v.as_object().unwrap());
         let ok = json!({ "type": "object", "properties": { "a": { "type": "string" } } });
-        let pattern = json!({ "type": "object", "properties": { "a": { "type": "string", "pattern": "x" } } });
+        let refused = json!({ "type": "object", "properties": { "a": { "type": "string", "pattern": "(?=x)" } } });
         let named = json!({ "type": "function", "function": { "name": "f" } });
-        for choice in [json!("required"), named] {
+        for choice in [json!("required"), named, Value::Null, json!("auto")] {
             let r = get(body(choice.clone(), ok.clone())).unwrap();
             assert_eq!(r["strict_tools"], json!(["f"]));
-            assert!(get(body(choice, pattern.clone())).is_err());
+            assert!(get(body(choice, refused.clone())).is_err());
         }
-        // the model's own choice to call: accepted, held to nothing yet
-        for choice in [Value::Null, json!("auto")] {
-            let r = get(body(choice, pattern.clone())).unwrap();
-            assert!(r.get("strict_tools").is_none());
-        }
-        let r = get(body(json!("none"), pattern)).unwrap();
+        // no call, nothing to hold
+        let r = get(body(json!("none"), refused)).unwrap();
         assert!(r.get("strict_tools").is_none());
     }
 
@@ -426,7 +414,7 @@ mod tests {
             json!("yaml"),
             json!(3),
             json!({ "type": "str" }),
-            json!({ "type": "string", "pattern": "a+" }),
+            json!({ "type": "string", "pattern": "(?=a)" }),
         ] {
             assert_eq!(ollama_format(Some(&bad)).unwrap_err().0, 400, "{bad}");
         }
