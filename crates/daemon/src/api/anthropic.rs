@@ -337,6 +337,25 @@ fn only_text(content: &Value) -> Result<String, ApiError> {
     Ok(out.join("\n"))
 }
 
+/// A `tool_result`'s text. A `tool_reference` (Claude Code's tool search)
+/// names a tool it has just loaded, whose definition is now among `tools`.
+fn tool_result_text(content: &Value) -> Result<String, ApiError> {
+    let mut out = Vec::new();
+    for b in blocks(content)? {
+        match block_type(&b)? {
+            "text" => out.push(text_of(&b)?.to_string()),
+            "tool_reference" => {
+                let name = b["tool_name"]
+                    .as_str()
+                    .ok_or_else(|| bad("tool_reference without a tool_name"))?;
+                out.push(format!("Loaded tool: {name}"));
+            }
+            other => return Err(unsupported(other)),
+        }
+    }
+    Ok(out.join("\n"))
+}
+
 /// The conversation in OpenAI's shape: `system` first, `tool_use` as tool
 /// calls, each `tool_result` as a `tool` message, `thinking` as reasoning.
 fn conversation(system: &Value, input: &[Value]) -> Result<Vec<Value>, ApiError> {
@@ -357,7 +376,11 @@ fn conversation(system: &Value, input: &[Value]) -> Result<Vec<Value>, ApiError>
             // is told to the model as the user's
             Some("system") if out.is_empty() => system.push(only_text(content)?),
             Some("system") => {
-                out.push(json!({ "role": "user", "content": only_text(content)? }));
+                // a marker with no text (a change of effort) is no turn
+                let text = only_text(content)?;
+                if !text.is_empty() {
+                    out.push(json!({ "role": "user", "content": text }));
+                }
             }
             Some("user") => {
                 let mut text: Vec<String> = Vec::new();
@@ -377,7 +400,7 @@ fn conversation(system: &Value, input: &[Value]) -> Result<Vec<Value>, ApiError>
                                 .ok_or_else(|| bad("tool_result without a tool_use_id"))?;
                             let mut result = match &b["content"] {
                                 Value::Null => String::new(),
-                                c => only_text(c)?,
+                                c => tool_result_text(c)?,
                             };
                             if b["is_error"] == true {
                                 result = format!("Error: {result}");
@@ -715,28 +738,22 @@ fn message_id() -> String {
 
 /// A name that is no model reference (`claude-...`) is a model this server
 /// doesn't have, like any other: 404, as Anthropic answers.
-fn known(cfg: &crate::Config, model: &str) -> Result<(), ApiError> {
+fn known(model: &str) -> Result<(), ApiError> {
     match aie_store::ModelRef::parse(model) {
         Ok(_) => Ok(()),
-        Err(_) if cfg.alias_for(model).is_some() => Ok(()),
         Err(_) => Err(ApiError::not_found(format!("model {model} not found"))),
     }
 }
 
-/// `GET /v1/models` in Anthropic's shape: the models here, and the aliases
-/// that are plain names.
+/// `GET /v1/models` in Anthropic's shape.
 pub fn models(st: State) -> Response {
     let list = match st.0.stores.list() {
         Ok(ms) => ms,
         Err(e) => return err(ApiError::internal(e.to_string())),
     };
-    let aliases = st.0.cfg.model_aliases.keys().filter(|a| !a.contains('*'));
-    let data: Vec<Value> = aliases
-        .map(|a| (a.clone(), 0))
-        .chain(
-            list.iter()
-                .map(|m| (m.manifest.name.clone(), m.manifest.pulled_at)),
-        )
+    let data: Vec<Value> = list
+        .iter()
+        .map(|m| (m.manifest.name.clone(), m.manifest.pulled_at))
         .map(|(id, at)| {
             let created = std::time::UNIX_EPOCH + Duration::from_secs(at);
             json!({ "type": "model", "id": id, "display_name": id,
@@ -755,7 +772,7 @@ pub fn models(st: State) -> Response {
 
 async fn answer(st: State, headers: HeaderMap, t: Translated) -> Result<Response, ApiError> {
     let max_tokens = t.max_tokens.ok_or_else(|| bad("max_tokens is required"))?;
-    known(&st.0.cfg, &t.model)?;
+    known(&t.model)?;
     let o = GenOptions {
         sampling: t.sampling,
         max_tokens,
@@ -810,7 +827,7 @@ pub async fn count_tokens(
         Ok(t) => t,
         Err(e) => return err(e),
     };
-    if let Err(e) = known(&st.0.cfg, &t.model) {
+    if let Err(e) = known(&t.model) {
         return err(e);
     }
     let session = session(&headers, t.user_id);

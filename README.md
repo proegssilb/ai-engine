@@ -145,8 +145,9 @@ an `anthropic-version` header.
 
 ### Claude Code
 
-Claude Code asks for `claude-*` models. Either name a local one with its model
-variables:
+Claude Code asks for `claude-*` models unless its own variables name another;
+this server answers 404 to any model it doesn't have. Set them to a local
+model's name:
 
 ```sh
 export ANTHROPIC_BASE_URL=http://127.0.0.1:11435
@@ -154,30 +155,18 @@ export ANTHROPIC_API_KEY=local
 export ANTHROPIC_MODEL=hf.co/Qwen/Qwen3-0.6B-GGUF:Q8_0
 export ANTHROPIC_DEFAULT_OPUS_MODEL=$ANTHROPIC_MODEL
 export ANTHROPIC_DEFAULT_SONNET_MODEL=$ANTHROPIC_MODEL
-export ANTHROPIC_DEFAULT_HAIKU_MODEL=$ANTHROPIC_MODEL
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=$ANTHROPIC_MODEL  # background tasks too
+export ANTHROPIC_DEFAULT_FABLE_MODEL=$ANTHROPIC_MODEL
+# the context the server gives it (n_ctx); Claude Code assumes 1M otherwise
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS=131072
+# drops a line that changes with every request at the start of the system
+# prompt, which defeats the prompt cache
 export CLAUDE_CODE_ATTRIBUTION_HEADER=0
 ```
 
-or give the server aliases in config.toml, and set only the first two
-variables (and the last):
-
-```toml
-# the default context, 4096 tokens, is far too small for a coding agent
-n_ctx = 131072
-
-[model_aliases]
-"claude-opus-*"   = "hf.co/Qwen/Qwen3-0.6B-GGUF:Q8_0"
-"claude-sonnet-*" = "hf.co/Qwen/Qwen3-0.6B-GGUF:Q8_0"
-"claude-haiku-*"  = "hf.co/Qwen/Qwen3-0.6B-GGUF:Q8_0"
-"gpt-*"           = "hf.co/Qwen/Qwen3-0.6B-GGUF:Q8_0"
-```
-
-Aliases work on every API for running a model (not for deleting or placing
-one). `*` is any text; a model installed under the very name asked for wins,
-then an alias of that exact name, then the pattern with the most other
-characters. `CLAUDE_CODE_ATTRIBUTION_HEADER=0` removes a line that changes
-with every request at the start of Claude Code's system prompt, which defeats
-the prompt cache.
+(`ANTHROPIC_SMALL_FAST_MODEL` is deprecated in favour of the Haiku variable.)
+The server's default context, 4096 tokens, is far too small for a coding
+agent: set `n_ctx = 131072` or so in config.toml.
 
 ### Differences from the API specs
 
@@ -190,8 +179,7 @@ here does:
 - Images, documents and audio; ollama `images`.
 - Server tools (`web_search`, ...), OpenAI `web_search_options` and custom
   tools, `mcp_servers`, `container`, OpenAI `functions` (use `tools`).
-- A `strict` tool with `tool_choice` `auto` (or none given), and a forced
-  `strict` tool whose schema can't be enforced.
+- A forced `strict` tool whose schema can't be enforced.
 - A structured-output schema with a keyword that isn't supported, including
   the string `format`s (`date-time`, `email`, `uri`, `uuid`, ...).
 - Penalties, `logit_bias`, `logprobs`, `suffix`, `echo`, `best_of` over 1;
@@ -233,7 +221,12 @@ Different:
 - A thinking block's `signature` is a fixed placeholder.
 - A stream's `message_start` counts the whole prompt in `input_tokens`;
   `message_delta` splits off what came from the cache.
-- A system message after the first turn reaches the model as the user's.
+- A system message after the first turn reaches the model as the user's; one
+  with no text is skipped.
+- `strict` is not enforced under `tool_choice` `auto` yet: it is accepted, and
+  the arguments of a call the model chooses to make may not match the schema.
+- A `tool_reference` in a tool result (Claude Code's tool search) reaches the
+  model as a line naming the tool.
 - The prompt cache is per session: the `X-Session-Id` header, else
   `metadata.user_id` or `prompt_cache_key`.
 - A silent stream is kept open: `ping` events on `/v1/messages`, `: keep-alive`

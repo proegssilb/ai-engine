@@ -348,7 +348,7 @@ pub async fn chat(
             return Ok(super::auth::unauthorized(&headers));
         }
         let d = &st.0;
-        let res = d.resolve_model(&r.model)?;
+        let res = d.resolve(&r.model)?;
         let spec = d.load_spec(&res, None)?;
         let ka = keep_alive(&r.keep_alive, d.cfg.keep_alive)?;
         if ka == Some(Duration::ZERO) {
@@ -544,7 +544,7 @@ pub struct ModelReq {
 }
 
 pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, ApiError> {
-    let res = st.0.resolve_model(&r.model)?;
+    let res = st.0.resolve(&r.model)?;
     let g =
         aie_gguf::Gguf::open_header(&res.path).map_err(|e| ApiError::internal(e.to_string()))?;
     let mut info = serde_json::Map::new();

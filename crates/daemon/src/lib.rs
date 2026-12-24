@@ -287,17 +287,6 @@ impl Daemon {
         })
     }
 
-    /// [`Daemon::resolve`], for running a model: a name that is no model
-    /// here may be an alias for one (`model_aliases`). A model of that very
-    /// name wins; management (delete, placement) never follows aliases.
-    pub fn resolve_model(&self, name: &str) -> Result<Resolved, ApiError> {
-        self.resolve(name)
-            .or_else(|e| match self.cfg.alias_for(name) {
-                Some(target) => self.resolve(target),
-                None => Err(e),
-            })
-    }
-
     /// Load (if needed) and count the tokens of the prompt a chat request
     /// renders to.
     pub async fn count_tokens(
@@ -306,7 +295,7 @@ impl Daemon {
         chat_json: String,
         session: Option<&str>,
     ) -> Result<usize, ApiError> {
-        let r = self.resolve_model(model)?;
+        let r = self.resolve(model)?;
         let spec = self.load_spec(&r, None)?;
         let lease = self
             .workers
@@ -338,7 +327,7 @@ impl Daemon {
         ),
         ApiError,
     > {
-        let r = self.resolve_model(model)?;
+        let r = self.resolve(model)?;
         let defaults = self.defaults.get(&r).await;
         let sampling = defaults.apply(&o.sampling);
         // an omitted stop list takes the model's; an explicit [] means none

@@ -42,10 +42,8 @@ async fn messages_and_count_tokens() {
     std::fs::write(
         home.join("config.toml"),
         format!(
-            "stores = [{:?}]\nn_ctx = 256\nthreads = 2\n\n\
-             [model_aliases]\n\"claude-haiku-*\" = {:?}\n",
-            home.join("store"),
-            model.0
+            "stores = [{:?}]\nn_ctx = 256\nthreads = 2\n",
+            home.join("store")
         ),
     )
     .unwrap();
@@ -140,16 +138,6 @@ async fn messages_and_count_tokens() {
     .await;
     assert_eq!(code, 400, "{text}");
     assert!(text.contains("prompt is too long: "), "{text}");
-
-    // an alias serves the model it names
-    let mut aliased = ask.clone();
-    aliased["model"] = json!("claude-haiku-4-5");
-    let (code, text) = post("/v1/messages", aliased.clone()).await;
-    assert_eq!(code, 200, "{text}");
-    let v: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(v["model"], name, "{v}");
-    let (code, text) = post("/v1/messages/count_tokens", aliased).await;
-    assert_eq!(code, 200, "{text}");
 
     // the stream's first event already has the prompt's size
     let mut streamed = ask.clone();

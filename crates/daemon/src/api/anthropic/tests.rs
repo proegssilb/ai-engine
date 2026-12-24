@@ -396,8 +396,6 @@ fn what_cannot_be_honoured_is_refused() {
     for bad in [
         json!({ "mcp_servers": [{ "type": "url", "url": "https://x", "name": "x" }] }),
         json!({ "container": "c_1" }),
-        // strict under auto, which holds nothing
-        json!({ "tools": [strict] }),
         json!({ "output_config": { "format": { "type": "json_schema",
             "schema": { "type": "string", "format": "email" } } } }),
     ] {
@@ -411,6 +409,9 @@ fn what_cannot_be_honoured_is_refused() {
     // the template doesn't see it
     assert!(t.chat["tools"][0]["function"].get("strict").is_none());
     for ok in [
+        // strict under auto: accepted, not enforced
+        json!({ "tools": [strict] }),
+        json!({ "tools": [strict], "tool_choice": { "type": "auto" } }),
         json!({ "tools": [strict], "tool_choice": { "type": "none" } }),
         json!({ "mcp_servers": [], "container": null, "context_management": { "edits": [] },
             "service_tier": "auto", "speed": "fast", "output_config": { "effort": "high" } }),
@@ -452,4 +453,23 @@ async fn hidden_thinking_still_pings() {
         .await;
     assert_eq!(got[2]["type"], "ping", "{got:?}");
     assert_eq!(got[3]["type"], "ping", "{got:?}");
+}
+
+/// What Claude Code sends once its tool search has loaded a tool, and the
+/// text-less system messages Pi marks a change of effort with.
+#[test]
+fn tool_search_results_and_empty_system_messages() {
+    let t = tr(request(json!({ "messages": [
+        { "role": "user", "content": "fetch it" },
+        { "role": "system", "content": [], "output_config": { "effort": "high" } },
+        { "role": "assistant", "content": [
+            { "type": "tool_use", "id": "t", "name": "ToolSearch", "input": { "query": "x" } } ] },
+        { "role": "user", "content": [ { "type": "tool_result", "tool_use_id": "t",
+            "content": [ { "type": "tool_reference", "tool_name": "WebFetch" } ] } ] },
+        { "role": "system", "content": [] } ] })))
+    .unwrap();
+    let m = t.chat["messages"].as_array().unwrap();
+    let roles: Vec<&str> = m.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["user", "assistant", "tool"], "{m:?}");
+    assert_eq!(m[2]["content"], "Loaded tool: WebFetch");
 }

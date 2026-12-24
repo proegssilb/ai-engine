@@ -82,10 +82,11 @@ fn check_roles(messages: &[Value]) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// `strict` tools: their calls are held to their schema, or the request is
-/// refused. Only a call that `tool_choice` demands is held to anything, so
-/// with `auto` it can't be done. The names go to the worker, which knows the
-/// model's call syntax and checks again.
+/// `strict` tools: a call that `tool_choice` demands is held to their
+/// schema, or the request is refused. A call the model chooses to make
+/// (`auto`) isn't held to anything yet, and `strict` is accepted there, as
+/// coding harnesses send it as a matter of course. The names go to the
+/// worker, which knows the model's call syntax and checks again.
 pub fn strict_tools(req: &mut Value, strict: Vec<String>) -> Result<(), ApiError> {
     if strict.is_empty() || req["tool_choice"] == "none" {
         return Ok(());
@@ -93,9 +94,7 @@ pub fn strict_tools(req: &mut Value, strict: Vec<String>) -> Result<(), ApiError
     let choice = &req["tool_choice"];
     let named = choice["function"]["name"].as_str();
     if named.is_none() && choice != "required" {
-        return Err(ApiError::bad_request(
-            "strict tools aren't enforced with tool_choice auto; drop `strict`, or force the call",
-        ));
+        return Ok(());
     }
     for t in req["tools"].as_array().into_iter().flatten() {
         let name = t["function"]["name"].as_str().unwrap_or_default();
@@ -364,8 +363,10 @@ mod tests {
             assert_eq!(r["strict_tools"], json!(["f"]));
             assert!(get(body(choice, pattern.clone())).is_err());
         }
+        // the model's own choice to call: accepted, held to nothing yet
         for choice in [Value::Null, json!("auto")] {
-            assert!(get(body(choice, ok.clone())).is_err());
+            let r = get(body(choice, pattern.clone())).unwrap();
+            assert!(r.get("strict_tools").is_none());
         }
         let r = get(body(json!("none"), pattern)).unwrap();
         assert!(r.get("strict_tools").is_none());

@@ -465,6 +465,24 @@ struct ChatStream {
 }
 
 impl ChatStream {
+    /// Parse more of the answer. True once the one call allowed has been
+    /// read; false to go on. `None` when the client has gone.
+    fn feed(&mut self, text: &str, send: impl FnMut(Event) -> bool) -> Option<bool> {
+        let mut events = ChatStream::events(self.parser.feed(text));
+        events
+            .all(send)
+            .then(|| self.one_call && self.parser.called())
+    }
+
+    /// The end of the answer: what was held back, and the tool calls.
+    fn finish(&mut self, cut_off: bool) -> (Vec<chat::Out>, Vec<chat::ToolCall>) {
+        let (outs, mut calls) = self.parser.finish(cut_off);
+        if self.one_call {
+            calls.truncate(1);
+        }
+        (outs, calls)
+    }
+
     fn events(outs: Vec<chat::Out>) -> impl Iterator<Item = Event> {
         outs.into_iter().map(|o| match o {
             chat::Out::Content(t) => Event::Text(t),
@@ -519,7 +537,13 @@ impl RequestStream {
         }
         match &mut self.chat {
             None => (self.send)(Event::Text(out)),
-            Some(c) => ChatStream::events(c.parser.feed(&out)).all(&mut self.send),
+            Some(c) => match c.feed(&out, &mut self.send) {
+                Some(done) => {
+                    self.one_call_made = done;
+                    true
+                }
+                None => false,
+            },
         }
     }
 
@@ -545,10 +569,6 @@ impl RequestStream {
             return false;
         }
         self.hit_stop = hit;
-        self.one_call_made = self
-            .chat
-            .as_ref()
-            .is_some_and(|c| c.one_call && c.parser.called());
         !hit && !self.one_call_made
     }
 
@@ -564,10 +584,7 @@ impl RequestStream {
             && !self.cancelled
         {
             let cut_off = self.hit_stop || matches!(g.stop, Stop::Length | Stop::ContextFull);
-            let (outs, mut calls) = c.parser.finish(cut_off && !self.one_call_made);
-            if c.one_call {
-                calls.truncate(1);
-            }
+            let (outs, calls) = c.finish(cut_off && !self.one_call_made);
             for e in ChatStream::events(outs) {
                 (self.send)(e);
             }
@@ -1921,6 +1938,50 @@ mod tests {
             let e = forced_grammar(&req, &r).unwrap_err();
             assert_eq!(e.code(), tonic::Code::InvalidArgument, "{choice}");
         }
+    }
+
+    /// Under `tool_choice` `auto` with parallel calls off, nothing holds the
+    /// model to one call: the answer is ended at the end of the first.
+    #[test]
+    fn auto_ends_after_the_first_call_when_only_one_is_allowed() {
+        let answer = [
+            "Let me look. <tool",
+            "_call>\n{\"name\": \"f\", \"arguments\": {\"n\": 1}}\n</tool_",
+            "call>",
+            "\n<tool_call>\n{\"name\": \"f\", \"arguments\": {\"n\": 2}}\n</tool_call>",
+        ];
+        let run = |one_call: bool, pieces: &[&str]| {
+            let r = chat::Rendered {
+                prompt: String::new(),
+                thinking_open: false,
+                tools: true,
+                tool_specs: Vec::new(),
+                call_syntax: Some(aie_constrain::CallSyntax::Json),
+            };
+            let mut c = ChatStream {
+                parser: chat::Parser::new(&r),
+                one_call,
+            };
+            let mut read = 0;
+            for p in pieces {
+                read += 1;
+                if c.feed(p, |_| true).expect("the client is there") {
+                    break;
+                }
+            }
+            let (_, calls) = c.finish(false);
+            let args: Vec<String> = calls.into_iter().map(|c| c.arguments).collect();
+            (read, args)
+        };
+        // generation stops with the first call's closing tag
+        let (read, args) = run(true, &answer);
+        assert_eq!((read, args.len()), (3, 1), "{args:?}");
+        assert!(args[0].contains('1'), "{args:?}");
+        // both calls in one token: still one
+        let (_, args) = run(true, &[&answer.concat()]);
+        assert_eq!(args.len(), 1, "{args:?}");
+        let (read, args) = run(false, &answer);
+        assert_eq!((read, args.len()), (4, 2), "{args:?}");
     }
 
     #[test]

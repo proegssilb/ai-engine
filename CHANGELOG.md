@@ -23,8 +23,6 @@ stage of [docs/vision.md](docs/vision.md)).
   `json_schema` `format`, #66), and `POST /v1/messages/count_tokens`. API
   keys can be sent as `x-api-key`. The README lists the differences from the
   spec.
-- `model_aliases` in config.toml: names (`claude-sonnet-*`, `gpt-*`) that
-  run a model here.
 - OpenAI's `stream_options.include_usage`; `disable_parallel_tool_use` and
   `parallel_tool_calls: false` are enforced; silent OpenAI and ollama streams
   are kept alive.
@@ -32,8 +30,9 @@ stage of [docs/vision.md](docs/vision.md)).
   `required` and named function) is now enforced, on the candle backend; where
   it can't be, the request is refused.
 - Request fields that would change the answer and aren't supported (images,
-  penalties, `logit_bias`, `logprobs`, `strict` tools under `auto`, string
-  `format`s in schemas, ...) are now refused rather than ignored.
+  penalties, `logit_bias`, `logprobs`, string `format`s in schemas, ...) are
+  now refused rather than ignored. `strict` tools under `tool_choice` `auto` are
+  accepted and not enforced yet.
 - The OpenAI and ollama routes take bodies up to 32 MB, not 2 MB.
 - A tool call cut off by `max_tokens` no longer appears as text.
 - Structured output no longer starts with whitespace, and has at most one

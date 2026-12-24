@@ -361,7 +361,6 @@ mod tests {
                 "/v1/chat/completions",
                 r#""tools":[{"type":"custom","custom":{"name":"f"}}]"#,
             ),
-            ("/v1/chat/completions", tool),
             (
                 "/v1/chat/completions",
                 r#""response_format":{"type":"json_schema","json_schema":{"name":"n","schema":{"type":"string","format":"email"}}}"#,
@@ -419,6 +418,8 @@ mod tests {
         }
         // defaults, and what harnesses send as a matter of course, get as
         // far as looking the model up
+        let (code, text) = post("/v1/chat/completions", format!("{{{chat},{tool}}}")).await;
+        assert_eq!(code, 404, "strict under auto: {text}");
         let harmless = r#""presence_penalty":0,"frequency_penalty":0.0,"logit_bias":{},"logprobs":false,"top_logprobs":0,"store":false,"metadata":{},"user":"u","service_tier":"auto","stream_options":{"include_usage":true},"parallel_tool_calls":true,"modalities":["text"],"tools":[{"type":"function","function":{"name":"f","strict":false}}]"#;
         let (code, text) = post("/v1/chat/completions", format!("{{{chat},{harmless}}}")).await;
         assert_eq!(code, 404, "{text}");
