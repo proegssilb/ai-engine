@@ -83,7 +83,8 @@ impl Sampler {
     }
 
     /// Choose the next token within `constraint`, and tell it the choice.
-    /// `None` when it allows no token at all.
+    /// `None` when it allows no token at all: the output can't be finished,
+    /// and generation must end as cut off ([`aie_backend::Stop::Length`]).
     pub(crate) fn next(
         &mut self,
         logits: &[f32],
@@ -93,7 +94,14 @@ impl Sampler {
             return Some(self.sample(logits));
         };
         let t = if c.active() {
-            self.sample_within(logits, c)?
+            let Some(t) = self.sample_within(logits, c) else {
+                eprintln!(
+                    "error: the output constraint allows no next token; \
+                     ending the answer as cut off"
+                );
+                return None;
+            };
+            t
         } else {
             self.sample(logits)
         };
@@ -738,6 +746,43 @@ mod constrained_tests {
             let n = call["arguments"]["n"].as_i64().unwrap();
             assert!(call["name"] == "f" && (3..=7).contains(&n), "{call}");
             assert!(!c.active() && !c.finished());
+        }
+    }
+
+    /// A pattern no check of the schema refuses, but no call can satisfy:
+    /// an XML call's text may not hold the closing tag it has to be.
+    #[test]
+    fn a_dead_end_gives_no_token() {
+        let p = pieces(0);
+        let parameters = json!({ "type": "object", "additionalProperties": false,
+            "required": ["s"],
+            "properties": { "s": { "type": "string", "pattern": "^</parameter>$" } } });
+        let tools = [Tool {
+            name: "f",
+            parameters: &parameters,
+            strict: true,
+        }];
+        let calls = Schema::tool_calls(CallSyntax::Xml, &tools, false).unwrap();
+        let start = Start::Answer { may_think: false };
+        for temperature in [0.0, 1.0] {
+            let cfg = Sampling {
+                temperature,
+                ..Sampling::default()
+            };
+            let mut sampler = Sampler::new(&cfg);
+            let mut c = TokenConstraint::tool_calls(vocab(&p), calls.clone(), start);
+            let mut rng = Rng::new(1);
+            let mut text = Vec::new();
+            while let Some(t) = sampler.next(&random(&mut rng, p.len()), Some(&mut c)) {
+                text.extend_from_slice(&p[t as usize]);
+                assert!(
+                    t as usize != EOS && text.len() < 200,
+                    "{t} {}",
+                    String::from_utf8_lossy(&text)
+                );
+            }
+            assert!(text.ends_with(b"</parameter"), "{text:?}");
+            assert!(!c.finished());
         }
     }
 

@@ -757,3 +757,63 @@ fn a_forced_call_cannot_close_itself_inside_an_argument() {
     }
     assert!(c.allowed().contains(&Token::from(b' ')));
 }
+
+#[test]
+fn a_tool_that_must_write_a_closing_tag_is_refused() {
+    let null = Value::Null;
+    let error = |syntax, name: &str, parameters: &Value, strict| {
+        let tools = [Tool {
+            name,
+            parameters,
+            strict,
+        }];
+        Schema::tool_calls(syntax, &tools, false).err()
+    };
+    let object = |p: Value| json!({ "type": "object", "properties": p });
+    let both = [CallSyntax::Json, CallSyntax::Xml];
+    for strict in [false, true] {
+        for syntax in both {
+            let refused = |name: &str, parameters: &Value, what: &str| {
+                let e = error(syntax, name, parameters, strict).expect("refused");
+                let want = format!("{what} contains </tool_call>, which");
+                assert!(e.contains(&want), "{syntax:?}: {e}");
+            };
+            refused("a</tool_call>", &null, "the name");
+            let key = if syntax == CallSyntax::Xml {
+                "a parameter name"
+            } else {
+                "a property name"
+            };
+            let p = object(json!({ "</tool_call>": { "type": "string" } }));
+            refused("f", &p, key);
+            let p = json!({ "type": "object", "required": ["</tool_call>"] });
+            refused("f", &p, key);
+            for p in [
+                json!({ "const": "x</tool_call>" }),
+                json!({ "type": "string", "enum": ["ok", "</tool_call>"] }),
+                json!({ "type": "array", "items": { "const": "</tool_call>" } }),
+            ] {
+                refused("f", &object(json!({ "a": p })), "an enum or const value");
+            }
+        }
+        // the XML style's own tags, which JSON calls can hold
+        let p = object(json!({ "a": { "const": "</parameter>" } }));
+        let e = error(CallSyntax::Xml, "f", &p, strict).expect("refused");
+        assert!(
+            e.starts_with("tool \"f\": ") && e.contains("</parameter>"),
+            "{e}"
+        );
+        assert_eq!(error(CallSyntax::Json, "f", &p, strict), None);
+        let p = object(json!({ "</function>": { "type": "string" } }));
+        assert!(error(CallSyntax::Xml, "f", &p, strict).is_some());
+        assert!(error(CallSyntax::Xml, "</function>", &null, strict).is_some());
+        // as a value it ends nothing
+        let p = object(json!({ "a": { "const": "</function>" } }));
+        assert_eq!(error(CallSyntax::Xml, "f", &p, strict), None);
+    }
+    // arguments left free need not write any of it
+    let p = json!({ "type": "object", "not": {}, "properties": { "</tool_call>": {} } });
+    assert_eq!(error(CallSyntax::Json, "f", &p, false), None);
+    // and a schema for an answer has no tags to keep clear of
+    assert!(Schema::new(&json!({ "const": "</tool_call>" })).is_ok());
+}

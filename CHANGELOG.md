@@ -21,7 +21,9 @@ stage of [docs/vision.md](docs/vision.md)).
 - `strict` tools are enforced under `tool_choice` `auto` too (Anthropic's and
   OpenAI's): a call the model starts is held to the tool-call syntax, and a
   strict tool's arguments to its schema. A strict tool whose schema can't be
-  enforced is refused.
+  enforced is refused. So is a tool whose name, parameter names or `enum`
+  values hold a closing tag of the model's call syntax; an output that can
+  still go no further ends as cut off (`length`).
 - JSON Schema `pattern`, `format`, `minLength`, `maxLength`, `minimum`,
   `maximum`, `exclusiveMinimum`, `exclusiveMaximum` and integer `multipleOf`
   are enforced, in structured output and tool arguments (#66). Nullable and

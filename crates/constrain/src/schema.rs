@@ -272,6 +272,9 @@ pub(crate) struct Builder<'a> {
     nesting: usize,
     /// [`Compiled::forbidden`].
     pub(crate) forbidden: &'static [&'static str],
+    /// The first text the grammar has to write as it is though it holds a
+    /// call's closing tag: what it is, and the tag.
+    pub(crate) uncarried: Option<(&'static str, &'static str)>,
     /// String rules compiled so far, and the budget for more.
     pub(crate) rules: Rules,
 }
@@ -280,6 +283,7 @@ pub(crate) struct Builder<'a> {
 pub(crate) struct Mark {
     kinds: usize,
     raw: usize,
+    uncarried: Option<(&'static str, &'static str)>,
 }
 
 impl<'a> Builder<'a> {
@@ -292,6 +296,7 @@ impl<'a> Builder<'a> {
             any: None,
             nesting: 0,
             forbidden: &[],
+            uncarried: None,
             rules: Rules::default(),
         }
     }
@@ -300,7 +305,16 @@ impl<'a> Builder<'a> {
         Mark {
             kinds: self.kinds.len(),
             raw: self.raw.len(),
+            uncarried: self.uncarried,
         }
+    }
+
+    /// Note a `text` (a key, a value) the grammar must write as it is. A
+    /// tool call's text can't hold its closing tags: the grammar would have
+    /// no way on, or the output parser would end the call there.
+    pub(crate) fn verbatim(&mut self, what: &'static str, text: &str) {
+        let tag = self.forbidden.iter().find(|t| text.contains(**t));
+        self.uncarried = self.uncarried.or(tag.map(|&t| (what, t)));
     }
 
     /// Forget what was built since `mark`, after a part failed to compile:
@@ -310,6 +324,7 @@ impl<'a> Builder<'a> {
         self.raw.truncate(mark.raw);
         self.refs.retain(|_, n| *n < mark.raw);
         self.any = self.any.filter(|&n| n < mark.raw);
+        self.uncarried = mark.uncarried;
     }
 
     /// The compiled schema whose values start at `root`.
@@ -487,6 +502,9 @@ impl<'a> Builder<'a> {
                 })
                 .map(|v| v.to_string())
                 .collect::<Vec<_>>();
+            for t in &texts {
+                self.verbatim("an enum or const value", t);
+            }
             if !texts.is_empty() {
                 let k = self.literal(texts);
                 self.raw[n].kinds.push(k);
@@ -620,6 +638,7 @@ impl<'a> Builder<'a> {
         let mut keys = HashSet::new();
         for (name, v) in declared.into_iter().flatten() {
             let node = self.node(v, &format!("{at}/properties/{name}"))?;
+            self.verbatim("a property name", name);
             keys.insert(key(name));
             props.push((key(name), node, wanted.contains(name.as_str())));
         }
@@ -628,6 +647,7 @@ impl<'a> Builder<'a> {
                 let node = extra.ok_or_else(|| {
                     format!("{at}: \"{name}\" is required but not allowed by the schema")
                 })?;
+                self.verbatim("a property name", name);
                 props.push((key(name), node, true));
             }
         }

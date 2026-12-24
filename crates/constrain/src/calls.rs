@@ -94,14 +94,24 @@ impl Schema {
             }
             b.root = t.parameters;
             b.refs.clear();
+            b.uncarried = None;
+            b.verbatim("the name", t.name);
+            // `>` ends a name in this syntax
+            if syntax == CallSyntax::Xml && t.name.contains("</function>") {
+                b.uncarried = Some(("the name", "</function>"));
+            }
             let (open, then) = match syntax {
                 CallSyntax::Json => {
                     let supported = Schema::with_rules(t.parameters, &mut b.rules)
                         .is_ok_and(|s| s.only_objects());
+                    let mark = b.mark();
                     let args = match supported.then(|| b.node(t.parameters, "#")) {
                         Some(Ok(n)) => n,
                         Some(Err(e)) if t.strict => return Err(refused(e)),
-                        _ => any_object,
+                        _ => {
+                            b.rollback(mark);
+                            any_object
+                        }
                     };
                     let close = b.literal(vec![format!("}}\n{CALL_CLOSE}")]);
                     let name = Value::from(t.name);
@@ -119,6 +129,12 @@ impl Schema {
                     )
                 }
             };
+            if let Some((what, tag)) = b.uncarried {
+                return Err(format!(
+                    "tool {:?}: {what} contains {tag}, which the model's tool syntax can't carry",
+                    t.name
+                ));
+            }
             calls.push((open.into_bytes(), then));
         }
         calls.sort_by(|a, b| a.0.cmp(&b.0));
@@ -164,6 +180,12 @@ fn parameters<'a>(b: &mut Builder<'a>, schema: &'a Value, strict: bool) -> Resul
     // the order of their tags, which the matcher searches
     let tag = |name: &str| format!("{PARAMETER_OPEN}{name}>\n").into_bytes();
     names.sort_by_cached_key(|n| tag(n));
+    for &name in &names {
+        b.verbatim("a parameter name", name);
+        if name.contains("</function>") {
+            b.uncarried = b.uncarried.or(Some(("a parameter name", "</function>")));
+        }
+    }
     let mut required = vec![0u64; names.len().div_ceil(64)];
     let mut unsupported = 0;
     let params = names
@@ -241,6 +263,9 @@ fn value<'a>(b: &mut Builder<'a>, p: &'a Value) -> Result<Option<NodeId>, String
                     .filter(|v| rule.as_ref().is_none_or(|r| r.matches(v)))
                     .map(String::from)
                     .collect();
+                for t in &texts {
+                    b.verbatim("an enum or const value", t);
+                }
                 if !texts.is_empty() {
                     kinds.push(b.literal(texts));
                 }
