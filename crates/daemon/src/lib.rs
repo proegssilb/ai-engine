@@ -101,6 +101,9 @@ pub struct GenOptions {
     /// The client's session: its requests go back to the copy of the model
     /// that holds its cache (#18).
     pub session: Option<String>,
+    /// Structured output: the JSON Schema the answer must match, as JSON
+    /// text, already checked.
+    pub json_schema: Option<String>,
 }
 
 impl Daemon {
@@ -314,6 +317,7 @@ impl Daemon {
             // with the prompt cache off, nobody could continue this
             // request's cache: the engine need not keep it
             no_retain: o.session.is_none() && !self.cfg.anonymous_cache,
+            json_schema: o.json_schema,
         };
         let unload_after = o.keep_alive == Some(Duration::ZERO);
         let stream = match client.generate(req).await {

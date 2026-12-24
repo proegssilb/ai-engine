@@ -13,6 +13,7 @@ cuda = ["aie-llama/cuda", "aie-candle/cuda"]
 [dependencies]
 aie-anatomy = { path = "../anatomy" }
 aie-backend = { path = "../backend" }
+aie-constrain = { path = "../constrain" }
 aie-candle = { path = "../candle" }
 aie-gguf = { path = "../gguf" }
 aie-llama = { path = "../llama" }

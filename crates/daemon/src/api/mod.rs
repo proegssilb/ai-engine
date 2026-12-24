@@ -274,6 +274,47 @@ mod tests {
         assert_eq!(r.status().as_u16(), 401);
     }
 
+    /// Bad structured-output fields are refused before any model is looked
+    /// up (#63, #64): no model exists here, yet the answer is 400, not 404.
+    #[tokio::test]
+    async fn bad_structured_output_requests_are_refused() {
+        let home = std::env::temp_dir().join(format!("aie-format-{}", std::process::id()));
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = spawn(router(daemon(&home, &[]))).await;
+        let chat = r#""model":"x","messages":[{"role":"user","content":"hi"}]"#;
+        for (path, body) in [
+            (
+                "/api/generate",
+                r#"{"model":"x","prompt":"hi","format":"yaml"}"#.to_string(),
+            ),
+            (
+                "/api/generate",
+                r#"{"model":"x","prompt":"hi","raw":true,"format":{"not":{}}}"#.into(),
+            ),
+            ("/api/chat", format!(r#"{{{chat},"format":7}}"#)),
+            (
+                "/v1/chat/completions",
+                format!(r#"{{{chat},"response_format":{{"type":"xml"}}}}"#),
+            ),
+            (
+                "/v1/chat/completions",
+                format!(
+                    r#"{{{chat},"response_format":{{"type":"json_schema","json_schema":{{"name":"n","schema":{{"type":"string","pattern":"a"}}}}}}}}"#
+                ),
+            ),
+        ] {
+            let r = c
+                .post(format!("{base}{path}"))
+                .header("content-type", "application/json")
+                .body(body.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 400, "{path} {body}");
+        }
+        std::fs::remove_dir_all(&home).ok();
+    }
+
     #[test]
     fn management_paths() {
         for p in [

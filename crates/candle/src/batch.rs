@@ -331,6 +331,7 @@ struct Active {
     key: Option<u64>,
     retain: bool,
     sampler: Sampler,
+    constraint: Option<Box<dyn aie_backend::Constraint>>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
     on_token: Box<dyn FnMut(Token) -> bool + Send>,
     done: Box<dyn FnOnce(Result<Generation>) + Send>,
@@ -522,6 +523,7 @@ impl Scheduler {
             }
             self.running.push(Active {
                 sampler: Sampler::new(&r.sampling),
+                constraint: r.constraint,
                 max_tokens: r.max_tokens,
                 key: r.cache_key,
                 retain: r.retain,
@@ -743,13 +745,19 @@ impl Active {
         if self.out.len() >= self.max_tokens {
             return Some(Stop::Length); // max_tokens was 0
         }
-        let t = self.sampler.sample(logits);
+        let constraint = self.constraint.as_deref_mut();
+        let Some(t) = self.sampler.next(logits, constraint) else {
+            return Some(Stop::EndOfText);
+        };
         if model.is_eog(t) {
             return Some(Stop::EndOfText);
         }
         self.out.push(t);
         if !(self.on_token)(t) {
             return Some(Stop::Caller);
+        }
+        if self.constraint.as_ref().is_some_and(|c| c.finished()) {
+            return Some(Stop::EndOfText);
         }
         if self.out.len() == self.max_tokens {
             return Some(Stop::Length);

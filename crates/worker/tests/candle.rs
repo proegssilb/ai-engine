@@ -106,6 +106,7 @@ fn request(input: Input, max: u32, stop: Vec<String>, key: Option<u64>) -> Gener
         stop,
         cache_key: key,
         no_retain: false,
+        json_schema: None,
     }
 }
 
@@ -212,6 +213,46 @@ async fn serves(kind: Kind) {
         Ok(r) => r.into_inner().message().await.unwrap_err(),
     };
     assert_eq!(err.code(), tonic::Code::OutOfRange, "{err}");
+}
+
+/// Structured output (`format`, `response_format`): the tiny model's random
+/// text is held to the schema, both one request at a time and batched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn output_is_held_to_a_json_schema() {
+    let _serial = serial();
+    let Some(model) = model_file(Kind::Qwen3) else {
+        return;
+    };
+    // nothing here can go on for ever, so the output always ends
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": { "ok": { "type": "boolean" }, "colour": { "enum": ["red", "green"] } },
+        "required": ["ok", "colour"],
+        "additionalProperties": false
+    });
+    for (name, cfg) in [
+        ("json-queue", config(model.0.clone(), candle_intent(1024))),
+        ("json-batch", batched(model.0.clone(), 1024, 2)),
+    ] {
+        let (mut client, _socket) = start(cfg, name).await;
+        let mut r = prompt(TEXT, 600);
+        r.json_schema = Some(schema.to_string());
+        let (text, done) = collect(&mut client, r).await;
+        assert_eq!(
+            Reason::try_from(done.reason).unwrap(),
+            Reason::EndOfText,
+            "{name}: {text:?}"
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("{name}: {e}: {text:?}"));
+        assert!(v["ok"].is_boolean(), "{v}");
+        assert!(v["colour"] == "red" || v["colour"] == "green", "{v}");
+
+        let mut bad = prompt(TEXT, 4);
+        bad.json_schema = Some(r#"{"not":{}}"#.into());
+        let err = client.generate(bad).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

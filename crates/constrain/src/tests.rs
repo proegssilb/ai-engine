@@ -1,0 +1,434 @@
+use std::sync::Arc;
+
+use aie_backend::{Constraint, Token};
+use serde_json::{Value, json};
+
+use super::*;
+
+fn matcher(s: &Value) -> Matcher {
+    Matcher::new(Schema::new(s).unwrap())
+}
+
+/// Whether `text` is, as a whole, a value of `schema`.
+fn accepts(schema: &Value, text: &str) -> bool {
+    let mut m = matcher(schema);
+    m.advance(text.as_bytes()) && m.complete()
+}
+
+fn check(schema: Value, good: &[&str], bad: &[&str]) {
+    for g in good {
+        assert!(accepts(&schema, g), "{schema} should take {g}");
+    }
+    for b in bad {
+        assert!(!accepts(&schema, b), "{schema} should refuse {b}");
+    }
+}
+
+#[test]
+fn json_object_takes_any_object_and_nothing_else() {
+    check(
+        json!({ "type": "object" }),
+        &[
+            "{}",
+            "\n\n{ \"a\" : [1, -2.5e+3, true, false, null, {\"b\":\"c\"}] }",
+            "{\"é\":\"日本 \\u00e9 \\ud83d\\ude00 \\n\",\"\":[]}",
+        ],
+        &[
+            "[]",
+            "1",
+            "```json\n{}",
+            "{\"a\":1,}",
+            "{a:1}",
+            "{\"a\" 1}",
+            "{\"a\":01}",
+            "{\"a\":+1}",
+            "{\"a\":1.}",
+            "{\"a\":\"\n\"}",
+            "{\"a\":\"\\q\"}",
+            "{\"a\":\"\\ud800\"}",
+            "{\"a\":\"\\udc00\"}",
+            "{\"a\":\"\\ud800\\u0041\"}",
+            "{}{}",
+            "{} ",
+        ],
+    );
+}
+
+#[test]
+fn scalar_types() {
+    check(
+        json!({ "type": "string" }),
+        &["\"\"", "\"a\\\"b\""],
+        &["a", "1", "\"a", "null"],
+    );
+    check(
+        json!({ "type": "integer" }),
+        &["0", "-12", "100"],
+        &["1.0", "1e3", "\"1\"", "-", "007"],
+    );
+    check(
+        json!({ "type": "number" }),
+        &["0", "-0.5", "1E-9"],
+        &[".5", "1.e3", "NaN", "Infinity"],
+    );
+    check(
+        json!({ "type": "boolean" }),
+        &["true", "false"],
+        &["tru", "1"],
+    );
+    check(json!({ "type": "null" }), &["null"], &["nul", "none"]);
+    check(
+        json!({ "type": ["string", "null"] }),
+        &["null", "\"x\""],
+        &["0"],
+    );
+}
+
+#[test]
+fn objects_keys_and_requirements() {
+    let closed = json!({
+        "type": "object",
+        "properties": { "name": { "type": "string" }, "age": { "type": "integer" }, "nick": { "type": "string" } },
+        "required": ["name", "age"],
+        "additionalProperties": false
+    });
+    check(
+        closed,
+        &[
+            r#"{"name":"a","age":1}"#,
+            r#"{"age": 1, "name": "a", "nick": "b"}"#,
+        ],
+        &[
+            "{}",
+            r#"{"name":"a"}"#,
+            r#"{"name":"a","age":"1"}"#,
+            r#"{"name":"a","age":1,"x":2}"#,
+            r#"{"name":"a","name":"b","age":1}"#,
+            r#"{"nam":"a","age":1}"#,
+        ],
+    );
+    let open = json!({
+        "type": "object",
+        "properties": { "a": { "type": "integer" } },
+        "required": ["a"]
+    });
+    check(
+        open,
+        &[r#"{"a":1,"ab":"x","":null}"#],
+        &[
+            r#"{"a":"x"}"#,
+            r#"{"a":1,"a":"x"}"#,
+            r#"{"\u0061":"x","a":1}"#,
+        ],
+    );
+    check(
+        json!({ "type": "object", "additionalProperties": { "type": "boolean" } }),
+        &[r#"{"x":true,"y":false}"#, "{}"],
+        &[r#"{"x":1}"#],
+    );
+    check(
+        json!({ "type": "object", "required": ["k"] }),
+        &[r#"{"k":[1]}"#],
+        &["{}"],
+    );
+    // names that need escaping, and more than 64 of them
+    let many: serde_json::Map<String, Value> = (0..70)
+        .map(|i| (format!("p{i}\""), json!({ "type": "null" })))
+        .collect();
+    let schema = json!({ "type": "object", "properties": many, "required": ["p69\""], "additionalProperties": false });
+    check(
+        schema,
+        &[r#"{"p69\"":null,"p1\"":null}"#],
+        &[r#"{"p1\"":null}"#, r#"{"p69\"":null,"p69\"":null}"#],
+    );
+}
+
+#[test]
+fn arrays() {
+    check(
+        json!({ "type": "array", "items": { "type": "integer" } }),
+        &["[]", "[1]", "[ 1 , 10,100 ]"],
+        &["[1,]", "[,1]", "[\"a\"]", "[1 2]"],
+    );
+    check(
+        json!({ "type": "array", "items": { "type": "null" }, "minItems": 1, "maxItems": 2 }),
+        &["[null]", "[null,null]"],
+        &["[]", "[null,null,null]"],
+    );
+}
+
+#[test]
+fn enums_and_const() {
+    check(
+        json!({ "enum": ["red", "redder", "é", 1, 10, null] }),
+        &["\"red\"", "\"redder\"", "\"é\"", "1", "10", "null"],
+        &["\"re\"", "2", "100", "\"blue\""],
+    );
+    check(
+        json!({ "type": "array", "items": { "enum": [1, 10, 2] } }),
+        &["[1,10,2,1]"],
+        &["[11]"],
+    );
+    check(
+        json!({ "type": "string", "enum": ["a", 1] }),
+        &["\"a\""],
+        &["1"],
+    );
+    check(json!({ "const": "x" }), &["\"x\""], &["\"y\""]);
+}
+
+#[test]
+fn nesting_refs_and_any_of() {
+    // as Pydantic writes a nested, optional, recursive model
+    let tree = json!({
+        "$defs": {
+            "Node": {
+                "type": "object",
+                "title": "Node",
+                "properties": {
+                    "v": { "type": "integer" },
+                    "kids": { "type": "array", "items": { "$ref": "#/$defs/Node" } },
+                    "next": { "anyOf": [{ "$ref": "#/$defs/Node" }, { "type": "null" }], "default": null }
+                },
+                "required": ["v"],
+                "additionalProperties": false
+            }
+        },
+        "$ref": "#/$defs/Node"
+    });
+    check(
+        tree,
+        &[
+            r#"{"v":1}"#,
+            r#"{"v":1,"kids":[{"v":2,"next":{"v":3,"next":null}}]}"#,
+        ],
+        &[r#"{"v":1,"kids":[{}]}"#, r#"{"next":null}"#],
+    );
+    // alternatives that only differ late
+    let either = json!({ "anyOf": [
+        { "type": "object", "properties": { "a": { "type": "integer" } }, "required": ["a"], "additionalProperties": false },
+        { "type": "object", "properties": { "a": { "type": "integer" }, "b": { "type": "null" } }, "required": ["a", "b"], "additionalProperties": false }
+    ] });
+    check(
+        either,
+        &[r#"{"a":1}"#, r#"{"a":1,"b":null}"#],
+        &[r#"{"b":null}"#],
+    );
+    check(
+        json!({ "type": "object", "properties": { "self": { "$ref": "#" } }, "additionalProperties": false }),
+        &[r#"{"self":{"self":{}}}"#],
+        &[r#"{"self":1}"#],
+    );
+}
+
+#[test]
+fn whitespace_and_depth_are_bounded() {
+    let mut m = matcher(&json!({ "type": "object" }));
+    assert!(m.advance(b"{"));
+    assert!(m.advance(&[b' '; 32]));
+    assert!(!m.advance(b" "));
+    assert!(m.advance(b"}") && m.finished());
+
+    let mut m = matcher(&json!({}));
+    assert!(m.advance(&[b'['; 100]));
+    assert!(!m.advance(b"["));
+}
+
+#[test]
+fn a_top_level_number_may_end_or_go_on() {
+    let mut m = matcher(&json!({ "type": "integer" }));
+    assert!(m.advance(b"4") && m.complete() && !m.finished());
+    assert!(m.advance(b"2") && m.complete());
+}
+
+#[test]
+fn a_property_that_can_never_end_is_left_out() {
+    let s = json!({
+        "$defs": { "Loop": { "type": "object", "properties": { "l": { "$ref": "#/$defs/Loop" } }, "required": ["l"] } },
+        "type": "object",
+        "properties": { "x": { "$ref": "#/$defs/Loop" } },
+        "additionalProperties": false
+    });
+    check(s.clone(), &["{}"], &[r#"{"x":{}}"#]);
+    // nor is the endless object of an alternative that has another way
+    let either =
+        json!({ "$defs": s["$defs"], "anyOf": [{ "$ref": "#/$defs/Loop" }, { "type": "null" }] });
+    check(either, &["null"], &["{"]);
+}
+
+#[test]
+fn unsupported_or_impossible_schemas_are_refused() {
+    for s in [
+        json!(3),
+        json!(false),
+        json!({ "type": "strin" }),
+        json!({ "type": "string", "pattern": "a" }),
+        json!({ "type": "string", "maxLength": 3 }),
+        json!({ "type": "integer", "minimum": 0 }),
+        json!({ "oneOf": [{ "type": "string" }] }),
+        json!({ "allOf": [{}, {}] }),
+        json!({ "type": "object", "anyOf": [{}] }),
+        json!({ "anyOf": [] }),
+        json!({ "enum": [] }),
+        json!({ "enum": [{ "a": 1 }] }),
+        json!({ "type": "integer", "enum": ["a"] }),
+        json!({ "$ref": "https://example.com/s.json" }),
+        json!({ "$ref": "#/$defs/missing" }),
+        json!({ "$ref": "#" }),
+        json!({ "type": "array", "minItems": 2, "maxItems": 1 }),
+        json!({ "type": "object", "required": ["a"], "additionalProperties": false }),
+    ] {
+        assert!(Schema::new(&s).is_err(), "{s}");
+    }
+    assert!(Schema::parse("{").is_err());
+    // a long chain of references, which would recurse as deep
+    let defs: serde_json::Map<String, Value> = (0..1000)
+        .map(|i| {
+            (
+                format!("d{i}"),
+                json!({ "$ref": format!("#/$defs/d{}", i + 1) }),
+            )
+        })
+        .collect();
+    assert!(Schema::new(&json!({ "$defs": defs, "$ref": "#/$defs/d0" })).is_err());
+    // annotations are fine
+    let s = json!({ "$schema": "x", "title": "t", "description": "d", "type": "string", "format": "date", "x-y": 1 });
+    assert!(Schema::new(&s).is_ok());
+}
+
+/// Tokens: every byte, some longer pieces, then EOS, `<think>`, `</think>`,
+/// `<tool_call>` and a control token.
+fn pieces() -> Vec<Vec<u8>> {
+    let mut p: Vec<Vec<u8>> = (0..=255).map(|b| vec![b]).collect();
+    for s in [
+        "{\"",
+        "\":",
+        "\",\"",
+        "\"}",
+        "name",
+        "age",
+        ": ",
+        "}\n",
+        "true",
+        "null",
+        "[{\"",
+        "```",
+        "```json\n",
+        " {",
+        "é",
+        "}]",
+        "\n\n",
+        "</",
+        "think>",
+        ">\n{",
+    ] {
+        p.push(s.as_bytes().to_vec());
+    }
+    p
+}
+const EOS: &[u8] = b"<eos>";
+
+fn vocab() -> (Arc<Vocab>, Vec<Vec<u8>>) {
+    let mut p = pieces();
+    for s in ["<eos>", "<think>", "</think>", "<tool_call>"] {
+        p.push(s.as_bytes().to_vec());
+    }
+    let v = Vocab::new(
+        p.len(),
+        |t, _| p[t as usize].clone(),
+        |t| p[t as usize] == EOS,
+    );
+    (Arc::new(v), p)
+}
+
+fn id(p: &[Vec<u8>], s: &str) -> Token {
+    p.iter().position(|x| x == s.as_bytes()).unwrap() as Token
+}
+
+/// A small generator, for repeatable random choices.
+fn next(seed: &mut u64) -> usize {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    (*seed >> 16) as usize
+}
+
+#[test]
+fn the_walk_over_the_vocabulary_agrees_with_asking_token_by_token() {
+    let (v, p) = vocab();
+    let schema = json!({
+        "type": "object",
+        "properties": { "name": { "type": "string" }, "age": { "anyOf": [{ "type": "integer" }, { "type": "null" }] },
+                        "tags": { "type": "array", "items": { "enum": ["a", "é"] } } },
+        "required": ["name"]
+    });
+    let mut seed = 99;
+    for round in 0..40 {
+        let start = Start::Answer {
+            may_think: round % 2 == 0,
+        };
+        let mut c = TokenConstraint::new(
+            v.clone(),
+            Schema::new(&schema).unwrap(),
+            start,
+            round % 3 == 0,
+        );
+        for _ in 0..200 {
+            if c.finished() || !c.active() {
+                break;
+            }
+            let allowed = c.allowed();
+            let one_by_one: Vec<Token> = (0..p.len() as Token).filter(|&t| c.allows(t)).collect();
+            assert_eq!(allowed, one_by_one);
+            assert!(!allowed.is_empty(), "no way on");
+            c.accept(allowed[next(&mut seed) % allowed.len()]);
+        }
+    }
+}
+
+#[test]
+fn reasoning_is_free_until_it_closes() {
+    let (v, p) = vocab();
+    for closing in [&["</think>"][..], &["</", "think>"]] {
+        let mut c = TokenConstraint::new(v.clone(), Schema::json_object(), Start::Reasoning, false);
+        assert!(!c.active() && c.allows(id(&p, "```")) && !c.allows(id(&p, "<eos>")));
+        c.accept(id(&p, "```"));
+        for t in closing {
+            assert!(!c.active());
+            c.accept(id(&p, t));
+        }
+        assert!(c.active() && !c.finished());
+        assert!(!c.allows(id(&p, "```")) && !c.allows(id(&p, "<think>")));
+        assert!(c.allows(id(&p, "{")) && !c.allows(id(&p, "<eos>")));
+        c.accept(id(&p, "{"));
+        c.accept(id(&p, "}"));
+        assert!(c.finished() && c.allows(id(&p, "<eos>")));
+    }
+}
+
+#[test]
+fn think_and_tool_calls_only_open_the_answer() {
+    let (v, p) = vocab();
+    let new = |may_think, tools| {
+        TokenConstraint::new(
+            v.clone(),
+            Schema::json_object(),
+            Start::Answer { may_think },
+            tools,
+        )
+    };
+    let mut c = new(false, false);
+    assert!(!c.allows(id(&p, "<think>")) && !c.allows(id(&p, "<tool_call>")));
+    let mut c = new(true, true);
+    c.accept(id(&p, "\n\n"));
+    assert!(c.allows(id(&p, "<think>")) && c.allows(id(&p, "<tool_call>")));
+    c.accept(id(&p, "{"));
+    assert!(!c.allows(id(&p, "<think>")) && !c.allows(id(&p, "<tool_call>")));
+    let mut c = new(true, true);
+    c.accept(id(&p, "<think>"));
+    assert!(!c.active());
+    c.accept(id(&p, "</think>"));
+    assert!(c.active());
+    c.accept(id(&p, "<tool_call>"));
+    assert!(!c.active() && !c.finished() && c.allows(id(&p, "```")));
+}

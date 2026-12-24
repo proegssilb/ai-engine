@@ -6,7 +6,7 @@
 
 use std::cmp::Ordering;
 
-use aie_backend::{Sampling, Token};
+use aie_backend::{Constraint, Sampling, Token};
 
 /// A small seeded random number generator (xorshift64*): the same seed gives
 /// the same draws, which is all a sampler needs.
@@ -60,7 +60,13 @@ impl Sampler {
         if s.temperature <= 0.0 {
             return argmax(logits);
         }
-        let mut cand = candidates(s, logits);
+        let cand = candidates(s, logits);
+        self.draw(cand)
+    }
+
+    /// Temperature and the random draw, over what the filters left.
+    fn draw(&mut self, mut cand: Candidates) -> Token {
+        let s = &self.cfg;
         for c in &mut cand {
             c.1 /= s.temperature;
         }
@@ -74,6 +80,67 @@ impl Sampler {
             }
         }
         cand[cand.len() - 1].0
+    }
+
+    /// Choose the next token within `constraint`, and tell it the choice.
+    /// `None` when it allows no token at all.
+    pub(crate) fn next(
+        &mut self,
+        logits: &[f32],
+        constraint: Option<&mut (dyn Constraint + 'static)>,
+    ) -> Option<Token> {
+        let Some(c) = constraint else {
+            return Some(self.sample(logits));
+        };
+        let t = if c.active() {
+            self.sample_within(logits, c)?
+        } else {
+            self.sample(logits)
+        };
+        c.accept(t);
+        Some(t)
+    }
+
+    /// The same chain as [`Sampler::sample`], over the allowed tokens only.
+    ///
+    /// Checking every token is slow when most are allowed (inside a string),
+    /// and then the likeliest ones are enough. So those are checked first,
+    /// and the whole vocabulary only when too few of them are allowed.
+    fn sample_within(&mut self, logits: &[f32], c: &mut dyn Constraint) -> Option<Token> {
+        let greedy = self.cfg.temperature <= 0.0;
+        // how many allowed tokens decide the outcome, if a number does
+        let need = match self.cfg.top_k {
+            _ if greedy => Some(1),
+            k if k > 0 => Some(k as usize),
+            _ => None,
+        };
+        let mut ids = Vec::new();
+        if let Some(need) = need {
+            let look = need.saturating_mul(4).max(128).min(logits.len());
+            for (t, _) in best(logits, look) {
+                if c.allows(t) {
+                    ids.push(t);
+                    if ids.len() == need {
+                        break;
+                    }
+                }
+            }
+        }
+        if need.is_none_or(|n| ids.len() < n) {
+            ids = c.allowed();
+        }
+        ids.retain(|&t| (t as usize) < logits.len());
+        // in id order, so ties fall as they do without a constraint
+        ids.sort_unstable();
+        if ids.is_empty() {
+            return None;
+        }
+        let kept: Vec<f32> = ids.iter().map(|&t| logits[t as usize]).collect();
+        if greedy {
+            return Some(ids[argmax(&kept) as usize]);
+        }
+        let cand = candidates(&self.cfg, &kept);
+        Some(ids[self.draw(cand) as usize])
     }
 }
 
@@ -478,6 +545,232 @@ mod tests {
             let new_ms = start.elapsed().as_secs_f64() * 1e3 / f64::from(DRAWS);
             println!("{name:32} before {old_ms:7.3} ms/token, after {new_ms:7.3} ms/token");
             assert_eq!(before, after);
+        }
+    }
+}
+
+#[cfg(test)]
+mod constrained_tests {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use aie_constrain::{Schema, Start, TokenConstraint, Vocab};
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    const EOS: usize = 0;
+
+    /// EOS, every byte, and some longer pieces; `extra` random words pad it
+    /// to a real model's size.
+    fn pieces(extra: usize) -> Vec<Vec<u8>> {
+        let mut p = vec![b"<eos>".to_vec()];
+        p.extend((0..=255u8).map(|b| vec![b]));
+        for s in [
+            "{\"", "\":", "\",\"", "\"}", "name", "age", "tags", "ok", ": ", ", ", "true", "false",
+            "null", "```", "}\n", " \"", "[\"", "\"]", "12", ".5", "é",
+        ] {
+            p.push(s.as_bytes().to_vec());
+        }
+        let mut rng = Rng::new(5);
+        for _ in 0..extra {
+            let n = 2 + (rng.next_f64() * 7.0) as usize;
+            let mut w = if rng.next_f64() < 0.5 {
+                vec![b' ']
+            } else {
+                vec![]
+            };
+            w.extend((0..n).map(|_| b'a' + (rng.next_f64() * 26.0) as u8));
+            // about as many as a real vocabulary has with quotes and such
+            if rng.next_f64() < 0.1 {
+                w.push(b'"');
+            }
+            p.push(w);
+        }
+        p
+    }
+
+    fn vocab(p: &[Vec<u8>]) -> Arc<Vocab> {
+        Arc::new(Vocab::new(
+            p.len(),
+            |t, _| p[t as usize].clone(),
+            |t| t as usize == EOS,
+        ))
+    }
+
+    fn schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "age": { "type": "integer" },
+                "ok": { "type": "boolean" },
+                "tags": { "type": "array", "items": { "type": "string" }, "maxItems": 3 }
+            },
+            "required": ["name", "age", "ok", "tags"],
+            "additionalProperties": false
+        })
+    }
+
+    fn random(rng: &mut Rng, n: usize) -> Vec<f32> {
+        (0..n).map(|_| rng.next_f64() as f32 * 12.0).collect()
+    }
+
+    #[test]
+    fn random_logits_give_valid_json() {
+        let p = pieces(0);
+        let v = vocab(&p);
+        let mut finished = 0;
+        for (seed, (temperature, top_k, top_p, min_p)) in [
+            (0.0, 40, 0.95, 0.05),
+            (1.0, 40, 0.95, 0.05),
+            (1.5, 0, 1.0, 0.0),
+            (0.8, 1, 1.0, 0.0),
+            (1.0, 0, 0.9, 0.0),
+            (1.0, 100_000, 1.0, 0.1),
+        ]
+        .into_iter()
+        .cycle()
+        .take(120)
+        .enumerate()
+        {
+            let cfg = Sampling {
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                seed: seed as u32,
+            };
+            let mut sampler = Sampler::new(&cfg);
+            let mut c = TokenConstraint::new(
+                v.clone(),
+                Schema::new(&schema()).unwrap(),
+                Start::Answer { may_think: false },
+                false,
+            );
+            let mut rng = Rng::new(seed as u32 + 1000);
+            let mut text = Vec::new();
+            for _ in 0..3000 {
+                let logits = random(&mut rng, p.len() + 8);
+                let t = sampler.next(&logits, Some(&mut c)).expect("no way on") as usize;
+                if t == EOS {
+                    break;
+                }
+                text.extend_from_slice(&p[t]);
+                if c.finished() {
+                    break;
+                }
+            }
+            // random text may never close a string; what closes must be right
+            if !c.finished() {
+                continue;
+            }
+            finished += 1;
+            let got: Value = serde_json::from_slice(&text)
+                .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&text)));
+            assert!(got["name"].is_string(), "{got}");
+            assert!(got["age"].is_i64() || got["age"].is_u64(), "{got}");
+            assert!(got["ok"].is_boolean(), "{got}");
+            let tags = got["tags"].as_array().unwrap();
+            assert!(
+                tags.len() <= 3 && tags.iter().all(Value::is_string),
+                "{got}"
+            );
+            assert_eq!(got.as_object().unwrap().len(), 4);
+        }
+        assert!(finished > 60, "only {finished} finished");
+    }
+
+    #[test]
+    fn a_constraint_that_allows_the_choice_changes_nothing() {
+        let p = pieces(0);
+        let mut c = TokenConstraint::new(vocab(&p), Schema::json_object(), Start::Reasoning, false);
+        let cfg = Sampling {
+            seed: 3,
+            ..Sampling::default()
+        };
+        let (mut a, mut b) = (Sampler::new(&cfg), Sampler::new(&cfg));
+        let logits = random(&mut Rng::new(2), p.len());
+        for _ in 0..20 {
+            // reasoning: nothing is masked, and EOS (id 0) is left to chance
+            assert_eq!(a.next(&logits, Some(&mut c)), Some(b.sample(&logits)));
+        }
+    }
+
+    /// `cargo test --release -p aie-candle constraint_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a timing, not a check of behaviour"]
+    fn constraint_speed() {
+        let p = pieces(248_000 - 278);
+        let started = Instant::now();
+        let v = vocab(&p);
+        println!(
+            "vocabulary of {}: built in {:.0?}",
+            p.len(),
+            started.elapsed()
+        );
+        let cfg = Sampling {
+            seed: 1,
+            ..Sampling::default()
+        };
+        let logits = random(&mut Rng::new(9), p.len());
+        let id = |s: &str| p.iter().position(|x| x == s.as_bytes()).unwrap();
+        for (name, before) in [
+            ("before the object", vec![]),
+            ("at a key", vec!["{\""]),
+            ("at a colon", vec!["{\"", "name", "\""]),
+            ("inside a string", vec!["{\"", "name", "\":", " \""]),
+        ] {
+            let mut c = TokenConstraint::new(
+                v.clone(),
+                Schema::new(&schema()).unwrap(),
+                Start::Answer { may_think: false },
+                false,
+            );
+            for s in &before {
+                c.accept(id(s) as Token);
+            }
+            let time = |c: &mut TokenConstraint, logits: &[f32]| {
+                let mut s = Sampler::new(&cfg);
+                let start = Instant::now();
+                for _ in 0..100 {
+                    s.sample_within(std::hint::black_box(logits), c).unwrap();
+                }
+                start.elapsed().as_secs_f64() * 10.0
+            };
+            let typical = time(&mut c, &logits);
+            let free = {
+                let mut s = Sampler::new(&cfg);
+                let start = Instant::now();
+                for _ in 0..100 {
+                    s.sample(std::hint::black_box(&logits));
+                }
+                start.elapsed().as_secs_f64() * 10.0
+            };
+            // the worst case: the likeliest tokens are all refused, and the
+            // whole vocabulary is walked
+            // the first walk for a state; a second in the same state is cached
+            let mut fresh = TokenConstraint::new(
+                v.clone(),
+                Schema::new(&schema()).unwrap(),
+                Start::Answer { may_think: false },
+                false,
+            );
+            for s in &before {
+                fresh.accept(id(s) as Token);
+            }
+            let start = Instant::now();
+            let n = fresh.allowed().len();
+            let worst = start.elapsed().as_secs_f64() * 1e3;
+            let start = Instant::now();
+            for _ in 0..20 {
+                fresh.allowed();
+            }
+            let cached = start.elapsed().as_secs_f64() * 50.0;
+            println!(
+                "{name:20} unconstrained {free:.3} ms, constrained {typical:.3} ms, \
+                 full walk {worst:.3} ms, cached {cached:.3} ms ({n} allowed)"
+            );
         }
     }
 }

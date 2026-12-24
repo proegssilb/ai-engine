@@ -46,6 +46,7 @@ fn ask(engine: &Batcher, p: Vec<Token>, key: u64) -> Generation {
             prompt: p,
             max_tokens: 4,
             sampling: Sampling::greedy(),
+            constraint: None,
             cache_key: Some(key),
             retain: true,
             cancel: Arc::new(AtomicBool::new(false)),

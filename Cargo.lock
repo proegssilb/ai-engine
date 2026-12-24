@@ -58,6 +58,7 @@ name = "aie-candle"
 version = "0.1.0"
 dependencies = [
  "aie-backend",
+ "aie-constrain",
  "aie-gguf",
  "aie-kernels",
  "aie-llama",
@@ -68,6 +69,15 @@ dependencies = [
  "candle-transformers",
  "half",
  "rayon",
+ "serde_json",
+]
+
+[[package]]
+name = "aie-constrain"
+version = "0.1.0"
+dependencies = [
+ "aie-backend",
+ "serde_json",
 ]
 
 [[package]]
@@ -75,6 +85,7 @@ name = "aie-daemon"
 version = "0.1.0"
 dependencies = [
  "aie-anatomy",
+ "aie-constrain",
  "aie-gguf",
  "aie-plan",
  "aie-proto",
@@ -182,6 +193,7 @@ dependencies = [
  "aie-anatomy",
  "aie-backend",
  "aie-candle",
+ "aie-constrain",
  "aie-gguf",
  "aie-llama",
  "aie-plan",
