@@ -10,7 +10,7 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Fixed
 
-- The owned decode path keeps at most 32 CUDA graphs (was up to 128), so the
+- The owned decode path keeps at most 8 CUDA graphs (was up to 128; about 30 MiB each on Qwen4), so the
   GPU memory they hold stops growing sooner. `AIE_OWNED_MAX_GRAPHS` changes
   the number.
 - Security: special token names in a chat (`<|im_end|>`, `<tool_call>`,
