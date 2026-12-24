@@ -101,6 +101,25 @@ fn tools_round_trip() {
 }
 
 #[test]
+fn a_forced_call_with_no_tools_is_refused() {
+    for choice in [
+        json!({ "type": "any" }),
+        json!({ "type": "tool", "name": "x" }),
+    ] {
+        for tools in [json!(null), json!([])] {
+            let e = translate(
+                json!({ "model": "m", "max_tokens": 1, "tools": tools, "tool_choice": choice,
+                        "messages": [{ "role": "user", "content": "hi" }] })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap_err();
+            assert_eq!(e.0, 400, "{choice} {tools}");
+        }
+    }
+}
+
+#[test]
 fn tool_choice_is_mapped() {
     let other = json!({ "name": "other", "input_schema": {} });
     let with = |c: Value| {

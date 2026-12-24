@@ -328,6 +328,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_oversized_message_is_not_a_context_overflow() {
+        let e = ApiError::from_worker(&tonic::Status::out_of_range(
+            "Error, decoded message length too large: found 9 bytes, the limit is: 8 bytes",
+        ));
+        assert_eq!((e.0, e.2), (413, None));
+    }
+
+    #[test]
     fn context_overflow_is_an_invalid_request_with_openais_code() {
         let e = ApiError::from_worker(&tonic::Status::out_of_range(
             "prompt is 9 tokens, context is 8",

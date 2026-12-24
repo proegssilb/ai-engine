@@ -2,6 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+/// The largest gRPC message either side sends or takes. A chat request holds
+/// a whole HTTP body (up to 32 MB), re-escaped, so tonic's 4 MiB is too small.
+pub const MAX_MESSAGE_BYTES: usize = 64 << 20;
+
 #[allow(clippy::all)]
 pub mod worker {
     tonic::include_proto!("aie.worker.v1");

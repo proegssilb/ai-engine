@@ -20,7 +20,8 @@ mod schema;
 mod tokens;
 
 pub use calls::{
-    CALL_CLOSE, CALL_OPEN, CallSyntax, FUNCTION_OPEN, PARAMETER_CLOSE, PARAMETER_OPEN, Tool,
+    CALL_CLOSE, CALL_OPEN, CallSyntax, FUNCTION_OPEN, MAX_TOOLS, PARAMETER_CLOSE, PARAMETER_OPEN,
+    Tool,
 };
 pub use matcher::Matcher;
 pub use schema::Schema;

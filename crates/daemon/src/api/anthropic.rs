@@ -133,7 +133,11 @@ fn translate(body: &[u8]) -> Result<Translated, ApiError> {
         json!(conversation(&r.system, &r.messages)?),
     );
 
-    if let Some(tools) = r.tools.as_ref().filter(|t| !t.is_empty()) {
+    let offered = r.tools.as_ref().filter(|t| !t.is_empty());
+    if offered.is_none() && matches!(r.tool_choice["type"].as_str(), Some("any" | "tool")) {
+        return Err(bad("tool_choice any and tool need tools"));
+    }
+    if let Some(tools) = offered {
         let mut tools = tools.iter().map(tool).collect::<Result<Vec<_>, _>>()?;
         let choice = &r.tool_choice;
         if !choice.is_null() {

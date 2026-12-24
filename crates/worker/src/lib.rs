@@ -24,6 +24,7 @@ use aie_llama::verify;
 use aie_llama::{Context, LoadOptions, Model};
 use aie_plan::Plan;
 use aie_plan::llama::Settings;
+use aie_proto::MAX_MESSAGE_BYTES;
 use aie_proto::worker::generate_event::Event;
 use aie_proto::worker::generate_request::Input;
 use aie_proto::worker::worker_server::{Worker, WorkerServer};
@@ -1072,7 +1073,12 @@ impl Worker for Service {
             }
             Some(Input::ChatJson(j)) => {
                 let r = self.render_chat_json(&j).await?;
-                calls = forced_grammar(&j, &r)?;
+                // building the grammar walks every tool's schema
+                let (grammar, r) =
+                    tokio::task::spawn_blocking(move || forced_grammar(&j, &r).map(|g| (g, r)))
+                        .await
+                        .map_err(|e| Status::internal(format!("tool_choice: {e}")))??;
+                calls = grammar;
                 shape = Shape::of_chat(&r);
                 chat = Some(ChatStream {
                     parser: chat::Parser::new(&r),
@@ -1521,7 +1527,11 @@ pub async fn run(cfg: Config, socket: &Path) -> Result<(), String> {
     let listener =
         tokio::net::UnixListener::bind(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
     tonic::transport::Server::builder()
-        .add_service(WorkerServer::new(Service(Arc::new(loaded))))
+        .add_service(
+            WorkerServer::new(Service(Arc::new(loaded)))
+                .max_decoding_message_size(MAX_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_MESSAGE_BYTES),
+        )
         .serve_with_incoming(UnixListenerStream::new(listener))
         .await
         .map_err(|e| e.to_string())
@@ -1543,7 +1553,16 @@ pub async fn connect(
             }
         }))
         .await?;
-    Ok(pb::worker_client::WorkerClient::new(channel))
+    Ok(client(channel))
+}
+
+/// A worker's client over `channel`, with the protocol's message limit.
+pub fn client(
+    channel: tonic::transport::Channel,
+) -> pb::worker_client::WorkerClient<tonic::transport::Channel> {
+    pb::worker_client::WorkerClient::new(channel)
+        .max_decoding_message_size(MAX_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_MESSAGE_BYTES)
 }
 
 /// Whether a request with `key` may reuse the cache that a request with
@@ -1851,6 +1870,26 @@ mod tests {
         assert!(!reuses_cache(None, Some(7)));
         assert!(!reuses_cache(Some(7), None));
         assert!(reuses_cache(None, None));
+    }
+
+    /// What the OpenAI API's `required` and named choices rely on.
+    #[test]
+    fn a_forced_call_with_no_tools_is_refused() {
+        let r = chat::Rendered {
+            prompt: String::new(),
+            thinking_open: false,
+            tools: false,
+            tool_specs: Vec::new(),
+            call_syntax: Some(aie_constrain::CallSyntax::Json),
+        };
+        for choice in [
+            r#""required""#,
+            r#"{"type":"function","function":{"name":"f"}}"#,
+        ] {
+            let req = format!(r#"{{"tool_choice":{choice},"tools":[]}}"#);
+            let e = forced_grammar(&req, &r).unwrap_err();
+            assert_eq!(e.code(), tonic::Code::InvalidArgument, "{choice}");
+        }
     }
 
     #[test]

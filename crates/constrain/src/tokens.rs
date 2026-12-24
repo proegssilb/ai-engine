@@ -16,6 +16,8 @@ struct Sorted {
     shared: u32,
     /// Whole UTF-8 with no quote, backslash or control byte.
     text: bool,
+    /// Has a `>`, so it may complete a tag a tool call's strings can't hold.
+    closes: bool,
 }
 
 /// A model's tokens as the mask needs them. Built once per model.
@@ -86,6 +88,7 @@ impl Vocab {
                     token: t,
                     shared: shared as u32,
                     text,
+                    closes: b.contains(&b'>'),
                 }
             })
             .collect();
@@ -197,11 +200,12 @@ impl TokenConstraint {
             token: t,
             shared,
             text,
+            closes,
         } in &vocab.sorted
         {
             let shared = shared as usize;
             // inside a string, most tokens need no walk
-            let known = text && any_text;
+            let known = text && any_text && !(closes && !compiled.forbidden.is_empty());
             valid = valid.min(shared);
             if shared >= dead && !known {
                 continue;

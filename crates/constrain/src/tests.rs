@@ -589,3 +589,127 @@ fn no_space_before_the_value_and_little_inside() {
         assert!(whole(&m, good), "{good:?}");
     }
 }
+
+#[test]
+fn huge_tool_schemas_are_refused_or_built_quickly() {
+    let build = |tools: &[Tool<'_>]| {
+        [CallSyntax::Json, CallSyntax::Xml].map(|s| Schema::tool_calls(s, tools, true))
+    };
+    fn tool(parameters: &Value) -> Tool<'_> {
+        Tool {
+            name: "f",
+            parameters,
+        }
+    }
+    let names: Vec<String> = (0..50_000).map(|i| format!("p{i}")).collect();
+    for over in [
+        json!({ "required": names }),
+        json!({ "properties": names.iter().take(1001).map(|n| (n.clone(), json!({}))).collect::<serde_json::Map<_, _>>() }),
+        json!({ "description": "x".repeat(300 << 10) }),
+    ] {
+        assert!(build(&[tool(&over)]).iter().all(Result::is_err));
+    }
+    let many = vec![tool(&Value::Null); MAX_TOOLS + 1];
+    assert!(build(&many).iter().all(Result::is_err));
+
+    // within the limits, and at its worst: every parameter points at one big
+    // definition that fails to compile only at its end
+    let props: serde_json::Map<String, Value> = (0..1000)
+        .map(|i| {
+            (
+                format!("p{i}"),
+                json!({ "type": "object", "properties": { "v": { "$ref": "#/$defs/d" } } }),
+            )
+        })
+        .collect();
+    let big: serde_json::Map<String, Value> = (0..900)
+        .map(|i| (format!("k{i}"), json!({ "enum": ["v".repeat(100)] })))
+        .chain([("zz".to_string(), json!({ "pattern": "x" }))])
+        .collect();
+    let bad = json!({ "$defs": { "d": { "type": "object", "properties": big } },
+                      "properties": props, "required": names[..1000] });
+    let started = std::time::Instant::now();
+    assert!(build(&[tool(&bad)]).iter().all(Result::is_ok));
+    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_part_that_fails_to_compile_leaves_nothing_behind() {
+    let p = json!({ "$defs": { "d": { "type": "object", "properties": { "a": { "$ref": "#/$defs/no" } } } },
+                    "properties": { "x": { "type": "object", "properties": { "v": { "$ref": "#/$defs/d" } } },
+                                    "y": { "type": "object", "properties": { "v": { "$ref": "#/$defs/d" } } },
+                                    "n": { "type": "integer" } } });
+    let tools = [Tool {
+        name: "f",
+        parameters: &p,
+    }];
+    let m = Matcher::new(Schema::tool_calls(CallSyntax::Xml, &tools, false).unwrap());
+    let call = |k: &str, v: &str| {
+        format!(
+            "<tool_call>\n<function=f>\n<parameter={k}>\n{v}\n</parameter>\n</function>\n</tool_call>"
+        )
+    };
+    assert!(whole(&m, &call("x", "free")) && whole(&m, &call("y", "free")));
+    assert!(whole(&m, &call("n", "3")) && !whole(&m, &call("n", "free")));
+}
+
+#[test]
+fn a_forced_call_cannot_close_itself_inside_an_argument() {
+    let p = json!({ "properties": { "text": { "type": "string" }, "o": { "type": "object" } } });
+    let tools = [Tool {
+        name: "f",
+        parameters: &p,
+    }];
+    let new = |s| Matcher::new(Schema::tool_calls(s, &tools, false).unwrap());
+
+    let json = new(CallSyntax::Json);
+    let call = |args: &str| {
+        format!("<tool_call>\n{{\"name\": \"f\", \"arguments\": {args}}}\n</tool_call>")
+    };
+    for good in [
+        r#"{"text": "</tool_cal> <\/tool_call> </parameter>"}"#,
+        r#"{"o": {"</tool_cal": 1}}"#,
+    ] {
+        assert!(whole(&json, &call(good)), "{good}");
+    }
+    for bad in [
+        r#"{"text": "a</tool_call>b"}"#,
+        r#"{"text": "<</tool_call>"}"#,
+        r#"{"o": {"</tool_call>": 1}}"#,
+        r#"{"o": {"a": ["</tool_call>"]}}"#,
+    ] {
+        assert!(!whole(&json, &call(bad)), "{bad}");
+    }
+
+    let xml = new(CallSyntax::Xml);
+    let call = |k: &str, v: &str| {
+        format!(
+            "<tool_call>\n<function=f>\n<parameter={k}>\n{v}\n</parameter>\n</function>\n</tool_call>"
+        )
+    };
+    assert!(whole(&xml, &call("text", "</tool_cal> </function>")));
+    assert!(!whole(&xml, &call("text", "a</tool_call>b")));
+    assert!(whole(&xml, &call("o", r#"{"a": "</tool_cal"}"#)));
+    assert!(!whole(&xml, &call("o", r#"{"a": "</tool_call>"}"#)));
+    assert!(!whole(&xml, &call("o", r#"{"a": "</parameter>"}"#)));
+
+    // and a token that brings the whole tag, or its last byte, is masked
+    let (v, p) = vocab_with(&["</tool_cal", ">", "x</tool_call>y"]);
+    let mut c = TokenConstraint::tool_calls(
+        v,
+        Schema::tool_calls(CallSyntax::Json, &tools, false).unwrap(),
+        Start::Answer { may_think: false },
+    );
+    for byte in "<tool_call>\n{\"name\": \"f\", \"arguments\": {\"text\": \"".bytes() {
+        c.accept(Token::from(byte));
+    }
+    let tag = id(&p, "x</tool_call>y");
+    assert!(!c.allowed().contains(&tag) && !c.allows(tag));
+    c.accept(id(&p, "</tool_cal"));
+    let last = Token::from(b'l');
+    c.accept(last);
+    for t in [id(&p, ">"), Token::from(b'>')] {
+        assert!(!c.allowed().contains(&t) && !c.allows(t));
+    }
+    assert!(c.allowed().contains(&Token::from(b' ')));
+}

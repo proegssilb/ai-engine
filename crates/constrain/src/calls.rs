@@ -2,10 +2,18 @@
 //! as a [`Schema`] the matcher runs like any other. The same text is what
 //! the worker's output parser reads back.
 
-use serde_json::{Map, Value, json};
+use std::collections::HashSet;
+
+use serde_json::{Map, Value};
 
 use crate::matcher::NEWLINE;
-use crate::schema::{Builder, Kind, NodeId, Param, Schema, Then};
+use crate::schema::{Builder, Kind, MAX_ITEMS, MAX_SCHEMA_BYTES, NodeId, Param, Schema, Then};
+
+/// Tools one forced call may choose between.
+pub const MAX_TOOLS: usize = 512;
+/// Parameters of one tool whose schema may fail to compile before the rest
+/// are left as free text untried: each attempt can walk the whole schema.
+const MAX_UNSUPPORTED: usize = 32;
 
 pub const CALL_OPEN: &str = "<tool_call>";
 pub const CALL_CLOSE: &str = "</tool_call>";
@@ -39,7 +47,12 @@ impl Schema {
     /// One call of one of `tools`, and with `parallel` any number more.
     ///
     /// Arguments follow the tool's schema as far as it is supported: past
-    /// that, any object (JSON) or free text (XML).
+    /// that, any object (JSON) or free text (XML). More than [`MAX_TOOLS`]
+    /// tools, or a schema over the limits [`Schema::new`] has for size and
+    /// properties, is an error.
+    ///
+    /// No string in the arguments can hold a tag that would end it early
+    /// for the output parser.
     pub fn tool_calls(
         syntax: CallSyntax,
         tools: &[Tool<'_>],
@@ -48,8 +61,18 @@ impl Schema {
         if tools.is_empty() {
             return Err("there is no tool to call".into());
         }
+        if tools.len() > MAX_TOOLS {
+            return Err(format!("more than {MAX_TOOLS} tools to choose from"));
+        }
+        for t in tools {
+            check_size(t)?;
+        }
         let null = Value::Null;
         let mut b = Builder::new(&null);
+        b.forbidden = match syntax {
+            CallSyntax::Json => &[CALL_CLOSE],
+            CallSyntax::Xml => &[CALL_CLOSE, PARAMETER_CLOSE],
+        };
         let newline = b.literal(vec!["\n".into()]);
         debug_assert_eq!(newline, NEWLINE);
         let any_value = b.any()?;
@@ -93,66 +116,96 @@ impl Schema {
     }
 }
 
+/// The limits a tool's `parameters` must be within.
+fn check_size(t: &Tool<'_>) -> Result<(), String> {
+    let p = t.parameters;
+    let over = |what: String| Err(format!("tool {:?}: {what}", t.name));
+    if p.to_string().len() > MAX_SCHEMA_BYTES {
+        return over(format!("the schema is over {} KiB", MAX_SCHEMA_BYTES >> 10));
+    }
+    let properties = p["properties"].as_object().map_or(0, Map::len);
+    let required = p["required"].as_array().map_or(0, Vec::len);
+    if properties > MAX_ITEMS || required > MAX_ITEMS {
+        return over(format!("more than {MAX_ITEMS} properties"));
+    }
+    Ok(())
+}
+
 /// An XML call's parameters, from the tool's schema.
 fn parameters<'a>(b: &mut Builder<'a>, schema: &'a Value) -> Kind {
     let declared = schema["properties"].as_object();
-    let required: Vec<&str> = schema["required"]
-        .as_array()
-        .map(|r| r.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+    let listed = || {
+        let r = schema["required"].as_array();
+        r.into_iter().flatten().filter_map(Value::as_str)
+    };
+    let wanted: HashSet<&str> = listed().collect();
     // a schema that names no parameters, and doesn't say there are none
     let open = declared.is_none() && schema["additionalProperties"] != false;
+    let mut seen = HashSet::new();
     let mut names: Vec<&str> = declared
         .into_iter()
         .flat_map(Map::keys)
         .map(String::as_str)
+        .chain(listed())
+        .filter(|n| seen.insert(*n))
         .collect();
-    for r in &required {
-        if !names.contains(r) {
-            names.push(r);
-        }
-    }
+    // the order of their tags, which the matcher searches
+    let tag = |name: &str| format!("{PARAMETER_OPEN}{name}>\n").into_bytes();
+    names.sort_by_cached_key(|n| tag(n));
+    let mut required = vec![0u64; names.len().div_ceil(64)];
+    let mut unsupported = 0;
     let params = names
         .into_iter()
-        .map(|name| Param {
-            tag: format!("{PARAMETER_OPEN}{name}>\n").into_bytes(),
-            value: declared
+        .enumerate()
+        .map(|(i, name)| {
+            if wanted.contains(name) {
+                required[i / 64] |= 1 << (i % 64);
+            }
+            let node = declared
                 .and_then(|d| d.get(name))
-                .and_then(|p| value(b, schema, p))
-                .map(|node| {
+                .filter(|_| unsupported < MAX_UNSUPPORTED)
+                .and_then(|p| {
+                    let mark = b.mark();
+                    value(b, p).unwrap_or_else(|_| {
+                        b.rollback(mark);
+                        unsupported += 1;
+                        None
+                    })
+                });
+            Param {
+                tag: tag(name),
+                value: node.map(|node| {
                     let close = format!("\n{PARAMETER_CLOSE}\n");
                     (node, b.literal(vec![close]))
                 }),
-            required: required.contains(&name),
+            }
         })
         .collect();
-    Kind::Params { params, open }
+    Kind::Params {
+        params,
+        required,
+        open,
+    }
 }
 
-/// What a parameter's value must be, if it isn't free text. The output
-/// parser takes a value as JSON only where `type` names one type other than
-/// string, so only those are held to JSON here.
-fn value<'a>(b: &mut Builder<'a>, root: &Value, p: &'a Value) -> Option<NodeId> {
+/// What a parameter's value must be; `None`: free text. The output parser
+/// takes a value as JSON only where `type` names one type other than string,
+/// so only those are held to JSON here.
+fn value<'a>(b: &mut Builder<'a>, p: &'a Value) -> Result<Option<NodeId>, String> {
     let kind = p["type"].as_str();
     if matches!(kind, None | Some("string")) {
-        let texts: Vec<String> = p["enum"]
-            .as_array()?
-            .iter()
-            .map(|v| v.as_str().filter(|s| !s.is_empty()).map(String::from))
-            .collect::<Option<_>>()?;
-        if texts.is_empty() {
-            return None;
-        }
-        let literal = b.literal(texts);
-        return b.node_of(literal).ok();
+        let texts: Option<Vec<String>> = p["enum"].as_array().and_then(|e| {
+            e.iter()
+                .map(|v| v.as_str().filter(|s| !s.is_empty()).map(String::from))
+                .collect()
+        });
+        return match texts.filter(|t| !t.is_empty()) {
+            Some(texts) => {
+                let literal = b.literal(texts);
+                b.node_of(literal).map(Some)
+            }
+            None => Ok(None),
+        };
     }
-    // with the definitions its `$ref`s may point at
-    let mut alone = p.clone();
-    for k in ["$defs", "definitions"] {
-        if let (Some(a), Some(d)) = (alone.as_object_mut(), root.get(k)) {
-            a.entry(k).or_insert_with(|| json!(d));
-        }
-    }
-    Schema::new(&alone).ok()?;
-    b.node(p, "#").ok()
+    b.node(p, "#").map(Some)
 }

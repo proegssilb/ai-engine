@@ -65,13 +65,18 @@ impl ApiError {
         ApiError(400, m.into(), Some(CONTEXT_LENGTH_EXCEEDED))
     }
 
-    /// A worker's gRPC error. The worker answers `OutOfRange` for a prompt
-    /// longer than the context and `InvalidArgument` for a request it can't
+    /// A worker's gRPC error. tonic answers `OutOfRange` for a message over
+    /// its size limit; otherwise the worker does so for a prompt
+    /// longer than the context, and `InvalidArgument` for a request it can't
     /// render or tokenize; both are the client's to fix. Anything else is
     /// the server's.
     pub fn from_worker(s: &tonic::Status) -> Self {
         let m = s.message().to_string();
         match s.code() {
+            // tonic's wording, both ways: bytes, not the context's tokens
+            tonic::Code::OutOfRange if m.contains("message length too large") => {
+                ApiError(413, format!("request too large: {m}"), None)
+            }
             tonic::Code::OutOfRange => ApiError::context_length_exceeded(m),
             tonic::Code::InvalidArgument => ApiError::bad_request(m),
             _ => ApiError::internal(m),
