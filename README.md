@@ -101,7 +101,8 @@ Settings go in `~/.ai-engine/config.toml` (`listen`, `management_listen`, `store
 ### Model defaults and penalties
 
 A model can be given its own sampling defaults, by the name a request would
-use (tagless and `latest` forms included). Nothing is set by default.
+use. A Hugging Face name without a tag covers every quantization of that repo,
+and an entry with the tag wins over it. Nothing is set by default.
 
 ```toml
 [model_defaults."hf.co/Qwen/Qwen3-8B-GGUF"]
