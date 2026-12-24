@@ -363,12 +363,12 @@ mod tests {
             ),
             (
                 "/v1/chat/completions",
-                r#""response_format":{"type":"json_schema","json_schema":{"name":"n","schema":{"type":"string","format":"email"}}}"#,
+                r#""response_format":{"type":"json_schema","json_schema":{"name":"n","schema":{"type":"string","pattern":"(?=a)"}}}"#,
             ),
             ("/api/chat", r#""options":{"repeat_penalty":1.5}"#),
             ("/api/chat", r#""options":{"presence_penalty":1}"#),
             ("/api/chat", r#""logprobs":true"#),
-            ("/api/chat", r#""format":{"type":"string","format":"uuid"}"#),
+            ("/api/chat", r#""format":{"not":{}}"#),
         ] {
             let (code, text) = post(path, format!("{{{chat},{field}}}")).await;
             assert_eq!(code, 400, "{path} {field} {text}");

@@ -554,7 +554,7 @@ mod constrained_tests {
     use std::sync::Arc;
     use std::time::Instant;
 
-    use aie_constrain::{Schema, Start, TokenConstraint, Vocab};
+    use aie_constrain::{CallSyntax, Schema, Start, TokenConstraint, Tool, Vocab};
     use serde_json::{Value, json};
 
     use super::*;
@@ -679,6 +679,59 @@ mod constrained_tests {
             assert_eq!(got.as_object().unwrap().len(), 4);
         }
         assert!(finished > 60, "only {finished} finished");
+    }
+
+    /// A call the model chooses to make under `auto`, of a `strict` tool:
+    /// whatever the logits say inside it, its arguments keep the schema.
+    #[test]
+    fn a_strict_call_under_auto_keeps_its_schema() {
+        let mut p = pieces(0);
+        let (open, close) = (p.len(), p.len() + 1);
+        p.push(b"<tool_call>".to_vec());
+        p.push(b"</tool_call>".to_vec());
+        let v = vocab(&p);
+        let parameters = json!({ "type": "object", "additionalProperties": false,
+            "required": ["n"],
+            "properties": { "n": { "type": "integer", "minimum": 3, "maximum": 7 } } });
+        let tools = [Tool {
+            name: "f",
+            parameters: &parameters,
+            strict: true,
+        }];
+        let calls = Schema::tool_calls(CallSyntax::Json, &tools, false).unwrap();
+        for seed in 0..20 {
+            let cfg = Sampling {
+                seed,
+                ..Sampling::default()
+            };
+            let mut sampler = Sampler::new(&cfg);
+            let mut c = TokenConstraint::strict_calls(v.clone(), calls.clone(), Start::Reasoning);
+            let mut rng = Rng::new(seed + 50);
+            // the model closes no reasoning it didn't open here
+            c.accept(p.iter().position(|x| x == b"<eos>").unwrap() as Token);
+            for b in b"</think>" {
+                c.accept(Token::from(*b) + 1);
+            }
+            // left to itself it opens a call
+            let mut logits = random(&mut rng, p.len());
+            logits[open] = 100.0;
+            assert_eq!(sampler.next(&logits, Some(&mut c)), Some(open as Token));
+            let mut text = Vec::new();
+            loop {
+                let mut logits = random(&mut rng, p.len());
+                logits[close] = 100.0;
+                let t = sampler.next(&logits, Some(&mut c)).expect("no way on") as usize;
+                if t == close {
+                    break;
+                }
+                text.extend_from_slice(&p[t]);
+                assert!(text.len() < 200, "{}", String::from_utf8_lossy(&text));
+            }
+            let call: Value = serde_json::from_slice(text.trim_ascii()).unwrap();
+            let n = call["arguments"]["n"].as_i64().unwrap();
+            assert!(call["name"] == "f" && (3..=7).contains(&n), "{call}");
+            assert!(!c.active() && !c.finished());
+        }
     }
 
     #[test]

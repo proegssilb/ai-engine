@@ -397,7 +397,7 @@ fn what_cannot_be_honoured_is_refused() {
         json!({ "mcp_servers": [{ "type": "url", "url": "https://x", "name": "x" }] }),
         json!({ "container": "c_1" }),
         json!({ "output_config": { "format": { "type": "json_schema",
-            "schema": { "type": "string", "format": "email" } } } }),
+            "schema": { "type": "string", "pattern": "(?=a)" } } } }),
     ] {
         assert_eq!(tr(request(bad.clone())).unwrap_err().0, 400, "{bad}");
     }
@@ -408,8 +408,10 @@ fn what_cannot_be_honoured_is_refused() {
     assert_eq!(t.chat["strict_tools"], json!(["weather"]));
     // the template doesn't see it
     assert!(t.chat["tools"][0]["function"].get("strict").is_none());
+    // under auto too, the worker is told what to hold
+    let t = tr(request(json!({ "tools": [strict] }))).unwrap();
+    assert_eq!(t.chat["strict_tools"], json!(["weather"]));
     for ok in [
-        // strict under auto: accepted, not enforced
         json!({ "tools": [strict] }),
         json!({ "tools": [strict], "tool_choice": { "type": "auto" } }),
         json!({ "tools": [strict], "tool_choice": { "type": "none" } }),

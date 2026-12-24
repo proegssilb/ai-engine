@@ -14,7 +14,8 @@
 #![forbid(unsafe_code)]
 
 use aie_constrain::{
-    CALL_CLOSE, CALL_OPEN, CallSyntax, FUNCTION_OPEN, PARAMETER_CLOSE, PARAMETER_OPEN,
+    CALL_CLOSE, CALL_OPEN, CallSyntax, FUNCTION_OPEN, PARAMETER_CLOSE, PARAMETER_OPEN, XmlValue,
+    xml_value,
 };
 use minijinja::value::{Kwargs, Serde};
 use minijinja::{Environment, Error, ErrorKind, Value};
@@ -700,23 +701,20 @@ fn starts_a_call(body: &str) -> bool {
     body.starts_with('{') || body.starts_with(FUNCTION_OPEN) || FUNCTION_OPEN.starts_with(body)
 }
 
-/// The JSON Schema type a tool declares for one of its parameters.
-fn param_type<'a>(tools: &'a [Json], function: &str, param: &str) -> Option<&'a str> {
+/// How the parameter `param` of the tool `function` is read.
+fn param_value(tools: &[Json], function: &str, param: &str) -> XmlValue {
     tools
         .iter()
         .map(|t| t.get("function").unwrap_or(t))
-        .find(|f| f["name"] == function)?
-        .pointer(&format!(
-            "/parameters/properties/{}/type",
-            param.replace('~', "~0").replace('/', "~1")
-        ))?
-        .as_str()
+        .find(|f| f["name"] == function)
+        .map_or(XmlValue::Text, |f| xml_value(&f["parameters"], param))
 }
 
 /// One `<tool_call>` block's body: `{"name": ..., "arguments": {...}}`, or
 /// `<function=NAME><parameter=KEY>VALUE</parameter>...</function>`, which
 /// must be complete, with nothing after it. An XML value is text unless the
-/// tool declares its parameter as another type and the text parses as one.
+/// tool declares its parameter as something else ([`xml_value`]) and the text
+/// parses as that.
 fn parse_call(body: &str, tools: &[Json]) -> Option<(String, String)> {
     let body = body.trim();
     if body.starts_with('{') {
@@ -745,9 +743,11 @@ fn parse_call(body: &str, tools: &[Json]) -> Option<(String, String)> {
         let value = value.strip_prefix('\n').unwrap_or(value);
         let value = value.strip_suffix('\n').unwrap_or(value);
         let key = key.trim();
-        let v = match param_type(tools, name, key) {
-            None | Some("string") => json!(value),
-            Some(_) => serde_json::from_str::<Json>(value).unwrap_or_else(|_| json!(value)),
+        let v = match param_value(tools, name, key) {
+            XmlValue::Text => json!(value),
+            XmlValue::NullableText if value == "null" => Json::Null,
+            XmlValue::NullableText => json!(value),
+            XmlValue::Json => serde_json::from_str::<Json>(value).unwrap_or_else(|_| json!(value)),
         };
         args.insert(key.to_string(), v);
         rest = after;

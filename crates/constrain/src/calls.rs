@@ -8,6 +8,8 @@ use serde_json::{Map, Value};
 
 use crate::matcher::NEWLINE;
 use crate::schema::{Builder, Kind, MAX_ITEMS, MAX_SCHEMA_BYTES, NodeId, Param, Schema, Then};
+use crate::strict::check_one;
+use crate::xml::{self, Shape};
 
 /// Tools one forced call may choose between.
 pub const MAX_TOOLS: usize = 512;
@@ -41,13 +43,17 @@ pub struct Tool<'a> {
     pub name: &'a str,
     /// Its arguments' JSON Schema (`null` if it gives none).
     pub parameters: &'a Value,
+    /// `strict`: its arguments are held to all of `parameters`, or the
+    /// grammar isn't made.
+    pub strict: bool,
 }
 
 impl Schema {
     /// One call of one of `tools`, and with `parallel` any number more.
     ///
     /// Arguments follow the tool's schema as far as it is supported: past
-    /// that, any object (JSON) or free text (XML). More than [`MAX_TOOLS`]
+    /// that, any object (JSON) or free text (XML), unless the tool is
+    /// `strict`, when that is an error. More than [`MAX_TOOLS`]
     /// tools, or a schema over the limits [`Schema::new`] has for size and
     /// properties, is an error.
     ///
@@ -82,22 +88,28 @@ impl Schema {
         }))?;
         let mut calls = Vec::new();
         for t in tools {
+            let refused = |e| format!("strict tool {:?} can't be enforced: {e}", t.name);
+            if t.strict {
+                check_one(t.parameters, Some(syntax), &mut b.rules).map_err(refused)?;
+            }
             b.root = t.parameters;
             b.refs.clear();
             let (open, then) = match syntax {
                 CallSyntax::Json => {
-                    let supported = Schema::new(t.parameters).is_ok_and(|s| s.only_objects());
-                    let args = supported
-                        .then(|| b.node(t.parameters, "#").ok())
-                        .flatten()
-                        .unwrap_or(any_object);
+                    let supported = Schema::with_rules(t.parameters, &mut b.rules)
+                        .is_ok_and(|s| s.only_objects());
+                    let args = match supported.then(|| b.node(t.parameters, "#")) {
+                        Some(Ok(n)) => n,
+                        Some(Err(e)) if t.strict => return Err(refused(e)),
+                        _ => any_object,
+                    };
                     let close = b.literal(vec![format!("}}\n{CALL_CLOSE}")]);
                     let name = Value::from(t.name);
                     let open = format!("{CALL_OPEN}\n{{\"name\": {name}, \"arguments\": ");
                     (open, Then::Json { args, close })
                 }
                 CallSyntax::Xml => {
-                    let params = parameters(&mut b, t.parameters);
+                    let params = parameters(&mut b, t.parameters, t.strict).map_err(refused)?;
                     let open = format!("{CALL_OPEN}\n{FUNCTION_OPEN}{}>\n", t.name);
                     (
                         open,
@@ -132,7 +144,7 @@ fn check_size(t: &Tool<'_>) -> Result<(), String> {
 }
 
 /// An XML call's parameters, from the tool's schema.
-fn parameters<'a>(b: &mut Builder<'a>, schema: &'a Value) -> Kind {
+fn parameters<'a>(b: &mut Builder<'a>, schema: &'a Value, strict: bool) -> Result<Kind, String> {
     let declared = schema["properties"].as_object();
     let listed = || {
         let r = schema["required"].as_array();
@@ -163,49 +175,77 @@ fn parameters<'a>(b: &mut Builder<'a>, schema: &'a Value) -> Kind {
             }
             let node = declared
                 .and_then(|d| d.get(name))
-                .filter(|_| unsupported < MAX_UNSUPPORTED)
-                .and_then(|p| {
+                .filter(|_| strict || unsupported < MAX_UNSUPPORTED);
+            let node = match node {
+                None => None,
+                Some(p) => {
                     let mark = b.mark();
-                    value(b, p).unwrap_or_else(|_| {
-                        b.rollback(mark);
-                        unsupported += 1;
-                        None
-                    })
-                });
-            Param {
+                    match value(b, p) {
+                        Ok(node) => node,
+                        Err(e) if strict => return Err(e),
+                        Err(_) => {
+                            b.rollback(mark);
+                            unsupported += 1;
+                            None
+                        }
+                    }
+                }
+            };
+            Ok(Param {
                 tag: tag(name),
                 value: node.map(|node| {
                     let close = format!("\n{PARAMETER_CLOSE}\n");
                     (node, b.literal(vec![close]))
                 }),
-            }
+            })
         })
-        .collect();
-    Kind::Params {
+        .collect::<Result<_, String>>()?;
+    Ok(Kind::Params {
         params,
         required,
         open,
-    }
+    })
 }
 
 /// What a parameter's value must be; `None`: free text. The output parser
-/// takes a value as JSON only where `type` names one type other than string,
-/// so only those are held to JSON here.
+/// reads the value as [`xml::shape`] says, so JSON is asked for only where
+/// it reads JSON.
 fn value<'a>(b: &mut Builder<'a>, p: &'a Value) -> Result<Option<NodeId>, String> {
-    let kind = p["type"].as_str();
-    if matches!(kind, None | Some("string")) {
-        let texts: Option<Vec<String>> = p["enum"].as_array().and_then(|e| {
-            e.iter()
-                .map(|v| v.as_str().filter(|s| !s.is_empty()).map(String::from))
-                .collect()
-        });
-        return match texts.filter(|t| !t.is_empty()) {
-            Some(texts) => {
-                let literal = b.literal(texts);
-                b.node_of(literal).map(Some)
-            }
-            None => Ok(None),
+    let (nullable, strings) = match xml::shape(b.root, p) {
+        Shape::Json => return b.node(p, "#").map(Some),
+        Shape::Mixed => return Ok(None),
+        Shape::Text { nullable, strings } => (nullable, strings),
+    };
+    // the schema as a whole must be one that can be enforced
+    let mark = b.mark();
+    b.node(p, "#")?;
+    b.rollback(mark);
+    let mut kinds = Vec::new();
+    for leaf in strings {
+        let rule = b.string_rule(leaf, "#")?;
+        let listed: Option<Vec<&Value>> = match (leaf.get("enum"), leaf.get("const")) {
+            (_, Some(c)) => Some(vec![c]),
+            (Some(e), None) => e.as_array().map(|e| e.iter().collect()),
+            (None, None) => None,
         };
+        match (listed, rule) {
+            (Some(values), rule) => {
+                let texts: Vec<String> = values
+                    .into_iter()
+                    .filter_map(Value::as_str)
+                    .filter(|v| rule.as_ref().is_none_or(|r| r.matches(v)))
+                    .map(String::from)
+                    .collect();
+                if !texts.is_empty() {
+                    kinds.push(b.literal(texts));
+                }
+            }
+            (None, Some(rule)) => kinds.push(b.kind(Kind::Raw(rule))),
+            (None, None) => return Ok(None),
+        }
     }
-    b.node(p, "#").map(Some)
+    if nullable {
+        kinds.push(b.literal(vec!["null".into()]));
+    }
+    b.node_of_all(kinds).map(Some)
 }

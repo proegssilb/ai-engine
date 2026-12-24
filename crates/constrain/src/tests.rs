@@ -262,9 +262,9 @@ fn unsupported_or_impossible_schemas_are_refused() {
         json!(3),
         json!(false),
         json!({ "type": "strin" }),
-        json!({ "type": "string", "pattern": "a" }),
-        json!({ "type": "string", "maxLength": 3 }),
-        json!({ "type": "integer", "minimum": 0 }),
+        json!({ "type": "string", "pattern": "(?<!a)b" }),
+        json!({ "type": "string", "maxLength": -1 }),
+        json!({ "type": "integer", "minimum": "0" }),
         json!({ "oneOf": [{ "type": "string" }] }),
         json!({ "allOf": [{}, {}] }),
         json!({ "type": "object", "anyOf": [{}] }),
@@ -449,10 +449,12 @@ fn calls(syntax: CallSyntax, parallel: bool) -> Matcher {
         Tool {
             name: "get_weather",
             parameters: &w,
+            strict: false,
         },
         Tool {
             name: "get_time",
             parameters: &t,
+            strict: false,
         },
     ];
     Matcher::new(Schema::tool_calls(syntax, &tools, parallel).unwrap())
@@ -532,6 +534,7 @@ fn a_forced_call_starts_the_answer_after_any_reasoning() {
     let tools = [Tool {
         name: "name",
         parameters: &Value::Null,
+        strict: false,
     }];
     let grammar = Schema::tool_calls(CallSyntax::Json, &tools, true).unwrap();
     let mut seed = 5;
@@ -599,6 +602,7 @@ fn huge_tool_schemas_are_refused_or_built_quickly() {
         Tool {
             name: "f",
             parameters,
+            strict: false,
         }
     }
     let names: Vec<String> = (0..50_000).map(|i| format!("p{i}")).collect();
@@ -624,7 +628,7 @@ fn huge_tool_schemas_are_refused_or_built_quickly() {
         .collect();
     let big: serde_json::Map<String, Value> = (0..900)
         .map(|i| (format!("k{i}"), json!({ "enum": ["v".repeat(100)] })))
-        .chain([("zz".to_string(), json!({ "pattern": "x" }))])
+        .chain([("zz".to_string(), json!({ "not": {} }))])
         .collect();
     let bad = json!({ "$defs": { "d": { "type": "object", "properties": big } },
                       "properties": props, "required": names[..1000] });
@@ -642,6 +646,7 @@ fn a_part_that_fails_to_compile_leaves_nothing_behind() {
     let tools = [Tool {
         name: "f",
         parameters: &p,
+        strict: false,
     }];
     let m = Matcher::new(Schema::tool_calls(CallSyntax::Xml, &tools, false).unwrap());
     let call = |k: &str, v: &str| {
@@ -659,6 +664,7 @@ fn a_forced_call_cannot_close_itself_inside_an_argument() {
     let tools = [Tool {
         name: "f",
         parameters: &p,
+        strict: false,
     }];
     let new = |s| Matcher::new(Schema::tool_calls(s, &tools, false).unwrap());
 

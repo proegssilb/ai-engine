@@ -8,7 +8,10 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value};
+
+use crate::numbers::Bounds;
+use crate::strings::{FORMATS, MAX_LENGTH, NO_MAX, Rule, Rules};
 
 /// The largest schema text accepted.
 pub(crate) const MAX_SCHEMA_BYTES: usize = 256 << 10;
@@ -26,9 +29,14 @@ pub(crate) type KindId = usize;
 pub(crate) enum Kind {
     /// One of these exact texts (`true`, `null`, an `enum`'s values), sorted.
     Literal(Vec<Vec<u8>>),
-    String,
+    /// A JSON string, which keeps the rule if there is one.
+    String(Option<Arc<Rule>>),
+    /// Text as it is, ended by a newline that the next state reads (an XML
+    /// call's parameter).
+    Raw(Arc<Rule>),
     Number {
         integer: bool,
+        bounds: Option<Arc<Bounds>>,
     },
     Object(Object),
     Array {
@@ -131,11 +139,20 @@ impl Schema {
 
     /// Compile a schema; an error names what is wrong or not supported.
     pub fn new(schema: &Value) -> Result<Schema, String> {
+        Schema::with_rules(schema, &mut Rules::default())
+    }
+
+    /// [`Schema::new`], sharing what was compiled for other schemas of the
+    /// same request, and its budget.
+    pub(crate) fn with_rules(schema: &Value, rules: &mut Rules) -> Result<Schema, String> {
         if schema.to_string().len() > MAX_SCHEMA_BYTES {
             return Err(format!("the schema is over {} KiB", MAX_SCHEMA_BYTES >> 10));
         }
         let mut b = Builder::new(schema);
-        let root = b.node(schema, "#")?;
+        b.rules = std::mem::take(rules);
+        let root = b.node(schema, "#");
+        *rules = std::mem::take(&mut b.rules);
+        let root = root?;
         b.refs.entry("#".into()).or_insert(root);
         b.finish(root)
     }
@@ -168,6 +185,10 @@ pub(crate) fn can_end(k: &Kind, productive: &[bool]) -> bool {
     match k {
         Kind::Object(o) => o.props.iter().all(|p| !p.2 || productive[p.1]),
         Kind::Array { items, min, .. } => *min == 0 || productive[*items],
+        Kind::String(Some(r)) | Kind::Raw(r) => r.viable(0, 0),
+        Kind::Number {
+            bounds: Some(b), ..
+        } => b.satisfiable(),
         _ => true,
     }
 }
@@ -191,7 +212,8 @@ fn productive(kinds: &[Kind], nodes: &[Node]) -> Vec<bool> {
 }
 
 /// Keywords that only describe: they don't limit what is valid. (`format` is
-/// an annotation unless a validator is told otherwise, JSON Schema 2020-12.)
+/// one of them in JSON Schema 2020-12, but the values in [`FORMATS`] are
+/// enforced, as the hosted APIs do.)
 pub(crate) const ANNOTATIONS: &[&str] = &[
     "title",
     "description",
@@ -219,6 +241,23 @@ const SHAPE: &[&str] = &[
     "items",
     "minItems",
     "maxItems",
+    "pattern",
+    "minLength",
+    "maxLength",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+];
+
+const STRING_KEYS: &[&str] = &["pattern", "minLength", "maxLength"];
+const NUMBER_KEYS: &[&str] = &[
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
 ];
 
 pub(crate) struct Builder<'a> {
@@ -233,6 +272,8 @@ pub(crate) struct Builder<'a> {
     nesting: usize,
     /// [`Compiled::forbidden`].
     pub(crate) forbidden: &'static [&'static str],
+    /// String rules compiled so far, and the budget for more.
+    pub(crate) rules: Rules,
 }
 
 /// How far a [`Builder`] had got, to go back to.
@@ -251,6 +292,7 @@ impl<'a> Builder<'a> {
             any: None,
             nesting: 0,
             forbidden: &[],
+            rules: Rules::default(),
         }
     }
 
@@ -277,11 +319,17 @@ impl<'a> Builder<'a> {
         if !productive[root] {
             return Err("no JSON value can satisfy this schema".into());
         }
-        // a parameter no value can satisfy is free text instead
+        // a required parameter no value can satisfy is free text instead,
+        // or the call could not be finished
         for k in &mut self.kinds {
-            if let Kind::Params { params, .. } = k {
-                for p in params {
-                    p.value = p.value.filter(|v| productive[v.0]);
+            if let Kind::Params {
+                params, required, ..
+            } = k
+            {
+                for (i, p) in params.iter_mut().enumerate() {
+                    if required[i / 64] & (1 << (i % 64)) != 0 {
+                        p.value = p.value.filter(|v| productive[v.0]);
+                    }
                 }
             }
         }
@@ -319,6 +367,13 @@ impl<'a> Builder<'a> {
         self.kinds.len() - 1
     }
 
+    /// A node accepting any of these kinds.
+    pub(crate) fn node_of_all(&mut self, kinds: Vec<KindId>) -> Result<NodeId, String> {
+        let n = self.reserve()?;
+        self.raw[n].kinds = kinds;
+        Ok(n)
+    }
+
     pub(crate) fn literal(&mut self, texts: Vec<String>) -> KindId {
         let mut t: Vec<Vec<u8>> = texts.into_iter().map(String::into_bytes).collect();
         t.sort();
@@ -334,8 +389,11 @@ impl<'a> Builder<'a> {
         self.any = Some(n);
         let kinds = vec![
             self.literal(vec!["null".into(), "true".into(), "false".into()]),
-            self.kind(Kind::String),
-            self.kind(Kind::Number { integer: false }),
+            self.kind(Kind::String(None)),
+            self.kind(Kind::Number {
+                integer: false,
+                bounds: None,
+            }),
             self.kind(Kind::Object(Object {
                 props: Vec::new(),
                 extra: Some(n),
@@ -368,7 +426,7 @@ impl<'a> Builder<'a> {
             Value::Object(s) => s,
             _ => return Err(format!("{at}: a schema must be an object")),
         };
-        let shaped = SHAPE.iter().any(|k| s.contains_key(*k));
+        let shaped = SHAPE.iter().any(|k| s.contains_key(*k)) || format_of(s).is_some();
         for k in s.keys() {
             let k = k.as_str();
             if !SHAPE.contains(&k)
@@ -414,9 +472,19 @@ impl<'a> Builder<'a> {
         }
         let types = types(s, at)?;
         if let Some(values) = enumerated(s, at)? {
+            let rule = self.string_rule(s, at)?;
+            let integer = types
+                .as_ref()
+                .is_some_and(|t| t.contains(&"integer") && !t.contains(&"number"));
+            let bounds = bounds(s, integer, at)?;
             let texts = values
                 .iter()
                 .filter(|v| types.as_ref().is_none_or(|t| t.iter().any(|t| is(v, t))))
+                .filter(|v| match v {
+                    Value::String(v) => rule.as_ref().is_none_or(|r| r.matches(v)),
+                    Value::Number(v) => bounds.as_ref().is_none_or(|b| b.contains(v)),
+                    _ => true,
+                })
                 .map(|v| v.to_string())
                 .collect::<Vec<_>>();
             if !texts.is_empty() {
@@ -439,6 +507,10 @@ impl<'a> Builder<'a> {
             {
                 vec!["array"]
             }
+            None if format_of(s).is_some() || STRING_KEYS.iter().any(|k| s.contains_key(*k)) => {
+                vec!["string"]
+            }
+            None if NUMBER_KEYS.iter().any(|k| s.contains_key(*k)) => vec!["number"],
             None => {
                 let any = self.any()?;
                 self.raw[n].also.push(any);
@@ -449,9 +521,15 @@ impl<'a> Builder<'a> {
             let k = match t {
                 "null" => self.literal(vec!["null".into()]),
                 "boolean" => self.literal(vec!["true".into(), "false".into()]),
-                "string" => self.kind(Kind::String),
-                "number" => self.kind(Kind::Number { integer: false }),
-                "integer" => self.kind(Kind::Number { integer: true }),
+                "string" => {
+                    let rule = self.string_rule(s, at)?;
+                    self.kind(Kind::String(rule))
+                }
+                "number" | "integer" => {
+                    let integer = t == "integer";
+                    let bounds = bounds(s, integer, at)?.map(Arc::new);
+                    self.kind(Kind::Number { integer, bounds })
+                }
                 "object" => {
                     let o = self.object(s, at)?;
                     self.kind(Kind::Object(o))
@@ -472,6 +550,46 @@ impl<'a> Builder<'a> {
             self.raw[n].kinds.push(k);
         }
         Ok(n)
+    }
+
+    /// What `pattern`, `format` and the length keywords ask of a string.
+    pub(crate) fn string_rule(
+        &mut self,
+        s: &Map<String, Value>,
+        at: &str,
+    ) -> Result<Option<Arc<Rule>>, String> {
+        let pattern = match s.get("pattern") {
+            None => None,
+            Some(p) => Some(
+                p.as_str()
+                    .ok_or_else(|| format!("{at}: pattern must be a string"))?,
+            ),
+        };
+        let format = format_of(s);
+        let length = |key: &str| {
+            s.get(key)
+                .map(|v| {
+                    whole(v)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&v| v <= MAX_LENGTH)
+                        .ok_or_else(|| {
+                            format!("{at}: {key} must be a number from 0 to {MAX_LENGTH}")
+                        })
+                })
+                .transpose()
+        };
+        let min = length("minLength")?.unwrap_or(0);
+        let max = length("maxLength")?.unwrap_or(NO_MAX);
+        if pattern.is_none() && format.is_none() && min == 0 && max == NO_MAX {
+            return Ok(None);
+        }
+        if min > max {
+            return Err(format!("{at}: minLength is over maxLength"));
+        }
+        self.rules
+            .rule(pattern, format, min, max)
+            .map(Some)
+            .map_err(|e| format!("{at}: {e}"))
     }
 
     fn object(&mut self, s: &'a Map<String, Value>, at: &str) -> Result<Object, String> {
@@ -597,6 +715,50 @@ fn is(v: &Value, t: &str) -> bool {
         "integer" => v.is_i64() || v.is_u64(),
         _ => false,
     }
+}
+
+/// The schema's `format`, if it is one that is enforced.
+pub(crate) fn format_of(s: &Map<String, Value>) -> Option<&'static str> {
+    let f = s.get("format")?.as_str()?;
+    FORMATS.iter().find(|&&k| k == f).copied()
+}
+
+/// A count, which JSON may write as `2` or `2.0`.
+fn whole(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.fract() == 0.0 && (0.0..1e18).contains(f))
+            .map(|f| f as u64)
+    })
+}
+
+/// What the numeric keywords ask of a number.
+fn bounds(s: &Map<String, Value>, integer: bool, at: &str) -> Result<Option<Bounds>, String> {
+    if !NUMBER_KEYS.iter().any(|k| s.contains_key(*k)) {
+        return Ok(None);
+    }
+    let number = |key: &str| -> Result<Option<&Number>, String> {
+        match s.get(key) {
+            None => Ok(None),
+            Some(Value::Number(n)) => Ok(Some(n)),
+            Some(_) => Err(format!("{at}: {key} must be a number")),
+        }
+    };
+    let lower: Vec<(&Number, bool)> = [("minimum", true), ("exclusiveMinimum", false)]
+        .into_iter()
+        .filter_map(|(k, inclusive)| number(k).map(|n| n.map(|n| (n, inclusive))).transpose())
+        .collect::<Result<_, _>>()?;
+    let upper: Vec<(&Number, bool)> = [("maximum", true), ("exclusiveMaximum", false)]
+        .into_iter()
+        .filter_map(|(k, inclusive)| number(k).map(|n| n.map(|n| (n, inclusive))).transpose())
+        .collect::<Result<_, _>>()?;
+    let multiple = match s.get("multipleOf") {
+        None => None,
+        Some(m) => Some(whole(m).filter(|&m| m > 0 && integer).ok_or_else(|| {
+            format!("{at}: \"multipleOf\" is only supported as a positive integer, for integers")
+        })?),
+    };
+    Ok(Some(Bounds::new(integer, &lower, &upper, multiple)))
 }
 
 fn count(s: &Map<String, Value>, key: &str, at: &str) -> Result<Option<u32>, String> {

@@ -16,6 +16,8 @@ struct Sorted {
     shared: u32,
     /// Whole UTF-8 with no quote, backslash or control byte.
     text: bool,
+    /// Characters, if `text`.
+    chars: u32,
     /// Has a `>`, so it may complete a tag a tool call's strings can't hold.
     closes: bool,
 }
@@ -88,6 +90,7 @@ impl Vocab {
                     token: t,
                     shared: shared as u32,
                     text,
+                    chars: b.iter().filter(|&&c| c & 0xc0 != 0x80).count() as u32,
                     closes: b.contains(&b'>'),
                 }
             })
@@ -122,6 +125,9 @@ enum Phase {
     Answer,
     /// A tool call: not constrained.
     Call,
+    /// Free answer, watched for the tool call tag: what follows it is held
+    /// to the call grammar.
+    Open,
 }
 
 /// The constraint for one generation.
@@ -134,9 +140,15 @@ pub struct TokenConstraint {
     tools: bool,
     /// The answer must be tool calls, so their tags are part of the grammar.
     forced: bool,
+    /// The grammar of the model's own calls, where some tool is `strict`.
+    calls: Option<Schema>,
+    /// The answer outside calls is held to a schema.
+    structured: bool,
+    /// Inside a call the model chose to make: the answer goes on after it.
+    in_call: bool,
     /// Whether any byte of the answer but whitespace has been read.
     begun: bool,
-    /// The end of the reasoning so far, to find `</think>` across tokens.
+    /// The end of the text so far, to find a tag across tokens.
     tail: Vec<u8>,
     /// The last walk over the vocabulary and the states it was for. The
     /// states stay the same from token to token inside a string, so a
@@ -158,6 +170,9 @@ impl TokenConstraint {
             may_think: start == Start::Answer { may_think: true },
             tools,
             forced: false,
+            calls: None,
+            structured: true,
+            in_call: false,
             begun: false,
             tail: Vec::new(),
             last: Default::default(),
@@ -172,6 +187,124 @@ impl TokenConstraint {
             forced: true,
             ..TokenConstraint::new(vocab, calls, start, false)
         }
+    }
+
+    /// The constraint for an answer left to the model, except that a tool
+    /// call it starts must be one `calls` (from [`Schema::tool_calls`], not
+    /// parallel) takes; after it the answer is free again, and may call
+    /// again.
+    pub fn strict_calls(vocab: Arc<Vocab>, calls: Schema, start: Start) -> TokenConstraint {
+        let mut c = TokenConstraint::new(vocab, calls.clone(), start, true).with_calls(calls);
+        c.structured = false;
+        if c.phase == Phase::Answer {
+            c.phase = Phase::Open;
+        }
+        c
+    }
+
+    /// Hold the calls the model chooses to make to `calls`, beside what
+    /// holds the rest of the answer.
+    pub fn with_calls(mut self, calls: Schema) -> TokenConstraint {
+        self.calls = Some(calls);
+        self
+    }
+
+    /// The call tag has just been written: hold the rest of the call.
+    fn enter_call(&mut self, rest: &[u8]) {
+        let Some(calls) = &self.calls else {
+            self.phase = Phase::Call;
+            return;
+        };
+        self.matcher = Matcher::new(calls.clone());
+        self.matcher.advance(CALL_OPEN.as_bytes());
+        self.phase = Phase::Answer;
+        self.forced = true;
+        self.in_call = true;
+        self.may_think = false;
+        self.begun = true;
+        self.tail.clear();
+        // states of one grammar mean nothing in another
+        self.last = Default::default();
+        self.answer(rest);
+    }
+
+    /// Bytes of the held answer.
+    fn answer(&mut self, bytes: &[u8]) {
+        self.begun |= !bytes.trim_ascii().is_empty();
+        self.matcher.advance(bytes);
+        if self.in_call && self.matcher.finished() {
+            self.in_call = false;
+            self.forced = false;
+            self.phase = Phase::Open;
+            self.tail.clear();
+        }
+    }
+
+    /// Bytes of the free answer: look for the call tag, or the start of
+    /// reasoning.
+    fn open(&mut self, bytes: &[u8]) {
+        self.tail.extend_from_slice(bytes);
+        if self.may_think && !self.begun {
+            let text = self.tail.trim_ascii_start();
+            if let Some(rest) = text.strip_prefix(THINK_OPEN) {
+                let rest = rest.to_vec();
+                self.tail.clear();
+                self.phase = Phase::Reasoning;
+                self.reason(&rest);
+                return;
+            }
+            self.begun = !text.is_empty() && !THINK_OPEN.starts_with(text);
+        }
+        if let Some(at) = find(&self.tail, CALL_OPEN.as_bytes()) {
+            let rest = self.tail[at + CALL_OPEN.len()..].to_vec();
+            self.enter_call(&rest);
+        } else {
+            // whitespace before `<think>` doesn't matter
+            let keep = self.tail.len().saturating_sub(CALL_OPEN.len() - 1);
+            self.tail.drain(..keep);
+        }
+    }
+
+    /// Bytes of reasoning: look for its end.
+    fn reason(&mut self, bytes: &[u8]) {
+        let before = self.tail.len();
+        self.tail.extend_from_slice(bytes);
+        if let Some(at) = find(&self.tail, THINK_CLOSE) {
+            self.may_think = false;
+            // what the same token wrote after the tag is answer
+            let rest = &bytes[at + THINK_CLOSE.len() - before..];
+            self.tail.clear();
+            if self.structured {
+                self.phase = Phase::Answer;
+                self.answer(rest);
+            } else {
+                self.phase = Phase::Open;
+                self.open(rest);
+            }
+        } else {
+            let keep = self.tail.len().saturating_sub(THINK_CLOSE.len() - 1);
+            self.tail.drain(..keep);
+        }
+    }
+
+    /// Whether the end of the free answer may be the start of the call tag.
+    fn tag_begun(&self) -> bool {
+        (1..CALL_OPEN.len()).any(|n| self.tail.ends_with(&CALL_OPEN.as_bytes()[..n]))
+    }
+
+    /// In the free answer: whether `bytes`, if they complete the call tag,
+    /// go on as a call may.
+    fn goes_on(&self, bytes: &[u8]) -> bool {
+        // the tag ends with a `>`
+        if !bytes.contains(&b'>') {
+            return true;
+        }
+        let text = [&self.tail[..], bytes].concat();
+        let (Some(at), Some(calls)) = (find(&text, CALL_OPEN.as_bytes()), &self.calls) else {
+            return true;
+        };
+        let mut m = Matcher::new(calls.clone());
+        m.advance(CALL_OPEN.as_bytes()) && m.advance(&text[at + CALL_OPEN.len()..])
     }
 
     /// The tool call tags, which the walk over the vocabulary leaves out.
@@ -195,17 +328,24 @@ impl TokenConstraint {
         walk[0].extend_from_slice(self.matcher.states());
         let mut valid = 0; // depths of `walk` that match the current token
         let mut dead = usize::MAX; // tokens sharing this many bytes fail too
-        let any_text = walk[0].iter().any(|s| takes_any_text(compiled, s));
+        // the most characters of any text a state takes
+        let room = walk[0]
+            .iter()
+            .filter_map(|s| takes_any_text(compiled, s))
+            .max();
         for &Sorted {
             token: t,
             shared,
             text,
+            chars,
             closes,
         } in &vocab.sorted
         {
             let shared = shared as usize;
             // inside a string, most tokens need no walk
-            let known = text && any_text && !(closes && !compiled.forbidden.is_empty());
+            let known = text
+                && room.is_some_and(|r| chars <= r)
+                && !(closes && !compiled.forbidden.is_empty());
             valid = valid.min(shared);
             if shared >= dead && !known {
                 continue;
@@ -255,11 +395,16 @@ impl TokenConstraint {
 
 impl Constraint for TokenConstraint {
     fn active(&self) -> bool {
-        self.phase == Phase::Answer
+        match self.phase {
+            Phase::Answer => true,
+            // only where the token could end the tag
+            Phase::Open => self.tag_begun(),
+            Phase::Reasoning | Phase::Call => false,
+        }
     }
 
     fn finished(&self) -> bool {
-        self.phase == Phase::Answer && self.matcher.finished()
+        self.phase == Phase::Answer && !self.in_call && self.matcher.finished()
     }
 
     fn allows(&mut self, t: Token) -> bool {
@@ -269,9 +414,12 @@ impl Constraint for TokenConstraint {
         else {
             return false;
         };
-        if self.phase != Phase::Answer {
+        match self.phase {
+            Phase::Answer => {}
             // reasoning goes on until it is closed, not until the model stops
-            return self.phase == Phase::Call || !self.vocab.eog[i];
+            Phase::Reasoning => return !self.vocab.eog[i],
+            Phase::Call => return true,
+            Phase::Open => return self.vocab.eog[i] || self.goes_on(&self.vocab.bytes[i]),
         }
         if self.vocab.eog[i] {
             return self.matcher.complete();
@@ -321,42 +469,26 @@ impl Constraint for TokenConstraint {
     }
 
     fn accept(&mut self, t: Token) {
-        let Some(bytes) = usize::try_from(t)
-            .ok()
-            .and_then(|i| self.vocab.bytes.get(i))
-        else {
+        let vocab = self.vocab.clone();
+        let Some(bytes) = usize::try_from(t).ok().and_then(|i| vocab.bytes.get(i)) else {
             return;
         };
         match self.phase {
             Phase::Call => {}
-            Phase::Reasoning => {
-                let before = self.tail.len();
-                self.tail.extend_from_slice(bytes);
-                if let Some(at) = self
-                    .tail
-                    .windows(THINK_CLOSE.len())
-                    .position(|w| w == THINK_CLOSE)
-                {
-                    self.phase = Phase::Answer;
-                    self.may_think = false;
-                    // what the same token wrote after the tag is answer
-                    let rest = &bytes[at + THINK_CLOSE.len() - before..];
-                    self.begun = !rest.trim_ascii().is_empty();
-                    self.matcher.advance(rest);
-                } else {
-                    let keep = self.tail.len().saturating_sub(THINK_CLOSE.len() - 1);
-                    self.tail.drain(..keep);
-                }
-            }
-            Phase::Answer => {
-                if let Some(phase) = self.leading_tag(t) {
+            Phase::Reasoning => self.reason(bytes),
+            Phase::Open => self.open(bytes),
+            Phase::Answer => match self.leading_tag(t) {
+                Some(Phase::Call) => self.enter_call(b""),
+                Some(phase) => {
                     self.phase = phase;
                     self.tail.clear();
-                } else {
-                    self.begun |= !bytes.trim_ascii().is_empty();
-                    self.matcher.advance(bytes);
                 }
-            }
+                None => self.answer(bytes),
+            },
         }
     }
+}
+
+fn find(text: &[u8], tag: &[u8]) -> Option<usize> {
+    text.windows(tag.len()).position(|w| w == tag)
 }
