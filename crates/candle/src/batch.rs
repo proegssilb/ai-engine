@@ -68,10 +68,32 @@
 //! A request waiting in the queue, or waiting for its turn to prefill, is not
 //! counted.
 //!
+//! # Running out of GPU memory
+//!
+//! A step that runs out of GPU memory does not end anything. The model has
+//! rolled its sequences back (a KV cache to its length before the step,
+//! recurrent state to a snapshot or to empty). The engine gives up the
+//! retained sequences and the owned decode path's graphs, and then
+//! *recovers*: each request of the step prefills again, from the length its
+//! sequence now holds, its prompt and the tokens it has already generated
+//! (those are not passed to `on_token` again, and sampler and constraint
+//! stay where they are). While recovering, only the oldest running request
+//! takes part in a step, and the prompt chunk is halved (again for each
+//! further failure, not below 64). This ends when [`RECOVERY_TOKENS`] tokens
+//! have been generated since the last failure, or nothing is running.
+//!
+//! The engine dies after all if [`MAX_OOM_IN_A_ROW`] steps in a row run out
+//! of memory, or [`MAX_OOM_WITHOUT_TOKEN`] steps with no token generated in
+//! between (prefills that succeed and fail in turn for ever). A new process
+//! gets the memory back.
+//!
+//! A snapshot that cannot be taken is only logged: without one, more tokens
+//! are fed again later.
+//!
 //! # When something goes wrong
 //!
-//! A failing step (or a panic anywhere in the loop, callbacks included) leaves
-//! the state of the KV pool unknown. The engine then fails *every* request,
+//! Any other failing step (or a panic anywhere in the loop, callbacks
+//! included) leaves the state of the KV pool unknown. The engine then fails *every* request,
 //! running and queued, with an error, drops all retained caches and refuses
 //! further submissions: it is dead and a new one must be made.
 //!
@@ -92,9 +114,20 @@ use crate::{BatchPool, BatchSeq, Model, Sampler};
 use aie_backend::{Engine, EngineStats, Error, Generation, Request, Result, Stop, Token};
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+/// Out-of-memory steps in a row (no successful one between) that kill the
+/// engine.
+const MAX_OOM_IN_A_ROW: u32 = 4;
+/// Out-of-memory steps with no token generated between that kill the engine.
+const MAX_OOM_WITHOUT_TOKEN: u32 = 16;
+/// Tokens generated after an out-of-memory step before steps are whole
+/// batches and chunks again.
+const RECOVERY_TOKENS: usize = 16;
+/// Halving the prompt chunk stops here.
+const MIN_RECOVERY_CHUNK: usize = crate::MIN_PREFILL_CHUNK;
 
 /// How to run a [`Batcher`].
 #[derive(Clone, Debug)]
@@ -136,6 +169,10 @@ struct Shared {
     total_blocks: usize,
     /// Test hook, see [`Batcher::inject_fault`]: 0 none, 1 error, 2 panic.
     fault: AtomicU8,
+    /// Test hooks: how many of the next steps run out of memory, and whether
+    /// the next snapshot fails.
+    oom_faults: AtomicU32,
+    snapshot_fault: AtomicBool,
     opts: BatchOptions,
     n_vocab: usize,
 }
@@ -198,6 +235,8 @@ impl Model {
             free_blocks: AtomicUsize::new(total_blocks),
             total_blocks,
             fault: AtomicU8::new(0),
+            oom_faults: AtomicU32::new(0),
+            snapshot_fault: AtomicBool::new(false),
             n_vocab: self.tokenizer().n_vocab(),
             opts,
         });
@@ -211,6 +250,9 @@ impl Model {
             retained: HashMap::new(),
             ending: Vec::new(),
             tick: 0,
+            recovery: None,
+            oom_in_a_row: 0,
+            oom_without_token: 0,
         };
         std::thread::Builder::new()
             .name("aie-candle-batcher".into())
@@ -227,6 +269,19 @@ impl Batcher {
     pub fn inject_fault(&self, panic: bool) {
         let v = if panic { 2 } else { 1 };
         self.shared.fault.store(v, Ordering::SeqCst);
+    }
+
+    /// For tests: make the next `n` steps run out of GPU memory, each after
+    /// the model has done the step's work.
+    #[doc(hidden)]
+    pub fn inject_oom(&self, n: u32) {
+        self.shared.oom_faults.store(n, Ordering::SeqCst);
+    }
+
+    /// For tests: make the next snapshot fail.
+    #[doc(hidden)]
+    pub fn inject_snapshot_fault(&self) {
+        self.shared.snapshot_fault.store(true, Ordering::SeqCst);
     }
 }
 
@@ -318,7 +373,9 @@ struct Retained {
 
 /// Where a running request is.
 enum Phase {
-    /// Prompt tokens before `next` are in the cache.
+    /// Tokens before `next` of `prompt ++ out` are in the cache; the last of
+    /// those gives the logits for the next token. (`out` is empty, except
+    /// after running out of memory, see the module docs.)
     Prefill { next: usize },
     /// The next step feeds `input`, the token just chosen.
     Decode { input: Token },
@@ -344,10 +401,29 @@ struct Active {
     decode: Duration,
 }
 
+/// After running out of memory (see the module docs).
+struct Recovery {
+    /// The most rows in a step now.
+    step_tokens: usize,
+    /// Tokens generated since the last failure.
+    tokens: usize,
+}
+
 /// The tokens one running request adds to a step.
 struct Feed {
     tokens: Vec<Token>,
     want_logits: bool,
+}
+
+/// Keep a snapshot of `seq`'s recurrent state. It only saves work later, so a
+/// failure (the copy needs memory) is logged and no more.
+fn snapshot(pool: &mut BatchPool, shared: &Shared, seq: &mut BatchSeq) {
+    if shared.snapshot_fault.swap(false, Ordering::SeqCst) {
+        pool.fail_next_snapshot();
+    }
+    if let Err(e) = pool.snapshot(seq) {
+        eprintln!("aie-candle: no snapshot of the recurrent state: {e}");
+    }
 }
 
 /// The state of the scheduler thread.
@@ -366,6 +442,11 @@ struct Scheduler {
     /// the others and every request gets its one call.
     ending: Vec<(Active, Stop)>,
     tick: u64,
+    recovery: Option<Recovery>,
+    /// Out-of-memory steps since the last successful one, and since the last
+    /// generated token.
+    oom_in_a_row: u32,
+    oom_without_token: u32,
 }
 
 impl Scheduler {
@@ -397,6 +478,10 @@ impl Scheduler {
                     // cannot happen: with nothing running, everything is free
                     return Err(Error("a request fits no pool but was accepted".into()));
                 }
+                // idle: whatever ran short of memory is gone
+                self.recovery = None;
+                self.oom_in_a_row = 0;
+                self.oom_without_token = 0;
                 continue;
             }
             self.step()?;
@@ -503,9 +588,10 @@ impl Scheduler {
             let mut seq = BatchSeq::new();
             if let Some(e) = self.retained.remove(&r.cache_key) {
                 seq = e.seq;
-                self.pool.truncate(&mut seq, lcp);
             }
-            while self.pool.free_blocks() < need {
+            // (shorter than asked if restoring the snapshot failed)
+            let lcp = self.pool.truncate(&mut seq, lcp);
+            while self.pool.free_blocks() < need_total.saturating_sub(seq.n_blocks()) {
                 let oldest = self
                     .retained
                     .iter()
@@ -519,7 +605,7 @@ impl Scheduler {
             if lcp + 1 == r.prompt.len() {
                 // only the last prompt token is left: the state is already
                 // where a snapshot is wanted (the last step cannot take it)
-                self.pool.snapshot(&mut seq)?;
+                snapshot(&mut self.pool, &self.shared, &mut seq);
             }
             self.running.push(Active {
                 sampler: Sampler::new(&r.sampling),
@@ -544,22 +630,26 @@ impl Scheduler {
 
     /// What each running request adds to this step (`None`: it sits it out).
     fn plan(&self) -> Vec<Option<Feed>> {
+        // while recovering from a lack of memory: the oldest request alone,
+        // with a smaller chunk
+        let (seqs, step_tokens) = match &self.recovery {
+            Some(r) => (1, r.step_tokens),
+            None => (usize::MAX, self.shared.opts.step_tokens),
+        };
         let n_decoding = self
             .running
             .iter()
+            .take(seqs)
             .filter(|a| matches!(a.phase, Phase::Decode { .. }))
             .count();
-        let room = self
-            .shared
-            .opts
-            .step_tokens
-            .saturating_sub(n_decoding)
-            .max(1);
+        let room = step_tokens.saturating_sub(n_decoding).max(1);
         let mut prefill_taken = false;
         let has_state = self.has_state;
         self.running
             .iter()
-            .map(|a| match a.phase {
+            .enumerate()
+            .map(|(i, a)| match a.phase {
+                _ if i >= seqs => None,
                 Phase::Decode { input } => Some(Feed {
                     tokens: vec![input],
                     want_logits: true,
@@ -567,17 +657,19 @@ impl Scheduler {
                 // only the oldest prefilling request gets a chunk
                 Phase::Prefill { next } if !prefill_taken => {
                     prefill_taken = true;
+                    let total = a.prompt.len() + a.out.len();
                     // a model with recurrent state stops one token short of
                     // the prompt's end, for a snapshot (see `step`)
                     let stop = if has_state && next + 1 < a.prompt.len() {
                         a.prompt.len() - 1
                     } else {
-                        a.prompt.len()
+                        total
                     };
                     let end = (next + room).min(stop);
+                    let tokens = a.prompt.iter().chain(&a.out);
                     Some(Feed {
-                        tokens: a.prompt[next..end].to_vec(),
-                        want_logits: end == a.prompt.len(),
+                        tokens: tokens.skip(next).take(end - next).copied().collect(),
+                        want_logits: end == total,
                     })
                 }
                 Phase::Prefill { .. } => None,
@@ -593,6 +685,13 @@ impl Scheduler {
             2 => panic!("injected fault"),
             _ => {}
         }
+        let oom = &self.shared.oom_faults;
+        if oom
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            self.pool.fail_next_step();
+        }
         let t0 = Instant::now();
         let mut work: Vec<_> = self
             .running
@@ -603,31 +702,93 @@ impl Scheduler {
                     .map(|f| (&mut a.seq, f.tokens.as_slice(), f.want_logits))
             })
             .collect();
-        let mut logits = self
-            .model
-            .forward_batch_logits(&mut self.pool, &mut work)?
-            .into_iter();
+        let result = self.model.forward_batch_logits(&mut self.pool, &mut work);
         drop(work);
+        let mut logits = match result {
+            Ok(logits) => logits.into_iter(),
+            Err(e) if e.is_out_of_memory() => return self.recover(e, &feeds),
+            Err(e) => return Err(e),
+        };
         let took = t0.elapsed();
+        self.oom_in_a_row = 0;
 
         // Sample for each request that took part; collect the ones that end.
         let n_ctx = self.shared.opts.n_ctx as usize;
         let mut stops: Vec<Option<Stop>> = vec![None; self.running.len()];
-        for ((a, f), stop) in self.running.iter_mut().zip(&feeds).zip(&mut stops) {
+        let mut generated = 0;
+        for (i, f) in feeds.iter().enumerate() {
             let Some(f) = f else { continue };
             // one token before the end of the prompt: the longest start a
             // later prompt can go back to, as it never reuses the last token
             // (a model with recurrent state; else nothing)
+            let a = &self.running[i];
             if self.has_state
                 && let Phase::Prefill { next } = a.phase
                 && next + f.tokens.len() + 1 == a.prompt.len()
             {
-                self.pool.snapshot(&mut a.seq)?;
+                snapshot(&mut self.pool, &self.shared, &mut self.running[i].seq);
             }
             let l = logits.next().expect("one result per sequence");
-            *stop = a.advance(&self.model, f.tokens.len(), l, took, n_ctx)?;
+            let a = &mut self.running[i];
+            let before = a.out.len();
+            stops[i] = a.advance(&self.model, f.tokens.len(), l, took, n_ctx)?;
+            generated += a.out.len() - before;
+        }
+        if generated > 0 {
+            self.oom_without_token = 0;
+            if let Some(r) = &mut self.recovery {
+                r.tokens += generated;
+                if r.tokens >= RECOVERY_TOKENS {
+                    self.recovery = None;
+                }
+            }
         }
         self.end_where(|_, i| stops[i]);
+        Ok(())
+    }
+
+    /// The step of `feeds` ran out of memory: free what can be freed, and set
+    /// its requests to feed again what their sequences no longer hold. `Err`
+    /// (with `e`) if that has happened too often.
+    fn recover(&mut self, e: Error, feeds: &[Option<Feed>]) -> Result<()> {
+        self.oom_in_a_row += 1;
+        self.oom_without_token += 1;
+        if self.oom_in_a_row >= MAX_OOM_IN_A_ROW || self.oom_without_token >= MAX_OOM_WITHOUT_TOKEN
+        {
+            return Err(e);
+        }
+        for (_, mut r) in self.retained.drain() {
+            self.pool.release(&mut r.seq);
+        }
+        self.model.free_for_retry();
+        let last = match &self.recovery {
+            Some(r) => r.step_tokens,
+            None => self.shared.opts.step_tokens,
+        };
+        // (a step configured below the floor stays as it is)
+        let step_tokens = (last / 2).max(MIN_RECOVERY_CHUNK.min(last));
+        self.recovery = Some(Recovery {
+            step_tokens,
+            tokens: 0,
+        });
+        let n_ctx = self.shared.opts.n_ctx as usize;
+        let mut affected = 0;
+        for (a, f) in self.running.iter_mut().zip(feeds) {
+            if f.is_some() {
+                affected += 1;
+                a.phase = Phase::Prefill { next: a.seq.len() };
+            }
+            // rolling back gave reserved blocks away: take them again, before
+            // anyone else can (there is room, as they were this request's)
+            let worst = a.prompt.len().saturating_add(a.max_tokens).min(n_ctx);
+            self.pool.reserve(&mut a.seq, worst)?;
+        }
+        eprintln!(
+            "{} aie-candle: a step ran out of GPU memory (attempt {} of {MAX_OOM_IN_A_ROW}); \
+             {affected} requests feed again, one per step, {step_tokens} tokens a step: {e}",
+            aie_sys::rfc3339(std::time::SystemTime::now()),
+            self.oom_in_a_row,
+        );
         Ok(())
     }
 
@@ -729,7 +890,7 @@ impl Active {
             Phase::Prefill { next } => {
                 self.prefill += took;
                 self.phase = Phase::Prefill { next: next + fed };
-                if next + fed < self.prompt.len() {
+                if next + fed < self.prompt.len() + self.out.len() {
                     return Ok(None); // more chunks to come
                 }
             }

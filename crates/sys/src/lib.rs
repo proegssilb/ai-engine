@@ -20,6 +20,7 @@ mod map;
 mod mem;
 mod process;
 mod sched;
+mod time;
 
 pub use map::{Advice, AnonMap};
 pub use mem::{mincore, move_pages_status, page_size};
@@ -30,6 +31,7 @@ pub use process::{
 pub use sched::{
     MAX_CPUS, MAX_NODES, get_affinity, get_mempolicy, set_affinity, set_mempolicy_preferred,
 };
+pub use time::rfc3339;
 
 use std::io;
 

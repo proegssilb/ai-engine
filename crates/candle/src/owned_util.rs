@@ -29,6 +29,11 @@ impl<K: Hash + Eq + Copy, V> Lru<K, V> {
         self.map.len()
     }
 
+    /// Drop every entry.
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+    }
+
     pub(crate) fn contains(&self, k: &K) -> bool {
         self.map.contains_key(k)
     }

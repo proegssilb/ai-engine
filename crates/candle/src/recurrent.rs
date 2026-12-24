@@ -281,13 +281,13 @@ impl SeqState {
     }
 
     /// Write `snap` back into the sequence's slot.
-    pub(crate) fn restore(&mut self, snap: Snapshot) -> Result<()> {
+    pub(crate) fn restore(&mut self, snap: &Snapshot) -> Result<()> {
         let _gate = gate();
-        for (layer, saved) in self.bufs.iter_mut().zip(snap.bufs) {
+        for (layer, saved) in self.bufs.iter_mut().zip(&snap.bufs) {
             for (buf, saved) in layer.iter_mut().zip(saved) {
                 match (buf, saved) {
-                    (Buf::Device(view), Buf::Device(t)) => view.slice_set(&t, 0, 0)?,
-                    (Buf::Host(ids), Buf::Host(saved)) => *ids = saved,
+                    (Buf::Device(view), Buf::Device(t)) => view.slice_set(t, 0, 0)?,
+                    (Buf::Host(ids), Buf::Host(saved)) => ids.clone_from(saved),
                     _ => return Err(Error::msg("a snapshot of another layout")),
                 }
             }
@@ -558,6 +558,58 @@ mod tests {
         assert_eq!(pool.truncate(&mut a, 7), 7);
         assert_eq!(a.n_blocks(), 1);
         assert_eq!(pool.truncate(&mut a, 100), 7);
+    }
+
+    /// What a failed step may leave: state values changed, the length not.
+    fn dirty(pool: &mut BlockPool, seq: &SeqKv) {
+        let junk = Tensor::from_vec(vec![99.0f32; ELEMS], (1, ELEMS), &Device::Cpu).unwrap();
+        pool.state_set(seq, 1, "sum", &junk).unwrap();
+    }
+
+    #[test]
+    fn a_dirty_state_goes_back_to_the_snapshot_at_the_old_length() {
+        let mut pool = pool();
+        let mut a = SeqKv::new();
+        toy_step(&mut pool, &mut [(&mut a, vec![1.0, 2.0])]);
+        pool.snapshot(&mut a).unwrap();
+        pool.reserve(&mut a, 2 * BLOCK_SIZE).unwrap();
+        dirty(&mut pool, &a);
+        // `truncate` would believe the length and keep the junk
+        assert_eq!(pool.reusable_len(&a, 2), 2);
+        assert_eq!(pool.roll_back_dirty(&mut a, 2), 2);
+        assert_eq!((a.len(), a.n_blocks(), sum_of(&pool, &a)), (2, 1, 3.0));
+        // the snapshot is kept: a second failed step goes back to it too
+        assert_eq!(pool.snapshot_len(&a), Some(2));
+        toy_step(&mut pool, &mut [(&mut a, vec![5.0])]);
+        assert_eq!(pool.roll_back_dirty(&mut a, 3), 2);
+        assert_eq!(toy_step(&mut pool, &mut [(&mut a, vec![4.0])]), [[7.0]]);
+    }
+
+    #[test]
+    fn a_dirty_state_without_a_usable_snapshot_is_dropped() {
+        let mut pool = pool();
+        let mut a = SeqKv::new();
+        toy_step(&mut pool, &mut [(&mut a, vec![1.0, 2.0])]);
+        dirty(&mut pool, &a);
+        assert_eq!(pool.roll_back_dirty(&mut a, 2), 0);
+        assert_eq!((a.len(), a.n_blocks()), (0, 0));
+        assert_eq!(pool.state_bytes_in_use(), 0);
+        assert_eq!(toy_step(&mut pool, &mut [(&mut a, vec![4.0])]), [[4.0]]);
+        // a snapshot past the old length is of no use
+        pool.snapshot(&mut a).unwrap();
+        assert_eq!(pool.roll_back_dirty(&mut a, 0), 0);
+        assert_eq!(pool.state_bytes_in_use(), 0);
+    }
+
+    #[test]
+    fn without_state_rolling_back_is_truncating() {
+        let cpu = Device::Cpu;
+        let mut pool = BlockPool::new(8, BLOCK_SIZE, 1, 1, &[&cpu]).unwrap();
+        let mut a = SeqKv::new();
+        pool.reserve(&mut a, 40).unwrap();
+        pool.finish_step(&mut a, 20);
+        assert_eq!(pool.roll_back_dirty(&mut a, 17), 17);
+        assert_eq!((a.len(), a.n_blocks()), (17, 2));
     }
 
     #[test]

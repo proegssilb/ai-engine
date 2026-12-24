@@ -32,6 +32,11 @@ pub struct Worker {
     pub loaded_at: SystemTime,
     pub n_ctx: u32,
     socket: PathBuf,
+    /// Its stdout and stderr, and its process id when it started.
+    log_path: PathBuf,
+    pid_at_start: Option<u32>,
+    /// Set once its exit by itself has been reported.
+    reported: AtomicBool,
     child: Mutex<Child>,
     client: WorkerClient<Channel>,
     last_used: StdMutex<Instant>,
@@ -439,10 +444,10 @@ impl Manager {
             .unwrap_or_default();
         let mut live = Vec::new();
         for w in ws {
-            if w.child.lock().await.try_wait().ok().flatten().is_none() {
-                live.push(w);
-            } else {
+            if exited(&w, &mut *w.child.lock().await) {
                 self.forget(&w).await;
+            } else {
+                live.push(w);
             }
         }
         live
@@ -693,6 +698,7 @@ impl Manager {
         tokio::fs::write(&cfg_path, json)
             .await
             .map_err(|e| e.to_string())?;
+        rotate_log(&log_path);
         let log =
             std::fs::File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
 
@@ -739,10 +745,12 @@ impl Manager {
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("starting {}: {e}", self.cfg.worker_exe.display()))?;
+        let pid = child.id();
 
         let deadline = Instant::now() + self.cfg.load_timeout;
         let (client, status) = loop {
             if let Some(code) = child.try_wait().map_err(|e| e.to_string())? {
+                report_exit(&spec.name, copy, pid, code, &log_path);
                 return Err(format!(
                     "loading {} failed ({code}):\n{}",
                     spec.name,
@@ -774,6 +782,9 @@ impl Manager {
             status,
             loaded_at: SystemTime::now(),
             socket,
+            log_path,
+            pid_at_start: pid,
+            reported: AtomicBool::new(false),
             child: Mutex::new(child),
             client,
             last_used: StdMutex::new(Instant::now()),
@@ -866,6 +877,11 @@ impl Manager {
 
     /// Unload idle workers whose keep-alive has run out; call periodically.
     pub async fn reap(&self) {
+        // report a worker that died while idle now, not at the next request
+        let names: Vec<String> = self.workers.lock().await.keys().cloned().collect();
+        for n in names {
+            self.alive(&n).await;
+        }
         // keep the routing profiles of running models fresh, in case the
         // daemon or a worker dies before it can save at unload
         if self.cfg.routing_profiles {
@@ -955,9 +971,100 @@ fn aie_llama_pin_defaults() -> aie_worker::PinOptions {
     }
 }
 
+/// Whether the worker's process has exited. If it did so by itself, say so,
+/// once ([`stop`] marks the ones it ends as reported).
+fn exited(w: &Worker, child: &mut Child) -> bool {
+    let Ok(Some(status)) = child.try_wait() else {
+        return false;
+    };
+    if !w.reported.swap(true, Ordering::SeqCst) {
+        report_exit(&w.name, w.copy, w.pid_at_start, status, &w.log_path);
+    }
+    true
+}
+
+/// One line on the daemon's stderr about a worker that exited by itself,
+/// with the end of its log (the next start of that copy moves the log away).
+fn report_exit(
+    name: &str,
+    copy: u32,
+    pid: Option<u32>,
+    status: std::process::ExitStatus,
+    log: &Path,
+) {
+    let pid = pid.map_or_else(|| "unknown".into(), |p| p.to_string());
+    eprintln!(
+        "{} worker of {name} (copy {copy}, PID {pid}) exited by itself: {status}; the end of its log {}: {}",
+        aie_sys::rfc3339(SystemTime::now()),
+        log.display(),
+        without_panic_messages(&tail(log, 40), 8),
+    );
+}
+
+/// The last `n` lines of a log's `text` as one line, safe for the daemon's
+/// log: a panic's message can quote the text it choked on (a prompt, say), so
+/// the lines after `panicked at` are left out up to the next line of our own,
+/// and long lines are cut.
+fn without_panic_messages(text: &str, n: usize) -> String {
+    const OURS: [&str; 4] = ["fatal:", "aie-candle:", "warning:", "note:"];
+    let mut kept = Vec::new();
+    let mut in_panic = false;
+    for line in text.lines() {
+        // our timestamped lines start with the year
+        let ours = OURS.iter().any(|p| line.starts_with(p)) || line.starts_with("20");
+        if in_panic && !ours {
+            continue;
+        }
+        in_panic = line.contains("panicked at");
+        let mut short: String = line.chars().take(300).collect();
+        if in_panic {
+            // (an old-style panic line has the message before the place)
+            short = match line.split_once("panicked at ") {
+                Some((thread, at)) if !at.starts_with('\'') => {
+                    format!("{thread}panicked at {at} [message left out]")
+                }
+                _ => "a thread panicked [message left out]".into(),
+            };
+        }
+        kept.push(short);
+    }
+    kept[kept.len().saturating_sub(n)..].join(" | ")
+}
+
+/// Earlier logs kept of a worker: `<log>.1` (the last run) to `<log>.3`.
+const OLD_LOGS: u32 = 3;
+
+/// Move a worker's log out of the way of its next start, so that what a
+/// crashed one said is not lost. A failure only costs the old log.
+fn rotate_log(log: &Path) {
+    if !std::fs::metadata(log).is_ok_and(|m| m.len() > 0) {
+        return;
+    }
+    let old = |n: u32| {
+        let mut p = log.as_os_str().to_owned();
+        if n > 0 {
+            p.push(format!(".{n}"));
+        }
+        PathBuf::from(p)
+    };
+    for n in (1..=OLD_LOGS).rev() {
+        match std::fs::rename(old(n - 1), old(n)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                eprintln!("rotating {}: {e}", old(n - 1).display());
+            }
+            _ => {}
+        }
+    }
+}
+
 async fn stop(w: &Worker) {
     let mut child = w.child.lock().await;
-    if let Some(pid) = child.id() {
+    if !exited(w, &mut child)
+        && let Some(pid) = child.id()
+    {
+        // from here its exit is our doing, also for someone who looked the
+        // worker up before it was taken off the list
+        w.reported.store(true, Ordering::SeqCst);
         // SIGTERM first, then SIGKILL if it lingers.
         let _ = aie_sys::terminate(pid);
         if tokio::time::timeout(Duration::from_secs(5), child.wait())
@@ -981,7 +1088,8 @@ fn socket_dir() -> PathBuf {
 }
 
 fn tail(path: &Path, n: usize) -> String {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
@@ -1083,6 +1191,42 @@ mod tests {
     }
 
     #[test]
+    fn old_logs_are_kept_three_deep() {
+        let d = std::env::temp_dir().join(format!("aie-rotate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let log = d.join("m.log");
+        rotate_log(&log); // nothing there yet
+        for run in 1..=5 {
+            rotate_log(&log);
+            std::fs::write(&log, format!("run {run}")).unwrap();
+        }
+        let read = |name: &str| std::fs::read_to_string(d.join(name)).unwrap();
+        assert_eq!(read("m.log"), "run 5");
+        assert_eq!(read("m.log.1"), "run 4");
+        assert_eq!(read("m.log.2"), "run 3");
+        assert_eq!(read("m.log.3"), "run 2");
+        assert!(!d.join("m.log.4").exists());
+        // an empty log (a start that said nothing) pushes nothing out
+        std::fs::write(&log, "").unwrap();
+        rotate_log(&log);
+        assert_eq!(read("m.log.1"), "run 4");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_reported_log_quotes_no_panic_message() {
+        let log = "loaded\nthread 'x' panicked at src/a.rs:1:2:\nbyte index 1 is inside of `secret\nmore secret`\nfatal: the engine failed\n";
+        let got = without_panic_messages(log, 8);
+        assert!(!got.contains("secret"), "{got}");
+        assert_eq!(
+            got,
+            "loaded | thread 'x' panicked at src/a.rs:1:2: [message left out] | fatal: the engine failed"
+        );
+        assert_eq!(without_panic_messages("a\nb\nc\n", 2), "b | c");
+    }
+
+    #[test]
     fn copy_gpus_go_through_the_daemons_own_visible_devices() {
         assert_eq!(narrow(None, &[1, 0]).unwrap(), "1,0");
         assert_eq!(narrow(Some(""), &[1]).unwrap(), "1");
@@ -1131,6 +1275,9 @@ mod tests {
             loaded_at: SystemTime::now(),
             n_ctx: 0,
             socket: PathBuf::new(),
+            log_path: PathBuf::new(),
+            pid_at_start: None,
+            reported: AtomicBool::new(false),
             child: Mutex::new(child),
             client: WorkerClient::new(channel),
             last_used: StdMutex::new(Instant::now()),

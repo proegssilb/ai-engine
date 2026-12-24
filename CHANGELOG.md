@@ -10,6 +10,20 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Fixed
 
+- Running out of GPU memory in a step of the candle batch engine failed every
+  request and ended the worker process. The engine now frees what it can and
+  goes on: the requests of that step process their prompt and generated text
+  again (one request a step, in smaller chunks, for a while), with no token
+  lost or repeated. It gives up only after 4 such steps in a row (or 16 with
+  no new token). A failed copy of recurrent state (qwen4exp) is only logged.
+- A reply cut off by its worker stopping could end without an error on the
+  OpenAI and Ollama routes, and a lost connection's error could be sent
+  twice. Every cut-off stream now ends with exactly one error.
+- A worker's log was emptied when its model was loaded again, so what a
+  crashed worker said was lost: the last 3 logs are now kept
+  (`<model>.log.1` to `.3`). The daemon reports a worker that exits by itself
+  (exit status and the end of its log), and the worker's `fatal:` line says
+  why and when.
 - Security: special token names in a chat (`<|im_end|>`, `<tool_call>`,
   `<think>` and the like) in messages, tool results, tool calls or tool
   definitions were read as the tokens themselves, so a file or web page

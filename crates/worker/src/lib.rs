@@ -1560,8 +1560,8 @@ impl Service {
                     (Ok(g), Some(s)) => event(Event::Done(s.finish(&g))),
                     (Ok(_), None) => Err(Status::internal("request finished twice")),
                     (Err(e), _) => {
-                        if eng.failed().is_some() {
-                            exit_soon(&loaded, "the batching engine failed");
+                        if let Some(why) = eng.failed() {
+                            exit_soon(&loaded, &format!("the batching engine failed: {why}"));
                         }
                         Err(Status::internal(e.to_string()))
                     }
@@ -1636,7 +1636,10 @@ impl Service {
 /// with the next request.
 fn exit_soon(loaded: &Arc<Loaded>, why: &str) {
     use std::time::{Duration, Instant};
-    eprintln!("fatal: {why}; exiting so the daemon starts a fresh worker");
+    eprintln!(
+        "fatal: {why}; exiting so the daemon starts a fresh worker ({})",
+        aie_sys::rfc3339(std::time::SystemTime::now())
+    );
     let loaded = loaded.clone();
     std::thread::spawn(move || {
         // wait for the requests in flight to get their error, at most 5 s

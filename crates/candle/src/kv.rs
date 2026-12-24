@@ -164,6 +164,9 @@ pub struct BlockPool {
     /// How many copies of a sequence's whole state are alive: one for each
     /// sequence that has state, one more for each that has a snapshot.
     state_copies: u64,
+    /// Test hooks: fail the next step after its work, or the next snapshot.
+    pub(crate) fail_after_step: bool,
+    pub(crate) fail_snapshot: bool,
 }
 
 impl BlockPool {
@@ -237,6 +240,8 @@ impl BlockPool {
             layers,
             state: StateSlabs::default(),
             state_copies: 0,
+            fail_after_step: false,
+            fail_snapshot: false,
         })
     }
 
@@ -355,6 +360,42 @@ impl BlockPool {
         seq.len
     }
 
+    /// Roll `seq` back after a step that failed part way, `len` being its
+    /// length before that step. Returns how many positions are kept.
+    ///
+    /// The live recurrent state can't be trusted then, whatever length it
+    /// says it is at (so [`truncate`](Self::truncate) won't do): it is
+    /// restored from the snapshot, if there is one at or before `len`, and
+    /// dropped (length 0) otherwise. The snapshot is kept. Keys and values
+    /// before `len` were not touched by the step.
+    pub(crate) fn roll_back_dirty(&mut self, seq: &mut SeqKv, len: usize) -> usize {
+        if !self.has_state() {
+            return self.truncate(seq, len);
+        }
+        let restored = seq.state.as_mut().and_then(|st| {
+            let snap = st.snapshot.take_if(|s| s.len <= len)?;
+            let ok = st.restore(&snap).is_ok();
+            let at = snap.len;
+            st.snapshot = Some(snap);
+            ok.then_some(at)
+        });
+        match restored {
+            Some(at) => {
+                seq.len = at;
+                let keep = self.blocks_for(at).min(seq.blocks.len());
+                self.free.extend(seq.blocks.drain(keep..).rev());
+                at
+            }
+            None => {
+                // `release` without trusting the state
+                self.drop_state(seq);
+                seq.len = 0;
+                self.free.extend(seq.blocks.drain(..).rev());
+                0
+            }
+        }
+    }
+
     /// Give back all of `seq`'s blocks and its recurrent state.
     pub fn release(&mut self, seq: &mut SeqKv) {
         self.truncate(seq, 0);
@@ -375,7 +416,7 @@ impl BlockPool {
         }
         if let Some(snap) = st.snapshot.take_if(|s| s.len == kept) {
             self.state_copies -= 1; // the snapshot is used up
-            if st.restore(snap).is_ok() {
+            if st.restore(&snap).is_ok() {
                 return kept;
             }
         }
@@ -424,6 +465,9 @@ impl BlockPool {
         let Some(st) = seq.state.as_mut() else {
             return Ok(());
         };
+        if std::mem::take(&mut self.fail_snapshot) {
+            return Err(Error::msg("injected snapshot failure"));
+        }
         let snap = st.copy()?;
         if st.snapshot.replace(snap).is_none() {
             self.state_copies += 1;

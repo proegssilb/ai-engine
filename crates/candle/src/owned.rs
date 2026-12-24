@@ -136,6 +136,24 @@ impl Owned {
         }
     }
 
+    /// Drop the recorded graphs, to give their memory back; later steps
+    /// capture them again.
+    pub(super) fn drop_graphs(&self) {
+        if self.status.load(Ordering::Acquire) != ON {
+            return;
+        }
+        let _gate = super::GATE.write().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let State::On(exec) = &mut *state {
+            // (nothing queued may still use them)
+            let _ = exec.plan.dev.cuda_stream().synchronize();
+            exec.graphs.clear();
+            // (captures that failed most likely failed for the memory that is
+            // free again now)
+            exec.capture_failures = 0;
+        }
+    }
+
     /// Decide once whether the owned path may be used for this model, and
     /// say so (when it was asked for). Called at the first step, with the
     /// state locked.
