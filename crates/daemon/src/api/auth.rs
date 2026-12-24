@@ -2,7 +2,7 @@
 //! adding and deleting models, and saving or applying placements. With no
 //! key configured they are open, as in ollama; once at least one key is set
 //! (`api_keys` in config.toml, or `AIE_API_KEY`), each of them needs
-//! `Authorization: Bearer <key>`. Reading and inference endpoints stay open,
+//! `Authorization: Bearer <key>` or `x-api-key: <key>`. Reading and inference endpoints stay open,
 //! but without a key a request's ollama `keep_alive` is ignored, and an
 //! explicit load or unload (an empty chat with `keep_alive`) is refused, so
 //! nobody can unload or pin models without one.
@@ -37,6 +37,12 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .filter(|k| !k.is_empty())
 }
 
+/// The Anthropic way of sending a key: `x-api-key: <key>`.
+fn api_key(headers: &HeaderMap) -> Option<&str> {
+    let v = headers.get("x-api-key")?.to_str().ok()?.trim();
+    (!v.is_empty()).then_some(v)
+}
+
 /// Whether `given` is one of `keys`. Both sides are hashed first, so the
 /// comparison has the same length whatever the keys are, and every key is
 /// compared in full without stopping early: the time taken doesn't tell a
@@ -56,12 +62,16 @@ pub fn matches(keys: &[String], given: &str) -> bool {
 /// Whether a request may change server state: no keys are set, or it
 /// carries one of them.
 pub fn authorized(keys: &[String], headers: &HeaderMap) -> bool {
-    keys.is_empty() || bearer(headers).is_some_and(|k| matches(keys, k))
+    keys.is_empty()
+        || [bearer(headers), api_key(headers)]
+            .into_iter()
+            .flatten()
+            .any(|k| matches(keys, k))
 }
 
 /// The 401 for a request that needs a key and has none, or a wrong one.
 pub fn unauthorized(headers: &HeaderMap) -> Response {
-    let msg = if bearer(headers).is_some() {
+    let msg = if bearer(headers).is_some() || api_key(headers).is_some() {
         "invalid API key"
     } else {
         "this needs an API key: send Authorization: Bearer <key>"
@@ -109,6 +119,20 @@ mod tests {
         assert!(!matches(&keys, "first-key2"));
         assert!(!matches(&keys, ""));
         assert!(!matches(&[], "first-key"));
+    }
+
+    #[test]
+    fn x_api_key_authorizes_too() {
+        let keys = vec!["k".to_string()];
+        let mut h = HeaderMap::new();
+        assert!(!authorized(&keys, &h));
+        h.insert("x-api-key", "wrong".parse().unwrap());
+        assert!(!authorized(&keys, &h));
+        h.insert("x-api-key", "k".parse().unwrap());
+        assert!(authorized(&keys, &h));
+        // a client with both (an SDK's placeholder token) needs one right one
+        h.insert(header::AUTHORIZATION, "Bearer placeholder".parse().unwrap());
+        assert!(authorized(&keys, &h));
     }
 
     #[test]

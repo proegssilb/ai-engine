@@ -168,6 +168,8 @@ message Done {
   // Of prompt_tokens, how many were already in the cache from the previous
   // request and weren't decoded again (#18).
   uint32 cached_tokens = 6;
+  // With STOP_STRING: the string that ended generation.
+  string stop_sequence = 7;
 }
 
 message GenerateEvent {
@@ -185,6 +187,9 @@ message GenerateEvent {
 
 message TokenizeRequest {
   string text = 1;
+  // Instead of `text`: a chat request as in GenerateRequest.chat_json. The
+  // tokens are those of the prompt it would render to.
+  optional string chat_json = 2;
 }
 
 message TokenizeReply {

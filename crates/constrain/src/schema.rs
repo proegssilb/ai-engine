@@ -5,15 +5,15 @@
 //! into that list, so the matcher never follows a reference and a recursive
 //! schema is just a node that points back at an earlier one.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
 /// The largest schema text accepted.
-const MAX_SCHEMA_BYTES: usize = 256 << 10;
+pub(crate) const MAX_SCHEMA_BYTES: usize = 256 << 10;
 /// Properties one object may declare, and values one `enum` may list.
-const MAX_ITEMS: usize = 1000;
+pub(crate) const MAX_ITEMS: usize = 1000;
 /// Schemas within one schema, and one inside another (references included):
 /// compiling recurses, and a request must not overflow the stack.
 const MAX_NODES: usize = 5_000;
@@ -36,6 +36,43 @@ pub(crate) enum Kind {
         min: u32,
         max: u32,
     },
+    /// Tool calls (see [`crate::calls`]): one of these, each by the text it
+    /// opens with (sorted, none the start of another), and with `parallel`
+    /// any number more.
+    Calls {
+        calls: Vec<(Vec<u8>, Then)>,
+        parallel: bool,
+    },
+    /// An XML-style call's parameters and its end.
+    Params {
+        /// Sorted by tag.
+        params: Vec<Param>,
+        /// Which of them must be written, a bit each.
+        required: Vec<u64>,
+        /// Parameters of any name are taken too.
+        open: bool,
+    },
+}
+
+/// What follows a call's opening text.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Then {
+    /// The arguments' JSON value, then this literal.
+    Json {
+        args: NodeId,
+        close: KindId,
+    },
+    Xml {
+        params: KindId,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct Param {
+    /// `<parameter=NAME>` and its newline.
+    pub tag: Vec<u8>,
+    /// The value's schema and the literal after it; `None`: free text.
+    pub value: Option<(NodeId, KindId)>,
 }
 
 #[derive(Debug)]
@@ -68,6 +105,9 @@ pub(crate) struct Compiled {
     pub root: NodeId,
     /// Which nodes can be completed at all.
     pub productive: Vec<bool>,
+    /// Texts no string may contain, as the output parser would end there:
+    /// the call's closing tag first. Empty outside tool calls.
+    pub forbidden: &'static [&'static str],
 }
 
 impl Schema {
@@ -94,27 +134,18 @@ impl Schema {
         if schema.to_string().len() > MAX_SCHEMA_BYTES {
             return Err(format!("the schema is over {} KiB", MAX_SCHEMA_BYTES >> 10));
         }
-        let mut b = Builder {
-            root: schema,
-            kinds: Vec::new(),
-            raw: Vec::new(),
-            refs: HashMap::new(),
-            any: None,
-            nesting: 0,
-        };
+        let mut b = Builder::new(schema);
         let root = b.node(schema, "#")?;
         b.refs.entry("#".into()).or_insert(root);
-        let nodes: Vec<Node> = (0..b.raw.len()).map(|i| flatten(&b.raw, i)).collect();
-        let productive = productive(&b.kinds, &nodes);
-        if !productive[root] {
-            return Err("no JSON value can satisfy this schema".into());
-        }
-        Ok(Schema(Arc::new(Compiled {
-            kinds: b.kinds,
-            nodes,
-            root,
-            productive,
-        })))
+        b.finish(root)
+    }
+
+    /// Whether every value the schema accepts is an object.
+    pub(crate) fn only_objects(&self) -> bool {
+        let c = self.compiled();
+        c.nodes[c.root]
+            .iter()
+            .all(|&k| matches!(c.kinds[k], Kind::Object(_)))
     }
 }
 
@@ -161,7 +192,7 @@ fn productive(kinds: &[Kind], nodes: &[Node]) -> Vec<bool> {
 
 /// Keywords that only describe: they don't limit what is valid. (`format` is
 /// an annotation unless a validator is told otherwise, JSON Schema 2020-12.)
-const ANNOTATIONS: &[&str] = &[
+pub(crate) const ANNOTATIONS: &[&str] = &[
     "title",
     "description",
     "default",
@@ -190,18 +221,91 @@ const SHAPE: &[&str] = &[
     "maxItems",
 ];
 
-struct Builder<'a> {
-    root: &'a Value,
+pub(crate) struct Builder<'a> {
+    /// What `$ref`s are resolved in.
+    pub(crate) root: &'a Value,
     kinds: Vec<Kind>,
     raw: Vec<Raw>,
     /// `$ref` targets already given a node.
-    refs: HashMap<String, NodeId>,
+    pub(crate) refs: HashMap<String, NodeId>,
     /// The node for "any JSON value".
     any: Option<NodeId>,
     nesting: usize,
+    /// [`Compiled::forbidden`].
+    pub(crate) forbidden: &'static [&'static str],
+}
+
+/// How far a [`Builder`] had got, to go back to.
+pub(crate) struct Mark {
+    kinds: usize,
+    raw: usize,
 }
 
 impl<'a> Builder<'a> {
+    pub(crate) fn new(root: &'a Value) -> Builder<'a> {
+        Builder {
+            root,
+            kinds: Vec::new(),
+            raw: Vec::new(),
+            refs: HashMap::new(),
+            any: None,
+            nesting: 0,
+            forbidden: &[],
+        }
+    }
+
+    pub(crate) fn mark(&self) -> Mark {
+        Mark {
+            kinds: self.kinds.len(),
+            raw: self.raw.len(),
+        }
+    }
+
+    /// Forget what was built since `mark`, after a part failed to compile:
+    /// its half-built nodes must not be found by a later `$ref`.
+    pub(crate) fn rollback(&mut self, mark: Mark) {
+        self.kinds.truncate(mark.kinds);
+        self.raw.truncate(mark.raw);
+        self.refs.retain(|_, n| *n < mark.raw);
+        self.any = self.any.filter(|&n| n < mark.raw);
+    }
+
+    /// The compiled schema whose values start at `root`.
+    pub(crate) fn finish(mut self, root: NodeId) -> Result<Schema, String> {
+        let nodes: Vec<Node> = (0..self.raw.len()).map(|i| flatten(&self.raw, i)).collect();
+        let productive = productive(&self.kinds, &nodes);
+        if !productive[root] {
+            return Err("no JSON value can satisfy this schema".into());
+        }
+        // a parameter no value can satisfy is free text instead
+        for k in &mut self.kinds {
+            if let Kind::Params { params, .. } = k {
+                for p in params {
+                    p.value = p.value.filter(|v| productive[v.0]);
+                }
+            }
+        }
+        Ok(Schema(Arc::new(Compiled {
+            kinds: self.kinds,
+            nodes,
+            root,
+            productive,
+            forbidden: self.forbidden,
+        })))
+    }
+
+    /// A node accepting one kind.
+    pub(crate) fn single(&mut self, k: Kind) -> Result<NodeId, String> {
+        let k = self.kind(k);
+        self.node_of(k)
+    }
+
+    pub(crate) fn node_of(&mut self, k: KindId) -> Result<NodeId, String> {
+        let n = self.reserve()?;
+        self.raw[n].kinds.push(k);
+        Ok(n)
+    }
+
     fn reserve(&mut self) -> Result<NodeId, String> {
         if self.raw.len() >= MAX_NODES {
             return Err("the schema has too many parts".into());
@@ -210,19 +314,19 @@ impl<'a> Builder<'a> {
         Ok(self.raw.len() - 1)
     }
 
-    fn kind(&mut self, k: Kind) -> KindId {
+    pub(crate) fn kind(&mut self, k: Kind) -> KindId {
         self.kinds.push(k);
         self.kinds.len() - 1
     }
 
-    fn literal(&mut self, texts: Vec<String>) -> KindId {
+    pub(crate) fn literal(&mut self, texts: Vec<String>) -> KindId {
         let mut t: Vec<Vec<u8>> = texts.into_iter().map(String::into_bytes).collect();
         t.sort();
         t.dedup();
         self.kind(Kind::Literal(t))
     }
 
-    fn any(&mut self) -> Result<NodeId, String> {
+    pub(crate) fn any(&mut self) -> Result<NodeId, String> {
         if let Some(n) = self.any {
             return Ok(n);
         }
@@ -246,7 +350,7 @@ impl<'a> Builder<'a> {
         Ok(n)
     }
 
-    fn node(&mut self, schema: &'a Value, at: &str) -> Result<NodeId, String> {
+    pub(crate) fn node(&mut self, schema: &'a Value, at: &str) -> Result<NodeId, String> {
         if self.nesting >= MAX_NESTING {
             return Err("the schema is nested too deeply".into());
         }
@@ -393,13 +497,16 @@ impl<'a> Builder<'a> {
             Some(Value::Bool(false)) => None,
             Some(v) => Some(self.node(v, &format!("{at}/additionalProperties"))?),
         };
+        let wanted: HashSet<&str> = required.iter().copied().collect();
         let mut props = Vec::new();
+        let mut keys = HashSet::new();
         for (name, v) in declared.into_iter().flatten() {
             let node = self.node(v, &format!("{at}/properties/{name}"))?;
-            props.push((key(name), node, required.contains(&name.as_str())));
+            keys.insert(key(name));
+            props.push((key(name), node, wanted.contains(name.as_str())));
         }
         for name in required {
-            if !props.iter().any(|p| p.0 == key(name)) {
+            if keys.insert(key(name)) {
                 let node = extra.ok_or_else(|| {
                     format!("{at}: \"{name}\" is required but not allowed by the schema")
                 })?;

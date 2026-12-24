@@ -6,6 +6,7 @@
 pub struct StopScanner {
     stops: Vec<String>,
     held: String,
+    hit: Option<usize>,
 }
 
 impl StopScanner {
@@ -13,6 +14,7 @@ impl StopScanner {
         StopScanner {
             stops: stops.into_iter().filter(|s| !s.is_empty()).collect(),
             held: String::new(),
+            hit: None,
         }
     }
 
@@ -20,12 +22,14 @@ impl StopScanner {
     /// string was hit (generation should end; nothing after it is emitted).
     pub fn push(&mut self, text: &str) -> (String, bool) {
         self.held.push_str(text);
-        if let Some(at) = self
+        if let Some((at, i)) = self
             .stops
             .iter()
-            .filter_map(|s| self.held.find(s.as_str()))
+            .enumerate()
+            .filter_map(|(i, s)| self.held.find(s.as_str()).map(|at| (at, i)))
             .min()
         {
+            self.hit = Some(i);
             let out = self.held[..at].to_string();
             self.held.clear();
             return (out, true);
@@ -49,6 +53,11 @@ impl StopScanner {
         (out, false)
     }
 
+    /// The stop string that was hit, if one was.
+    pub fn matched(&self) -> Option<&str> {
+        self.hit.map(|i| self.stops[i].as_str())
+    }
+
     /// Whatever was held back, at the end of generation.
     pub fn finish(&mut self) -> String {
         std::mem::take(&mut self.held)
@@ -65,6 +74,7 @@ mod tests {
         assert_eq!(s.push("Hello"), ("Hello".into(), false));
         assert_eq!(s.push(" world<|im"), (" world".into(), false));
         assert_eq!(s.push("_end|> trailing"), ("".into(), true));
+        assert_eq!(s.matched(), Some("<|im_end|>"));
 
         let mut s = StopScanner::new(vec!["<|im_end|>".into()]);
         assert_eq!(s.push("a<"), ("a".into(), false));

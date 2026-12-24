@@ -110,6 +110,7 @@ the management port separately:
 | `/`, `GET /api/version`, `GET /api/tags`, `GET /api/ps`, `POST /api/show` | yes | yes |
 | `POST /api/chat`, `POST /api/generate` | yes | yes |
 | `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions` | yes | yes |
+| `POST /v1/messages`, `POST /v1/messages/count_tokens` | yes | yes |
 | `POST /api/pull`, `DELETE /api/delete` | no | yes |
 | everything under `/api/aie/` (add, placement, machine, stats) | no | yes |
 | the web UI, `/ui/` | no | yes |
@@ -131,12 +132,113 @@ address, and the gateway's clients can only run models. The two addresses
 must not overlap (the same address, or the same port with either one
 `0.0.0.0` / `::`), and the daemon won't start if either can't be bound.
 
+### Anthropic Messages API
+
+`POST /v1/messages` and `/v1/messages/count_tokens` serve Anthropic's API, so
+its SDKs and Claude Code can use a local model: set `ANTHROPIC_BASE_URL` to
+the server's address (no `/v1`), any `ANTHROPIC_API_KEY`, and the model's
+name. It covers `system`, text, `tool_use` and `tool_result` blocks, custom
+tools, `tool_choice`, `stop_sequences`, streaming, `thinking`,
+`output_config.effort`, and `output_config.format` (`json_schema`, candle
+backend only). `GET /v1/models` answers in Anthropic's shape to a request with
+an `anthropic-version` header.
+
+### Claude Code
+
+Claude Code asks for `claude-*` models unless its own variables name another;
+this server answers 404 to any model it doesn't have. Set them to a local
+model's name:
+
+```sh
+export ANTHROPIC_BASE_URL=http://127.0.0.1:11435
+export ANTHROPIC_API_KEY=local
+export ANTHROPIC_MODEL=hf.co/Qwen/Qwen3-0.6B-GGUF:Q8_0
+export ANTHROPIC_DEFAULT_OPUS_MODEL=$ANTHROPIC_MODEL
+export ANTHROPIC_DEFAULT_SONNET_MODEL=$ANTHROPIC_MODEL
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=$ANTHROPIC_MODEL  # background tasks too
+export ANTHROPIC_DEFAULT_FABLE_MODEL=$ANTHROPIC_MODEL
+# the context the server gives it (n_ctx); Claude Code assumes 1M otherwise
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS=131072
+# drops a line that changes with every request at the start of the system
+# prompt, which defeats the prompt cache
+export CLAUDE_CODE_ATTRIBUTION_HEADER=0
+```
+
+(`ANTHROPIC_SMALL_FAST_MODEL` is deprecated in favour of the Haiku variable.)
+The server's default context, 4096 tokens, is far too small for a coding
+agent: set `n_ctx = 131072` or so in config.toml.
+
+### Differences from the API specs
+
+These apply to the Anthropic, OpenAI (`/v1/chat/completions`,
+`/v1/completions`) and ollama (`/api/chat`, `/api/generate`) APIs.
+
+Refused with a 400, because following them would change the answer and nothing
+here does:
+
+- Images, documents and audio; ollama `images`.
+- Server tools (`web_search`, ...), OpenAI `web_search_options` and custom
+  tools, `mcp_servers`, `container`, OpenAI `functions` (use `tools`).
+- A forced `strict` tool whose schema can't be enforced.
+- A structured-output schema with a keyword that isn't supported, including
+  the string `format`s (`date-time`, `email`, `uri`, `uuid`, ...).
+- Penalties, `logit_bias`, `logprobs`, `suffix`, `echo`, `best_of` over 1;
+  ollama `template` and `context`. Defaults (0, false, empty, and
+  `repeat_penalty` 1.0 or ollama's 1.1, which has no effect) are accepted.
+- Prefilling the answer.
+
+Accepted and ignored: `store`, `metadata` (but `metadata.user_id` names the
+session), `user`, `service_tier`, `verbosity`, `speed`, `inference_geo`,
+`cache_control` (caching is automatic), `context_management` (nothing is
+cleared or compacted), the `anthropic-version` and `anthropic-beta` headers,
+`thinking.display` (the whole thinking is returned), `output_config.effort`
+without `thinking`, a tool's `eager_input_streaming`, `input_examples` and
+`defer_loading`, ollama's `truncate` and `shift` (an over-long prompt is an
+error), and fields this server doesn't know.
+
+Different:
+
+- `tool_choice` `any` and `tool` (OpenAI's `required` and named function) are
+  enforced: after any reasoning the model can only write a tool call, in its
+  template's own syntax, with arguments held to the tool's schema as far as it
+  is supported; a tool not marked `strict` falls back to free arguments past
+  that. `auto` is left to the model. This needs the candle backend and a
+  template with Qwen or Hermes style `<tool_call>` blocks; otherwise the
+  request is refused with a 400.
+- With Qwen 4's XML call syntax a string parameter is free text unless it is
+  an enum, and nothing can be escaped: a forced call cannot write
+  `</parameter>` or `</tool_call>` in an argument, so text asking for them is
+  lost.
+- Without a forced call, a tool's input arrives in one piece, when the call is
+  complete. A call cut off by `max_tokens`, a full context or a stop string is
+  dropped.
+- `disable_parallel_tool_use` and `parallel_tool_calls: false` end the answer
+  after its first call.
+- The model has effort levels, not budgets: a `budget_tokens` under 4096 is
+  `low`, under 16384 `medium`, else `high`; `output_config.effort` wins.
+  Without `thinking`, `/v1/messages` doesn't think; `between_tools` is the
+  same as that.
+- A thinking block's `signature` is a fixed placeholder.
+- A stream's `message_start` counts the whole prompt in `input_tokens`;
+  `message_delta` splits off what came from the cache.
+- A system message after the first turn reaches the model as the user's; one
+  with no text is skipped.
+- `strict` is not enforced under `tool_choice` `auto` yet: it is accepted, and
+  the arguments of a call the model chooses to make may not match the schema.
+- A `tool_reference` in a tool result (Claude Code's tool search) reaches the
+  model as a line naming the tool.
+- The prompt cache is per session: the `X-Session-Id` header, else
+  `metadata.user_id` or `prompt_cache_key`.
+- A silent stream is kept open: `ping` events on `/v1/messages`, `: keep-alive`
+  comments on the OpenAI API, and on ollama's, lines with an empty `content` (or
+  `response`).
+
 ### API keys
 
 With no key set, every endpoint is open, as in ollama; the server listens on
 localhost by default. Once at least one key is set (`api_keys = ["..."]` in
 config.toml, and/or `AIE_API_KEY`), the endpoints that change what the
-server holds need `Authorization: Bearer <key>` and answer 401 without it:
+server holds need `Authorization: Bearer <key>` (or `x-api-key: <key>`) and answer 401 without it:
 `POST /api/pull`, `DELETE /api/delete`, `POST /api/aie/add`,
 `PUT /api/aie/placement` and `POST /api/aie/placement/apply`. Reading and
 inference stay open, but without a key ollama's `keep_alive` is ignored and
@@ -146,8 +248,8 @@ in its environment. The web UI asks for the key the first time it needs
 it and keeps it in the browser. Anything listening beyond localhost should
 set a key; access control for inference belongs in a gateway in front.
 
-Requests without a session id (`prompt_cache_key`, or an `X-Session-Id`
-header) share one prompt cache per model copy, so on a shared server one
+Requests without a session id (`prompt_cache_key`, an `X-Session-Id`
+header, or `metadata.user_id` on `/v1/messages`) share one prompt cache per model copy, so on a shared server one
 client's `cached_tokens` can show how much of its prompt matched another's.
 A real deployment should have its gateway require a session id, set
 `anonymous_cache = false`, or both.

@@ -15,6 +15,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use aie_constrain::{
+    CALL_CLOSE, CALL_OPEN, CallSyntax, FUNCTION_OPEN, PARAMETER_CLOSE, PARAMETER_OPEN,
+};
 use minijinja::value::{Kwargs, Serde};
 use minijinja::{Environment, Error, ErrorKind, Value};
 use serde_json::{Map, Value as Json, json};
@@ -22,8 +25,6 @@ use serde_json::{Map, Value as Json, json};
 const TEMPLATE: &str = "chat";
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
-const CALL_OPEN: &str = "<tool_call>";
-const CALL_CLOSE: &str = "</tool_call>";
 
 /// Template instructions one render may run. Real templates use a few
 /// hundred per message, so this allows conversations far past any context
@@ -238,6 +239,9 @@ pub struct Template {
     /// See [`inline_reasoning_tags`].
     reasoning_tags: Option<(&'static str, &'static str)>,
     markup: Markup,
+    /// How the template writes a tool call, if it is a way [`Parser`]
+    /// reads.
+    call_syntax: Option<CallSyntax>,
 }
 
 /// A rendered conversation.
@@ -256,6 +260,56 @@ pub struct Rendered {
     pub tools: bool,
     /// The tools offered (OpenAI's shape), for their parameters' types.
     pub tool_specs: Vec<Json>,
+    /// How the model writes a tool call, where that is known.
+    pub call_syntax: Option<CallSyntax>,
+}
+
+/// The call syntax a template's source describes. XML-style templates name
+/// their tags; JSON ones spell out an object with `name` and `arguments`.
+fn call_syntax(source: &str) -> Option<CallSyntax> {
+    let has = |s: &str| source.contains(s);
+    if !has(CALL_OPEN) {
+        None
+    } else if has(FUNCTION_OPEN) && has(PARAMETER_OPEN) {
+        Some(CallSyntax::Xml)
+    } else if has("arguments") && (has(r#""name""#) || has(r#"\"name\""#)) {
+        Some(CallSyntax::Json)
+    } else {
+        None
+    }
+}
+
+/// A `tool_choice` that demands a call.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Forced<'a> {
+    /// `None`: any of the tools.
+    pub name: Option<&'a str>,
+    /// More calls may follow the first.
+    pub parallel: bool,
+}
+
+/// What a chat request's `tool_choice` demands (OpenAI's shape).
+pub fn forced_call(req: &Json) -> Result<Option<Forced<'_>>, String> {
+    let choice = &req["tool_choice"];
+    let name = match choice {
+        Json::Null => return Ok(None),
+        Json::String(s) if s == "auto" || s == "none" => return Ok(None),
+        Json::String(s) if s == "required" => None,
+        Json::Object(_) if choice["type"] == "function" => Some(
+            choice["function"]["name"]
+                .as_str()
+                .ok_or("tool_choice.function.name is missing")?,
+        ),
+        _ => {
+            return Err("tool_choice must be \"auto\", \"none\", \"required\" or \
+                 {\"type\": \"function\", \"function\": {\"name\": ...}}"
+                .into());
+        }
+    };
+    Ok(Some(Forced {
+        name,
+        parallel: req["parallel_tool_calls"] != false,
+    }))
 }
 
 /// `json.dumps` as `transformers`' `tojson` writes it: Python's default
@@ -684,6 +738,7 @@ impl Template {
             efforts,
             reasoning_tags: inline_reasoning_tags(source),
             markup: Markup::default(),
+            call_syntax: call_syntax(source),
         })
     }
 
@@ -804,6 +859,7 @@ impl Template {
             thinking_open,
             tools: !tools.is_empty(),
             tool_specs: tools,
+            call_syntax: self.call_syntax,
         })
     }
 }
@@ -859,6 +915,13 @@ fn partial_tag(s: &str, tags: &[&str]) -> usize {
         .unwrap_or(0)
 }
 
+/// Whether what follows `<tool_call>` reads as the start of a call, rather
+/// than an answer that mentions the tag.
+fn starts_a_call(body: &str) -> bool {
+    let body = body.trim_start();
+    body.starts_with('{') || body.starts_with(FUNCTION_OPEN) || FUNCTION_OPEN.starts_with(body)
+}
+
 /// The JSON Schema type a tool declares for one of its parameters.
 fn param_type<'a>(tools: &'a [Json], function: &str, param: &str) -> Option<&'a str> {
     tools
@@ -893,14 +956,14 @@ fn parse_call(body: &str, tools: &[Json]) -> Option<(String, String)> {
         }
         return Some((name, args.to_string()));
     }
-    let rest = body.strip_prefix("<function=")?;
+    let rest = body.strip_prefix(FUNCTION_OPEN)?;
     let (name, mut rest) = rest.split_once('>')?;
     let name = name.trim();
     let mut args = Map::new();
-    while let Some(start) = rest.find("<parameter=") {
-        let after = &rest[start + "<parameter=".len()..];
+    while let Some(start) = rest.find(PARAMETER_OPEN) {
+        let after = &rest[start + PARAMETER_OPEN.len()..];
         let (key, after) = after.split_once('>')?;
-        let (value, after) = after.split_once("</parameter>")?;
+        let (value, after) = after.split_once(PARAMETER_CLOSE)?;
         let value = value.strip_prefix('\n').unwrap_or(value);
         let value = value.strip_suffix('\n').unwrap_or(value);
         let key = key.trim();
@@ -1032,13 +1095,28 @@ impl Parser {
         }
     }
 
+    /// Whether a whole tool call has been read.
+    pub fn called(&self) -> bool {
+        !self.calls.is_empty()
+    }
+
     /// The end of the output: release what's held, and the tool calls.
-    pub fn finish(&mut self) -> (Vec<Out>, Vec<ToolCall>) {
+    /// `cut_off` says the model didn't end it (max tokens, a full context, a
+    /// stop string): then a call that was still being written is dropped,
+    /// not shown as text.
+    pub fn finish(&mut self, cut_off: bool) -> (Vec<Out>, Vec<ToolCall>) {
         let held = std::mem::take(&mut self.held);
         let mut out = Vec::new();
         match self.state {
-            // cut off mid-call (max tokens, or no closing tag): use it if it parses
+            State::Call
+                if cut_off
+                    && starts_a_call(&held)
+                    && parse_call(&held, &self.tool_specs).is_none() => {}
+            // no closing tag: use it if it parses
             State::Call => self.end_call(&held, false, &mut out),
+            // the start of `<tool_call>` itself
+            State::Content
+                if cut_off && self.tools && held.len() > 2 && CALL_OPEN.starts_with(&held) => {}
             _ => self.push_out(&mut out, &held),
         }
         (out, std::mem::take(&mut self.calls))
@@ -1048,6 +1126,59 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_call_syntax_is_the_templates() {
+        assert_eq!(call_syntax(QWEN), Some(CallSyntax::Json));
+        let xml = "<tool_call>\n<function=x>\n<parameter=y>";
+        assert_eq!(call_syntax(xml), Some(CallSyntax::Xml));
+        // GLM's and no tool calls at all
+        assert_eq!(call_syntax("<tool_call>{name}<arg_key>k</arg_key>"), None);
+        assert_eq!(call_syntax("{{ messages }}"), None);
+        // the real templates, where llama.cpp's are checked out
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../vendor/llama.cpp/models/templates/"
+        );
+        for (file, want) in [
+            ("Qwen4-35B-A3B.jinja", Some(CallSyntax::Xml)),
+            ("Qwen3.5-4B.jinja", Some(CallSyntax::Xml)),
+            ("Qwen3-Coder.jinja", Some(CallSyntax::Xml)),
+            ("Qwen-Qwen3-0.6B.jinja", Some(CallSyntax::Json)),
+            ("Qwen-Qwen2.5-7B-Instruct.jinja", Some(CallSyntax::Json)),
+            (
+                "NousResearch-Hermes-3-Llama-3.1-8B-tool_use.jinja",
+                Some(CallSyntax::Json),
+            ),
+            ("GLM-4.6.jinja", None),
+        ] {
+            if let Ok(source) = std::fs::read_to_string(format!("{dir}{file}")) {
+                assert_eq!(call_syntax(&source), want, "{file}");
+            }
+        }
+    }
+
+    #[test]
+    fn tool_choice_that_demands_a_call() {
+        let get =
+            |v: Json| forced_call(&v).map(|f| f.map(|f| (f.name.map(String::from), f.parallel)));
+        for v in [
+            json!({}),
+            json!({ "tool_choice": "auto" }),
+            json!({ "tool_choice": "none" }),
+        ] {
+            assert_eq!(get(v), Ok(None));
+        }
+        assert_eq!(
+            get(json!({ "tool_choice": "required" })),
+            Ok(Some((None, true)))
+        );
+        let named = json!({ "parallel_tool_calls": false,
+            "tool_choice": { "type": "function", "function": { "name": "f" } } });
+        assert_eq!(get(named), Ok(Some((Some("f".into()), false))));
+        assert!(get(json!({ "tool_choice": "any" })).is_err());
+        assert!(get(json!({ "tool_choice": { "type": "allowed_tools" } })).is_err());
+    }
 
     #[test]
     fn generation_tags_render_as_their_content() {
@@ -1376,7 +1507,7 @@ mod tests {
         for piece in pieces {
             take(p.feed(piece));
         }
-        let (outs, calls) = p.finish();
+        let (outs, calls) = p.finish(false);
         take(outs);
         (content, reasoning, calls)
     }
@@ -1388,6 +1519,7 @@ mod tests {
             thinking_open,
             tools,
             tool_specs: Vec::new(),
+            call_syntax: None,
         }
     }
 
@@ -1434,6 +1566,44 @@ mod tests {
         );
         assert!(calls.is_empty());
         assert_eq!(c, "<tool_call>\n<function=grep>\nfoo");
+    }
+
+    #[test]
+    fn a_call_cut_off_is_dropped_not_shown() {
+        let cut = |pieces: &[&str]| {
+            let mut p = Parser::new(&rendered(false, true));
+            let mut outs: Vec<Out> = pieces.iter().flat_map(|s| p.feed(s)).collect();
+            let (rest, calls) = p.finish(true);
+            outs.extend(rest);
+            let text: String = outs
+                .into_iter()
+                .map(|o| match o {
+                    Out::Content(t) | Out::Reasoning(t) => t,
+                })
+                .collect();
+            (text, calls.len())
+        };
+        for half in [
+            "{\"name\": \"f\", \"argu",
+            "\n<function=f>\n<parameter=a>\nlong",
+            "\n<func",
+            "",
+        ] {
+            assert_eq!(
+                cut(&["ok ", "<tool_call>", half]),
+                ("ok ".into(), 0),
+                "{half}"
+            );
+        }
+        // the calls before it stay
+        let whole = "<tool_call>{\"name\": \"f\", \"arguments\": {}}</tool_call>";
+        assert_eq!(cut(&[whole, "<tool_call>{\"na"]), (String::new(), 1));
+        // whole but for the closing tag
+        assert_eq!(cut(&["<tool_call>{\"name\": \"f\"}"]), (String::new(), 1));
+        // the tag itself half written
+        assert_eq!(cut(&["ok <tool_c"]), ("ok ".into(), 0));
+        // an answer that only mentions the tag is kept
+        assert_eq!(cut(&["see <tool_call> tags"]).0, "see <tool_call> tags");
     }
 
     #[test]

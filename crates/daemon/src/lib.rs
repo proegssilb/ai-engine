@@ -16,7 +16,7 @@ pub mod workers;
 pub use config::Config;
 
 use aie_plan::Intent;
-use aie_proto::worker::{GenerateEvent, GenerateRequest, generate_request::Input};
+use aie_proto::worker::{GenerateEvent, GenerateRequest, TokenizeRequest, generate_request::Input};
 use aie_store::ModelRef;
 use aie_worker::Placement;
 use futures_util::{Stream, StreamExt};
@@ -65,13 +65,18 @@ impl ApiError {
         ApiError(400, m.into(), Some(CONTEXT_LENGTH_EXCEEDED))
     }
 
-    /// A worker's gRPC error. The worker answers `OutOfRange` for a prompt
-    /// longer than the context and `InvalidArgument` for a request it can't
+    /// A worker's gRPC error. tonic answers `OutOfRange` for a message over
+    /// its size limit; otherwise the worker does so for a prompt
+    /// longer than the context, and `InvalidArgument` for a request it can't
     /// render or tokenize; both are the client's to fix. Anything else is
     /// the server's.
     pub fn from_worker(s: &tonic::Status) -> Self {
         let m = s.message().to_string();
         match s.code() {
+            // tonic's wording, both ways: bytes, not the context's tokens
+            tonic::Code::OutOfRange if m.contains("message length too large") => {
+                ApiError(413, format!("request too large: {m}"), None)
+            }
             tonic::Code::OutOfRange => ApiError::context_length_exceeded(m),
             tonic::Code::InvalidArgument => ApiError::bad_request(m),
             _ => ApiError::internal(m),
@@ -86,6 +91,14 @@ pub struct Resolved {
     pub name: String,
     pub path: PathBuf,
     pub manifest: Option<aie_store::Manifest>,
+}
+
+/// A generation that has begun.
+pub struct Started {
+    /// The model's canonical name.
+    pub name: String,
+    /// The prompt's length in tokens.
+    pub prompt_tokens: u32,
 }
 
 /// How a request wants to generate.
@@ -274,6 +287,32 @@ impl Daemon {
         })
     }
 
+    /// Load (if needed) and count the tokens of the prompt a chat request
+    /// renders to.
+    pub async fn count_tokens(
+        &self,
+        model: &str,
+        chat_json: String,
+        session: Option<&str>,
+    ) -> Result<usize, ApiError> {
+        let r = self.resolve(model)?;
+        let spec = self.load_spec(&r, None)?;
+        let lease = self
+            .workers
+            .lease_for(&spec, Some(self.cfg.keep_alive), session)
+            .await
+            .map_err(ApiError::internal)?;
+        let reply = lease
+            .client()
+            .tokenize(TokenizeRequest {
+                text: String::new(),
+                chat_json: Some(chat_json),
+            })
+            .await
+            .map_err(|s| ApiError::from_worker(&s))?;
+        Ok(reply.into_inner().tokens.len())
+    }
+
     /// Load (if needed) and stream a generation. The worker stays leased
     /// until the stream is dropped.
     pub async fn generate(
@@ -283,7 +322,7 @@ impl Daemon {
         o: GenOptions,
     ) -> Result<
         (
-            Resolved,
+            Started,
             impl Stream<Item = Result<GenerateEvent, ApiError>> + Send + 'static,
         ),
         ApiError,
@@ -320,8 +359,15 @@ impl Daemon {
             json_schema: o.json_schema,
         };
         let unload_after = o.keep_alive == Some(Duration::ZERO);
-        let stream = match client.generate(req).await {
-            Ok(s) => s.into_inner(),
+        let (prompt_tokens, stream) = match client.generate(req).await {
+            Ok(s) => {
+                let prompt_tokens = s
+                    .metadata()
+                    .get(aie_proto::PROMPT_TOKENS)
+                    .and_then(|v| v.to_str().ok()?.parse().ok())
+                    .unwrap_or(0);
+                (prompt_tokens, s.into_inner())
+            }
             Err(s) => {
                 // Refused before streaming (e.g. the prompt doesn't fit):
                 // release the worker as the stream's end would have,
@@ -342,7 +388,10 @@ impl Daemon {
             on_end: unload_after.then_some((workers, copy)),
         };
         Ok((
-            r,
+            Started {
+                name: r.name,
+                prompt_tokens,
+            },
             guarded.map(|item| item.map_err(|s| ApiError::from_worker(&s))),
         ))
     }

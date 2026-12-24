@@ -178,6 +178,14 @@ async fn serves(kind: Kind) {
         "{cut:?} {full:?}"
     );
 
+    // past tonic's default 4 MiB a request is still read: what refuses this
+    // one is the context, not the message size
+    let e = client
+        .generate(prompt(&" ".repeat(5 << 20), 1))
+        .await
+        .unwrap_err();
+    assert!(e.message().contains("context is"), "{e:?}");
+
     // a chat goes through the model's template
     let messages = vec![ChatMessage {
         role: "user".into(),

@@ -1,20 +1,31 @@
 //! HTTP routes.
 
 pub mod aie;
+pub mod anthropic;
 pub mod auth;
 pub mod chat;
 pub mod ollama;
 pub mod openai;
 pub mod ui;
+mod unsupported;
 
 use crate::{ApiError, Daemon};
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use std::sync::Arc;
 
 pub type State = axum::extract::State<Arc<Daemon>>;
+
+/// The largest body of an inference request: Anthropic's own limit. Agents
+/// send long conversations, far past axum's 2 MB.
+pub const MAX_BODY: usize = 32 << 20;
+
+/// How long a stream stays silent (a long prefill, a tool call being
+/// written) before an OpenAI or ollama client is sent something.
+pub const KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Every route on one address: the default, with no `management_listen`.
 pub fn router(d: Arc<Daemon>) -> Router {
@@ -57,12 +68,19 @@ fn inference_routes() -> Router<Arc<Daemon>> {
         .route("/api/tags", get(ollama::tags))
         .route("/api/ps", get(ollama::ps))
         .route("/api/show", post(ollama::show))
-        .route("/api/chat", post(ollama::chat))
-        .route("/api/generate", post(ollama::generate))
-        // OpenAI-compatible
+        // OpenAI-compatible (and Anthropic's list of models)
         .route("/v1/models", get(openai::models))
-        .route("/v1/chat/completions", post(openai::chat))
-        .route("/v1/completions", post(openai::completions))
+        .merge(
+            Router::new()
+                .route("/api/chat", post(ollama::chat))
+                .route("/api/generate", post(ollama::generate))
+                .route("/v1/chat/completions", post(openai::chat))
+                .route("/v1/completions", post(openai::completions))
+                // Anthropic-compatible
+                .route("/v1/messages", post(anthropic::messages))
+                .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
+                .layer(DefaultBodyLimit::max(MAX_BODY)),
+        )
 }
 
 /// Changing what the server holds and where, machine stats, and the web
@@ -114,7 +132,8 @@ impl<T: serde::de::DeserializeOwned, S: Send + Sync> axum::extract::FromRequest<
     async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, ApiError> {
         let bytes = axum::body::Bytes::from_request(req, state)
             .await
-            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+            // 413 for a body over the limit
+            .map_err(|e| ApiError(e.status().as_u16(), e.body_text(), None))?;
         let bytes = if bytes.is_empty() {
             axum::body::Bytes::from_static(b"{}")
         } else {
@@ -312,6 +331,127 @@ mod tests {
                 .unwrap();
             assert_eq!(r.status().as_u16(), 400, "{path} {body}");
         }
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// What a request can't have is refused, before any model is looked up,
+    /// and a body over 2 MB is read.
+    #[tokio::test]
+    async fn unsupported_fields_and_long_bodies() {
+        let home = std::env::temp_dir().join(format!("aie-unsupported-{}", std::process::id()));
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = spawn(router(daemon(&home, &[]))).await;
+        let post = async |path: &str, body: String| {
+            let r = c.post(format!("{base}{path}")).body(body).send().await;
+            let r = r.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        };
+        let chat = r#""model":"local/x","messages":[{"role":"user","content":"hi"}]"#;
+        let tool = r#""tools":[{"type":"function","function":{"name":"f","strict":true,"parameters":{"type":"object"}}}]"#;
+        for (path, field) in [
+            ("/v1/chat/completions", r#""presence_penalty":0.5"#),
+            ("/v1/chat/completions", r#""frequency_penalty":-1"#),
+            ("/v1/chat/completions", r#""logit_bias":{"5":-100}"#),
+            ("/v1/chat/completions", r#""logprobs":true"#),
+            ("/v1/chat/completions", r#""top_logprobs":3"#),
+            ("/v1/chat/completions", r#""functions":[{"name":"f"}]"#),
+            ("/v1/chat/completions", r#""web_search_options":{}"#),
+            ("/v1/chat/completions", r#""modalities":["text","audio"]"#),
+            (
+                "/v1/chat/completions",
+                r#""tools":[{"type":"custom","custom":{"name":"f"}}]"#,
+            ),
+            (
+                "/v1/chat/completions",
+                r#""response_format":{"type":"json_schema","json_schema":{"name":"n","schema":{"type":"string","format":"email"}}}"#,
+            ),
+            ("/api/chat", r#""options":{"repeat_penalty":1.5}"#),
+            ("/api/chat", r#""options":{"presence_penalty":1}"#),
+            ("/api/chat", r#""logprobs":true"#),
+            ("/api/chat", r#""format":{"type":"string","format":"uuid"}"#),
+        ] {
+            let (code, text) = post(path, format!("{{{chat},{field}}}")).await;
+            assert_eq!(code, 400, "{path} {field} {text}");
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let openai = path.starts_with("/v1");
+            assert_eq!(v["error"]["message"].is_string(), openai, "{text}");
+        }
+        for (path, body) in [
+            (
+                "/v1/completions",
+                r#"{"model":"local/x","prompt":"a","suffix":"b"}"#,
+            ),
+            (
+                "/v1/completions",
+                r#"{"model":"local/x","prompt":"a","echo":true}"#,
+            ),
+            (
+                "/api/generate",
+                r#"{"model":"local/x","prompt":"a","images":["aGk="]}"#,
+            ),
+            (
+                "/api/generate",
+                r#"{"model":"local/x","prompt":"a","suffix":"b"}"#,
+            ),
+            (
+                "/api/generate",
+                r#"{"model":"local/x","prompt":"a","template":"{{.}}"}"#,
+            ),
+            (
+                "/api/generate",
+                r#"{"model":"local/x","prompt":"a","context":[1,2]}"#,
+            ),
+            (
+                "/api/chat",
+                r#"{"model":"local/x","messages":[{"role":"user","content":"hi","images":["aGk="]}]}"#,
+            ),
+            ("/v1/chat/completions", "{"),
+        ] {
+            let (code, text) = post(path, body.into()).await;
+            assert_eq!(code, 400, "{path} {body} {text}");
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                v["error"]["message"].is_string(),
+                path.starts_with("/v1"),
+                "{text}"
+            );
+        }
+        // defaults, and what harnesses send as a matter of course, get as
+        // far as looking the model up
+        let (code, text) = post("/v1/chat/completions", format!("{{{chat},{tool}}}")).await;
+        assert_eq!(code, 404, "strict under auto: {text}");
+        let harmless = r#""presence_penalty":0,"frequency_penalty":0.0,"logit_bias":{},"logprobs":false,"top_logprobs":0,"store":false,"metadata":{},"user":"u","service_tier":"auto","stream_options":{"include_usage":true},"parallel_tool_calls":true,"modalities":["text"],"tools":[{"type":"function","function":{"name":"f","strict":false}}]"#;
+        let (code, text) = post("/v1/chat/completions", format!("{{{chat},{harmless}}}")).await;
+        assert_eq!(code, 404, "{text}");
+        let ollama = r#""options":{"repeat_penalty":1.1,"presence_penalty":0},"logprobs":false,"truncate":true"#;
+        let (code, text) = post("/api/chat", format!("{{{chat},{ollama}}}")).await;
+        assert_eq!(code, 404, "{text}");
+        let long = "a".repeat(3 << 20);
+        for path in [
+            "/v1/chat/completions",
+            "/api/chat",
+            "/api/generate",
+            "/v1/completions",
+        ] {
+            let body = format!(
+                r#"{{"model":"local/x","prompt":"{long}","messages":[{{"role":"user","content":"{long}"}}]}}"#
+            );
+            let (code, text) = post(path, body).await;
+            assert_eq!(code, 404, "{path} {}", &text[..text.len().min(200)]);
+        }
+        let (code, _) = post("/v1/chat/completions", " ".repeat(MAX_BODY + 1)).await;
+        assert_eq!(code, 413);
+
+        // the list of models, in the shape of whoever asks
+        let r = c
+            .get(format!("{base}/v1/models"))
+            .header("anthropic-version", "2023-06-01")
+            .send()
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
+        assert_eq!(v["has_more"], false, "{v}");
+        assert!(v.get("object").is_none(), "{v}");
         std::fs::remove_dir_all(&home).ok();
     }
 

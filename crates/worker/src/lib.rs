@@ -24,6 +24,7 @@ use aie_llama::verify;
 use aie_llama::{Context, LoadOptions, Model};
 use aie_plan::Plan;
 use aie_plan::llama::Settings;
+use aie_proto::MAX_MESSAGE_BYTES;
 use aie_proto::worker::generate_event::Event;
 use aie_proto::worker::generate_request::Input;
 use aie_proto::worker::worker_server::{Worker, WorkerServer};
@@ -466,9 +467,29 @@ fn dedupe_bos(prompt: &mut Vec<aie_backend::Token>, bos: Option<aie_backend::Tok
 /// Streams a chat's parsed output as events.
 struct ChatStream {
     parser: chat::Parser,
+    /// `parallel_tool_calls: false`: generation ends with the first call.
+    one_call: bool,
 }
 
 impl ChatStream {
+    /// Parse more of the answer. True once the one call allowed has been
+    /// read; false to go on. `None` when the client has gone.
+    fn feed(&mut self, text: &str, send: impl FnMut(Event) -> bool) -> Option<bool> {
+        let mut events = ChatStream::events(self.parser.feed(text));
+        events
+            .all(send)
+            .then(|| self.one_call && self.parser.called())
+    }
+
+    /// The end of the answer: what was held back, and the tool calls.
+    fn finish(&mut self, cut_off: bool) -> (Vec<chat::Out>, Vec<chat::ToolCall>) {
+        let (outs, mut calls) = self.parser.finish(cut_off);
+        if self.one_call {
+            calls.truncate(1);
+        }
+        (outs, calls)
+    }
+
     fn events(outs: Vec<chat::Out>) -> impl Iterator<Item = Event> {
         outs.into_iter().map(|o| match o {
             chat::Out::Content(t) => Event::Text(t),
@@ -492,6 +513,8 @@ struct RequestStream {
     send: Box<dyn FnMut(Event) -> bool + Send>,
     hit_stop: bool,
     cancelled: bool,
+    /// Ended here: the one call allowed has been made.
+    one_call_made: bool,
 }
 
 impl RequestStream {
@@ -509,6 +532,7 @@ impl RequestStream {
             send: Box::new(send),
             hit_stop: false,
             cancelled: false,
+            one_call_made: false,
         }
     }
 
@@ -520,7 +544,13 @@ impl RequestStream {
         }
         match &mut self.chat {
             None => (self.send)(Event::Text(out)),
-            Some(c) => ChatStream::events(c.parser.feed(&out)).all(&mut self.send),
+            Some(c) => match c.feed(&out, &mut self.send) {
+                Some(done) => {
+                    self.one_call_made = done;
+                    true
+                }
+                None => false,
+            },
         }
     }
 
@@ -546,13 +576,13 @@ impl RequestStream {
             return false;
         }
         self.hit_stop = hit;
-        !hit
+        !hit && !self.one_call_made
     }
 
     /// The request is over: flush what is held back, send a chat's tool
     /// calls, count the request in the worker's totals, and say how it went.
     fn finish(mut self, g: &aie_backend::Generation) -> pb::Done {
-        if !self.hit_stop && !self.cancelled {
+        if !self.hit_stop && !self.cancelled && !self.one_call_made {
             let (rest, _) = self.scan.push(&self.utf8.finish());
             let rest = rest + &self.scan.finish();
             self.emit(rest);
@@ -560,7 +590,8 @@ impl RequestStream {
         if let Some(c) = self.chat.as_mut()
             && !self.cancelled
         {
-            let (outs, calls) = c.parser.finish();
+            let cut_off = self.hit_stop || matches!(g.stop, Stop::Length | Stop::ContextFull);
+            let (outs, calls) = c.finish(cut_off && !self.one_call_made);
             for e in ChatStream::events(outs) {
                 (self.send)(e);
             }
@@ -571,6 +602,7 @@ impl RequestStream {
         }
         let reason = match (g.stop, self.hit_stop, self.cancelled) {
             (_, _, true) => Reason::Cancelled,
+            _ if self.one_call_made => Reason::EndOfText,
             (_, true, _) => Reason::StopString,
             (Stop::EndOfText, ..) => Reason::EndOfText,
             (Stop::Length, ..) => Reason::Length,
@@ -590,6 +622,7 @@ impl RequestStream {
         }
         pb::Done {
             reason: reason as i32,
+            stop_sequence: self.scan.matched().unwrap_or_default().to_string(),
             prompt_tokens: g.prompt_tokens as u32,
             cached_tokens: g.reused_tokens as u32,
             completion_tokens: g.tokens.len() as u32,
@@ -1073,11 +1106,20 @@ impl Worker for Service {
         &self,
         r: Request<pb::TokenizeRequest>,
     ) -> Result<Response<pb::TokenizeReply>, Status> {
-        let tokens = self
-            .0
-            .model
-            .tokenize(&r.into_inner().text, true)
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let req = r.into_inner();
+        let chat = req.chat_json.is_some();
+        let (text, breaks) = match req.chat_json {
+            // rendered and tokenized as `generate` would
+            Some(j) => {
+                let r = self.render_chat_json(&j).await?;
+                (r.prompt, r.breaks)
+            }
+            None => (req.text, Vec::new()),
+        };
+        let mut tokens = self.0.tokenize_prompt(&text, &breaks)?;
+        if chat {
+            dedupe_bos(&mut tokens, self.0.chat.bos);
+        }
         Ok(Response::new(pb::TokenizeReply { tokens }))
     }
 
@@ -1094,6 +1136,8 @@ impl Worker for Service {
             start: aie_constrain::Start::Answer { may_think: false },
             tools: false,
         };
+        // the call `tool_choice` demands, and the grammar it must follow
+        let mut calls: Option<aie_constrain::Schema> = None;
         let (text, breaks) = match req.input {
             // used as is: whoever sends it writes the template's markup too
             Some(Input::Prompt(p)) => (p, Vec::new()),
@@ -1114,27 +1158,22 @@ impl Worker for Service {
                 shape = Shape::of_chat(&r);
                 chat = Some(ChatStream {
                     parser: chat::Parser::new(&r),
+                    one_call: false,
                 });
                 (r.prompt, r.breaks)
             }
             Some(Input::ChatJson(j)) => {
-                let v: serde_json::Value = serde_json::from_str(&j)
-                    .map_err(|e| Status::invalid_argument(format!("chat request: {e}")))?;
-                let offers_tools = v["tools"].as_array().is_some_and(|t| !t.is_empty())
-                    && v["tool_choice"] != "none";
-                let t = match &self.0.chat.tool_template {
-                    Some(t) if offers_tools => t.clone(),
-                    _ => self
-                        .0
-                        .chat
-                        .template
-                        .clone()
-                        .map_err(Status::invalid_argument)?,
-                };
-                let r = render(t, v).await?;
+                let r = self.render_chat_json(&j).await?;
+                // building the grammar walks every tool's schema
+                let ((grammar, one_call), r) =
+                    tokio::task::spawn_blocking(move || forced_grammar(&j, &r).map(|g| (g, r)))
+                        .await
+                        .map_err(|e| Status::internal(format!("tool_choice: {e}")))??;
+                calls = grammar;
                 shape = Shape::of_chat(&r);
                 chat = Some(ChatStream {
                     parser: chat::Parser::new(&r),
+                    one_call,
                 });
                 (r.prompt, r.breaks)
             }
@@ -1158,9 +1197,11 @@ impl Worker for Service {
             req.max_tokens as usize
         };
         let sampling = sampling(req.sampling);
-        let constraint = match &req.json_schema {
-            Some(s) => Some(constraint(&self.0, s, shape).await?),
-            None => None,
+        // a forced call leaves no answer for a JSON schema to hold
+        let constraint = match (calls, &req.json_schema) {
+            (Some(calls), _) => Some(constraint(&self.0, Holds::Calls(calls), shape).await?),
+            (None, Some(s)) => Some(constraint(&self.0, Holds::Json(s), shape).await?),
+            (None, None) => None,
         };
         let stops = req.stop;
         let cache_key = req.cache_key;
@@ -1175,12 +1216,37 @@ impl Worker for Service {
             retain: !req.no_retain,
             chat,
         };
-        match &self.0.serving {
-            Serving::Queue { ctx, cache_owner } => {
-                Ok(Response::new(self.serve_queued(ctx, cache_owner, job)))
-            }
-            Serving::Batch(engine) => self.serve_batched(engine, job).map(Response::new),
-        }
+        // known before anything is generated, for a stream's first event
+        let prompt_tokens = job.prompt.len() as u64;
+        let events = match &self.0.serving {
+            Serving::Queue { ctx, cache_owner } => self.serve_queued(ctx, cache_owner, job),
+            Serving::Batch(engine) => self.serve_batched(engine, job)?,
+        };
+        let mut response = Response::new(events);
+        response
+            .metadata_mut()
+            .insert(aie_proto::PROMPT_TOKENS, prompt_tokens.into());
+        Ok(response)
+    }
+}
+
+impl Service {
+    /// Render a `chat_json` request with the template it calls for.
+    async fn render_chat_json(&self, j: &str) -> Result<chat::Rendered, Status> {
+        let v: serde_json::Value = serde_json::from_str(j)
+            .map_err(|e| Status::invalid_argument(format!("chat request: {e}")))?;
+        let offers_tools =
+            v["tools"].as_array().is_some_and(|t| !t.is_empty()) && v["tool_choice"] != "none";
+        let t = match &self.0.chat.tool_template {
+            Some(t) if offers_tools => t.clone(),
+            _ => self
+                .0
+                .chat
+                .template
+                .clone()
+                .map_err(Status::invalid_argument)?,
+        };
+        render(t, v).await
     }
 }
 
@@ -1207,20 +1273,81 @@ impl Shape {
     }
 }
 
-/// The token mask that holds a request's answer to `schema`.
+/// The grammar of the tool calls a chat's `tool_choice` demands, if it does,
+/// and whether only one call may be made.
+fn forced_grammar(
+    chat_json: &str,
+    r: &chat::Rendered,
+) -> Result<(Option<aie_constrain::Schema>, bool), Status> {
+    let req: serde_json::Value = serde_json::from_str(chat_json)
+        .map_err(|e| Status::invalid_argument(format!("chat request: {e}")))?;
+    let one_call = req["parallel_tool_calls"] == false;
+    let Some(forced) = chat::forced_call(&req).map_err(Status::invalid_argument)? else {
+        return Ok((None, one_call));
+    };
+    let tools: Vec<aie_constrain::Tool<'_>> = r
+        .tool_specs
+        .iter()
+        .filter_map(|t| {
+            let f = t.get("function").unwrap_or(t);
+            Some(aie_constrain::Tool {
+                name: f["name"].as_str()?,
+                parameters: &f["parameters"],
+            })
+        })
+        .filter(|t| forced.name.is_none_or(|n| n == t.name))
+        .collect();
+    if tools.is_empty() {
+        return Err(Status::invalid_argument(match forced.name {
+            Some(n) => format!("tool_choice names no tool: {n:?}"),
+            None => "tool_choice required needs tools".to_string(),
+        }));
+    }
+    let syntax = r.call_syntax.ok_or_else(|| {
+        Status::invalid_argument("tool_choice required is not supported for this model's template")
+    })?;
+    // the daemon has checked what it can without knowing the syntax
+    let strict = req["strict_tools"].as_array();
+    for t in &tools {
+        if strict.is_some_and(|s| s.iter().any(|n| n == t.name)) {
+            aie_constrain::check_strict(t.parameters, Some(syntax))
+                .map_err(|e| Status::invalid_argument(format!("strict tool {:?}: {e}", t.name)))?;
+        }
+    }
+    aie_constrain::Schema::tool_calls(syntax, &tools, forced.parallel)
+        .map(|g| (Some(g), one_call))
+        .map_err(|e| Status::invalid_argument(format!("tool_choice: {e}")))
+}
+
+/// What a constraint holds the answer to.
+enum Holds<'a> {
+    Json(&'a str),
+    Calls(aie_constrain::Schema),
+}
+
+/// The token mask that holds a request's answer.
 async fn constraint(
     loaded: &Arc<Loaded>,
-    schema: &str,
+    holds: Holds<'_>,
     shape: Shape,
 ) -> Result<Box<dyn aie_backend::Constraint>, Status> {
     let Some(candle) = loaded.candle.clone() else {
-        return Err(Status::invalid_argument(
-            "structured output (format / response_format) is not supported on this backend \
-             (llama.cpp)",
-        ));
+        return Err(Status::invalid_argument(match holds {
+            Holds::Json(_) => {
+                "structured output (format / response_format) is not supported on this \
+                 backend (llama.cpp)"
+            }
+            Holds::Calls(_) => "tool_choice required is not supported on this backend (llama.cpp)",
+        }));
     };
-    let schema = aie_constrain::Schema::parse(schema)
-        .map_err(|e| Status::invalid_argument(format!("unsupported JSON schema: {e}")))?;
+    let (schema, calls) = match holds {
+        Holds::Json(s) => {
+            let s = aie_constrain::Schema::parse(s)
+                .map_err(|e| Status::invalid_argument(format!("unsupported JSON schema: {e}")))?;
+            (s, false)
+        }
+        Holds::Calls(s) => (s, true),
+    };
     let loaded = loaded.clone();
     let vocab = tokio::task::spawn_blocking(move || {
         loaded
@@ -1236,12 +1363,11 @@ async fn constraint(
     })
     .await
     .map_err(|e| Status::internal(format!("reading the vocabulary: {e}")))?;
-    Ok(Box::new(aie_constrain::TokenConstraint::new(
-        vocab,
-        schema,
-        shape.start,
-        shape.tools,
-    )))
+    Ok(Box::new(if calls {
+        aie_constrain::TokenConstraint::tool_calls(vocab, schema, shape.start)
+    } else {
+        aie_constrain::TokenConstraint::new(vocab, schema, shape.start, shape.tools)
+    }))
 }
 
 /// A request ready to run: the prompt is tokenized and the options read.
@@ -1506,7 +1632,11 @@ pub async fn run(cfg: Config, socket: &Path) -> Result<(), String> {
     let listener =
         tokio::net::UnixListener::bind(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
     tonic::transport::Server::builder()
-        .add_service(WorkerServer::new(Service(Arc::new(loaded))))
+        .add_service(
+            WorkerServer::new(Service(Arc::new(loaded)))
+                .max_decoding_message_size(MAX_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_MESSAGE_BYTES),
+        )
         .serve_with_incoming(UnixListenerStream::new(listener))
         .await
         .map_err(|e| e.to_string())
@@ -1528,7 +1658,16 @@ pub async fn connect(
             }
         }))
         .await?;
-    Ok(pb::worker_client::WorkerClient::new(channel))
+    Ok(client(channel))
+}
+
+/// A worker's client over `channel`, with the protocol's message limit.
+pub fn client(
+    channel: tonic::transport::Channel,
+) -> pb::worker_client::WorkerClient<tonic::transport::Channel> {
+    pb::worker_client::WorkerClient::new(channel)
+        .max_decoding_message_size(MAX_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_MESSAGE_BYTES)
 }
 
 /// Whether a request with `key` may reuse the cache that a request with
@@ -1836,6 +1975,72 @@ mod tests {
         assert!(!reuses_cache(None, Some(7)));
         assert!(!reuses_cache(Some(7), None));
         assert!(reuses_cache(None, None));
+    }
+
+    /// What the OpenAI API's `required` and named choices rely on.
+    #[test]
+    fn a_forced_call_with_no_tools_is_refused() {
+        let r = chat::Rendered {
+            prompt: String::new(),
+            breaks: Vec::new(),
+            thinking_open: false,
+            tools: false,
+            tool_specs: Vec::new(),
+            call_syntax: Some(aie_constrain::CallSyntax::Json),
+        };
+        for choice in [
+            r#""required""#,
+            r#"{"type":"function","function":{"name":"f"}}"#,
+        ] {
+            let req = format!(r#"{{"tool_choice":{choice},"tools":[]}}"#);
+            let e = forced_grammar(&req, &r).unwrap_err();
+            assert_eq!(e.code(), tonic::Code::InvalidArgument, "{choice}");
+        }
+    }
+
+    /// Under `tool_choice` `auto` with parallel calls off, nothing holds the
+    /// model to one call: the answer is ended at the end of the first.
+    #[test]
+    fn auto_ends_after_the_first_call_when_only_one_is_allowed() {
+        let answer = [
+            "Let me look. <tool",
+            "_call>\n{\"name\": \"f\", \"arguments\": {\"n\": 1}}\n</tool_",
+            "call>",
+            "\n<tool_call>\n{\"name\": \"f\", \"arguments\": {\"n\": 2}}\n</tool_call>",
+        ];
+        let run = |one_call: bool, pieces: &[&str]| {
+            let r = chat::Rendered {
+                prompt: String::new(),
+                breaks: Vec::new(),
+                thinking_open: false,
+                tools: true,
+                tool_specs: Vec::new(),
+                call_syntax: Some(aie_constrain::CallSyntax::Json),
+            };
+            let mut c = ChatStream {
+                parser: chat::Parser::new(&r),
+                one_call,
+            };
+            let mut read = 0;
+            for p in pieces {
+                read += 1;
+                if c.feed(p, |_| true).expect("the client is there") {
+                    break;
+                }
+            }
+            let (_, calls) = c.finish(false);
+            let args: Vec<String> = calls.into_iter().map(|c| c.arguments).collect();
+            (read, args)
+        };
+        // generation stops with the first call's closing tag
+        let (read, args) = run(true, &answer);
+        assert_eq!((read, args.len()), (3, 1), "{args:?}");
+        assert!(args[0].contains('1'), "{args:?}");
+        // both calls in one token: still one
+        let (_, args) = run(true, &[&answer.concat()]);
+        assert_eq!(args.len(), 1, "{args:?}");
+        let (read, args) = run(false, &answer);
+        assert_eq!((read, args.len()), (4, 2), "{args:?}");
     }
 
     #[test]
