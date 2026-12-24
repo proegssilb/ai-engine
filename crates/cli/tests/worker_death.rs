@@ -126,8 +126,14 @@ async fn a_worker_killed_mid_stream_gives_an_error_event() {
             .json(&body)
             .send()
             .await
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 200);
+            .unwrap_or_else(|e| panic!("{path}: {e:?}"));
+        // (the second and third come right after a worker's death)
+        assert_eq!(
+            r.status().as_u16(),
+            200,
+            "{path}: {}",
+            r.text().await.unwrap()
+        );
         let mut got = Vec::new();
         // some of the reply first (Anthropic's opening events come before any
         // token, so wait a little too)

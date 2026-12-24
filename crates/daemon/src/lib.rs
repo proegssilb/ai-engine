@@ -336,12 +336,13 @@ impl Daemon {
         // an omitted stop list takes the model's; an explicit [] means none
         let stop = o.stop.unwrap_or_else(|| defaults.stop());
         let spec = self.load_spec(&r, o.n_ctx)?;
-        let lease = self
-            .workers
-            .lease_for(&spec, o.keep_alive, o.session.as_deref())
-            .await
-            .map_err(ApiError::internal)?;
-        let mut client = lease.client();
+        let lease_one = async || {
+            self.workers
+                .lease_for(&spec, o.keep_alive, o.session.as_deref())
+                .await
+                .map_err(ApiError::internal)
+        };
+        let mut lease = lease_one().await?;
         let req = GenerateRequest {
             input: Some(input),
             sampling: Some(sampling),
@@ -362,7 +363,17 @@ impl Daemon {
             json_schema: o.json_schema,
         };
         let unload_after = o.keep_alive == Some(Duration::ZERO);
-        let (prompt_tokens, stream) = match client.generate(req).await {
+        let mut answer = lease.client().generate(req.clone()).await;
+        if let Err(s) = &answer
+            && workers::is_ending(&lease, s).await
+        {
+            // The worker was on its way out when it got the request (another
+            // one ended it a moment ago), and nothing of a reply has been
+            // sent: ask a fresh worker, once.
+            lease = lease_one().await?;
+            answer = lease.client().generate(req).await;
+        }
+        let (prompt_tokens, stream) = match answer {
             Ok(s) => {
                 let prompt_tokens = s
                     .metadata()

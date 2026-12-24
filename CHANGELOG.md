@@ -19,10 +19,12 @@ stage of [docs/vision.md](docs/vision.md)).
 - A reply cut off by its worker stopping could end without an error on the
   OpenAI and Ollama routes, and a lost connection's error could be sent
   twice. Every cut-off stream now ends with exactly one error.
+- A request that arrived just as a worker was exiting failed. It now goes to
+  a fresh worker.
 - A worker's log was emptied when its model was loaded again, so what a
   crashed worker said was lost: the last 3 logs are now kept
   (`<model>.log.1` to `.3`). The daemon reports a worker that exits by itself
-  (exit status and the end of its log), and the worker's `fatal:` line says
+  (its exit status and why, if its log says), and the worker's `fatal:` line says
   why and when.
 - Security: special token names in a chat (`<|im_end|>`, `<tool_call>`,
   `<think>` and the like) in messages, tool results, tool calls or tool

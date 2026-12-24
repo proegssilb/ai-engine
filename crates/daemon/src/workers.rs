@@ -983,8 +983,33 @@ fn exited(w: &Worker, child: &mut Child) -> bool {
     true
 }
 
+/// Whether a request that `w` refused with `s` failed because the worker's
+/// process is ending: its connection is lost, or it said that it restarts.
+/// Waits for the exit, so that the next lease starts a fresh worker.
+pub(crate) async fn is_ending(w: &Worker, s: &tonic::Status) -> bool {
+    use std::error::Error;
+    // it says so up to 5 s before it exits; a lost connection comes at the end
+    let limit = if s.message().ends_with(aie_worker::RESTARTS) {
+        Duration::from_secs(7)
+    } else if s.source().is_some() {
+        Duration::from_secs(2)
+    } else {
+        return false; // the worker's own answer
+    };
+    let until = Instant::now() + limit;
+    loop {
+        if exited(w, &mut *w.child.lock().await) {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// One line on the daemon's stderr about a worker that exited by itself,
-/// with the end of its log (the next start of that copy moves the log away).
+/// with what its log says about it (the next start of that copy moves the log away).
 fn report_exit(
     name: &str,
     copy: u32,
@@ -994,41 +1019,38 @@ fn report_exit(
 ) {
     let pid = pid.map_or_else(|| "unknown".into(), |p| p.to_string());
     eprintln!(
-        "{} worker of {name} (copy {copy}, PID {pid}) exited by itself: {status}; the end of its log {}: {}",
+        "{} worker of {name} (copy {copy}, PID {pid}) exited by itself: {status}; its log {} says: {}",
         aie_sys::rfc3339(SystemTime::now()),
         log.display(),
-        without_panic_messages(&tail(log, 40), 8),
+        last_words(&tail(log, usize::MAX)),
     );
 }
 
-/// The last `n` lines of a log's `text` as one line, safe for the daemon's
-/// log: a panic's message can quote the text it choked on (a prompt, say), so
-/// the lines after `panicked at` are left out up to the next line of our own,
-/// and long lines are cut.
-fn without_panic_messages(text: &str, n: usize) -> String {
-    const OURS: [&str; 4] = ["fatal:", "aie-candle:", "warning:", "note:"];
-    let mut kept = Vec::new();
-    let mut in_panic = false;
-    for line in text.lines() {
-        // our timestamped lines start with the year
-        let ours = OURS.iter().any(|p| line.starts_with(p)) || line.starts_with("20");
-        if in_panic && !ours {
-            continue;
+/// Why the worker ended, as far as its log says and the daemon's log may
+/// repeat: where threads panicked, and the engine's last words. The rest is
+/// left out, as a panic's message can quote the text it choked on (a prompt).
+fn last_words(log: &str) -> String {
+    let words = log.lines().filter_map(|line| {
+        if line.starts_with("fatal: the batching engine ") {
+            return Some(line.chars().take(300).collect());
         }
-        in_panic = line.contains("panicked at");
-        let mut short: String = line.chars().take(300).collect();
-        if in_panic {
-            // (an old-style panic line has the message before the place)
-            short = match line.split_once("panicked at ") {
-                Some((thread, at)) if !at.starts_with('\'') => {
-                    format!("{thread}panicked at {at} [message left out]")
-                }
-                _ => "a thread panicked [message left out]".into(),
-            };
-        }
-        kept.push(short);
+        // `thread 'x' (12) panicked at src/a.rs:1:2:`, the message after it
+        let at = line
+            .strip_prefix("thread '")?
+            .split_once(" panicked at ")?
+            .1
+            .strip_suffix(':')?;
+        let mut parts = at.rsplitn(3, ':');
+        let number = |s: Option<&str>| s.is_some_and(|s| s.parse::<u32>().is_ok());
+        (number(parts.next()) && number(parts.next()) && !at.contains(' '))
+            .then(|| format!("panicked at {at}"))
+    });
+    let mut words: Vec<String> = words.collect();
+    words.dedup();
+    if words.is_empty() {
+        return "nothing about it".into();
     }
-    kept[kept.len().saturating_sub(n)..].join(" | ")
+    words.split_off(words.len().saturating_sub(4)).join(" | ")
 }
 
 /// Earlier logs kept of a worker: `<log>.1` (the last run) to `<log>.3`.
@@ -1216,14 +1238,16 @@ mod tests {
 
     #[test]
     fn a_reported_log_quotes_no_panic_message() {
-        let log = "loaded\nthread 'x' panicked at src/a.rs:1:2:\nbyte index 1 is inside of `secret\nmore secret`\nfatal: the engine failed\n";
-        let got = without_panic_messages(log, 8);
-        assert!(!got.contains("secret"), "{got}");
-        assert_eq!(
-            got,
-            "loaded | thread 'x' panicked at src/a.rs:1:2: [message left out] | fatal: the engine failed"
+        let text = "2024 secret\nnote: secret\nthread 'x' panicked at secret\n".repeat(30);
+        let log = format!(
+            "loaded secret\nthread 'x' (7) panicked at src/a.rs:1:2:\nbyte 1 is inside `secret\n{text}`\n\
+             fatal: the batching engine failed: why\nfatal: the batching engine failed: why\n"
         );
-        assert_eq!(without_panic_messages("a\nb\nc\n", 2), "b | c");
+        assert_eq!(
+            last_words(&log),
+            "panicked at src/a.rs:1:2 | fatal: the batching engine failed: why"
+        );
+        assert_eq!(last_words("loaded\n"), "nothing about it");
     }
 
     #[test]

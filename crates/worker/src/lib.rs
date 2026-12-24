@@ -1444,6 +1444,10 @@ impl Drop for InFlight {
     }
 }
 
+/// The end of the error for a request that came to a worker which is about to
+/// exit; the daemon asks a fresh one instead.
+pub const RESTARTS: &str = "; the worker restarts";
+
 type Events = ReceiverStream<Result<pb::GenerateEvent, Status>>;
 
 fn event(e: Event) -> Result<pb::GenerateEvent, Status> {
@@ -1583,7 +1587,7 @@ impl Service {
         if let Err(e) = engine.submit(request) {
             if let Some(why) = engine.failed() {
                 exit_soon(&self.0, &format!("the batching engine has stopped: {why}"));
-                return Err(Status::internal(format!("{e}; the worker restarts")));
+                return Err(Status::internal(format!("{e}{RESTARTS}")));
             }
             // a request the pool is too small for is a limit of this
             // server, not a mistake of the client's

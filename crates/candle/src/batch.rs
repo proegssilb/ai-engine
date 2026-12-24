@@ -77,10 +77,13 @@
 //! *recovers*: each request of the step prefills again, from the length its
 //! sequence now holds, its prompt and the tokens it has already generated
 //! (those are not passed to `on_token` again, and sampler and constraint
-//! stay where they are). While recovering, only the oldest running request
-//! takes part in a step, and the prompt chunk is halved (again for each
-//! further failure, not below 64). This ends when [`RECOVERY_TOKENS`] tokens
-//! have been generated since the last failure, or nothing is running.
+//! stay where they are). The prompt chunk is halved (again for each further
+//! failure, not below 64), and only the oldest running request takes part in
+//! a step. After [`RECOVERY_TOKENS`] generated tokens without a failure the
+//! others take part again, and each time that many more pass, the chunk
+//! doubles until it is whole. Each further failure doubles that number (up to
+//! [`MAX_RECOVERY_TOKENS`]), so that requests which do not fit together don't
+//! fail again and again. All of it is forgotten when nothing is running.
 //!
 //! The engine dies after all if [`MAX_OOM_IN_A_ROW`] steps in a row run out
 //! of memory, or [`MAX_OOM_WITHOUT_TOKEN`] steps with no token generated in
@@ -123,9 +126,10 @@ use std::time::{Duration, Instant};
 const MAX_OOM_IN_A_ROW: u32 = 4;
 /// Out-of-memory steps with no token generated between that kill the engine.
 const MAX_OOM_WITHOUT_TOKEN: u32 = 16;
-/// Tokens generated after an out-of-memory step before steps are whole
-/// batches and chunks again.
+/// Tokens generated after a first out-of-memory step before the next step
+/// back towards whole batches and chunks, and the most after more of them.
 const RECOVERY_TOKENS: usize = 16;
+const MAX_RECOVERY_TOKENS: usize = 1024;
 /// Halving the prompt chunk stops here.
 const MIN_RECOVERY_CHUNK: usize = crate::MIN_PREFILL_CHUNK;
 
@@ -401,12 +405,48 @@ struct Active {
     decode: Duration,
 }
 
-/// After running out of memory (see the module docs).
+/// How steps are held small after running out of memory (see the module docs).
+#[derive(Debug, PartialEq)]
 struct Recovery {
     /// The most rows in a step now.
     step_tokens: usize,
-    /// Tokens generated since the last failure.
+    /// Only the oldest request takes part.
+    alone: bool,
+    /// Tokens to generate before the next step back to normal, and how many
+    /// have been since the last failure or step back.
+    hold: usize,
     tokens: usize,
+}
+
+impl Recovery {
+    /// After a failure; `last` is where things stood, `full` the configured
+    /// step.
+    fn after_failure(last: Option<&Recovery>, full: usize) -> Recovery {
+        let (step, hold) = last.map_or((full, RECOVERY_TOKENS), |r| {
+            (r.step_tokens, (r.hold * 2).min(MAX_RECOVERY_TOKENS))
+        });
+        Recovery {
+            // (a step configured below the floor stays as it is)
+            step_tokens: (step / 2).max(MIN_RECOVERY_CHUNK.min(step)),
+            alone: true,
+            hold,
+            tokens: 0,
+        }
+    }
+
+    /// `n` tokens were generated without a failure. `None`: back to normal.
+    fn after_tokens(mut self, n: usize, full: usize) -> Option<Recovery> {
+        self.tokens += n;
+        if self.tokens >= self.hold {
+            self.tokens = 0;
+            if self.alone {
+                self.alone = false;
+            } else {
+                self.step_tokens = self.step_tokens.saturating_mul(2);
+            }
+        }
+        (self.alone || self.step_tokens < full).then_some(self)
+    }
 }
 
 /// The tokens one running request adds to a step.
@@ -455,14 +495,9 @@ impl Scheduler {
         match catch_unwind(AssertUnwindSafe(|| self.run())) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => self.die(&e.0),
-            Err(p) => {
-                let what = p
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| p.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "unknown".into());
-                self.die(&format!("the scheduler panicked: {what}"));
-            }
+            // (its message may quote a prompt, and this goes to every client
+            // and the daemon's log; the panic hook has put it on stderr)
+            Err(_) => self.die("the scheduler panicked, see the worker's log"),
         }
     }
 
@@ -478,10 +513,6 @@ impl Scheduler {
                     // cannot happen: with nothing running, everything is free
                     return Err(Error("a request fits no pool but was accepted".into()));
                 }
-                // idle: whatever ran short of memory is gone
-                self.recovery = None;
-                self.oom_in_a_row = 0;
-                self.oom_without_token = 0;
                 continue;
             }
             self.step()?;
@@ -550,6 +581,12 @@ impl Scheduler {
             }
         }
         self.running = keep;
+        if self.running.is_empty() {
+            // whatever ran short of memory is gone
+            self.recovery = None;
+            self.oom_in_a_row = 0;
+            self.oom_without_token = 0;
+        }
         while !self.ending.is_empty() {
             let (a, stop) = self.ending.remove(0);
             self.finish(a, stop);
@@ -630,10 +667,10 @@ impl Scheduler {
 
     /// What each running request adds to this step (`None`: it sits it out).
     fn plan(&self) -> Vec<Option<Feed>> {
-        // while recovering from a lack of memory: the oldest request alone,
-        // with a smaller chunk
+        // held small after a lack of memory: a smaller chunk, and at first
+        // the oldest request alone
         let (seqs, step_tokens) = match &self.recovery {
-            Some(r) => (1, r.step_tokens),
+            Some(r) => (if r.alone { 1 } else { usize::MAX }, r.step_tokens),
             None => (usize::MAX, self.shared.opts.step_tokens),
         };
         let n_decoding = self
@@ -736,12 +773,11 @@ impl Scheduler {
         }
         if generated > 0 {
             self.oom_without_token = 0;
-            if let Some(r) = &mut self.recovery {
-                r.tokens += generated;
-                if r.tokens >= RECOVERY_TOKENS {
-                    self.recovery = None;
-                }
-            }
+            let full = self.shared.opts.step_tokens;
+            self.recovery = self
+                .recovery
+                .take()
+                .and_then(|r| r.after_tokens(generated, full));
         }
         self.end_where(|_, i| stops[i]);
         Ok(())
@@ -761,16 +797,9 @@ impl Scheduler {
             self.pool.release(&mut r.seq);
         }
         self.model.free_for_retry();
-        let last = match &self.recovery {
-            Some(r) => r.step_tokens,
-            None => self.shared.opts.step_tokens,
-        };
-        // (a step configured below the floor stays as it is)
-        let step_tokens = (last / 2).max(MIN_RECOVERY_CHUNK.min(last));
-        self.recovery = Some(Recovery {
-            step_tokens,
-            tokens: 0,
-        });
+        let next = Recovery::after_failure(self.recovery.as_ref(), self.shared.opts.step_tokens);
+        let step_tokens = next.step_tokens;
+        self.recovery = Some(next);
         let n_ctx = self.shared.opts.n_ctx as usize;
         let mut affected = 0;
         for (a, f) in self.running.iter_mut().zip(feeds) {
@@ -928,5 +957,40 @@ impl Active {
         }
         self.phase = Phase::Decode { input: t };
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steps_grow_back_slower_after_each_failure() {
+        let full = 256;
+        let first = Recovery::after_failure(None, full);
+        assert_eq!(
+            (first.step_tokens, first.alone, first.hold),
+            (128, true, 16)
+        );
+        let r = first.after_tokens(15, full).unwrap();
+        assert!(r.alone);
+        // the others are back, with the smaller chunk; and they don't fit
+        let r = r.after_tokens(1, full).unwrap();
+        assert_eq!((r.step_tokens, r.alone), (128, false));
+        let r = Recovery::after_failure(Some(&r), full);
+        assert_eq!((r.step_tokens, r.alone, r.hold), (64, true, 32));
+        // the chunk has a floor, the wait a ceiling
+        let mut worst = Recovery::after_failure(Some(&r), full);
+        for _ in 0..10 {
+            worst = Recovery::after_failure(Some(&worst), full);
+        }
+        assert_eq!((worst.step_tokens, worst.hold), (64, MAX_RECOVERY_TOKENS));
+        // all the way back: the others, 128, 256
+        let r = r.after_tokens(32, full).unwrap();
+        let r = r.after_tokens(32, full).unwrap();
+        assert_eq!((r.step_tokens, r.alone), (128, false));
+        assert_eq!(r.after_tokens(32, full), None);
+        // a step below the floor stays as it is
+        assert_eq!(Recovery::after_failure(None, 8).step_tokens, 8);
     }
 }
