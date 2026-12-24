@@ -542,6 +542,7 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
             compute: disk_scratch,
         },
         chat: ChatMeta::read(meta),
+        vocab: Default::default(),
     })
 }
 

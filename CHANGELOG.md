@@ -18,6 +18,16 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
+- Structured output on the candle backend (#63, #64): Ollama's `format`
+  (`"json"` or a JSON Schema) on `/api/generate` and `/api/chat`, and
+  OpenAI's `response_format` (`json_object`, `json_schema`) on
+  `/v1/chat/completions`. Tokens that would break the JSON are masked;
+  reasoning is left free, and so is a tool call. The schema is not added to
+  the prompt. Supported: types, properties, required, additionalProperties,
+  items, minItems, maxItems, enum and const of plain values, anyOf, and
+  `$ref` within the schema. Anything else that would limit the output
+  (`pattern`, `minimum`, `oneOf`, ...) is refused with a 400, as is
+  structured output on the llama.cpp backend.
 - `prefill_chunk_tokens` (config file, or `AIE_PREFILL_CHUNK_TOKENS`): prompt
   tokens the candle backend prefills in one model step, 64 to 8192, default
   1024 (was 512). On a V100 with Qwen 4, 1024 prefills 5-15% faster than 512

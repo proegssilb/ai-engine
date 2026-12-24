@@ -82,6 +82,60 @@ fn check_roles(messages: &[Value]) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// The schema to hold the answer to, as text for the worker, or why it
+/// can't be.
+fn checked_schema(schema: &Value) -> Result<String, ApiError> {
+    aie_constrain::Schema::new(schema)
+        .map_err(|e| ApiError::bad_request(format!("unsupported JSON schema: {e}")))?;
+    Ok(schema.to_string())
+}
+
+/// Ollama's `format`: "json", or a JSON Schema object.
+pub fn ollama_format(format: Option<&Value>) -> Result<Option<String>, ApiError> {
+    match format {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.is_empty() => Ok(None),
+        Some(Value::String(s)) if s == "json" => {
+            checked_schema(&json!({ "type": "object" })).map(Some)
+        }
+        Some(v @ Value::Object(_)) => checked_schema(v).map(Some),
+        Some(_) => Err(ApiError::bad_request(
+            "format must be \"json\" or a JSON schema object",
+        )),
+    }
+}
+
+/// OpenAI's `response_format`. `strict` is accepted either way: the schema
+/// is always enforced.
+pub fn openai_response_format(format: Option<&Value>) -> Result<Option<String>, ApiError> {
+    let Some(f) = format.filter(|f| !f.is_null()) else {
+        return Ok(None);
+    };
+    let object = || checked_schema(&json!({ "type": "object" })).map(Some);
+    match f.get("type").and_then(Value::as_str) {
+        Some("text") => Ok(None),
+        Some("json_object") => object(),
+        Some("json_schema") => {
+            let spec = f
+                .get("json_schema")
+                .filter(|s| s.is_object())
+                .ok_or_else(|| ApiError::bad_request("response_format.json_schema is missing"))?;
+            if !spec.get("name").is_some_and(Value::is_string) {
+                return Err(ApiError::bad_request(
+                    "response_format.json_schema.name must be a string",
+                ));
+            }
+            match spec.get("schema") {
+                None | Some(Value::Null) => object(),
+                Some(v) => checked_schema(v).map(Some),
+            }
+        }
+        _ => Err(ApiError::bad_request(
+            "response_format.type must be \"text\", \"json_object\" or \"json_schema\"",
+        )),
+    }
+}
+
 /// The worker's chat request from an OpenAI chat completions body.
 pub fn from_openai(body: &Map<String, Value>) -> Result<Value, ApiError> {
     let messages = body
@@ -284,6 +338,46 @@ mod tests {
         let r = from_ollama(&given, None, None).unwrap();
         assert_eq!(r["messages"][1]["tool_calls"][0]["id"], "call_0");
         assert_eq!(r["messages"][3]["tool_calls"][0]["id"], "call_1");
+    }
+
+    #[test]
+    fn ollama_format_is_parsed_and_checked() {
+        assert_eq!(ollama_format(None).unwrap(), None);
+        assert_eq!(ollama_format(Some(&json!(""))).unwrap(), None);
+        assert_eq!(
+            ollama_format(Some(&json!("json"))).unwrap().unwrap(),
+            r#"{"type":"object"}"#
+        );
+        let s = json!({ "type": "object", "properties": { "a": { "type": "string" } } });
+        assert_eq!(ollama_format(Some(&s)).unwrap().unwrap(), s.to_string());
+        for bad in [
+            json!("yaml"),
+            json!(3),
+            json!({ "type": "str" }),
+            json!({ "type": "string", "pattern": "a+" }),
+        ] {
+            assert_eq!(ollama_format(Some(&bad)).unwrap_err().0, 400, "{bad}");
+        }
+    }
+
+    #[test]
+    fn openai_response_format_is_parsed_and_checked() {
+        let get = |v| openai_response_format(Some(&v));
+        assert_eq!(openai_response_format(None).unwrap(), None);
+        assert_eq!(get(json!({ "type": "text" })).unwrap(), None);
+        assert!(get(json!({ "type": "json_object" })).unwrap().is_some());
+        let schema = json!({ "type": "array", "items": { "type": "integer" } });
+        let f = json!({ "type": "json_schema", "json_schema": { "name": "n", "strict": true, "schema": schema } });
+        assert_eq!(get(f).unwrap().unwrap(), schema.to_string());
+        for bad in [
+            json!("json_object"),
+            json!({ "type": "xml" }),
+            json!({ "type": "json_schema" }),
+            json!({ "type": "json_schema", "json_schema": { "schema": {} } }),
+            json!({ "type": "json_schema", "json_schema": { "name": "n", "schema": { "not": {} } } }),
+        ] {
+            assert_eq!(get(bad.clone()).unwrap_err().0, 400, "{bad}");
+        }
     }
 
     #[test]

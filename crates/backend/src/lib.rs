@@ -74,6 +74,23 @@ pub trait Model: Send + Sync {
     fn piece(&self, token: Token, special: bool) -> Vec<u8>;
 }
 
+/// Limits which tokens may come next, for one generation (structured
+/// output). Built above the backend (`aie-constrain`); an engine asks it
+/// while sampling.
+pub trait Constraint: Send {
+    /// False while every token is free (the model is still reasoning): then
+    /// the engine samples as usual.
+    fn active(&self) -> bool;
+    /// Whether the output is complete and generation must stop.
+    fn finished(&self) -> bool;
+    /// Whether `token` may come next.
+    fn allows(&mut self, token: Token) -> bool;
+    /// Every token that may come next, lowest id first.
+    fn allowed(&mut self) -> Vec<Token>;
+    /// `token` was chosen.
+    fn accept(&mut self, token: Token);
+}
+
 /// A running context: one conversation's cache and its generation.
 ///
 /// One request uses it at a time; the worker holds it behind a lock.
@@ -93,6 +110,24 @@ pub trait Session: Send {
         sampling: &Sampling,
         on_token: &mut dyn FnMut(Token) -> bool,
     ) -> Result<Generation>;
+
+    /// [`Session::generate`], keeping the output within `constraint`. An
+    /// engine that can't do that refuses.
+    fn generate_constrained(
+        &mut self,
+        prompt: &[Token],
+        max_tokens: usize,
+        sampling: &Sampling,
+        constraint: Option<Box<dyn Constraint>>,
+        on_token: &mut dyn FnMut(Token) -> bool,
+    ) -> Result<Generation> {
+        match constraint {
+            None => self.generate(prompt, max_tokens, sampling, on_token),
+            Some(_) => Err(Error(
+                "structured output is not supported on this backend".into(),
+            )),
+        }
+    }
 }
 
 /// One generation, handed to an [`Engine`] that serves many at once.
@@ -109,6 +144,8 @@ pub struct Request {
     pub prompt: Vec<Token>,
     pub max_tokens: usize,
     pub sampling: Sampling,
+    /// Keeps the output within a structure; `None` leaves it free.
+    pub constraint: Option<Box<dyn Constraint>>,
     /// Which conversation this is. The engine keeps the cache of the last
     /// request that finished under a key, and a new request with the same key
     /// reuses the longest start it shares with it. `None` is one shared

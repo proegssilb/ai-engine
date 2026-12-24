@@ -134,6 +134,8 @@ fn options(d: &crate::Daemon, r: &Req, headers: &HeaderMap) -> GenOptions {
             .filter(|k| !k.is_empty())
             .map(String::from)
             .or_else(|| super::session_header(headers)),
+        // chat only; set there
+        json_schema: None,
     }
 }
 
@@ -150,7 +152,11 @@ pub async fn chat(st: State, headers: HeaderMap, Body(body): Body<Value>) -> Res
     if let Err(e) = check(&r) {
         return err(e);
     }
-    let o = options(&st.0, &r, &headers);
+    let mut o = options(&st.0, &r, &headers);
+    o.json_schema = match super::chat::openai_response_format(body.get("response_format")) {
+        Ok(f) => f,
+        Err(e) => return err(e),
+    };
     respond(
         st,
         r.model,

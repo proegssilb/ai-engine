@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime};
 /// refused old ollamas), so this is an ollama version, not ai-engine's.
 /// Going lower to claim only what is served isn't useful: `tools` arrived in
 /// 0.3.0, so any version clients accept implies features this API doesn't
-/// handle yet. Known gaps up to 0.9.0: `format` (structured output) and
+/// handle yet. Known gaps up to 0.9.0:
 /// `images`; each model's `capabilities` in `/api/show` says what it really
 /// serves. 0.9.0 added `think`, which the chat endpoints handle (#11).
 pub const OLLAMA_API_VERSION: &str = "0.9.0";
@@ -183,6 +183,7 @@ fn gen_options(
         n_ctx: o.num_ctx,
         keep_alive: keep_alive(ka, d.cfg.keep_alive)?,
         session: None,
+        json_schema: None,
     })
 }
 
@@ -300,6 +301,8 @@ pub struct ChatReq {
     tools: Option<Value>,
     /// true/false, or an effort level ("low", "medium", "high").
     think: Option<Value>,
+    /// Structured output: "json" or a JSON schema.
+    format: Option<Value>,
 }
 
 pub async fn chat(
@@ -335,6 +338,7 @@ pub async fn chat(
     let ka = if may_keep { r.keep_alive } else { None };
     let mut o = gen_options(&st.0, r.options, &ka)?;
     o.session = super::session_header(&headers);
+    o.json_schema = super::chat::ollama_format(r.format.as_ref())?;
     let wrap: Wrap = |model, parts, done| {
         let mut message = json!({ "role": "assistant" });
         if let (Value::Object(m), Value::Object(p)) = (&mut message, parts) {
@@ -369,6 +373,8 @@ pub struct GenerateReq {
     options: Option<Options>,
     keep_alive: Option<Value>,
     think: Option<Value>,
+    /// Structured output: "json" or a JSON schema.
+    format: Option<Value>,
 }
 
 pub async fn generate(
@@ -388,6 +394,7 @@ pub async fn generate(
                 keep_alive: r.keep_alive,
                 tools: None,
                 think: None,
+                format: None,
             }),
         )
         .await;
@@ -411,6 +418,7 @@ pub async fn generate(
     };
     let mut o = gen_options(&st.0, r.options, &ka)?;
     o.session = super::session_header(&headers);
+    o.json_schema = super::chat::ollama_format(r.format.as_ref())?;
     let wrap: Wrap = |model, parts, done| {
         let mut v = json!({ "model": model, "created_at": rfc3339(SystemTime::now()), "response": parts["content"], "done": false });
         if let Some(t) = parts.get("thinking") {

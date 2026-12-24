@@ -73,6 +73,7 @@ fn batched(model: &Arc<Model>, step_tokens: usize) -> Vec<Token> {
             prompt: prompt(model),
             max_tokens: DECODE,
             sampling: Sampling::greedy(),
+            constraint: None,
             cache_key: None,
             retain: false,
             cancel: Default::default(),

@@ -440,6 +440,30 @@ async fn serve_load_chat_place() {
         .unwrap();
     assert_eq!(r.status().as_u16(), 200);
 
+    // structured output (#63, #64): bad requests are refused, and llama.cpp,
+    // which this server runs, says it can't rather than ignore the field
+    for (path, body) in [
+        (
+            "/api/generate",
+            json!({ "model": MODEL, "prompt": "Hi", "format": "yaml" }),
+        ),
+        (
+            "/api/generate",
+            json!({ "model": MODEL, "prompt": "Hi", "format": "json" }),
+        ),
+        (
+            "/api/chat",
+            json!({ "model": MODEL, "messages": [{ "role": "user", "content": "Hi" }], "format": { "type": "nope" } }),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({ "model": MODEL, "messages": [{ "role": "user", "content": "Hi" }], "response_format": { "type": "json_object" } }),
+        ),
+    ] {
+        let (code, v) = post(&c, &base, path, body).await;
+        assert_eq!(code, 400, "{path}: {v}");
+    }
+
     // two copies (#17): requests side by side each get one
     let mut two = other.clone();
     two["copies"] = json!({ "count": 2 });

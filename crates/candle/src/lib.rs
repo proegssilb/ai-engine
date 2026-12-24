@@ -1111,6 +1111,17 @@ impl aie_backend::Session for Session {
         sampling: &Sampling,
         on_token: &mut dyn FnMut(Token) -> bool,
     ) -> Result<Generation> {
+        self.generate_constrained(prompt, max_tokens, sampling, None, on_token)
+    }
+
+    fn generate_constrained(
+        &mut self,
+        prompt: &[Token],
+        max_tokens: usize,
+        sampling: &Sampling,
+        mut constraint: Option<Box<dyn aie_backend::Constraint>>,
+        on_token: &mut dyn FnMut(Token) -> bool,
+    ) -> Result<Generation> {
         let n_ctx = self.n_ctx as usize;
         if prompt.is_empty() {
             return Err(Error("empty prompt".into()));
@@ -1169,7 +1180,10 @@ impl aie_backend::Session for Session {
         let mut stop = Stop::Length;
         let mut pos = prompt.len();
         while out.len() < max_tokens {
-            let t = sampler.sample(&logits);
+            let Some(t) = sampler.next(&logits, constraint.as_deref_mut()) else {
+                stop = Stop::EndOfText;
+                break;
+            };
             if model.is_eog(t) {
                 stop = Stop::EndOfText;
                 break;
@@ -1177,6 +1191,10 @@ impl aie_backend::Session for Session {
             out.push(t);
             if !on_token(t) {
                 stop = Stop::Caller;
+                break;
+            }
+            if constraint.as_ref().is_some_and(|c| c.finished()) {
+                stop = Stop::EndOfText;
                 break;
             }
             if out.len() == max_tokens {

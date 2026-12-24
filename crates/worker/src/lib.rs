@@ -377,6 +377,9 @@ struct Loaded {
     host_alloc: numa::HostAlloc,
     /// Chat templates and BOS, read from the file's metadata.
     chat: ChatMeta,
+    /// The vocabulary as structured output's token mask needs it, built on
+    /// the first such request.
+    vocab: std::sync::OnceLock<Arc<aie_constrain::Vocab>>,
 }
 
 /// What the serving path needs from a GGUF's metadata to render chats.
@@ -908,6 +911,7 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
         threads,
         host_alloc,
         chat: ChatMeta::read(meta),
+        vocab: Default::default(),
     })
 }
 
@@ -1026,6 +1030,11 @@ impl Worker for Service {
         let req = r.into_inner();
         let model = self.0.model.clone();
         let mut chat: Option<ChatStream> = None;
+        // a raw prompt's answer starts at once
+        let mut shape = Shape {
+            start: aie_constrain::Start::Answer { may_think: false },
+            tools: false,
+        };
         let text = match req.input {
             Some(Input::Prompt(p)) => p,
             // plain role and content messages: the same path, without tools
@@ -1042,6 +1051,7 @@ impl Worker for Service {
                     .clone()
                     .map_err(Status::invalid_argument)?;
                 let r = render(t, serde_json::json!({ "messages": messages })).await?;
+                shape = Shape::of_chat(&r);
                 chat = Some(ChatStream {
                     parser: chat::Parser::new(&r),
                 });
@@ -1062,6 +1072,7 @@ impl Worker for Service {
                         .map_err(Status::invalid_argument)?,
                 };
                 let r = render(t, v).await?;
+                shape = Shape::of_chat(&r);
                 chat = Some(ChatStream {
                     parser: chat::Parser::new(&r),
                 });
@@ -1089,6 +1100,10 @@ impl Worker for Service {
             req.max_tokens as usize
         };
         let sampling = sampling(req.sampling);
+        let constraint = match &req.json_schema {
+            Some(s) => Some(constraint(&self.0, s, shape).await?),
+            None => None,
+        };
         let stops = req.stop;
         let cache_key = req.cache_key;
 
@@ -1096,6 +1111,7 @@ impl Worker for Service {
             prompt,
             max,
             sampling,
+            constraint,
             stops,
             cache_key,
             retain: !req.no_retain,
@@ -1110,12 +1126,73 @@ impl Worker for Service {
     }
 }
 
+/// Where structured output starts in a request's text.
+struct Shape {
+    start: aie_constrain::Start,
+    tools: bool,
+}
+
+impl Shape {
+    fn of_chat(r: &chat::Rendered) -> Shape {
+        let start = if r.thinking_open {
+            aie_constrain::Start::Reasoning
+        } else {
+            // a template that closed an empty think block turned thinking off
+            aie_constrain::Start::Answer {
+                may_think: !r.prompt.trim_end().ends_with("</think>"),
+            }
+        };
+        Shape {
+            start,
+            tools: r.tools,
+        }
+    }
+}
+
+/// The token mask that holds a request's answer to `schema`.
+async fn constraint(
+    loaded: &Arc<Loaded>,
+    schema: &str,
+    shape: Shape,
+) -> Result<Box<dyn aie_backend::Constraint>, Status> {
+    let Some(candle) = loaded.candle.clone() else {
+        return Err(Status::invalid_argument(
+            "structured output (format / response_format) is not supported on this backend \
+             (llama.cpp)",
+        ));
+    };
+    let schema = aie_constrain::Schema::parse(schema)
+        .map_err(|e| Status::invalid_argument(format!("unsupported JSON schema: {e}")))?;
+    let loaded = loaded.clone();
+    let vocab = tokio::task::spawn_blocking(move || {
+        loaded
+            .vocab
+            .get_or_init(|| {
+                Arc::new(aie_constrain::Vocab::new(
+                    candle.tokenizer().n_vocab(),
+                    |t, special| loaded.model.piece(t, special),
+                    |t| candle.is_eog(t),
+                ))
+            })
+            .clone()
+    })
+    .await
+    .map_err(|e| Status::internal(format!("reading the vocabulary: {e}")))?;
+    Ok(Box::new(aie_constrain::TokenConstraint::new(
+        vocab,
+        schema,
+        shape.start,
+        shape.tools,
+    )))
+}
+
 /// A request ready to run: the prompt is tokenized and the options read.
 struct Job {
     prompt: Vec<aie_backend::Token>,
     /// `max_tokens`, with 0 (no limit) already turned into a big number.
     max: usize,
     sampling: Sampling,
+    constraint: Option<Box<dyn aie_backend::Constraint>>,
     stops: Vec<String>,
     cache_key: Option<u64>,
     /// Keep the cache for a later request with the same key (batch path).
@@ -1187,9 +1264,13 @@ impl Service {
                 *lock() = job.cache_key;
                 let send = move |e: Event| tx2.blocking_send(event(e)).is_ok();
                 let mut stream = RequestStream::new(loaded, job.stops, job.chat, send);
-                let g = ctx.generate(&job.prompt, job.max, &job.sampling, &mut |t| {
-                    stream.on_token(t)
-                })?;
+                let g = ctx.generate_constrained(
+                    &job.prompt,
+                    job.max,
+                    &job.sampling,
+                    job.constraint,
+                    &mut |t| stream.on_token(t),
+                )?;
                 Ok::<_, aie_backend::Error>(stream.finish(&g))
             })
             .await;
@@ -1264,6 +1345,7 @@ impl Service {
             prompt: job.prompt,
             max_tokens: job.max,
             sampling: job.sampling,
+            constraint: job.constraint,
             cache_key: job.cache_key,
             retain: job.retain,
             cancel: cancel.clone(),
