@@ -190,6 +190,15 @@ pub(crate) fn chunk_end(next: usize, stop: usize, room: usize) -> usize {
     }
 }
 
+/// Whether a snapshot is wanted before the chunk from `next` to `end`, in a
+/// prefill that began at `from`, for a prompt that differs a little before the
+/// snapshot point `stop`: where the last chunk starts, if that is far enough
+/// from `stop` or the prefill began there, and else where [`chunk_end`] cut.
+fn wants_early_snapshot(from: usize, next: usize, end: usize, stop: usize) -> bool {
+    let cut = stop.saturating_sub(MIN_TAIL);
+    next > 0 && (next == cut || end >= stop && (next < cut || next == from))
+}
+
 /// Where the last of the chunks from `from` to `stop` starts.
 pub(crate) fn last_chunk_start(from: usize, stop: usize, room: usize) -> usize {
     let mut at = from;
@@ -536,9 +545,10 @@ impl Scheduler {
             let mut seq = BatchSeq::new();
             if let Some(e) = self.retained.remove(&r.cache_key) {
                 seq = e.seq;
-                self.pool.truncate(&mut seq, lcp);
             }
-            while self.pool.free_blocks() < need {
+            // (shorter than asked if restoring the snapshot failed)
+            let lcp = self.pool.truncate(&mut seq, lcp);
+            while self.pool.free_blocks() < need_total.saturating_sub(seq.n_blocks()) {
                 let oldest = self
                     .retained
                     .iter()
@@ -626,13 +636,14 @@ impl Scheduler {
             _ => {}
         }
         let t0 = Instant::now();
-        // the start of the last chunk before the snapshot point: a later
-        // prompt that differs a little before that point goes back to here
+        // a little before the snapshot point: a later prompt that differs
+        // before that point goes back to here
         if self.has_state {
             for (a, f) in self.running.iter_mut().zip(&feeds) {
                 if let (Phase::Prefill { next }, Some(f)) = (&a.phase, f)
-                    && *next > 0
-                    && next + f.tokens.len() + 1 == a.prompt.len()
+                    && let stop = a.prompt.len() - 1
+                    && wants_early_snapshot(a.reused, *next, next + f.tokens.len(), stop)
+                    && *next < stop
                 {
                     self.pool.try_snapshot(&mut a.seq);
                 }
@@ -833,5 +844,29 @@ mod tests {
         assert_eq!(chunk_end(0, 60, 8), 8);
         assert_eq!(last_chunk_start(0, 1025, 1024), 961);
         assert_eq!(last_chunk_start(7, 40, 1024), 7);
+    }
+
+    #[test]
+    fn one_early_snapshot_far_enough_from_the_end_whatever_the_room() {
+        for (from, stop, room, want) in [
+            (0, 5000, 1024, vec![4096]),
+            (0, 1025, 1024, vec![961]),
+            // a decoding request leaves less room than the tail
+            (0, 999, 63, vec![935]),
+            (0, 999, 10, vec![935]),
+            // continues a finished reply near the end
+            (980, 999, 1024, vec![980]),
+            (0, 30, 1024, vec![]),
+        ] {
+            let (mut next, mut taken) = (from, Vec::new());
+            while next < stop {
+                let end = chunk_end(next, stop, room);
+                if wants_early_snapshot(from, next, end, stop) {
+                    taken.push(next);
+                }
+                next = end;
+            }
+            assert_eq!(taken, want, "from {from} to {stop}, room {room}");
+        }
     }
 }

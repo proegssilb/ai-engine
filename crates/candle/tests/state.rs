@@ -411,3 +411,25 @@ fn a_session_cancelled_then_sent_another_message_reuses_the_prompt() {
         check(name, &model, &third, &got, before_end(&second));
     }
 }
+
+#[test]
+fn a_cancelled_reply_is_reused_also_when_another_request_was_decoding() {
+    let _serial = serial();
+    for (name, model) in stateful_models() {
+        let engine = engine(&model);
+        // the other request leaves less room in a step than the tail before
+        // the last snapshot, and is slow enough to outlast the prefill
+        let slow = |_| std::thread::sleep(Duration::from_millis(30));
+        let (mut other, other_rx) = request(&prompt(&model, 9, 8), 2, Default::default(), slow);
+        other.max_tokens = 60;
+        engine.submit(other).unwrap();
+        let p = prompt(&model, 400, 3);
+        assert_eq!(turn(&engine, &p, Some(2)).stop, aie_backend::Stop::Caller);
+        let mut next = p[..p.len() - 5].to_vec();
+        next.extend(prompt(&model, 20, 4));
+        let got = turn(&engine, &next, None);
+        assert_eq!(got.reused_tokens, before_end(&p), "{name}");
+        assert_eq!(got.tokens, fresh(&model, &next, 6), "{name}");
+        wait(&other_rx);
+    }
+}
