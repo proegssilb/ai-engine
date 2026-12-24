@@ -22,7 +22,8 @@ stage of [docs/vision.md](docs/vision.md)).
 ### Added
 
 - `AIE_GPU_MEM_LOG=<seconds>` makes a candle worker log its GPUs' memory
-  (driver, memory pool, CUDA graphs, KV blocks) when it changes.
+  (free and total, CUDA graphs, KV blocks, retained sequences and snapshots)
+  when it changes.
 - `strict` tools are enforced under `tool_choice` `auto` too (Anthropic's and
   OpenAI's): a call the model starts is held to the tool-call syntax, and a
   strict tool's arguments to its schema. A strict tool whose schema can't be

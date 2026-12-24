@@ -11,8 +11,10 @@
 //! GPU a model uses (the worker does, at a dry run and at a load), not in a
 //! loop over every visible GPU or per status request.
 
+#[cfg(feature = "cuda")]
 use crate::owned_util::{GRAPHS_CAPTURED, GRAPHS_EVICTED, GRAPHS_LIVE};
 use std::sync::OnceLock;
+#[cfg(feature = "cuda")]
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -65,40 +67,42 @@ fn parse_interval(v: Option<&str>) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
-/// One line about GPU `ordinal`'s memory: the driver's numbers, the memory
-/// pool's, and the owned decode path's graphs. `None` without such a GPU.
-/// Unlike [`mem_info`] it opens no stream, so it is fine to call in a loop.
+/// One line about GPU `ordinal`'s memory: the driver's free and total bytes,
+/// and the owned decode path's CUDA graphs. `None` without the `cuda`
+/// feature, or when there is no such device. Unlike [`mem_info`] it opens no
+/// stream (a second one would turn on cudarc's cross-stream event waits), so
+/// it is fine to call in a loop.
+///
+/// The counters of the memory pool candle allocates from (reserved, used) are
+/// not here: cudarc has only `unsafe` calls for them.
 pub fn memory_report(ordinal: usize) -> Option<String> {
-    let m = aie_kernels::gpu_memory(ordinal)?;
-    let load = |c: &std::sync::atomic::AtomicU64| c.load(Ordering::Relaxed);
-    let graphs = [
-        load(&GRAPHS_LIVE),
-        load(&GRAPHS_CAPTURED),
-        load(&GRAPHS_EVICTED),
-    ];
-    Some(format_report(ordinal, &m, graphs))
+    #[cfg(feature = "cuda")]
+    {
+        use candle_core::cuda_backend::cudarc::driver::CudaContext;
+        let ctx = CudaContext::new(ordinal).ok()?;
+        let (free, total) = ctx.mem_get_info().ok()?;
+        let load = |c: &std::sync::atomic::AtomicU64| c.load(Ordering::Relaxed);
+        let graphs = [
+            load(&GRAPHS_LIVE),
+            load(&GRAPHS_CAPTURED),
+            load(&GRAPHS_EVICTED),
+        ];
+        Some(format_report(ordinal, free as u64, total as u64, graphs))
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = ordinal;
+        None
+    }
 }
 
-fn format_report(ordinal: usize, m: &aie_kernels::GpuMemory, graphs: [u64; 3]) -> String {
-    let mib = |b: u64| b >> 20;
-    let used = m.total.saturating_sub(m.free);
-    let pool = match m.pool {
-        Some(p) => format!(
-            "pool reserved {} (high {}), used {} (high {}), release threshold {}; outside the pool {}",
-            mib(p.reserved),
-            mib(p.reserved_high),
-            mib(p.used),
-            mib(p.used_high),
-            mib(p.release_threshold),
-            mib(used.saturating_sub(p.reserved)),
-        ),
-        None => "no memory pool".into(),
-    };
+#[cfg(any(feature = "cuda", test))]
+fn format_report(ordinal: usize, free: u64, total: u64, graphs: [u64; 3]) -> String {
     let [live, captured, evicted] = graphs;
     format!(
-        "GPU {ordinal}, MiB: used {} of {}; {pool}; graphs {live} kept, {captured} captured, {evicted} evicted",
-        mib(used),
-        mib(m.total),
+        "GPU {ordinal}: {} MiB free of {}; graphs {live} kept, {captured} captured, {evicted} evicted",
+        free >> 20,
+        total >> 20,
     )
 }
 
@@ -121,22 +125,11 @@ mod tests {
     }
 
     #[test]
-    fn the_report_splits_pool_from_the_rest() {
-        let pool = aie_kernels::PoolStats {
-            reserved: 300 << 20,
-            used: 100 << 20,
-            ..Default::default()
-        };
-        let m = aie_kernels::GpuMemory {
-            free: 200 << 20,
-            total: 1000 << 20,
-            pool: Some(pool),
-        };
-        let line = super::format_report(0, &m, [3, 5, 2]);
-        assert!(line.contains("used 800 of 1000"), "{line}");
-        assert!(line.contains("pool reserved 300"), "{line}");
-        assert!(line.contains("outside the pool 500"), "{line}");
-        assert!(line.contains("graphs 3 kept"), "{line}");
+    fn the_report_line() {
+        assert_eq!(
+            super::format_report(0, 200 << 20, 1000 << 20, [3, 5, 2]),
+            "GPU 0: 200 MiB free of 1000; graphs 3 kept, 5 captured, 2 evicted"
+        );
     }
 
     /// Only where a GPU exists; with the feature but no GPU there is

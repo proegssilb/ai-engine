@@ -305,7 +305,7 @@ fn state_seqs(ctx: &aie_llama::ContextParams, batched: bool) -> u64 {
     }
 }
 
-/// Print each GPU's memory, and the batcher's KV blocks, every `every`, when
+/// Print each GPU's memory, and what the batcher holds, every `every`, when
 /// it differs from the last line printed (`AIE_GPU_MEM_LOG`). The thread
 /// lives as long as the worker.
 fn log_gpu_memory(
@@ -324,8 +324,12 @@ fn log_gpu_memory(
                     .collect();
                 if let Some(s) = engine.as_ref().map(|e| e.stats()) {
                     now.push(format!(
-                        "KV blocks {} of {} free, {} requests active",
-                        s.kv_blocks_free, s.kv_blocks_total, s.active
+                        "KV blocks {} of {} used, {} retained sequences (the prompt cache), {} snapshots, {} requests active",
+                        s.kv_blocks_total.saturating_sub(s.kv_blocks_free),
+                        s.kv_blocks_total,
+                        s.retained,
+                        s.snapshots,
+                        s.active
                     ));
                 }
                 let now = now.join("; ");
