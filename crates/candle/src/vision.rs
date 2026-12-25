@@ -16,7 +16,7 @@
 //! attention and the MLP work on a bounded number of rows at once. See
 //! [`Vision::scratch_bytes`].
 
-use crate::weights::{GATE, STEPS_WAITING};
+use crate::weights::{GATE, let_steps_go, step_waits};
 use crate::{Engine, Model, Place, err};
 use aie_backend::{Error, Result};
 use aie_gguf::{GgmlType, Gguf, TensorInfo, Value};
@@ -27,7 +27,6 @@ use std::cell::Cell;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
@@ -43,9 +42,9 @@ const ROPE_THETA: f64 = 10000.0;
 const SCORE_BYTES: usize = 64 << 20;
 /// Rows the other matrix products work on at once.
 const CHUNK_ROWS: usize = 1024;
-/// How long the tower works on the GPU before a waiting step of a reply goes
-/// first: about two steps' time, so that replies go on while a picture is
-/// encoded.
+/// How long the tower works on the GPU before waiting steps of replies go
+/// first, and how long it lets them: about two steps' time, so that replies
+/// go on while a picture is encoded, and the other way round.
 const SLICE: Duration = Duration::from_millis(30);
 /// After how many chunks the tower looks at the clock. It must wait for the
 /// GPU to do so, and waiting after every one made a picture take up to half
@@ -183,21 +182,14 @@ struct Turn<'a> {
 
 impl<'a> Turn<'a> {
     fn start(device: &'a Device) -> Turn<'a> {
-        let turn = Turn {
+        let gate = device
+            .is_cuda()
+            .then(|| GATE.read().unwrap_or_else(|e| e.into_inner()));
+        Turn {
             device,
-            gate: Cell::new(None),
+            gate: Cell::new(gate),
             since: Cell::new(Instant::now()),
             chunks: Cell::new(0),
-        };
-        turn.take();
-        turn
-    }
-
-    fn take(&self) {
-        if self.device.is_cuda() {
-            self.gate
-                .set(Some(GATE.read().unwrap_or_else(|e| e.into_inner())));
-            self.since.set(Instant::now());
         }
     }
 
@@ -211,8 +203,8 @@ impl<'a> Turn<'a> {
         self.pause()
     }
 
-    /// Between two pieces of work: when this turn has taken [`SLICE`], let a
-    /// step that waits go first. Everything allocated stays, and nothing may
+    /// Between two pieces of work: when this turn has taken [`SLICE`], let
+    /// steps that wait go first. Everything allocated stays, and nothing may
     /// be queued or freed on the GPU during the pause.
     fn pause(&self) -> candle_core::Result<()> {
         if !self.device.is_cuda() {
@@ -220,14 +212,12 @@ impl<'a> Turn<'a> {
         }
         // the work is only queued: wait for it, or its time isn't known
         self.device.synchronize()?;
-        if self.since.get().elapsed() >= SLICE && STEPS_WAITING.load(Ordering::SeqCst) > 0 {
-            self.gate.set(None);
-            // the count falls once the step has the gate, and then taking it
-            // waits for the end of the step
-            while STEPS_WAITING.load(Ordering::SeqCst) > 0 {
-                std::thread::sleep(Duration::from_micros(50));
-            }
-            self.take();
+        if self.since.get().elapsed() >= SLICE
+            && step_waits()
+            && let Some(gate) = self.gate.take()
+        {
+            self.gate.set(Some(let_steps_go(gate, SLICE)));
+            self.since.set(Instant::now());
         }
         Ok(())
     }

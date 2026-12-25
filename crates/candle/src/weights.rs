@@ -33,8 +33,9 @@ use candle_core::{DType, Device, Error, Result, Tensor, bail};
 use candle_nn::Linear;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, Ordering::SeqCst};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "cuda")]
 #[path = "owned.rs"]
@@ -1149,23 +1150,95 @@ fn moe_block(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Box<dyn Block>
 /// this shared, and an owned step holds it exclusive: nothing else of ours
 /// runs on a GPU while one is captured or replayed. Lock order: this gate,
 /// then the owned state's mutex.
-pub(crate) static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+pub(crate) static GATE: RwLock<()> = RwLock::new(());
 
 /// How many owned steps wait for [`GATE`]. The lock isn't fair: a thread that
 /// gives it up and asks again at once mostly gets it before one that was
 /// waiting. Long work that shares the gate (encoding a picture) looks here
-/// and lets a waiting step go first.
-pub(crate) static STEPS_WAITING: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+/// and lets waiting steps go first, see [`let_steps_go`].
+static STEPS_WAITING: AtomicUsize = AtomicUsize::new(0);
+/// How many pieces of long work have let steps go and want the gate back.
+/// New steps wait for them, or steps that follow each other closely would
+/// keep them out for as long as replies are written.
+static SHARERS_DUE: AtomicUsize = AtomicUsize::new(0);
+/// How often a waiting thread looks at the counts above.
+const GATE_POLL: Duration = Duration::from_micros(50);
 
 /// Take [`GATE`] for an owned step.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) fn gate_for_step() -> std::sync::RwLockWriteGuard<'static, ()> {
-    use std::sync::atomic::Ordering::SeqCst;
+pub(crate) fn gate_for_step() -> RwLockWriteGuard<'static, ()> {
     STEPS_WAITING.fetch_add(1, SeqCst);
+    while SHARERS_DUE.load(SeqCst) > 0 {
+        std::thread::sleep(GATE_POLL);
+    }
     let gate = GATE.write().unwrap_or_else(|e| e.into_inner());
     STEPS_WAITING.fetch_sub(1, SeqCst);
     gate
+}
+
+/// Does an owned step wait for [`GATE`]?
+pub(crate) fn step_waits() -> bool {
+    STEPS_WAITING.load(SeqCst) > 0
+}
+
+/// Give up a shared hold on [`GATE`] so that waiting steps can run, for at
+/// most about `limit` and the step that is running then, and take it again.
+pub(crate) fn let_steps_go(
+    gate: RwLockReadGuard<'static, ()>,
+    limit: Duration,
+) -> RwLockReadGuard<'static, ()> {
+    drop(gate);
+    let start = Instant::now();
+    // the count falls once a step has the gate; taking it back then waits for
+    // the end of that step
+    while step_waits() && start.elapsed() < limit {
+        std::thread::sleep(GATE_POLL);
+    }
+    SHARERS_DUE.fetch_add(1, SeqCst);
+    let gate = GATE.read().unwrap_or_else(|e| e.into_inner());
+    SHARERS_DUE.fetch_sub(1, SeqCst);
+    gate
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// Two threads that take steps back to back neither keep the long work
+    /// out nor are kept out by it.
+    #[test]
+    fn steps_and_long_work_take_turns() {
+        let stop = AtomicBool::new(false);
+        let steps = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        let limit = Duration::from_millis(5);
+        let took = std::thread::scope(|s| {
+            for count in &steps {
+                let stop = &stop;
+                s.spawn(move || {
+                    while !stop.load(SeqCst) {
+                        let _gate = gate_for_step();
+                        std::thread::sleep(Duration::from_millis(1));
+                        count.fetch_add(1, SeqCst);
+                    }
+                });
+            }
+            let mut gate = GATE.read().unwrap();
+            let start = Instant::now();
+            for _ in 0..50 {
+                std::thread::sleep(Duration::from_millis(1));
+                gate = let_steps_go(gate, limit);
+            }
+            let took = start.elapsed();
+            stop.store(true, SeqCst);
+            drop(gate);
+            took
+        });
+        // about 0.4 s
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        let total: usize = steps.iter().map(|c| c.load(SeqCst)).sum();
+        assert!(total >= 10, "{total} steps");
+    }
 }
 
 impl Weights {
