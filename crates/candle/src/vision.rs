@@ -16,17 +16,20 @@
 //! attention and the MLP work on a bounded number of rows at once. See
 //! [`Vision::scratch_bytes`].
 
-use crate::weights::GATE;
+use crate::weights::{GATE, STEPS_WAITING};
 use crate::{Engine, Model, Place, err};
 use aie_backend::{Error, Result};
 use aie_gguf::{GgmlType, Gguf, TensorInfo, Value};
 use aie_image::{Params, Prepared};
 use candle_core::{DType, Device, Module, Tensor};
 use candle_nn::LayerNorm;
+use std::cell::Cell;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLockReadGuard};
+use std::time::{Duration, Instant};
 
 /// The most tokens a picture becomes: llama.cpp's limit for Qwen-VL (the
 /// model itself would take four times as many). The fewest are those of
@@ -40,6 +43,10 @@ const ROPE_THETA: f64 = 10000.0;
 const SCORE_BYTES: usize = 64 << 20;
 /// Rows the other matrix products work on at once.
 const CHUNK_ROWS: usize = 1024;
+/// How long the tower works on the GPU before a waiting step of a reply goes
+/// first: about two steps' time, so that replies go on while a picture is
+/// encoded.
+const SLICE: Duration = Duration::from_millis(30);
 /// The widest `smart_resize` lets a picture be.
 const MAX_ASPECT: usize = 200;
 
@@ -158,6 +165,55 @@ pub struct Vision {
     merger_in: Linear,
     merger_out: Linear,
     host_bytes: u64,
+}
+
+/// The tower's hold on the GPU, shared with candle's other work but never with
+/// an owned step (see [`GATE`]). On the CPU it is nothing.
+struct Turn<'a> {
+    device: &'a Device,
+    gate: Cell<Option<RwLockReadGuard<'static, ()>>>,
+    since: Cell<Instant>,
+}
+
+impl<'a> Turn<'a> {
+    fn start(device: &'a Device) -> Turn<'a> {
+        let turn = Turn {
+            device,
+            gate: Cell::new(None),
+            since: Cell::new(Instant::now()),
+        };
+        turn.take();
+        turn
+    }
+
+    fn take(&self) {
+        if self.device.is_cuda() {
+            self.gate
+                .set(Some(GATE.read().unwrap_or_else(|e| e.into_inner())));
+            self.since.set(Instant::now());
+        }
+    }
+
+    /// Between two pieces of work: when this turn has taken [`SLICE`], let a
+    /// step that waits go first. Everything allocated stays, and nothing may
+    /// be queued or freed on the GPU during the pause.
+    fn pause(&self) -> candle_core::Result<()> {
+        if !self.device.is_cuda() {
+            return Ok(());
+        }
+        // the work is only queued: wait for it, or its time isn't known
+        self.device.synchronize()?;
+        if self.since.get().elapsed() >= SLICE && STEPS_WAITING.load(Ordering::SeqCst) > 0 {
+            self.gate.set(None);
+            // the count falls once the step has the gate, and then taking it
+            // waits for the end of the step
+            while STEPS_WAITING.load(Ordering::SeqCst) > 0 {
+                std::thread::sleep(Duration::from_micros(50));
+            }
+            self.take();
+        }
+        Ok(())
+    }
 }
 
 /// The file being loaded.
@@ -543,15 +599,13 @@ impl Vision {
     }
 
     /// Run `f`, which does all its device work and frees what it uploaded,
-    /// without any owned decode step running at the same time.
-    fn on_device<T>(&self, f: impl FnOnce() -> candle_core::Result<T>) -> Result<T> {
-        if !self.device.is_cuda() {
-            return f().map_err(err);
-        }
-        let _gate = GATE.read().unwrap_or_else(|e| e.into_inner());
-        let result = f();
+    /// without any owned decode step running at the same time, except where
+    /// it calls [`Turn::pause`].
+    fn on_device<T>(&self, f: impl FnOnce(&Turn) -> candle_core::Result<T>) -> Result<T> {
+        let turn = Turn::start(&self.device);
+        let result = f(&turn);
         // wait, so what was freed is free before the next one allocates
-        let waited = self.device.synchronize();
+        let waited = turn.pause();
         let value = result.map_err(err)?;
         waited.map_err(err)?;
         Ok(value)
@@ -579,14 +633,15 @@ impl Vision {
         block: &Block,
         x: Tensor,
         patches: &Patches,
+        turn: &Turn,
     ) -> candle_core::Result<Tensor> {
         // moved into the sums, so each old `x` is freed as soon as it can be
-        let attended = self.attention(block, &x, patches)?;
+        let attended = self.attention(block, &x, patches, turn)?;
         let x = (x + attended)?;
         let normed = block.ln2.upload(&self.device, self.eps)?.forward(&x)?;
         let up = block.up.upload(&self.device)?;
         let down = block.down.upload(&self.device)?;
-        let mlp = in_chunks(&normed, CHUNK_ROWS, 0, |_, rows| {
+        let mlp = in_chunks(turn, &normed, CHUNK_ROWS, 0, |_, rows| {
             down.forward(&up.forward(rows)?.gelu()?)
         })?;
         x + mlp
@@ -597,6 +652,7 @@ impl Vision {
         block: &Block,
         x: &Tensor,
         patches: &Patches,
+        turn: &Turn,
     ) -> candle_core::Result<Tensor> {
         let device = &self.device;
         let (n, _) = x.dims2()?;
@@ -632,9 +688,11 @@ impl Vision {
             rotated.reshape((rows, heads * head_dim))
         };
 
-        let values = in_chunks(&normed, CHUNK_ROWS, 1, |_, rows| split(v.forward(rows)?))?;
+        let values = in_chunks(turn, &normed, CHUNK_ROWS, 1, |_, rows| {
+            split(v.forward(rows)?)
+        })?;
         // `[heads, head_dim, patches]`
-        let keys_t = in_chunks(&normed, CHUNK_ROWS, 1, |start, rows| {
+        let keys_t = in_chunks(turn, &normed, CHUNK_ROWS, 1, |start, rows| {
             split(rotate(k.forward(rows)?, start)?)
         })?
         .transpose(1, 2)?
@@ -643,7 +701,7 @@ impl Vision {
         // as many query rows at once as keep the scores small
         let rows = (SCORE_BYTES / (heads * n * 4)).clamp(1, CHUNK_ROWS);
         let scale = 1.0 / (head_dim as f64).sqrt();
-        in_chunks(&normed, rows, 0, |start, rows| {
+        in_chunks(turn, &normed, rows, 0, |start, rows| {
             let queries = split((rotate(q.forward(rows)?, start)? * scale)?)?;
             let weights = candle_nn::ops::softmax_last_dim(&queries.matmul(&keys_t)?)?;
             let attended = weights
@@ -673,15 +731,15 @@ impl Vision {
         mut see: impl FnMut(usize, &Tensor) -> candle_core::Result<()>,
     ) -> Result<Vec<f32>> {
         let patches = self.patches(picture).map_err(err)?;
-        let mut x = self.on_device(|| self.embed(&patches))?;
+        let mut x = self.on_device(|_| self.embed(&patches))?;
         for (i, block) in self.blocks.iter().enumerate() {
-            x = self.on_device(|| {
-                let y = self.run_block(block, x, &patches)?;
+            x = self.on_device(|turn| {
+                let y = self.run_block(block, x, &patches, turn)?;
                 see(i, &y)?;
                 Ok(y)
             })?;
         }
-        self.on_device(|| self.merge(x)?.flatten_all()?.to_vec1())
+        self.on_device(|_| self.merge(x)?.flatten_all()?.to_vec1())
     }
 
     /// For the golden tests: the pass with what lies between.
@@ -786,8 +844,9 @@ pub fn token_limit(params: &Params) -> usize {
 }
 
 /// `f` on `x`'s rows, `rows` at a time (with the first row's index), the
-/// results joined along `dim`.
+/// results joined along `dim`. Replies' steps may run between the chunks.
 fn in_chunks(
+    turn: &Turn,
     x: &Tensor,
     rows: usize,
     dim: usize,
@@ -796,7 +855,11 @@ fn in_chunks(
     let n = x.dim(0)?;
     let parts = (0..n)
         .step_by(rows)
-        .map(|start| f(start, &x.narrow(0, start, rows.min(n - start))?))
+        .map(|start| {
+            let part = f(start, &x.narrow(0, start, rows.min(n - start))?)?;
+            turn.pause()?;
+            Ok(part)
+        })
         .collect::<candle_core::Result<Vec<_>>>()?;
     Tensor::cat(&parts, dim)
 }

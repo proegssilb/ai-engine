@@ -1151,6 +1151,23 @@ fn moe_block(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Box<dyn Block>
 /// then the owned state's mutex.
 pub(crate) static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+/// How many owned steps wait for [`GATE`]. The lock isn't fair: a thread that
+/// gives it up and asks again at once mostly gets it before one that was
+/// waiting. Long work that shares the gate (encoding a picture) looks here
+/// and lets a waiting step go first.
+pub(crate) static STEPS_WAITING: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Take [`GATE`] for an owned step.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn gate_for_step() -> std::sync::RwLockWriteGuard<'static, ()> {
+    use std::sync::atomic::Ordering::SeqCst;
+    STEPS_WAITING.fetch_add(1, SeqCst);
+    let gate = GATE.write().unwrap_or_else(|e| e.into_inner());
+    STEPS_WAITING.fetch_sub(1, SeqCst);
+    gate
+}
+
 impl Weights {
     #[allow(clippy::too_many_arguments)]
     pub fn load(

@@ -402,7 +402,8 @@ fn full_size_tower() -> PathBuf {
 ///   --test vision timing -- --ignored --nocapture
 /// ```
 ///
-/// All are optional: without `AIE_MMPROJ` a full-size tower of random weights
+/// All are optional, but a real `AIE_MMPROJ` needs its own `AIE_MODEL` (their
+/// widths must match). Without `AIE_MMPROJ` a full-size tower of random weights
 /// is written to the temporary directory (with tiny-qwen4 as the text model),
 /// and without `AIE_IMAGE` the picture is 1024x1024 noise.
 #[test]

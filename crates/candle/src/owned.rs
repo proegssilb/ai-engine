@@ -200,7 +200,7 @@ impl Owned {
             return Ok(None);
         }
         // declared first, so dropped last
-        let _gate = super::GATE.write().unwrap_or_else(|e| e.into_inner());
+        let _gate = super::gate_for_step();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.resolve(&mut state, w);
         let State::On(exec) = &mut *state else {
