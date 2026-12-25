@@ -217,7 +217,9 @@ launches (23 per layer, 3 for the head), two uploads, one replay and one
 read-back of the logits. Everything else (prefill, batches, other models,
 anything the gate refuses) takes the candle path unchanged, and the KV pool
 and sequence bookkeeping are shared, so a sequence may switch between the
-two mid-way. It logs once to stderr whether it is on and, if not, why.
+two mid-way. Qwen 4 (`qwen4exp`) also runs here, and in a batch each of its
+sequences that adds one token takes an owned step in turn, so several replies
+share the speed of one. It logs once to stderr whether it is on and, if not, why.
 
 Per token the host dequantizes the embedding row (as before), computes the
 rotation row, and uploads `[embedding | cos | sin]` and `[slot, len, rows]`

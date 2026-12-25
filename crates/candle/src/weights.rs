@@ -1919,22 +1919,77 @@ impl Weights {
         spans: &[Span],
         row: usize,
     ) -> Result<Vec<Option<Vec<f32>>>> {
-        let c = &self.cfg;
         for w in work.iter_mut() {
             pool.ensure_state(w.kv)?;
         }
-        // one sequence adding one token, on a GPU that holds the whole model:
-        // the owned decode path, when it is on (it turns itself off for a
-        // model with a block it has no step for, and says so)
         #[cfg(feature = "cuda")]
-        if let [one] = work
-            && let [token] = one.tokens
-            && let Some(out) = self
-                .owned
-                .try_step(self, pool, one.kv, *token, one.want_logits)?
         {
-            return Ok(vec![out]);
+            let mut out = self.owned_steps(pool, work)?;
+            // (most steps: all of the batch, or none of it)
+            if out.iter().all(Option::is_some) {
+                return Ok(out.into_iter().flatten().collect());
+            }
+            if out.iter().any(Option::is_some) {
+                // the others, as a batch of their own
+                let mut rest = Vec::new();
+                let mut rest_spans = Vec::new();
+                let mut rest_rows = 0;
+                for ((w, span), done) in work.iter_mut().zip(spans).zip(&out) {
+                    if done.is_none() {
+                        rest.push(SeqWork {
+                            kv: &mut *w.kv,
+                            tokens: w.tokens,
+                            want_logits: w.want_logits,
+                        });
+                        rest_spans.push(Span {
+                            row: rest_rows,
+                            ..*span
+                        });
+                        rest_rows += span.n;
+                    }
+                }
+                let logits = self.run_candle_step(pool, &mut rest, &rest_spans, rest_rows)?;
+                for (slot, l) in out.iter_mut().filter(|o| o.is_none()).zip(logits) {
+                    *slot = Some(l);
+                }
+                return Ok(out.into_iter().flatten().collect());
+            }
         }
+        self.run_candle_step(pool, work, spans, row)
+    }
+
+    /// Run the sequences of `work` that add one token on the owned decode
+    /// path, when it is on, one after the other: `Some(logits)` for each that
+    /// ran, `None` for those left to the candle path.
+    ///
+    /// In a batch only for `qwen4exp`. Its candle path attends each sequence
+    /// by itself anyway, to all of its keys and with host round trips in every
+    /// layer, which on a long context takes many times an owned step. Other
+    /// models' batches have a batched decode attention there.
+    #[cfg(feature = "cuda")]
+    fn owned_steps(
+        &self,
+        pool: &BlockPool,
+        work: &mut [SeqWork],
+    ) -> Result<Vec<Option<Option<Vec<f32>>>>> {
+        let apart = work.len() == 1 || self.cfg.arch == Arch::Qwen4Exp;
+        work.iter_mut()
+            .map(|w| match w.tokens {
+                [token] if apart => self.owned.try_step(self, pool, w.kv, *token, w.want_logits),
+                _ => Ok(None),
+            })
+            .collect()
+    }
+
+    /// [`run_step`](Self::run_step) on candle's path, as one batch.
+    fn run_candle_step(
+        &self,
+        pool: &mut BlockPool,
+        work: &mut [SeqWork],
+        spans: &[Span],
+        row: usize,
+    ) -> Result<Vec<Option<Vec<f32>>>> {
+        let c = &self.cfg;
         // the candle path: shared with other forward passes, never with an
         // owned step (which captures on the same stream)
         let _gate = GATE.read().unwrap_or_else(|e| e.into_inner());

@@ -18,10 +18,12 @@
 //! keys, one graph per bucket.
 //!
 //! Active only when `AIE_OWNED_DECODE=1`, on one GPU with every layer and
-//! expert resident, for batches of one sequence adding one token, and for
+//! expert resident, for a sequence adding one token, and for
 //! a Qwen 3 MoE or `qwen4exp` model (the latter's parts are in
 //! `owned_qwen4.rs`: recurrent state, sparse attention, PLE); every other
-//! step is the candle path, unchanged. What
+//! step is the candle path, unchanged. In a batch, the sequences of a
+//! `qwen4exp` model that add one token run here one after the other; a batch
+//! of a Qwen 3 MoE model is candle's. What
 //! is launched, and in which order, is `crate::owned_steps`' list; a model
 //! with a block that has no step there is off, with the reason printed. The
 //! KV pool and the sequence's bookkeeping stay the source of truth: this

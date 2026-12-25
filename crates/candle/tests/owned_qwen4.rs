@@ -386,7 +386,7 @@ mod rule {
 mod gpu {
     use super::*;
     use aie_candle::{
-        Place, Placement, owned_decode_steps, owned_graph_replays, set_decode_reference,
+        BatchSeq, Place, Placement, owned_decode_steps, owned_graph_replays, set_decode_reference,
         set_owned_decode, set_owned_graphs,
     };
     use bitexact::{Path, Strict, batch, first_divergence, gpu_and_driver, restart};
@@ -484,6 +484,73 @@ mod gpu {
             want.len(),
             goldens::Tol::new(1e-3, 5e-3),
         );
+    }
+
+    /// Two sequences decoding in one step, then beside a third one's prompt
+    /// chunk: each takes owned steps, with the bits it has when it runs alone.
+    #[test]
+    fn owned_qwen4_sequences_of_a_batch_match_each_alone() {
+        let _serial = serial();
+        if candle_core::Device::new_cuda(0).is_err() {
+            eprintln!("no CUDA device: skipped");
+            return;
+        }
+        let path = synthetic(true);
+        let _remove = Remove(path.clone());
+        let model = load_gpu(&path);
+        set_owned_decode(Some(true));
+        const STEPS: usize = 24;
+        // the lengths: in different buckets, the second past the length at
+        // which the indexer drops blocks, the first crossing a bucket
+        let prompts: [Vec<_>; 2] = [
+            (0..250).map(token).collect(),
+            (0..400).map(|i| token(i + 3)).collect(),
+        ];
+        let next = |which: usize, at: usize| [token(at + 7 * which + 1)];
+        let alone: Vec<Vec<Vec<f32>>> = prompts
+            .iter()
+            .enumerate()
+            .map(|(which, prompt)| {
+                let mut s = model.new_session(KEYS as u32);
+                model.forward_logits(&mut s, prompt).unwrap();
+                (0..STEPS)
+                    .map(|at| model.forward_logits(&mut s, &next(which, at)).unwrap())
+                    .collect()
+            })
+            .collect();
+
+        let mut pool = model.new_batch_pool(4 * KEYS).unwrap();
+        let [mut a, mut b, mut c] = <[BatchSeq; 3]>::default();
+        for (seq, prompt) in [(&mut a, &prompts[0]), (&mut b, &prompts[1])] {
+            model
+                .forward_batch_logits(&mut pool, &mut [(seq, prompt.as_slice(), false)])
+                .unwrap();
+        }
+        let chunk: Vec<_> = (0..16).map(token).collect();
+        let before = owned_decode_steps();
+        for at in 0..STEPS {
+            let (ta, tb) = (next(0, at), next(1, at));
+            let mut work = vec![(&mut a, &ta[..], true), (&mut b, &tb[..], true)];
+            // between the two, so that the order of the results is tested
+            let mixed = at >= STEPS / 2;
+            if mixed {
+                work.insert(1, (&mut c, chunk.as_slice(), true));
+            }
+            let mut out = model.forward_batch_logits(&mut pool, &mut work).unwrap();
+            if mixed {
+                let third = out.remove(1).expect("logits of the prompt chunk");
+                assert!(third.iter().all(|v| v.is_finite()));
+            }
+            for (which, got) in out.into_iter().enumerate() {
+                assert!(
+                    got.as_ref() == alone[which].get(at),
+                    "sequence {which}, step {at}: not the bits it has alone"
+                );
+            }
+        }
+        let steps = owned_decode_steps() - before;
+        set_owned_decode(None);
+        assert_eq!(steps, 2 * STEPS as u64, "every decode step is an owned one");
     }
 
     #[test]
