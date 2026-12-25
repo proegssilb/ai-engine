@@ -112,6 +112,18 @@ the streams, then `attn_hc` mixes, the mixer runs, its output is injected back
 (`out = streams + mixer_out * inject_w`), then `mlp_hc` and the MoE the same
 way.
 
+## Image input
+
+`make_tiny_vision.py` makes a tiny vision tower (2 blocks, width 32, patches
+of 4 pixels, a 4x4 position grid), which `convert_tiny.py --mmproj` turns into
+`tiny-qwen4-mmproj.gguf`, and writes `tiny-qwen4-vision.goldens.safetensors`:
+for pictures `0`, `1`, `2`, the pixels (`N.rgb`), the preprocessed patches
+(`N.pixel_values`), each block's output (`N.block.I`) and the merged result
+(`N.out`). Compared by `crates/candle/tests/vision.rs`.
+
+`dump_image_goldens.py` writes what transformers' image processor does
+(`smart_resize` sizes and resized pictures) into `crates/image/tests/data/`.
+
 ## Checks
 
 transformers' cached prefill-plus-decode logits are compared with an uncached

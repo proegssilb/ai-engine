@@ -29,6 +29,11 @@ mkdir -p "$out" "$work"
 "$py" "$here/dump_goldens.py" qwen3 "$work/tiny-qwen3" "$out/tiny-qwen3.goldens.safetensors"
 "$py" "$here/dump_goldens.py" qwen4 "$work/tiny-qwen4" "$out/tiny-qwen4.goldens.safetensors"
 
+# image input: the vision tower, and what the image processor does
+"$py" "$here/make_tiny_vision.py" "$work/tiny-qwen4-vision" "$out/tiny-qwen4-vision.goldens.safetensors"
+"$py" "$here/convert_tiny.py" "$work/tiny-qwen4-vision" "$out/tiny-qwen4-mmproj.gguf" --mmproj
+"$py" "$here/dump_image_goldens.py" "$root/crates/image/tests/data"
+
 chmod 644 "$out"/*
 ls -l "$out"
 for f in "$out"/*; do
