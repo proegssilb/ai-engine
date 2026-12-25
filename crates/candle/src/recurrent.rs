@@ -766,6 +766,47 @@ mod tests {
     }
 
     #[test]
+    fn a_sequence_cut_back_forgets_the_images_past_the_cut() {
+        let mut pool = pool();
+        let mut a = SeqKv::new();
+        a.images.set_input(vec![aie_backend::ImageSpan {
+            start: 3,
+            rows: 2,
+            cols: 2,
+            id: [1; 32],
+            embeddings: vec![0.0; 4].into(),
+        }]);
+        // whether it still holds the image: the position of a later token
+        let held = |a: &SeqKv| a.images.position(8) == [6; 3];
+        let feed = |pool: &mut BlockPool, a: &mut SeqKv, n: usize| {
+            a.images.advance(a.len() + n);
+            toy_step(pool, &mut [(a, vec![1.0; n])]);
+        };
+        feed(&mut pool, &mut a, 2);
+        pool.snapshot(&mut a).unwrap();
+        feed(&mut pool, &mut a, 3);
+        pool.snapshot(&mut a).unwrap();
+        feed(&mut pool, &mut a, 3);
+        assert!(held(&a));
+        // back to a snapshot inside it, after a failed step and by truncating
+        assert_eq!(pool.roll_back_dirty(&mut a, 7), 5);
+        assert!(held(&a));
+        assert_eq!(pool.truncate(&mut a, 4), 2);
+        assert!(!held(&a));
+        feed(&mut pool, &mut a, 3);
+        assert!(held(&a));
+        // a failed step with no snapshot to go back to empties the sequence
+        assert_eq!(pool.truncate(&mut a, 1), 0);
+        assert!(!held(&a));
+        feed(&mut pool, &mut a, 5);
+        assert_eq!(pool.roll_back_dirty(&mut a, 4), 0);
+        assert!(!held(&a));
+        feed(&mut pool, &mut a, 5);
+        pool.release(&mut a);
+        assert!(!held(&a));
+    }
+
+    #[test]
     fn without_state_rolling_back_is_truncating() {
         let cpu = Device::Cpu;
         let mut pool = BlockPool::new(8, BLOCK_SIZE, 1, 1, &[&cpu]).unwrap();

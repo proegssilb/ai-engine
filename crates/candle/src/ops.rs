@@ -86,13 +86,47 @@ pub fn rope_row(
     scale: f32,
     freq_factors: Option<&[f32]>,
 ) -> (Vec<f32>, Vec<f32>) {
+    angles(head_dim, base, scale, freq_factors, |_| position)
+}
+
+/// [`rope_row`] for M-RoPE: `position` is `[t, h, w]`, and each pair of values
+/// turns by one of the three. They are interleaved, as transformers'
+/// `recomposition_frequencies`: of the first `3 * sections[1]` pairs, pairs 1,
+/// 4, 7, ... use `h`; of the first `3 * sections[2]`, pairs 2, 5, 8, ... use
+/// `w`; all others use `t`. Where the three are equal (text) this is
+/// [`rope_row`].
+pub fn mrope_row(
+    position: [usize; 3],
+    head_dim: usize,
+    base: f32,
+    scale: f32,
+    sections: [usize; 4],
+) -> (Vec<f32>, Vec<f32>) {
+    angles(head_dim, base, scale, None, |i| {
+        let axis = i % 3;
+        if i < 3 * sections[axis] {
+            position[axis]
+        } else {
+            position[0]
+        }
+    })
+}
+
+/// The cosines and sines of each pair `i` turned as at `position(i)`.
+fn angles(
+    head_dim: usize,
+    base: f32,
+    scale: f32,
+    freq_factors: Option<&[f32]>,
+    position: impl Fn(usize) -> usize,
+) -> (Vec<f32>, Vec<f32>) {
     let half = head_dim / 2;
     let mut cos = Vec::with_capacity(half);
     let mut sin = Vec::with_capacity(half);
     for i in 0..half {
         let freq = f64::from(base).powf(-2.0 * i as f64 / head_dim as f64);
         let factor = freq_factors.map_or(1.0, |f| f64::from(f[i]));
-        let angle = position as f64 * freq / factor * f64::from(scale);
+        let angle = position(i) as f64 * freq / factor * f64::from(scale);
         cos.push(angle.cos() as f32);
         sin.push(angle.sin() as f32);
     }
@@ -117,12 +151,38 @@ pub fn rope_tables_at(
     freq_factors: Option<&[f32]>,
     device: &Device,
 ) -> Result<(Tensor, Tensor)> {
-    let n = positions.len();
+    let rows = positions
+        .iter()
+        .map(|&p| rope_row(p, head_dim, base, scale, freq_factors));
+    tables_of(rows, head_dim, device)
+}
+
+/// [`rope_tables_at`] for M-RoPE: a `[t, h, w]` per row, see [`mrope_row`].
+pub fn mrope_tables_at(
+    positions: &[[usize; 3]],
+    head_dim: usize,
+    base: f32,
+    scale: f32,
+    sections: [usize; 4],
+    device: &Device,
+) -> Result<(Tensor, Tensor)> {
+    let rows = positions
+        .iter()
+        .map(|&p| mrope_row(p, head_dim, base, scale, sections));
+    tables_of(rows, head_dim, device)
+}
+
+/// The rows of cosines and sines as two tensors.
+fn tables_of(
+    rows: impl ExactSizeIterator<Item = (Vec<f32>, Vec<f32>)>,
+    head_dim: usize,
+    device: &Device,
+) -> Result<(Tensor, Tensor)> {
+    let n = rows.len();
     let half = head_dim / 2;
     let mut cos = Vec::with_capacity(n * half);
     let mut sin = Vec::with_capacity(n * half);
-    for &p in positions {
-        let (c, s) = rope_row(p, head_dim, base, scale, freq_factors);
+    for (c, s) in rows {
         cos.extend(c);
         sin.extend(s);
     }
@@ -258,4 +318,70 @@ pub fn decode_mask(
         (lens.len(), 1, 1, 1, max_len),
         device,
     )?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bits(row: (Vec<f32>, Vec<f32>)) -> Vec<u32> {
+        row.0.iter().chain(&row.1).map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn mrope_of_a_text_position_is_the_plain_rotation_bit_for_bit() {
+        for (dim, sections) in [(4, [2, 1, 1, 0]), (64, [11, 11, 10, 0]), (16, [0; 4])] {
+            for p in [0, 1, 17, 4095, 262_143] {
+                assert_eq!(
+                    bits(mrope_row([p; 3], dim, 1e7, 1.0, sections)),
+                    bits(rope_row(p, dim, 1e7, 1.0, None)),
+                );
+            }
+        }
+    }
+
+    /// The production model's sizes against transformers' rotary embedding,
+    /// for pictures' positions (the tiny model turns too few pairs to use
+    /// the width).
+    #[test]
+    fn mrope_matches_transformers() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/goldens/tiny-qwen4-image.goldens.safetensors");
+        let g = candle_core::safetensors::load(path, &Device::Cpu).unwrap();
+        let positions = g["rope.positions"].to_vec2::<i64>().unwrap();
+        let positions: Vec<[usize; 3]> = positions
+            .iter()
+            .map(|p| [p[0] as usize, p[1] as usize, p[2] as usize])
+            .collect();
+        let (cos, sin) =
+            mrope_tables_at(&positions, 64, 1e7, 1.0, [11, 11, 10, 0], &Device::Cpu).unwrap();
+        for (ours, name) in [(cos, "rope.cos"), (sin, "rope.sin")] {
+            let diff = (ours - &g[name]).unwrap().abs().unwrap();
+            let worst = diff
+                .flatten_all()
+                .unwrap()
+                .max(0)
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap();
+            // transformers computes the angles in f32, we in f64
+            eprintln!("{name}: largest abs diff {worst:.3e}");
+            assert!(worst < 2e-4, "{name}: {worst}");
+        }
+    }
+
+    #[test]
+    fn mrope_takes_each_pair_from_its_axis() {
+        let (dim, sections) = (64, [11, 11, 10, 0]);
+        let got = mrope_row([100, 200, 300], dim, 1e7, 1.0, sections);
+        let [t, h, w] = [100, 200, 300].map(|p| rope_row(p, dim, 1e7, 1.0, None));
+        for i in 0..dim / 2 {
+            let from = match i % 3 {
+                1 => &h,
+                2 if i < 30 => &w,
+                _ => &t,
+            };
+            assert_eq!((got.0[i], got.1[i]), (from.0[i], from.1[i]), "pair {i}");
+        }
+    }
 }

@@ -943,6 +943,7 @@ fn load_qwen4_layer(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Layer> 
             head_dim: c.head_dim,
             compress_ratio: q.compress_ratios[il],
             rope_dim: q.rope_dim,
+            rope_sections: q.rope_sections,
             rope_base: c.rope_base,
             rope_scale: c.rope_scale,
             rms_eps: c.rms_eps,
@@ -1866,6 +1867,10 @@ impl Weights {
                 return Err(e.into());
             }
         }
+        // the positions below depend on the images the new tokens start
+        for (w, span) in work.iter_mut().zip(&spans) {
+            w.kv.images.advance(span.start + span.n);
+        }
         // from here a step can fail with the sequences half changed (their
         // lengths, the pool's blocks, the recurrent state some layers have
         // already stored): put them back, see `roll_back_failed_step`
@@ -1999,6 +2004,23 @@ impl Weights {
         if let Some(s) = c.embed_scale {
             h = (h * f64::from(s))?;
         }
+        // an image's rows take its embeddings (PLE still reads their token
+        // ids, the placeholder's, as transformers and llama.cpp do)
+        for (w, span) in work.iter().zip(spans) {
+            let rows = h.narrow(0, span.row, span.n)?;
+            if let Some(rows) = w.kv.images.splice(span.start, &rows)? {
+                let mut parts = Vec::new();
+                if span.row > 0 {
+                    parts.push(h.narrow(0, 0, span.row)?);
+                }
+                parts.push(rows);
+                let end = span.row + span.n;
+                if end < row {
+                    parts.push(h.narrow(0, end, row - end)?);
+                }
+                h = Tensor::cat(&parts, 0)?;
+            }
+        }
         h = self.residual.start(h)?;
         // where `h` is now
         let mut at = self.embd_place;
@@ -2109,6 +2131,7 @@ impl Weights {
         }
         let start = seq.len();
         pool.reserve(seq, start + n)?;
+        seq.images.advance(start + n);
         pool.ensure_state(seq)?;
         let _gate = GATE.read().unwrap_or_else(|e| e.into_inner());
         let home = self.homes[layer];

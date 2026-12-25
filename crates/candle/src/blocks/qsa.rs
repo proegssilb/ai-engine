@@ -55,6 +55,8 @@ pub(crate) struct Qsa {
     /// How many leading values of a head are rotated (the rest pass
     /// through), for the attention and for the indexer alike.
     pub(crate) rope_dim: usize,
+    /// How M-RoPE shares the rotated pairs among time, height and width.
+    pub(crate) rope_sections: [usize; 4],
     pub(crate) rope_base: f32,
     pub(crate) rope_scale: f32,
     pub(crate) rms_eps: f32,
@@ -82,22 +84,19 @@ impl Qsa {
         self.record.last.lock().ok()?.clone()
     }
 
-    /// The model's text-only rotation of the first `rope_dim` values of
-    /// each head of `x`, `(1, heads, n, d)`, for tokens at `positions`.
-    ///
-    /// Qwen4's M-RoPE gives each frequency to the time, height or width
-    /// position id; for text all three are the token's position, so it is a
-    /// plain rotation of pairs `(x[i], x[i + rope_dim / 2])`. The values past
-    /// `rope_dim` are left alone.
-    fn rotate(&self, x: &Tensor, positions: &[usize]) -> Result<Tensor> {
+    /// The model's rotation (M-RoPE) of the first `rope_dim` values of each
+    /// head of `x`, `(1, heads, n, d)`, for tokens at `positions`, each
+    /// `[t, h, w]` (see `Images::position`): a rotation of pairs `(x[i], x[i +
+    /// rope_dim / 2])`. The values past `rope_dim` are left alone.
+    fn rotate(&self, x: &Tensor, positions: &[[usize; 3]]) -> Result<Tensor> {
         let d = x.dim(3)?;
         let rot = self.rope_dim.min(d);
-        let (cos, sin) = ops::rope_tables_at(
+        let (cos, sin) = ops::mrope_tables_at(
             positions,
             rot,
             self.rope_base,
             self.rope_scale,
-            None,
+            self.rope_sections,
             x.device(),
         )?;
         let head = x.narrow(3, 0, rot)?.contiguous()?;
@@ -111,18 +110,20 @@ impl Qsa {
 
     /// The indexer's pooled keys of some complete blocks, `(n, key_length)`,
     /// from their tokens' raw keys, `(n * ratio, key_length)`; `first` is
-    /// the first block's number. A block's key is the mean of its raw keys,
+    /// the first block's number in `seq`. A block's key is the mean of its raw keys,
     /// normed, then rotated to the position of the block's first token, and
     /// rounded to f16: llama.cpp keeps the pooled keys (like the raw ones) in
     /// an f16 cache. So does the pool, and a block is pooled once, by the
     /// step that completes it.
-    fn pool_keys(&self, raw: &Tensor, first: usize) -> Result<Tensor> {
+    fn pool_keys(&self, raw: &Tensor, seq: &SeqKv, first: usize) -> Result<Tensor> {
         let ratio = self.compress_ratio;
         let n_blocks = raw.dim(0)? / ratio;
         let ix = &self.indexer;
         let mean = (raw.reshape((n_blocks, ratio, ix.head_dim))?.sum(1)? / ratio as f64)?;
         let normed = ops::rms_norm(&mean, &ix.k_norm, self.rms_eps)?;
-        let firsts: Vec<usize> = (first..first + n_blocks).map(|b| b * ratio).collect();
+        let firsts: Vec<[usize; 3]> = (first..first + n_blocks)
+            .map(|b| seq.images.position(b * ratio))
+            .collect();
         // (n_blocks, d) -> (1, 1, n_blocks, d)
         let rotated = self.rotate(&normed.reshape((1, 1, n_blocks, ix.head_dim))?, &firsts)?;
         ops::round_f16(&rotated.reshape((n_blocks, ix.head_dim))?)
@@ -255,18 +256,18 @@ impl Qsa {
         let dense = qsa_dense_keys(ratio, ix.top_k);
         let index_rot = self.rope_dim.min(ix.head_dim);
         // one row per token, each at its sequence's position
-        let mut positions = vec![0usize; q.dim(0)?];
-        for span in cx.spans {
-            positions[span.row] = span.start;
+        let mut positions = vec![[0; 3]; q.dim(0)?];
+        for (span, w) in cx.spans.iter().zip(cx.work.iter()) {
+            positions[span.row] = w.kv.images.position(span.start);
         }
         let rotate = |x: &Tensor| -> Result<Tensor> {
             let rot = self.rope_dim.min(x.dim(2)?);
-            let (cos, sin) = ops::rope_tables_at(
+            let (cos, sin) = ops::mrope_tables_at(
                 &positions,
                 rot,
                 self.rope_base,
                 self.rope_scale,
-                None,
+                self.rope_sections,
                 &device,
             )?;
             ran(fused::rope_partial(&x.contiguous()?, &cos, &sin, rot)?)
@@ -305,7 +306,13 @@ impl Qsa {
                 step.resize(2 + ratio, slot);
             }
             let step = Tensor::from_vec(step, 2 + ratio, &device)?;
-            let (cos, sin) = ops::rope_row(first, index_rot, self.rope_base, self.rope_scale, None);
+            let (cos, sin) = ops::mrope_row(
+                w.kv.images.position(first),
+                index_rot,
+                self.rope_base,
+                self.rope_scale,
+                self.rope_sections,
+            );
             let cos = Tensor::from_vec(cos, index_rot / 2, &device)?;
             let sin = Tensor::from_vec(sin, index_rot / 2, &device)?;
             let key = raw_k.narrow(0, row, 1)?.flatten_all()?.contiguous()?;
@@ -688,7 +695,8 @@ impl Block for Qsa {
         let mut outs = Vec::with_capacity(cx.spans.len());
         for (span, w) in cx.spans.iter().zip(cx.work.iter_mut()) {
             let (start, n, total) = (span.start, span.n, span.start + span.n);
-            let positions: Vec<usize> = (start..total).collect();
+            let positions: Vec<[usize; 3]> =
+                (start..total).map(|i| w.kv.images.position(i)).collect();
             let part = |t: &Tensor, dim: usize| t.narrow(dim, span.row, n);
             let qs = self.rotate(&part(&q, 2)?, &positions)?;
             let ks = self.rotate(&part(&k, 2)?, &positions)?;
@@ -710,7 +718,7 @@ impl Block for Qsa {
                 let raw = cx
                     .pool
                     .gather_aux_range(il, w.kv, done * ratio, complete * ratio)?;
-                let new = self.pool_keys(&raw, done)?;
+                let new = self.pool_keys(&raw, w.kv, done)?;
                 for b in done..complete {
                     let row = new.narrow(0, b - done, 1)?;
                     cx.pool.write_pooled(il, w.kv, (b + 1) * ratio - 1, &row)?;
