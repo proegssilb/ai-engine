@@ -123,8 +123,21 @@ pub fn check_prefill_chunk(n: usize) -> std::result::Result<usize, String> {
     }
 }
 
+/// Candle's errors as ours. Running out of GPU memory is told apart (the
+/// scheduler recovers from it); candle and cudarc only give it as text.
 fn err(e: impl std::fmt::Display) -> Error {
-    Error(e.to_string())
+    let what = e.to_string();
+    if what.contains("CUDA_ERROR_OUT_OF_MEMORY") || what.contains("out of memory") {
+        Error::out_of_memory(&what)
+    } else if what.contains("CUBLAS_STATUS_EXECUTION_FAILED")
+        || what.contains("CUBLAS_STATUS_ALLOC_FAILED")
+    {
+        // What cuBLAS says when it can't get memory for its workspace. If it
+        // was something else, trying again fails too, and that is limited.
+        Error::out_of_memory(&format!("{what} (cuBLAS, likely for its workspace)"))
+    } else {
+        Error(what)
+    }
 }
 
 /// Whose model code runs an architecture. See the crate docs for the
@@ -616,7 +629,8 @@ impl Model {
     /// after the last of them. See `Weights::forward_batch`. If the step fails
     /// after it started, the sequences are usable again: a model with KV caches
     /// only has them at their old lengths, one with recurrent state (qwen4exp)
-    /// has them emptied (length 0), and the caller feeds their tokens again.
+    /// has them back at their snapshot or, without one, emptied (length 0),
+    /// and the caller feeds the tokens after that again.
     ///
     /// Not a session API yet: a scheduler will own the pool and sequences.
     #[doc(hidden)]
@@ -744,6 +758,17 @@ impl Model {
             return Err(Error("blocks need the engine's own model code".into()));
         };
         w.run_head(h).map_err(err)
+    }
+
+    /// After a step ran out of GPU memory: free what a later step can make
+    /// again (the owned decode path's graphs), and wait for the GPUs, so
+    /// that memory already freed goes back to the driver's pool.
+    pub(crate) fn free_for_retry(&self) {
+        if let Engine::Own(w) = &self.engine
+            && let Err(e) = w.free_for_retry()
+        {
+            eprintln!("aie-candle: could not wait for the GPU: {e}");
+        }
     }
 
     /// Run `f` on our thread pool, if we have one.
@@ -899,6 +924,17 @@ impl BatchPool {
         self.pool.n_free()
     }
 
+    /// Test hook: make the next step fail with "out of memory" after the
+    /// model has done its work.
+    pub(crate) fn fail_next_step(&mut self) {
+        self.pool.fail_after_step = true;
+    }
+
+    /// Test hook: make the next snapshot fail.
+    pub(crate) fn fail_next_snapshot(&mut self) {
+        self.pool.fail_snapshot = true;
+    }
+
     /// Make sure `seq` has blocks for `n` positions.
     pub(crate) fn reserve(&mut self, seq: &mut BatchSeq, n: usize) -> Result<()> {
         self.pool.reserve(&mut seq.0, n).map_err(err)
@@ -928,9 +964,16 @@ impl BatchPool {
         self.pool.snapshot(&mut seq.0).map_err(err)
     }
 
+    /// The length of the longest snapshot of `seq`, 0 without any.
+    pub(crate) fn last_snapshot(&self, seq: &BatchSeq) -> usize {
+        self.pool.snapshot_lens(&seq.0).last().copied().unwrap_or(0)
+    }
+
     /// A [`snapshot`](Self::snapshot) that may fail without harm.
-    pub(crate) fn try_snapshot(&mut self, seq: &mut BatchSeq) {
-        self.pool.try_snapshot(&mut seq.0);
+    /// It takes the place of the one at length `instead_of`. Whether one was
+    /// taken.
+    pub(crate) fn try_snapshot(&mut self, seq: &mut BatchSeq, instead_of: Option<usize>) -> bool {
+        self.pool.try_snapshot(&mut seq.0, instead_of)
     }
 }
 
@@ -1103,7 +1146,7 @@ impl Session {
     /// A [`snapshot`](Self::snapshot) that may fail without harm.
     fn try_snapshot(&mut self) {
         if let Some(pool) = &mut self.pool {
-            pool.try_snapshot(&mut self.seq);
+            pool.try_snapshot(&mut self.seq, None);
         }
     }
 

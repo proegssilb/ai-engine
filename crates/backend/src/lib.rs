@@ -47,6 +47,19 @@ impl Error {
     pub fn is_kv_exhausted(&self) -> bool {
         self.0.starts_with(Self::KV_EXHAUSTED) && self.0.contains(" KV blocks ")
     }
+
+    const OUT_OF_MEMORY: &'static str = "GPU out of memory: ";
+
+    /// The GPU had no memory left; `what` is the driver's message.
+    pub fn out_of_memory(what: &str) -> Error {
+        Error(format!("{}{what}", Self::OUT_OF_MEMORY))
+    }
+
+    /// Whether this is the error of [`Error::out_of_memory`], also with
+    /// context put in front of it.
+    pub fn is_out_of_memory(&self) -> bool {
+        self.0.contains(Self::OUT_OF_MEMORY)
+    }
 }
 
 impl From<String> for Error {
@@ -336,6 +349,14 @@ mod tests {
 #[cfg(test)]
 mod error_tests {
     use super::Error;
+
+    #[test]
+    fn out_of_memory_is_recognised_behind_context() {
+        let e = Error::out_of_memory("DriverError(CUDA_ERROR_OUT_OF_MEMORY)");
+        assert!(e.is_out_of_memory());
+        assert!(Error(format!("model.gguf: {e}")).is_out_of_memory());
+        assert!(!Error("empty prompt".into()).is_out_of_memory());
+    }
 
     #[test]
     fn kv_exhausted_is_recognised() {

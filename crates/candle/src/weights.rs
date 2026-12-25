@@ -1821,7 +1821,7 @@ impl Weights {
     /// room in the pool) no sequence has changed in length. If the step
     /// fails after it started, every sequence is rolled back (see
     /// `roll_back_failed_step`): to its old length for a model with KV caches
-    /// only, to length 0 for one with recurrent state.
+    /// only, to its snapshot or length 0 for one with recurrent state.
     pub fn forward_batch(
         &self,
         pool: &mut BlockPool,
@@ -1869,7 +1869,12 @@ impl Weights {
         // from here a step can fail with the sequences half changed (their
         // lengths, the pool's blocks, the recurrent state some layers have
         // already stored): put them back, see `roll_back_failed_step`
-        let result = self.run_step(pool, work, &spans, row);
+        let mut result = self.run_step(pool, work, &spans, row);
+        if std::mem::take(&mut pool.fail_after_step) && result.is_ok() {
+            result = Err(Error::msg(
+                "DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"injected\")",
+            ));
+        }
         if result.is_err() {
             Self::roll_back_failed_step(pool, work, &spans);
         }
@@ -1883,17 +1888,26 @@ impl Weights {
     /// before the step: positions past it are rewritten by the next step. A
     /// model with recurrent state cannot: its layers store the state of the
     /// new tokens as they go, and there is no copy of the old (a copy per
-    /// step would cost the whole state of every sequence). Its sequences are
-    /// emptied instead (length 0, state dropped) and the caller feeds their
-    /// tokens again; a session does the same (`Session::keep(0)`).
+    /// step would cost the whole state of every sequence). Its sequences go
+    /// back to their snapshot, or are emptied (length 0, state dropped), and
+    /// the caller feeds the tokens after that again.
     fn roll_back_failed_step(pool: &mut BlockPool, work: &mut [SeqWork], spans: &[Span]) {
         for (w, span) in work.iter_mut().zip(spans) {
-            if pool.has_state() {
-                pool.release(w.kv);
-            } else {
-                pool.truncate(w.kv, span.start);
-            }
+            pool.roll_back_dirty(w.kv, span.start);
         }
+    }
+
+    /// See `Model::free_for_retry`.
+    pub(crate) fn free_for_retry(&self) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        self.owned.drop_graphs();
+        let _gate = GATE.read().unwrap_or_else(|e| e.into_inner());
+        let mut places: BTreeSet<Place> = self.homes.iter().copied().collect();
+        places.insert(self.out_place);
+        for p in places {
+            self.device(p).synchronize()?;
+        }
+        Ok(())
     }
 
     /// The part of [`forward_batch`](Self::forward_batch) after the room is

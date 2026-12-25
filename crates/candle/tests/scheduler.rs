@@ -800,3 +800,297 @@ fn a_dead_end_ends_the_answer_as_cut_off() {
     let g = rx.recv_timeout(WAIT).unwrap().unwrap();
     assert_eq!((g.stop, g.tokens.len()), (Stop::Length, 0));
 }
+
+// Running out of GPU memory: faked, after the model has done the step's work
+// (`Batcher::inject_oom`), on the CPU.
+
+/// A model with KV caches only, and one whose recurrent state changes what it
+/// says (so state left over from a failed step would show).
+fn oom_models() -> [(&'static str, Arc<Model>); 2] {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/goldens/tiny-qwen4.gguf");
+    let qwen4 = Model::load(&path, &LoadOptions::with_threads(2)).expect("tiny-qwen4 loads");
+    [("qwen3", load(Kind::Qwen3)), ("qwen4", qwen4)]
+}
+
+/// A constraint that depends on how many tokens it has accepted, so that
+/// advancing it twice for one token would change the output.
+#[derive(Default)]
+struct Counting(usize);
+
+impl aie_backend::Constraint for Counting {
+    fn active(&self) -> bool {
+        true
+    }
+    fn finished(&self) -> bool {
+        self.0 >= 20
+    }
+    fn allows(&mut self, t: Token) -> bool {
+        t as usize % 3 == self.0 % 3
+    }
+    fn allowed(&mut self) -> Vec<Token> {
+        (0..200).filter(|&t| self.allows(t)).collect()
+    }
+    fn accept(&mut self, _: Token) {
+        self.0 += 1;
+    }
+}
+
+/// What a session gives for `prompt`, with a [`Counting`] constraint if asked.
+fn undisturbed(model: &Arc<Model>, prompt: &[Token], max: usize, constrained: bool) -> Vec<Token> {
+    let c = constrained.then(|| Box::<Counting>::default() as Box<dyn aie_backend::Constraint>);
+    model
+        .new_session(256)
+        .generate_constrained(prompt, max, &Sampling::greedy(), c, &mut |_| true)
+        .unwrap()
+        .tokens
+}
+
+/// Request `a` is decoding when `b` arrives; the step that decodes `a` and
+/// prefills `b` runs out of memory, `n` times in a row. Both must finish as
+/// if nothing had happened.
+fn oom_between(n: u32, constrained: bool) {
+    for (name, model) in oom_models() {
+        let what = format!("{name}, {n} in a row, constrained {constrained}");
+        let engine = model.batcher(options(2, 32)).unwrap();
+        let (pa, pb) = (prompt(&model, 21, 1), prompt(&model, 90, 2));
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (seen_tx, seen_rx) = mpsc::channel::<()>();
+        let gate_rx = Mutex::new(gate_rx);
+        let request = |p: &[Token], max, hook: Option<Box<dyn FnMut(usize) + Send>>| {
+            let (tx, rx) = mpsc::channel();
+            let (seen, mut hook) = (Arc::new(Mutex::new(Vec::new())), hook);
+            let seen2 = seen.clone();
+            engine
+                .submit(Request {
+                    prompt: p.to_vec(),
+                    max_tokens: max,
+                    sampling: Sampling::greedy(),
+                    constraint: constrained
+                        .then(|| Box::<Counting>::default() as Box<dyn aie_backend::Constraint>),
+                    cache_key: None,
+                    retain: false,
+                    cancel: Arc::default(),
+                    on_token: Box::new(move |t| {
+                        seen2.lock().unwrap().push(t);
+                        if let Some(h) = &mut hook {
+                            h(seen2.lock().unwrap().len());
+                        }
+                        true
+                    }),
+                    done: Box::new(move |r| {
+                        let _ = tx.send(r);
+                    }),
+                })
+                .unwrap();
+            (seen, rx)
+        };
+        let a = request(
+            &pa,
+            24,
+            Some(Box::new(move |k| {
+                if k == 3 {
+                    seen_tx.send(()).unwrap();
+                    let _ = gate_rx.lock().unwrap().recv_timeout(WAIT);
+                }
+            })),
+        );
+        seen_rx.recv_timeout(WAIT).expect("three tokens");
+        let b = request(&pb, 9, None);
+        engine.inject_oom(n);
+        gate_tx.send(()).unwrap();
+
+        for ((seen, rx), p, max) in [(a, &pa, 24), (b, &pb, 9)] {
+            let got = rx.recv_timeout(WAIT).expect("done").expect(&what);
+            let want = undisturbed(&model, p, max, constrained);
+            assert_eq!(got.tokens, want, "{what}");
+            assert_eq!(*seen.lock().unwrap(), want, "{what}: each token once");
+            assert_eq!((got.prompt_tokens, got.reused_tokens), (p.len(), 0));
+        }
+        assert!(engine.failed().is_none(), "{what}");
+        eventually("all blocks free", || engine.stats().kv_blocks_free == 32);
+    }
+}
+
+#[test]
+fn running_out_of_memory_loses_and_repeats_no_token() {
+    let _serial = serial();
+    oom_between(1, false);
+    oom_between(1, true);
+}
+
+#[test]
+fn three_steps_out_of_memory_in_a_row_are_survived() {
+    let _serial = serial();
+    oom_between(3, false);
+}
+
+#[test]
+fn running_out_of_memory_during_prefill_recovers() {
+    let _serial = serial();
+    for (name, model) in oom_models() {
+        for step_tokens in [16, 512] {
+            let mut o = options(2, 32);
+            o.step_tokens = step_tokens;
+            let engine = model.batcher(o).unwrap();
+            let p = prompt(&model, 150, 3);
+            // the first step, and again once some of the prompt is in
+            for round in 0..2 {
+                engine.inject_oom(2);
+                let mut s = spec(p.clone(), 6);
+                s.key = Some(round);
+                let h = submit(&engine, s);
+                let got = h.wait().unwrap();
+                let want = undisturbed(&model, &p, 6, false);
+                assert_eq!(got.tokens, want, "{name}, chunks of {step_tokens}");
+                assert_eq!(*h.seen.lock().unwrap(), want);
+            }
+            // and the engine serves the next ones as usual
+            let q = prompt(&model, 30, 4);
+            let got = submit(&engine, spec(q.clone(), 8)).wait().unwrap();
+            assert_eq!(got.tokens, undisturbed(&model, &q, 8, false), "{name}");
+            assert!(engine.failed().is_none());
+        }
+    }
+}
+
+#[test]
+fn running_out_of_memory_again_and_again_kills_the_engine() {
+    let _serial = serial();
+    for (name, model) in oom_models() {
+        let engine = model.batcher(options(2, 32)).unwrap();
+        engine.inject_oom(100);
+        let (tx, rx) = mpsc::channel();
+        for i in 0..3 {
+            let r = raw(
+                &model,
+                i,
+                5,
+                Arc::default(),
+                Box::new(|_| true),
+                reporting(tx.clone()),
+            );
+            engine.submit(r).unwrap();
+        }
+        drop(tx);
+        for _ in 0..3 {
+            let e = rx.recv_timeout(WAIT).expect("done").expect_err("failed");
+            assert!(e.0.contains("engine failed"), "{name}: {e}");
+            assert!(e.is_out_of_memory(), "{name}: {e}");
+        }
+        // each had its one call: the senders are all gone
+        assert!(rx.recv_timeout(WAIT).is_err());
+        let why = engine.failed().expect("dead");
+        assert!(why.contains("CUDA_ERROR_OUT_OF_MEMORY"), "{why}");
+        assert_eq!(engine.stats().kv_blocks_free, 32);
+    }
+}
+
+#[test]
+fn a_request_can_be_cancelled_while_recovering() {
+    let _serial = serial();
+    for (name, model) in oom_models() {
+        let engine = model.batcher(options(2, 32)).unwrap();
+        let pa = prompt(&model, 20, 1);
+        // `a` decodes and `b` prefills when memory runs out; `a` goes on
+        // alone, and cancels `b` while that waits to feed again
+        let b_cancel = Arc::new(AtomicBool::new(false));
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (seen_tx, seen_rx) = mpsc::channel::<()>();
+        let gate_rx = Mutex::new(gate_rx);
+        let flag = b_cancel.clone();
+        let mut a = spec(pa.clone(), 12);
+        a.hook = Some(Box::new(move |k| {
+            if k == 2 {
+                seen_tx.send(()).unwrap();
+                let _ = gate_rx.lock().unwrap().recv_timeout(WAIT);
+            } else if k == 4 {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }));
+        let a = submit(&engine, a);
+        seen_rx.recv_timeout(WAIT).expect("two tokens");
+        let mut b = spec(prompt(&model, 100, 2), 12);
+        b.key = Some(1);
+        b.cancel = Some(b_cancel);
+        let b = submit(&engine, b);
+        engine.inject_oom(1);
+        gate_tx.send(()).unwrap();
+
+        let b = b.wait().unwrap();
+        assert_eq!((b.stop, b.tokens.len()), (Stop::Caller, 0), "{name}");
+        let a = a.wait().unwrap();
+        assert_eq!(a.tokens, undisturbed(&model, &pa, 12, false), "{name}");
+        assert!(engine.failed().is_none());
+    }
+}
+
+#[test]
+fn a_failed_snapshot_costs_nothing_but_reuse() {
+    let _serial = serial();
+    let (_, model) = oom_models()[1].clone();
+    let engine = model.batcher(options(2, 32)).unwrap();
+    let p = prompt(&model, 40, 5);
+    engine.inject_snapshot_fault();
+    let mut s = spec(p.clone(), 6);
+    s.key = Some(7);
+    let first = submit(&engine, s).wait().unwrap();
+    assert_eq!(first.tokens, undisturbed(&model, &p, 6, false));
+    let mut s = spec(p.clone(), 6);
+    s.key = Some(7);
+    let again = submit(&engine, s).wait().unwrap();
+    assert_eq!((again.reused_tokens, again.tokens), (0, first.tokens));
+}
+
+/// Every size of step from the largest down gets its try, also in the default
+/// setup (1024, 512, 256, 128, and 64 tokens).
+#[test]
+fn the_smallest_step_is_tried_before_giving_up() {
+    let _serial = serial();
+    for (name, model) in oom_models() {
+        let engine = model
+            .batcher(BatchOptions {
+                max_batch: 1,
+                kv_tokens: 1600,
+                step_tokens: 1024,
+                n_ctx: 1600,
+            })
+            .unwrap();
+        let p = prompt(&model, 1400, 5);
+        engine.inject_oom(4);
+        let got = submit(&engine, spec(p, 6)).wait();
+        assert_eq!(got.expect(name).tokens.len(), 6, "{name}");
+        assert_eq!(engine.oom_left(), 0, "{name}");
+    }
+}
+
+/// A long prompt that runs out of memory at one length: it goes on from where
+/// it was once there is memory, and is given up soon if there never is.
+#[test]
+fn a_prefill_stuck_for_memory_keeps_its_progress_and_is_given_up_soon() {
+    let _serial = serial();
+    for (name, model) in oom_models() {
+        let opts = || BatchOptions {
+            max_batch: 1,
+            kv_tokens: 1600,
+            step_tokens: 128,
+            n_ctx: 1600,
+        };
+        let p = prompt(&model, 1400, 5);
+        let engine = model.batcher(opts()).unwrap();
+        engine.inject_oom_past(1100, 3);
+        let got = submit(&engine, spec(p.clone(), 6)).wait().unwrap();
+        assert_eq!(engine.oom_left(), 0, "{name}");
+        let calm = model.batcher(opts()).unwrap();
+        let want = submit(&calm, spec(p.clone(), 6)).wait().unwrap();
+        assert_eq!(got.tokens, want.tokens, "{name}");
+
+        engine.inject_oom_past(1100, 100);
+        let mut s = spec(prompt(&model, 1400, 6), 6);
+        s.key = Some(9);
+        assert!(submit(&engine, s).wait().is_err(), "{name}");
+        assert!(engine.failed().is_some(), "{name}");
+        // once at 128, then at 64: the first, and three no further
+        assert_eq!(engine.oom_left(), 95, "{name}");
+    }
+}
