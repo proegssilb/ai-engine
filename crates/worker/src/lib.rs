@@ -80,7 +80,10 @@ pub struct Config {
     pub candle: CandleSettings,
 }
 
-pub use aie_candle::{DEFAULT_PREFILL_CHUNK, check_prefill_chunk};
+pub use aie_candle::{
+    DEFAULT_PREFILL_CHUNK, DEFAULT_REPLY_SHARE, DEFAULT_SHARED_CHUNK, check_prefill_chunk,
+    check_reply_share,
+};
 
 /// The default of `max_image_tokens`: llama.cpp's cap for this vision tower.
 pub const DEFAULT_MAX_IMAGE_TOKENS: usize = 4096;
@@ -109,6 +112,11 @@ pub struct CandleSettings {
     pub max_image_tokens: usize,
     /// The model's name, for errors that say how to fetch a vision file.
     pub model_name: String,
+    /// The same while other requests' replies are being written (never more
+    /// than `prefill_chunk_tokens`): see `aie_candle::BatchOptions`.
+    pub shared_chunk_tokens: usize,
+    /// The part of the time replies get to themselves while a prompt is read.
+    pub reply_share: f32,
 }
 
 impl Default for CandleSettings {
@@ -120,6 +128,8 @@ impl Default for CandleSettings {
             vision: None,
             max_image_tokens: DEFAULT_MAX_IMAGE_TOKENS,
             model_name: String::new(),
+            shared_chunk_tokens: DEFAULT_SHARED_CHUNK,
+            reply_share: DEFAULT_REPLY_SHARE,
         }
     }
 }

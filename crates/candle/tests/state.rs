@@ -139,6 +139,7 @@ fn the_batcher_reuses_all_but_the_last_token_of_a_prompt_sent_again() {
                 kv_tokens: 64 * B,
                 step_tokens: 8, // the prompt takes several steps
                 n_ctx: 256,
+                ..BatchOptions::default()
             })
             .unwrap();
         let p = prompt(&model, 40, 4);
@@ -184,6 +185,7 @@ fn only_a_bounded_number_of_sequences_keep_state() {
         kv_tokens: total * B,
         step_tokens: 512,
         n_ctx: 256,
+        ..BatchOptions::default()
     };
     // each short request retains one block under its own key
     let (state_model, plain_model) = (load(Kind::Qwen3, true), load(Kind::Qwen3, false));
@@ -240,6 +242,7 @@ fn engine(model: &Arc<Model>) -> Arc<Batcher> {
             kv_tokens: 96 * B,
             step_tokens: STEP,
             n_ctx: 640,
+            ..BatchOptions::default()
         })
         .unwrap()
 }

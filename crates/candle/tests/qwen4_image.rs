@@ -202,6 +202,7 @@ fn batcher(model: &Arc<Model>, step_tokens: usize) -> Arc<Batcher> {
             kv_tokens: 4096,
             step_tokens,
             n_ctx: 256,
+            ..BatchOptions::default()
         })
         .unwrap();
     engine.record_logits();

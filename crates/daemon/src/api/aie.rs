@@ -620,6 +620,7 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
             vision: r.vision.clone(),
             placement,
             n_ctx,
+            sharing: st.0.sharing(&r),
         };
         match st
             .0

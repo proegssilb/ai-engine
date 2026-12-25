@@ -399,11 +399,12 @@ mod tests {
              temperature = 0.6\ntop_k = 20\ntop_p = 0.9\nmin_p = 0\nseed = -1\n\
              stop = [\"x\"]\nrepeat_penalty = 1.1\nrepeat_last_n = -1\n\
              presence_penalty = 1.5\nfrequency_penalty = -0.5\n\
-             thinking_token_budget = 0\n",
+             thinking_token_budget = 0\nreply_share = 0.9\n\
+             shared_chunk_tokens = 256\n",
         )
         .unwrap();
         assert_eq!(all["hf.co/a/b:Q8_0"]["presence_penalty"], 1.5);
-        assert_eq!(all["hf.co/a/b:Q8_0"].len(), 11);
+        assert_eq!(all["hf.co/a/b:Q8_0"].len(), 13);
         for bad in [
             "presence_penalti = 1",
             "presence_penalty = \"1\"",
@@ -421,6 +422,11 @@ mod tests {
             "num_ctx = 4096",
             "thinking_token_budget = -1",
             "thinking_token_budget = 1.5",
+            "reply_share = 1",
+            "reply_share = -0.1",
+            "reply_share = \"half\"",
+            "shared_chunk_tokens = 63",
+            "shared_chunk_tokens = 256.5",
         ] {
             let e = parse(&format!("[model_defaults.\"local/m\"]\n{bad}")).unwrap_err();
             assert!(e.contains("local/m"), "{bad}: {e}");

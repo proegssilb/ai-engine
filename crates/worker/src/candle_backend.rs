@@ -703,6 +703,8 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
                 max_batch: cfg.context.max_batch,
                 kv_tokens: kv_tokens as usize,
                 step_tokens: chunk,
+                shared_chunk: cfg.candle.shared_chunk_tokens,
+                reply_share: cfg.candle.reply_share,
                 n_ctx,
             })
             .map_err(|e| e.to_string())?;

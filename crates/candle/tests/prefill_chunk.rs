@@ -65,6 +65,7 @@ fn batched(model: &Arc<Model>, step_tokens: usize) -> Vec<Token> {
             kv_tokens: n_ctx as usize + 16,
             step_tokens,
             n_ctx,
+            ..BatchOptions::default()
         })
         .unwrap();
     let (tx, rx) = mpsc::channel();
