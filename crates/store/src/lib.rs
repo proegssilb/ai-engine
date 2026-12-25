@@ -301,7 +301,13 @@ impl Store {
             });
         }
 
-        let vision = match hf::select_vision(&files)? {
+        // Optional: one that can't be verified doesn't stop the pull. One
+        // that fails to download does, and the next pull resumes it.
+        let vision = hf::select_vision(&files).unwrap_or_else(|e| {
+            eprintln!("{r}: ignoring the vision file: {e}");
+            None
+        });
+        let vision = match vision {
             Some(f) => {
                 let sha = f.sha256.clone().expect("select_vision() requires hashes");
                 let url = hub.file_url(&r.repo, &revision, &f.path);
@@ -380,6 +386,11 @@ impl Store {
                 size: l.size,
             });
         }
+        // as `params`: an unverifiable one is left out
+        let projector = projector.transpose().unwrap_or_else(|e| {
+            eprintln!("{r}: ignoring the vision file: {e}");
+            None
+        });
         let vision = match projector {
             Some(l) => {
                 let url = client.blob_url(r, &format!("sha256:{}", l.sha256));

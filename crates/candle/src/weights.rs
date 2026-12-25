@@ -1491,10 +1491,13 @@ impl Weights {
         &self.devices[&place]
     }
 
-    /// The device of the first layer that runs on a GPU.
-    pub(crate) fn first_gpu(&self) -> Option<&Device> {
-        let mut gpus = self.homes.iter().filter(|p| matches!(p, Place::Cuda(_)));
-        gpus.next().map(|p| self.device(*p))
+    /// The GPU of the first layer (in layer order) that runs on one: its
+    /// number and device.
+    pub(crate) fn first_gpu(&self) -> Option<(usize, &Device)> {
+        self.homes.iter().find_map(|&p| match p {
+            Place::Cuda(n) => Some((n, self.device(p))),
+            Place::Cpu => None,
+        })
     }
 
     /// `t`, which is on `from`, on `to`. A no-op when they are the same place.

@@ -784,7 +784,7 @@ impl Model {
     /// The width of an image's embeddings, for a model whose attention can
     /// place images (Qwen 4 with `rope.dimension_sections`); `None` for the
     /// others, which refuse them.
-    pub(crate) fn image_width(&self) -> Option<usize> {
+    pub fn image_width(&self) -> Option<usize> {
         let q = self.cfg.qwen4.as_ref()?;
         // as llama.cpp's `use_mrope`
         let mrope = q.rope_sections[0] > 0 && q.rope_sections[1] > 0;

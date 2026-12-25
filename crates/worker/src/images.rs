@@ -43,7 +43,13 @@ impl Tower for aie_candle::vision::Vision {
     }
 
     fn encode(&self, picture: &Prepared) -> Result<Vec<f32>, String> {
-        aie_candle::vision::Vision::encode(self, picture).map_err(|e| e.to_string())
+        aie_candle::vision::Vision::encode(self, picture).map_err(|e| {
+            if e.is_out_of_memory() {
+                format!("not enough GPU memory; try a smaller picture ({e})")
+            } else {
+                e.to_string()
+            }
+        })
     }
 }
 

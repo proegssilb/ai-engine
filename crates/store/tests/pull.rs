@@ -39,7 +39,11 @@ async fn tree(State(m): State<Arc<Mock>>) -> impl IntoResponse {
     let mut entries: Vec<serde_json::Value> = m
         .files
         .iter()
-        .map(|(p, d)| serde_json::json!({ "type": "file", "path": p, "size": d.len(), "oid": "x", "lfs": { "oid": m.hashes[p], "size": d.len() } }))
+        .map(|(p, d)| {
+            // a file without a hash is one not stored with Git LFS
+            let lfs = m.hashes.get(p).map(|h| serde_json::json!({ "oid": h, "size": d.len() }));
+            serde_json::json!({ "type": "file", "path": p, "size": d.len(), "oid": "x", "lfs": lfs })
+        })
         .collect();
     entries.push(serde_json::json!({ "type": "file", "path": "README.md", "size": 3, "oid": "y" }));
     entries.push(serde_json::json!({ "type": "directory", "path": "BF16", "size": 0, "oid": "z" }));
@@ -577,4 +581,45 @@ async fn a_model_pulled_without_its_vision_file_gets_it_later() {
     ));
     let still = store.get(&ModelRef::Hf(r)).unwrap().unwrap();
     assert_eq!((still.manifest.vision, still.vision), (None, None));
+}
+
+/// A vision file without a SHA-256 can't be verified: the model is stored
+/// without it rather than the pull failing.
+#[tokio::test]
+async fn an_unverifiable_vision_file_is_left_out() {
+    let mut mock = mock_with(&[
+        ("M-Q4_K_M.gguf", vec![1u8; 100]),
+        ("mmproj-F16.gguf", vec![2u8; 50]),
+    ]);
+    mock.hashes.remove("mmproj-F16.gguf");
+    let (base, _) = serve(mock).await;
+    let hub = Hub::new(base, None).unwrap();
+    let store = tmp_store("vision-unverifiable");
+    let pulled = store
+        .pull(&hub, &hf("hf.co/o/r"), &mut noop())
+        .await
+        .unwrap();
+    assert_eq!((pulled.manifest.vision, pulled.vision), (None, None));
+
+    // the same for a registry's layer with another kind of digest
+    let weights = vec![5u8; 70];
+    let manifest = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "layers": [
+            { "mediaType": "application/vnd.aie.model.gguf", "digest": format!("sha256:{}", sha256(&weights)), "size": weights.len() },
+            { "mediaType": "application/vnd.ollama.image.projector", "digest": format!("sha512:{}", "a".repeat(128)), "size": 4 },
+        ]
+    });
+    let mut reg = oci::Reg {
+        manifest: manifest.to_string(),
+        ..Default::default()
+    };
+    reg.blobs.insert(sha256(&weights), weights);
+    let addr = oci::serve(reg).await;
+    let ModelRef::Oci(r) = ModelRef::parse(&format!("{addr}/m/q:v1")).unwrap() else {
+        panic!()
+    };
+    let pulled = store.pull_oci(&r, &mut noop()).await.unwrap();
+    assert_eq!((pulled.manifest.vision, pulled.vision), (None, None));
 }

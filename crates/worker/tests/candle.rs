@@ -1021,7 +1021,7 @@ async fn pictures_are_refused_with_the_reason() {
             Backend::Candle,
             4096,
             Some(model.0.clone()),
-            "no image placeholder token",
+            "the text model can't take images",
         ),
     ];
     for (i, (backend, tokens, vision, why)) in cases.into_iter().enumerate() {

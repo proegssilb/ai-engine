@@ -122,10 +122,29 @@ async fn sees(d: &crate::Daemon, res: &crate::Resolved) -> Result<bool, ApiError
     if let Some(w) = loaded.iter().find(|w| w.name == res.name) {
         return Ok(w.status.vision);
     }
+    Ok(res.vision.is_some() && takes_pictures(d, &res.name)?)
+}
+
+/// Whether a model with a vision file, loaded now, would take pictures:
+/// pictures are on, and its placement is one that takes them (the candle
+/// backend, batched).
+fn takes_pictures(d: &crate::Daemon, name: &str) -> Result<bool, ApiError> {
     let candle = d
-        .saved_intent(&res.name)?
+        .saved_intent(name)?
         .is_some_and(|i| i.backend == aie_plan::Backend::Candle);
-    Ok(res.vision.is_some() && d.cfg.max_image_tokens > 0 && d.cfg.max_batch > 0 && candle)
+    Ok(d.cfg.max_image_tokens > 0 && d.cfg.max_batch > 0 && candle)
+}
+
+/// Whether a pull gave a model a vision file it didn't have (`before`, the
+/// model as stored before the pull), or another one.
+fn new_vision(before: Option<&aie_store::Model>, now: &aie_store::Manifest) -> bool {
+    // one whose file was gone counts as none
+    let had = before
+        .filter(|m| m.vision.is_some())
+        .and_then(|m| m.manifest.vision.as_ref());
+    now.vision
+        .as_ref()
+        .is_some_and(|v| had.is_none_or(|had| had.sha256 != v.sha256))
 }
 
 /// Every chat template in the file: `tokenizer.chat_template` and the named
@@ -670,6 +689,8 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
                 let _ = tx2.try_send(json!({ "status": format!("pulling {}", p.file), "digest": p.file, "total": p.total, "completed": p.done }));
             }
         };
+        // to see afterwards what the pull changed
+        let before = d.stores.list().unwrap_or_default();
         let result = match &target {
             ModelRef::Hf(h) => {
                 d.stores
@@ -689,14 +710,14 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
         };
         let _ = match result {
             Ok(m) => {
-                // a worker loaded before the model had its vision file
-                if m.vision.is_some() {
-                    let loaded = d.workers.list().await;
-                    if loaded
-                        .iter()
-                        .any(|w| w.name == m.manifest.name && !w.status.vision)
-                    {
-                        d.workers.unload(&m.manifest.name).await;
+                // A worker loaded before the model had this vision file takes
+                // it at its next load. Only an idle one is unloaded for that:
+                // a pull never cuts off a reply.
+                let name = &m.manifest.name;
+                let old = before.iter().find(|b| &b.manifest.name == name);
+                if new_vision(old, &m.manifest) && takes_pictures(&d, name).unwrap_or(false) {
+                    for w in d.workers.copies(name).await {
+                        d.workers.unload_if_idle(&w).await;
                     }
                 }
                 let _ = tx
@@ -1017,5 +1038,46 @@ mod tests {
         );
         assert_eq!((s.repeat_last_n, s.windowed), (Some(128), true));
         std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn only_a_new_or_changed_vision_file_is_taken_after_a_pull() {
+        let stored = |vision: Option<&str>| {
+            let manifest = aie_store::Manifest {
+                schema: 1,
+                name: "hf.co/o/r:Q8_0".into(),
+                source: aie_store::Source::Hf {
+                    repo: "o/r".into(),
+                    tag: "Q8_0".into(),
+                    revision: "main".into(),
+                },
+                files: Vec::new(),
+                pulled_at: 0,
+                params: Default::default(),
+                vision: vision.map(|sha| aie_store::FileEntry {
+                    path: "mmproj.gguf".into(),
+                    sha256: sha.into(),
+                    size: 1,
+                }),
+            };
+            aie_store::Model {
+                manifest,
+                path: "m.gguf".into(),
+                vision: vision.map(|_| "mmproj.gguf".into()),
+            }
+        };
+        let (none, a, b) = (stored(None), stored(Some("a")), stored(Some("b")));
+        // added, or another one
+        assert!(new_vision(Some(&none), &a.manifest));
+        assert!(new_vision(Some(&a), &b.manifest));
+        assert!(new_vision(None, &a.manifest));
+        // the same again, or none: nothing to reload for
+        assert!(!new_vision(Some(&a), &a.manifest));
+        assert!(!new_vision(Some(&a), &none.manifest));
+        assert!(!new_vision(Some(&none), &none.manifest));
+        // its file was missing, and the pull fetched it again
+        let mut lost = a.clone();
+        lost.vision = None;
+        assert!(new_vision(Some(&lost), &a.manifest));
     }
 }

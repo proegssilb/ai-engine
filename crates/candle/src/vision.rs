@@ -17,7 +17,7 @@
 //! [`Vision::scratch_bytes`].
 
 use crate::weights::GATE;
-use crate::{Engine, Model, err};
+use crate::{Engine, Model, Place, err};
 use aie_backend::{Error, Result};
 use aie_gguf::{GgmlType, Gguf, TensorInfo, Value};
 use aie_image::{Params, Prepared};
@@ -139,6 +139,8 @@ pub struct Vision {
     model: Arc<Model>,
     /// The model's first GPU, else the CPU.
     device: Device,
+    /// That GPU's number.
+    gpu: Option<usize>,
     hidden: usize,
     ffn: usize,
     heads: usize,
@@ -340,9 +342,20 @@ impl Vision {
         let merger_in = f.linear("mm.0", merged, merged)?;
         let merger_out = f.linear("mm.2", merged, out)?;
 
-        let device = match &model.engine {
-            Engine::Own(w) => w.first_gpu().cloned().unwrap_or(Device::Cpu),
-            Engine::Upstream(_) => model.device.clone(),
+        let (gpu, device) = match &model.engine {
+            Engine::Own(w) => match w.first_gpu() {
+                Some((n, device)) => (Some(n), device.clone()),
+                None => (None, Device::Cpu),
+            },
+            // upstream's models are on one device
+            Engine::Upstream(_) => {
+                let places = model.allocated().places();
+                let gpu = places.into_iter().find_map(|p| match p {
+                    Place::Cuda(n) => Some(n),
+                    Place::Cpu => None,
+                });
+                (gpu, model.device.clone())
+            }
         };
         let token_pixels = (patch * merge).pow(2);
         Ok(Vision {
@@ -356,6 +369,7 @@ impl Vision {
             },
             model: model.clone(),
             device,
+            gpu,
             hidden,
             ffn,
             heads,
@@ -385,13 +399,10 @@ impl Vision {
         self.params.max_pixels = tokens.clamp(MIN_TOKENS, MAX_TOKENS) * side * side;
     }
 
-    /// The most tokens a prepared picture can have. `smart_resize` never goes
-    /// under one row of tokens, so a very long, thin picture can pass a small
-    /// maximum.
-    fn token_limit(&self) -> usize {
-        let side = self.params.patch * self.params.merge;
-        let max = self.params.max_pixels / (side * side);
-        max.max((MAX_ASPECT * max).isqrt() + 1)
+    /// The GPU that encodes pictures: that of the model's first layer on one.
+    /// `None` when no layer is on a GPU, and the CPU encodes.
+    pub fn gpu(&self) -> Option<usize> {
+        self.gpu
     }
 
     /// The embeddings of one picture: a row per token of its grid, row by row.
@@ -427,7 +438,7 @@ impl Vision {
             )));
         }
         let (rows, cols) = picture.grid(&self.params);
-        if rows.saturating_mul(cols) > self.token_limit() {
+        if rows.saturating_mul(cols) > token_limit(&self.params) {
             return Err(Error(format!(
                 "a picture of {w}x{h} pixels is larger than this vision tower takes"
             )));
@@ -715,7 +726,7 @@ impl Vision {
     /// It does not count what the driver and cuBLAS keep for themselves.
     pub fn scratch_bytes(&self) -> u64 {
         let token_patches = self.params.merge * self.params.merge;
-        let tokens = self.token_limit();
+        let tokens = token_limit(&self.params);
         let n = tokens * token_patches;
         let (hidden, ffn) = (self.hidden, self.ffn);
         let u = n * hidden * 4;
@@ -750,6 +761,28 @@ impl Vision {
         let last = merger + weights(&[&self.merger_in.weight, &self.merger_out.weight]);
         (block + attention.max(mlp)).max(embed).max(last) as u64
     }
+}
+
+/// The most tokens `smart_resize` can give any picture with these `params`.
+///
+/// The maximum is not enough, as neither side goes under one token. In tokens,
+/// with `min` and `max` the fewest and most of `params`, and sides at most 200
+/// to 1 (`smart_resize` refuses others):
+///
+/// * a size that only needed rounding is within `min..=max`;
+/// * a picture scaled down has at most `max`, unless its short side is held at
+///   one token; the long side is then under `sqrt(200 * max)`;
+/// * a picture scaled up has sides `s` and `min / s`, both rounded *up*. With
+///   `s <= 1` that is one row of under `sqrt(200 * min)`. With `s > 1` it is
+///   most for `s` just over 1: 2 rows of `min`. Floating point may round the
+///   long side up once more, hence `min + 1`.
+#[doc(hidden)]
+pub fn token_limit(params: &Params) -> usize {
+    let side = params.patch * params.merge;
+    let min = params.min_pixels / (side * side);
+    let max = params.max_pixels / (side * side);
+    // `sqrt(200 * max)` covers `sqrt(200 * min)`
+    max.max((MAX_ASPECT * max).isqrt() + 1).max(2 * (min + 1))
 }
 
 /// `f` on `x`'s rows, `rows` at a time (with the first row's index), the

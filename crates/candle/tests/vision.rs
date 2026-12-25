@@ -7,11 +7,11 @@ mod common;
 mod goldens;
 
 use aie_backend::{Engine, Error, ImageSpan, Request, Sampling};
-use aie_candle::vision::{Trace, Vision};
+use aie_candle::vision::{Trace, Vision, token_limit};
 use aie_candle::{BatchOptions, LoadOptions, Model};
 use aie_gguf::write::Writer;
 use aie_gguf::{GgmlType, Gguf, Value};
-use aie_image::Prepared;
+use aie_image::{Params, Prepared};
 use candle_core::DType;
 use common::serial;
 use goldens::{Goldens, Tol, compare};
@@ -461,4 +461,49 @@ fn timing() {
         assert!(out.iter().all(|v| v.is_finite()));
         println!("run {run}: {took:.2?}; mean {mean:.4}, rms {rms:.4}, {min:.3} to {max:.3}");
     }
+}
+
+/// No picture is resized to more tokens than the tower takes, whatever its
+/// shape and the cap: pure arithmetic, over the sizes `smart_resize` accepts.
+#[test]
+fn no_picture_passes_the_token_limit() {
+    let mut worst_at_64 = 0;
+    // (patch, merge): a small block, to try every width, and Qwen4's
+    for (patch, merge, heights, step) in [(2, 2, 40, 1), (16, 2, 200, 13)] {
+        let side: usize = patch * merge;
+        for cap in [64, 65, 100, 128, 200, 500, 1024, 4096] {
+            let params = Params {
+                patch,
+                merge,
+                min_pixels: 64 * side * side,
+                max_pixels: cap * side * side,
+                mean: [0.5; 3],
+                std: [0.5; 3],
+            };
+            let limit = token_limit(&params);
+            for h in 1..=heights {
+                for w in (h..=200 * h).step_by(step) {
+                    let (min, max) = (params.min_pixels, params.max_pixels);
+                    let (a, b) = aie_image::smart_resize(h, w, side, min, max).unwrap();
+                    let tokens = a / side * (b / side);
+                    assert!(tokens <= limit, "{w}x{h}, cap {cap}: {tokens} > {limit}");
+                    if cap == 64 {
+                        worst_at_64 = worst_at_64.max(tokens);
+                    }
+                }
+            }
+        }
+    }
+    // the maximum alone is not a bound, and this one is close
+    assert!(worst_at_64 >= 124, "{worst_at_64}");
+    // the default cap is still the limit itself
+    let params = Params {
+        patch: 16,
+        merge: 2,
+        min_pixels: 64 * 1024,
+        max_pixels: 4096 * 1024,
+        mean: [0.5; 3],
+        std: [0.5; 3],
+    };
+    assert_eq!(token_limit(&params), 4096);
 }

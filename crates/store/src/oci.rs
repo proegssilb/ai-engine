@@ -135,8 +135,8 @@ pub struct Resolved {
     /// this can't fetch (a digest other than SHA-256): optional, so callers
     /// skip it.
     pub params: Option<Result<Layer, Error>>,
-    /// The vision file, if there is one.
-    pub projector: Option<Layer>,
+    /// The vision file, if there is one. `Err` as for `params`.
+    pub projector: Option<Result<Layer, Error>>,
 }
 
 /// A registry client; `http` for plain-HTTP registries (local testing).
@@ -372,8 +372,7 @@ impl Client {
                     "projector layer digest {} isn't sha256",
                     d.digest
                 ))),
-            })
-            .transpose()?;
+            });
         Ok(Resolved {
             digest,
             layers,

@@ -191,8 +191,10 @@ on the candle backend only: its placement says `"backend": "candle"`, and
 - **Getting the vision file.** `pull` fetches it with the model when the
   Hugging Face repo has one (F16, else BF16, else F32) or the registry
   manifest has a projector layer; pulling a model you already have fetches
-  just that file. `add` takes `--vision FILE`, or a single `mmproj*.gguf`
-  beside the model; a model served by path uses the one beside it too.
+  just that file, and a loaded copy takes it at its next load (an idle one
+  is unloaded). A file that can't be verified (no SHA-256) is left out, with
+  a warning. `add` takes `--vision FILE`, or a single `mmproj*.gguf` beside
+  the model; a model served by path uses the one beside it too.
 - **Sending images.** PNG, JPEG, WebP or GIF (first frame), in the request
   itself: Ollama `images` (base64, on a message or on `/api/generate`),
   OpenAI `image_url` parts with a `data:image/...;base64,` URL (`detail` is

@@ -1401,14 +1401,10 @@ impl Worker for Service {
         };
         let stops = req.stop;
         let cache_key = req.cache_key;
-        let images = match layout {
-            Some(layout) => self.0.images.encode(layout).await?,
-            None => Vec::new(),
-        };
 
         let job = Job {
             prompt,
-            images,
+            images: Vec::new(),
             max,
             sampling,
             constraint,
@@ -1420,9 +1416,9 @@ impl Worker for Service {
         };
         // known before anything is generated, for a stream's first event
         let prompt_tokens = job.prompt.len() as u64;
-        let events = match &self.0.serving {
-            Serving::Queue { ctx, cache_owner } => self.serve_queued(ctx, cache_owner, job),
-            Serving::Batch(engine) => self.serve_batched(engine, job)?,
+        let events = match layout {
+            Some(layout) => self.serve_after_encoding(layout, job),
+            None => self.serve(job)?,
         };
         let mut response = Response::new(events);
         response
@@ -1433,6 +1429,57 @@ impl Worker for Service {
 }
 
 impl Service {
+    /// Run a request whose pictures, if any, are encoded.
+    fn serve(&self, job: Job) -> Result<Events, Status> {
+        match &self.0.serving {
+            Serving::Queue { ctx, cache_owner } => Ok(self.serve_queued(ctx, cache_owner, job)),
+            Serving::Batch(engine) => self.serve_batched(engine, job),
+        }
+    }
+
+    /// Encode a request's pictures and then run it, all behind the stream
+    /// returned: encoding takes seconds (minutes on the CPU), and the client
+    /// gets its response's headers, and the daemon's keep-alives, meanwhile.
+    /// What goes wrong from here on is the stream's error. A client that
+    /// hangs up stops the encoding before the next picture.
+    fn serve_after_encoding(&self, layout: images::Layout, mut job: Job) -> Events {
+        let (tx, rx) = mpsc::channel(64);
+        let service = self.clone();
+        // counted from now, so that an exit waits for it
+        let counted = InFlight::new(&self.0);
+        tokio::spawn(async move {
+            let encoded = tokio::select! {
+                e = service.0.images.encode(layout) => e,
+                _ = tx.closed() => return,
+            };
+            let served = encoded.and_then(|images| {
+                job.images = images;
+                service.serve(job)
+            });
+            // `serve` counts the request itself
+            drop(counted);
+            let mut events = match served {
+                Ok(events) => events.into_inner(),
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            };
+            // dropping `events` tells its sender the client has gone
+            loop {
+                let event = tokio::select! {
+                    event = events.recv() => event,
+                    _ = tx.closed() => return,
+                };
+                let Some(event) = event else { return };
+                if tx.send(event).await.is_err() {
+                    return;
+                }
+            }
+        });
+        ReceiverStream::new(rx)
+    }
+
     /// Render a `chat_json` request with the template it calls for. Also the
     /// request, and its pictures' data, taken out of it before rendering.
     async fn render_chat_json(
