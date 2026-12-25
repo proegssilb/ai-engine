@@ -22,9 +22,10 @@
 //! 4. **Step**: one call of the model for all running requests. Every
 //!    request that is decoding adds its one new token; the oldest request
 //!    that is still prefilling adds a chunk of its prompt, as many tokens as
-//!    fit in `step_tokens` after the decoding ones. So a long prompt is
-//!    taken in pieces, between the decode steps of the others, and does not
-//!    stall them.
+//!    fit in `step_tokens` after the decoding ones. While others decode, the
+//!    prompt's pieces are at most `shared_chunk` tokens, and after each one
+//!    come steps without it, for [`BatchOptions::reply_share`] of the time.
+//!    So a long prompt slows the replies down, but does not stall them.
 //! 5. **Sample** for each request that got logits, with its own
 //!    [`Sampler`], and apply the same rules as `Session::generate`: an
 //!    end-of-generation token ends the request and is not passed to
@@ -142,6 +143,11 @@ const MAX_RECOVERY_TOKENS: usize = 1024;
 /// Halving the prompt chunk stops here.
 const MIN_RECOVERY_CHUNK: usize = crate::MIN_PREFILL_CHUNK;
 
+/// [`BatchOptions::shared_chunk`] and [`BatchOptions::reply_share`] unless
+/// set otherwise.
+pub const DEFAULT_SHARED_CHUNK: usize = 256;
+pub const DEFAULT_REPLY_SHARE: f32 = 1.0 / 3.0;
+
 /// How to run a [`Batcher`].
 #[derive(Clone, Debug)]
 pub struct BatchOptions {
@@ -155,6 +161,14 @@ pub struct BatchOptions {
     /// step needs more scratch memory and holds up the decoding requests
     /// for longer.
     pub step_tokens: usize,
+    /// The most prompt tokens in one step while other requests decode: how
+    /// long they pause for a piece of a prompt. (Never more than
+    /// `step_tokens`.)
+    pub shared_chunk: usize,
+    /// The part of the time (0 up to, not including, 1) that goes to steps
+    /// of the decoding requests alone while a prompt is being read. 0: they
+    /// get one token per piece of the prompt.
+    pub reply_share: f32,
     /// The context size: prompt plus generated text of one request.
     pub n_ctx: u32,
 }
@@ -165,6 +179,8 @@ impl Default for BatchOptions {
             max_batch: 8,
             kv_tokens: 8192,
             step_tokens: crate::DEFAULT_PREFILL_CHUNK,
+            shared_chunk: DEFAULT_SHARED_CHUNK,
+            reply_share: DEFAULT_REPLY_SHARE,
             n_ctx: 4096,
         }
     }
@@ -276,6 +292,11 @@ impl Model {
     /// Start a continuous-batching engine on this model. Only our own model
     /// code can batch; upstream models give an error.
     pub fn batcher(self: &Arc<Self>, opts: BatchOptions) -> Result<Arc<Batcher>> {
+        if opts.shared_chunk == 0 || !(0.0..1.0).contains(&opts.reply_share) {
+            return Err(Error(
+                "shared_chunk must be above 0 and reply_share from 0 to below 1".into(),
+            ));
+        }
         if opts.max_batch == 0 || opts.step_tokens == 0 || opts.kv_tokens == 0 || opts.n_ctx < 2 {
             return Err(Error(
                 "max_batch, kv_tokens, step_tokens must be above 0 and n_ctx above 1".into(),
@@ -310,6 +331,7 @@ impl Model {
             ending: Vec::new(),
             tick: 0,
             recovery: None,
+            turns: Turns::default(),
             oom_without_token: 0,
             oom_reach: 0,
             oom_stuck: 0,
@@ -523,6 +545,30 @@ impl Recovery {
     }
 }
 
+/// Whose turn it is while some requests decode and another's prompt is read:
+/// the time that steps of the decoding ones alone still have coming.
+#[derive(Debug, Default)]
+struct Turns {
+    owed: Duration,
+}
+
+impl Turns {
+    /// Whether the prompt sits this step out.
+    fn replies_only(&self) -> bool {
+        !self.owed.is_zero()
+    }
+
+    /// A step took `took`, with `decoding` requests in it or not, and a piece
+    /// of a prompt (`prefilling`) or not.
+    fn after_step(&mut self, decoding: bool, prefilling: bool, took: Duration, share: f32) {
+        self.owed = match (decoding, prefilling) {
+            (true, true) => took.mul_f32(share / (1.0 - share)),
+            (true, false) => self.owed.saturating_sub(took),
+            (false, _) => Duration::ZERO,
+        };
+    }
+}
+
 /// The tokens one running request adds to a step.
 struct Feed {
     tokens: Vec<Token>,
@@ -557,6 +603,7 @@ struct Scheduler {
     ending: Vec<(Active, Stop)>,
     tick: u64,
     recovery: Option<Recovery>,
+    turns: Turns,
     /// Out-of-memory steps since the last generated token.
     oom_without_token: u32,
     /// How far the oldest request had come at the furthest failure of the
@@ -765,8 +812,13 @@ impl Scheduler {
             .take(seqs)
             .filter(|a| matches!(a.phase, Phase::Decode { .. }))
             .count();
-        let room = step_tokens.saturating_sub(n_decoding).max(1);
-        let mut prefill_taken = false;
+        let mut room = step_tokens.saturating_sub(n_decoding).max(1);
+        // (what goes on after a lack of memory has its own rules)
+        let sharing = n_decoding > 0 && self.recovery.is_none();
+        if sharing {
+            room = room.min(self.shared.opts.shared_chunk);
+        }
+        let mut prefill_taken = sharing && self.turns.replies_only();
         let has_state = self.has_state;
         self.running
             .iter()
@@ -854,6 +906,22 @@ impl Scheduler {
             Err(e) => return Err(e),
         };
         let took = t0.elapsed();
+        let in_step = |decoding: bool| {
+            let mut with = self.running.iter().zip(&feeds);
+            with.any(|(a, f)| f.is_some() && matches!(a.phase, Phase::Decode { .. }) == decoding)
+        };
+        let (decoding, prefilling) = (in_step(true), in_step(false));
+        self.turns
+            .after_step(decoding, prefilling, took, self.shared.opts.reply_share);
+        if !prefilling
+            && let Some(a) = self
+                .running
+                .iter_mut()
+                .find(|a| matches!(a.phase, Phase::Prefill { .. }))
+        {
+            // the prompt whose turn it was not: its caller waited too
+            a.prefill += took;
+        }
 
         // Sample for each request that took part; collect the ones that end.
         let n_ctx = self.shared.opts.n_ctx as usize;
@@ -1128,6 +1196,26 @@ mod tests {
         assert_eq!(r.after_tokens(32, full), None);
         // a step below the floor stays as it is
         assert_eq!(Recovery::after_failure(None, 8).step_tokens, 8);
+    }
+
+    #[test]
+    fn replies_get_their_share_of_the_time_beside_a_prompt() {
+        let ms = Duration::from_millis;
+        let mut t = Turns::default();
+        assert!(!t.replies_only());
+        // a third of the time: half of what the prompt's piece took
+        t.after_step(true, true, ms(300), 1.0 / 3.0);
+        let mut steps = 0;
+        while t.replies_only() {
+            t.after_step(true, false, ms(20), 1.0 / 3.0);
+            steps += 1;
+        }
+        assert!((8..=9).contains(&steps), "{steps} steps of 20 ms in 150 ms");
+        // nobody to give time to, or no share: the prompt goes on
+        t.after_step(false, true, ms(300), 0.5);
+        assert!(!t.replies_only());
+        t.after_step(true, true, ms(300), 0.0);
+        assert!(!t.replies_only());
     }
 
     #[test]

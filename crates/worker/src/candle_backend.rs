@@ -508,6 +508,7 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
                 kv_tokens: kv_tokens as usize,
                 step_tokens: chunk,
                 n_ctx,
+                ..aie_candle::BatchOptions::default()
             })
             .map_err(|e| e.to_string())?;
         Serving::Batch(engine)

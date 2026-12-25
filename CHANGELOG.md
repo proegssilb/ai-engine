@@ -17,6 +17,11 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Fixed
 
+- A reply almost stopped (one token per 1024 prompt tokens, under one a second
+  with Qwen 4) while another request's prompt was read on the candle backend.
+  The prompt is now read in pieces of at most 256 tokens while another request
+  is replying, with steps for the replies alone in between, for a third of the
+  time. With no reply going on, prompts are read as before.
 - Two or more Qwen 4 replies at once left the owned decode path
   (`AIE_OWNED_DECODE=1`) for one that is many times slower on a long
   conversation: 5 tokens/s each at 88,000 tokens on a V100, now 29. A reply

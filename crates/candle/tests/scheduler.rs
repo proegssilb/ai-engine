@@ -34,6 +34,7 @@ fn options(max_batch: usize, kv_blocks: usize) -> BatchOptions {
         kv_tokens: kv_blocks * B,
         step_tokens: 512,
         n_ctx: 256,
+        ..BatchOptions::default()
     }
 }
 
@@ -181,6 +182,30 @@ fn chunked_prefill_gives_the_same_tokens() {
         let want = alone(&model, &prompt(&model, n, i), [6, 10, 12][i], 256);
         assert_eq!(h.wait().unwrap().tokens, want.tokens, "request {i}");
     }
+}
+
+#[test]
+fn a_reply_gets_steps_of_its_own_while_a_prompt_is_read() {
+    let _serial = serial();
+    let model = load(Kind::Qwen3);
+    let mut o = options(2, 64);
+    o.shared_chunk = 8;
+    let engine = model.batcher(o).unwrap();
+    let (first, second) = (prompt(&model, 10, 1), prompt(&model, 200, 2));
+    let reply = submit(&engine, spec(first.clone(), 200));
+    eventually("the reply starts", || {
+        !reply.seen.lock().unwrap().is_empty()
+    });
+    let before = reply.seen.lock().unwrap().len();
+    let other = submit(&engine, spec(second.clone(), 1));
+    let got = other.wait().unwrap();
+    let during = reply.seen.lock().unwrap().len() - before;
+    assert_eq!(got.tokens, alone(&model, &second, 1, 256).tokens);
+    // 25 pieces: a token with each, and one or more between each two
+    assert!(during >= 48, "{during} tokens while the prompt was read");
+    let want = alone(&model, &first, 200, 256).tokens;
+    assert!(want.len() == 200, "the test needs a long reply");
+    assert_eq!(reply.wait().unwrap().tokens, want);
 }
 
 #[test]
@@ -1126,6 +1151,7 @@ fn the_smallest_step_is_tried_before_giving_up() {
                 kv_tokens: 1600,
                 step_tokens: 1024,
                 n_ctx: 1600,
+                ..BatchOptions::default()
             })
             .unwrap();
         let p = prompt(&model, 1400, 5);
@@ -1147,6 +1173,7 @@ fn a_prefill_stuck_for_memory_keeps_its_progress_and_is_given_up_soon() {
             kv_tokens: 1600,
             step_tokens: 128,
             n_ctx: 1600,
+            ..BatchOptions::default()
         };
         let p = prompt(&model, 1400, 5);
         let engine = model.batcher(opts()).unwrap();
