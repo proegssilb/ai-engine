@@ -23,6 +23,8 @@ use aie_proto::worker::{
 use aie_store::ModelRef;
 use aie_worker::Placement;
 use futures_util::{Stream, StreamExt};
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -215,6 +217,39 @@ impl Daemon {
         }
     }
 
+    /// config.toml's `model_defaults` for a model. A tagless `hf.co/o/r`
+    /// covers every quantization of that repo; any other name is the model a
+    /// request would get by it. The closer name wins: the repo's settings
+    /// first, then another spelling's, then the full name's.
+    pub fn configured(&self, r: &Resolved) -> BTreeMap<String, Value> {
+        let hf = |name: &str| match ModelRef::parse(name) {
+            Ok(ModelRef::Hf(h)) => Some(h),
+            _ => None,
+        };
+        let repo = hf(&r.name).map(|h| h.repo);
+        let (mut wide, mut near) = (BTreeMap::new(), BTreeMap::new());
+        for (name, settings) in &self.cfg.model_defaults {
+            if *name == r.name {
+                continue;
+            }
+            if let Some(h) = hf(name).filter(|h| h.tag.is_none()) {
+                if repo
+                    .as_ref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case(&h.repo))
+                {
+                    wide.extend(settings.clone());
+                }
+            } else if self.resolve(name).is_ok_and(|m| m.name == r.name) {
+                near.extend(settings.clone());
+            }
+        }
+        wide.extend(near);
+        if let Some(exact) = self.cfg.model_defaults.get(&r.name) {
+            wide.extend(exact.clone());
+        }
+        wide
+    }
+
     fn placement_path(&self, name: &str) -> PathBuf {
         let safe: String = name
             .chars()
@@ -331,7 +366,8 @@ impl Daemon {
         ApiError,
     > {
         let r = self.resolve(model)?;
-        let defaults = self.defaults.get(&r).await;
+        let mut defaults = self.defaults.get(&r).await;
+        defaults.config = self.configured(&r);
         let sampling = defaults.apply(&o.sampling);
         // an omitted stop list takes the model's; an explicit [] means none
         let stop = o.stop.unwrap_or_else(|| defaults.stop());
@@ -659,5 +695,83 @@ mod tests {
         assert_eq!(events(vec![Ok(text.clone()), Ok(done)]).await.len(), 2);
         let boom = || Err(tonic::Status::internal("boom"));
         assert_eq!(events(vec![Ok(text), boom(), boom()]).await.len(), 2);
+    }
+
+    #[test]
+    fn a_tagless_repo_covers_every_quantization() {
+        use super::{BTreeMap, Config, Daemon, Resolved, Value};
+        let home = std::env::temp_dir().join(format!("aie-tagless-{}", std::process::id()));
+        let set = |k: &str, v: i64| (k.to_string(), Value::from(v));
+        let mut cfg = Config::new(home.clone());
+        cfg.model_defaults = BTreeMap::from([
+            (
+                "hf.co/o/R".to_string(),
+                BTreeMap::from([set("top_k", 1), set("seed", 2)]),
+            ),
+            (
+                "hf.co/o/r:Q8_0".to_string(),
+                BTreeMap::from([set("top_k", 3)]),
+            ),
+        ]);
+        let d = Daemon::new(cfg).unwrap();
+        let of = |name: &str| {
+            d.configured(&Resolved {
+                name: name.into(),
+                path: "/x".into(),
+                manifest: None,
+            })
+        };
+        // whatever else is pulled, and nothing pulled here
+        assert_eq!(
+            of("hf.co/o/r:Q4_K_M"),
+            BTreeMap::from([set("top_k", 1), set("seed", 2)])
+        );
+        // the tagged entry wins, key by key
+        assert_eq!(
+            of("hf.co/o/r:Q8_0"),
+            BTreeMap::from([set("top_k", 3), set("seed", 2)])
+        );
+        assert!(of("hf.co/o/other:Q8_0").is_empty());
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test]
+    async fn model_defaults_match_names_as_requests_do() {
+        use super::{BTreeMap, Config, Daemon, Value};
+        let home = std::env::temp_dir().join(format!("aie-configured-{}", std::process::id()));
+        std::fs::remove_dir_all(&home).ok();
+        std::fs::create_dir_all(&home).unwrap();
+        let file = home.join("m.gguf");
+        aie_gguf::write::Writer::new()
+            .str("general.architecture", "llama")
+            .write_file(&file)
+            .unwrap();
+        let mut cfg = Config::new(home.join("aie"));
+        let added = aie_store::Store::open(&cfg.stores[0])
+            .unwrap()
+            .add(
+                &file,
+                &aie_store::LocalRef::new("m", None).unwrap(),
+                aie_store::AddMode::Copy,
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        let set = |k: &str, v: i64| BTreeMap::from([(k.to_string(), Value::from(v))]);
+        cfg.model_defaults = BTreeMap::from([
+            // the tag left out, as a request may
+            ("local/m".to_string(), set("top_k", 1)),
+            ("local/other".to_string(), set("seed", 2)),
+        ]);
+        let d = Daemon::new(cfg.clone()).unwrap();
+        let r = d.resolve("local/m:latest").unwrap();
+        assert_eq!(r.name, added.manifest.name);
+        assert_eq!(d.configured(&r), set("top_k", 1));
+        // the full name wins
+        cfg.model_defaults
+            .insert("local/m:latest".to_string(), set("top_k", 3));
+        let d = Daemon::new(cfg).unwrap();
+        assert_eq!(d.configured(&r), set("top_k", 3));
+        std::fs::remove_dir_all(&home).ok();
     }
 }

@@ -89,7 +89,7 @@ target/release/ai-engine place hf.co/Qwen/Qwen3-8B-GGUF --set intent.json
 
 Settings go in `~/.ai-engine/config.toml` (`listen`, `management_listen`, `stores` (one per disk),
 `keep_alive`, `n_ctx`, `n_batch`, `threads`, `load_timeout`, `anonymous_cache`, `max_batch`,
-`kv_tokens`, `prefill_chunk_tokens`, `api_keys`) or `AIE_HOME` / `AIE_HOST` / `AIE_MANAGEMENT_HOST` / `AIE_API_KEY` /
+`kv_tokens`, `prefill_chunk_tokens`, `api_keys`, `model_defaults`) or `AIE_HOME` / `AIE_HOST` / `AIE_MANAGEMENT_HOST` / `AIE_API_KEY` /
 `AIE_MAX_BATCH` / `AIE_KV_TOKENS`.
 
 | Setting | Default | Meaning |
@@ -97,6 +97,56 @@ Settings go in `~/.ai-engine/config.toml` (`listen`, `management_listen`, `store
 | `max_batch` | `1` | Requests a model on the candle backend runs at once (continuous batching); more wait their turn. `1` is one at a time. llama.cpp always runs one at a time and ignores it. |
 | `kv_tokens` | `0` | Token positions of KV cache the candle backend shares between those requests; `0` means `n_ctx * max_batch`. Memory for all of them is allocated when the model loads, and the placement check counts it. |
 | `prefill_chunk_tokens` | `1024` | Prompt tokens the candle backend prefills in one model step, 64 to 8192 (`AIE_PREFILL_CHUNK_TOKENS`). Longer steps are fuller and can prefill faster, but need more GPU memory (which the placement's headroom must cover) and make the other requests' next tokens wait longer. llama.cpp ignores it (see `n_batch`). |
+
+### Model defaults and penalties
+
+A model can be given its own sampling defaults, by the name a request would
+use. A Hugging Face name without a tag covers every quantization of that repo,
+and an entry with the tag wins over it. Nothing is set by default.
+
+```toml
+[model_defaults."hf.co/Qwen/Qwen3-8B-GGUF"]
+presence_penalty = 1.5
+temperature = 0.7
+```
+
+The names are ollama's options: `temperature`, `top_k`, `top_p`, `min_p`,
+`seed`, `stop`, `repeat_penalty`, `repeat_last_n`, `presence_penalty` and
+`frequency_penalty`. An unknown name or a value out of range stops the daemon
+from starting. A request's own field wins (an explicit 0 or 1.0 too), then
+`model_defaults`, then the model's registry params, then its GGUF
+`general.sampling.*` keys, then llama.cpp's defaults. `model_defaults` applies
+to all three APIs and shows in `/api/show`'s `parameters`.
+
+Penalties are taken off the logits before top-k, top-p, min-p and
+temperature, and under greedy decoding too. A token in scope has its logit
+divided by the repetition penalty (multiplied, if it is 0 or less), then
+reduced by the presence penalty plus the frequency penalty times how often it
+occurs. Which tokens are in scope follows from where a value was set:
+
+| Set by | Presence and frequency count | Repetition counts |
+| --- | --- | --- |
+| OpenAI fields `presence_penalty`, `frequency_penalty` (-2 to 2), `repetition_penalty` (vLLM's, above 0) | the reply so far, thinking and tool calls included | the prompt and the reply |
+| `model_defaults` | the same | the same |
+| ollama `options`, registry params, GGUF keys | the last `repeat_last_n` tokens of prompt and reply | the same |
+
+`repeat_last_n` is the request's, else the model's, else 64; 0 turns those
+penalties off and a negative number counts everything. Set in a request it
+applies to every penalty, and set in `model_defaults` to that table's too.
+Presence and frequency have one scope: if they are set in different places,
+the request's wins over `model_defaults`, and that over the model's.
+
+The tokens that end a reply and the model's special tokens (`<|im_end|>`,
+`<think>`, `</think>`, `<tool_call>`, `</tool_call>` and the like) are never
+penalised, so a penalty can't keep a reply from ending, thinking from closing
+or a second tool call from starting. vLLM does penalise them. In structured
+output and tool calls the penalties come first, and only tokens the grammar
+allows can be chosen.
+
+Penalties need the candle backend. On llama.cpp a request that asks for one
+is refused (apart from a `repeat_penalty` of 1.1 alone, which many clients
+send unasked: it is ignored), and a model's own are ignored with a warning in
+the log.
 
 ### A separate management address
 
@@ -181,9 +231,9 @@ here does:
   tools, `mcp_servers`, `container`, OpenAI `functions` (use `tools`).
 - A `strict` tool whose schema can't be enforced, and a structured-output
   schema with a keyword that isn't supported (see below).
-- Penalties, `logit_bias`, `logprobs`, `suffix`, `echo`, `n` and `best_of` over 1;
-  ollama `template` and `context`. Defaults (0, false, empty, and
-  `repeat_penalty` 1.0 or ollama's 1.1, which has no effect) are accepted.
+- `logit_bias`, `logprobs`, `suffix`, `echo`, `n` and `best_of` over 1; ollama
+  `template` and `context`. Defaults (0, false, empty) are accepted.
+- Penalties on the llama.cpp backend (see [above](#model-defaults-and-penalties)).
 - Prefilling the answer.
 
 Accepted and ignored: `store`, `metadata` (but `metadata.user_id` names the
@@ -197,6 +247,10 @@ error), and fields this server doesn't know.
 
 Different:
 
+- Penalties never touch end-of-generation or special tokens, and ollama's
+  `repeat_penalty` (1.1 included) is applied on the candle backend
+  ([how they count](#model-defaults-and-penalties)). The Anthropic API has no
+  penalty fields; only a model's defaults apply to it.
 - `tool_choice` `any` and `tool` (OpenAI's `required` and named function) are
   enforced: after any reasoning the model can only write a tool call, in its
   template's own syntax, with arguments held to the tool's schema as far as it
