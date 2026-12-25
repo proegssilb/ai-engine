@@ -129,7 +129,7 @@
 //! panicked"; only restarting the process helps.
 
 use crate::kv::BLOCK_SIZE;
-use crate::{BatchPool, BatchSeq, Model, Sampler};
+use crate::{BatchPool, BatchSeq, Model, Sampler, scratch};
 use aie_backend::{Engine, EngineStats, Error, Generation, Request, Result, Stop, Token};
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -231,6 +231,9 @@ struct Shared {
     /// Test hooks: how many of the next steps run out of memory, and whether
     /// the next snapshot fails.
     oom_faults: AtomicU32,
+    /// Pieces of a prompt wait for their turn at the GPU's scratch memory
+    /// (see the `scratch` module). On when the model is on a GPU.
+    scratch_turns: AtomicBool,
     /// Test hook: `oom_faults` count only for steps that take a sequence past
     /// this length.
     oom_past: AtomicUsize,
@@ -323,6 +326,10 @@ pub struct Batcher {
 }
 
 impl Model {
+    fn on_gpu(&self) -> bool {
+        matches!(&self.engine, crate::Engine::Own(w) if w.first_gpu().is_some_and(|(_, d)| d.is_cuda()))
+    }
+
     /// Start a continuous-batching engine on this model. Only our own model
     /// code can batch; upstream models give an error.
     pub fn batcher(self: &Arc<Self>, opts: BatchOptions) -> Result<Arc<Batcher>> {
@@ -349,6 +356,7 @@ impl Model {
             image_width: self.image_width(),
             fault: AtomicU8::new(0),
             oom_faults: AtomicU32::new(0),
+            scratch_turns: AtomicBool::new(self.on_gpu()),
             oom_past: AtomicUsize::new(0),
             snapshot_fault: AtomicBool::new(false),
             logits: Mutex::new(None),
@@ -367,6 +375,7 @@ impl Model {
             tick: 0,
             recovery: None,
             turns: Turns::default(),
+            scratch: None,
             oom_without_token: 0,
             oom_reach: 0,
             oom_stuck: 0,
@@ -407,6 +416,12 @@ impl Batcher {
     #[doc(hidden)]
     pub fn oom_left(&self) -> u32 {
         self.shared.oom_faults.load(Ordering::SeqCst)
+    }
+
+    /// For tests: take turns at scratch memory as on a GPU.
+    #[doc(hidden)]
+    pub fn take_scratch_turns(&self) {
+        self.shared.scratch_turns.store(true, Ordering::SeqCst);
     }
 
     /// For tests: from now on keep the logits each token is chosen from, for
@@ -694,6 +709,9 @@ struct Scheduler {
     tick: u64,
     recovery: Option<Recovery>,
     turns: Turns,
+    /// The place in the queue for scratch memory of the next piece of a
+    /// prompt.
+    scratch: Option<scratch::Turn>,
     /// Out-of-memory steps since the last generated token.
     oom_without_token: u32,
     /// How far the oldest request had come at the furthest failure of the
@@ -721,6 +739,11 @@ impl Scheduler {
             self.cancel_running();
             self.admit()?;
             self.publish();
+            let mut phases = self.running.iter().map(|a| &a.phase);
+            if !phases.any(|p| matches!(p, Phase::Prefill { .. })) {
+                // the prompt it was for is gone: don't keep others waiting
+                self.scratch = None;
+            }
             if self.running.is_empty() {
                 if !self.waiting.is_empty() {
                     // cannot happen: with nothing running, everything is free
@@ -892,8 +915,32 @@ impl Scheduler {
         Ok(())
     }
 
-    /// What each running request adds to this step (`None`: it sits it out).
-    fn plan(&self) -> Vec<Option<Feed>> {
+    /// [`plan`](Self::plan) a step. A piece of a prompt needs its turn at the
+    /// scratch memory: until that comes the replies go on without it, and
+    /// with no reply to write this waits.
+    fn plan_in_turn(&mut self) -> Vec<Option<Feed>> {
+        let feeds = self.plan(true);
+        let has_piece = feeds.iter().flatten().any(|f| f.tokens.len() > 1);
+        if !has_piece || !self.shared.scratch_turns.load(Ordering::SeqCst) {
+            return feeds;
+        }
+        let turn = self.scratch.get_or_insert_with(scratch::Turn::ask);
+        if turn.has_come() {
+            return feeds;
+        }
+        let replies = self.plan(false);
+        if replies.iter().any(Option::is_some) {
+            return replies;
+        }
+        if let Some(turn) = &self.scratch {
+            turn.wait();
+        }
+        feeds
+    }
+
+    /// What each running request adds to this step (`None`: it sits it out),
+    /// with a piece of a prompt only if `prompts`.
+    fn plan(&self, prompts: bool) -> Vec<Option<Feed>> {
         // held small after a lack of memory: a smaller chunk, and at first
         // the oldest request alone
         let (seqs, step_tokens) = match &self.recovery {
@@ -911,7 +958,7 @@ impl Scheduler {
         if sharing {
             room = room.min(self.shared.opts.shared_chunk);
         }
-        let mut prefill_taken = sharing && self.turns.replies_only();
+        let mut prefill_taken = !prompts || (sharing && self.turns.replies_only());
         let has_state = self.has_state;
         self.running
             .iter()
@@ -946,7 +993,8 @@ impl Scheduler {
 
     /// One model step for the running requests, and what follows from it.
     fn step(&mut self) -> Result<()> {
-        let feeds = self.plan();
+        let t0 = Instant::now();
+        let feeds = self.plan_in_turn();
         match self.shared.fault.swap(0, Ordering::SeqCst) {
             1 => return Err(Error("injected fault".into())),
             2 => panic!("injected fault"),
@@ -966,7 +1014,6 @@ impl Scheduler {
         {
             self.pool.fail_next_step();
         }
-        let t0 = Instant::now();
         // a little before the snapshot point: a later prompt that differs
         // before that point goes back to here
         if self.has_state {
@@ -993,6 +1040,9 @@ impl Scheduler {
             .collect();
         let result = self.model.forward_batch_logits(&mut self.pool, &mut work);
         drop(work);
+        if feeds.iter().flatten().any(|f| f.tokens.len() > 1) {
+            self.scratch = None; // the next in the queue may go
+        }
         let mut logits = match result {
             Ok(logits) => logits.into_iter(),
             Err(e) if e.is_out_of_memory() => return self.recover(e, &feeds),

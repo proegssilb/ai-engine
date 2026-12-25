@@ -75,6 +75,8 @@ mod placement;
 mod reader;
 mod recurrent;
 mod sampler;
+#[doc(hidden)]
+pub mod scratch;
 mod testhooks;
 #[doc(hidden)]
 pub use testhooks::StateBits;

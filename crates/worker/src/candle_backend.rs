@@ -459,8 +459,8 @@ fn vision_gpu(placement: &aie_candle::Placement, n_layer: usize) -> Option<usize
 }
 
 /// Whether a GPU with `free` bytes can hold `scratch` more, beside what the
-/// model has yet to take there (`model_needs`: its own compute scratch can be
-/// in use while a picture is encoded). A device that doesn't say (`None`) is
+/// model has yet to take there (`model_needs`: its own compute scratch, counted
+/// in full although a piece of a prompt and a layer of the tower take turns). A device that doesn't say (`None`) is
 /// taken to.
 fn vision_fits_gpu(free: Option<u64>, model_needs: u64, scratch: u64) -> Result<(), String> {
     match free.map(|f| f.saturating_sub(model_needs)) {

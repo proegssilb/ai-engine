@@ -140,7 +140,8 @@ impl Owned {
         if self.status.load(Ordering::Acquire) != ON {
             return;
         }
-        let _gate = super::GATE.write().unwrap_or_else(|e| e.into_inner());
+        // (counted as a step, or a picture being encoded wouldn't let it in)
+        let _gate = super::gate_for_step();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let State::On(exec) = &mut *state {
             // (nothing queued may still use them)

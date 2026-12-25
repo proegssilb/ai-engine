@@ -16,6 +16,7 @@
 //! attention and the MLP work on a bounded number of rows at once. See
 //! [`Vision::scratch_bytes`].
 
+use crate::scratch;
 use crate::weights::{GATE, let_steps_go, step_waits};
 use crate::{Engine, Model, Place, err};
 use aie_backend::{Error, Result};
@@ -607,9 +608,17 @@ impl Vision {
 
     /// Run `f`, which does all its device work and frees what it uploaded,
     /// without any owned decode step running at the same time, except where
-    /// it calls [`Turn::chunk_done`].
+    /// it calls [`Turn::chunk_done`], and without a piece of a prompt (see
+    /// [`scratch`]).
     fn on_device<T>(&self, f: impl FnOnce(&Turn) -> candle_core::Result<T>) -> Result<T> {
+        // declared first, so dropped last
+        let scratch = self.device.is_cuda().then(scratch::Turn::ask);
+        if let Some(turn) = &scratch {
+            turn.wait();
+        }
         let turn = Turn::start(&self.device);
+        // what the prompt's piece freed goes back to the driver
+        self.device.synchronize().map_err(err)?;
         let result = f(&turn);
         // wait, so what was freed is free before the next one allocates
         let waited = turn.pause();
