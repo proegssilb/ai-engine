@@ -905,7 +905,7 @@ impl BatchPool {
     }
 
     /// Roll `seq` back to its first `n` positions. Returns how many it
-    /// kept: for a model with recurrent state, the length of its snapshot
+    /// kept: for a model with recurrent state, the length of a snapshot
     /// (or 0), which may be less than `n`; the tokens after it must be fed
     /// again.
     pub fn truncate(&mut self, seq: &mut BatchSeq, n: usize) -> usize {
@@ -926,6 +926,11 @@ impl BatchPool {
     /// back to (nothing for a model without any).
     pub(crate) fn snapshot(&mut self, seq: &mut BatchSeq) -> Result<()> {
         self.pool.snapshot(&mut seq.0).map_err(err)
+    }
+
+    /// A [`snapshot`](Self::snapshot) that may fail without harm.
+    pub(crate) fn try_snapshot(&mut self, seq: &mut BatchSeq) {
+        self.pool.try_snapshot(&mut seq.0);
     }
 }
 
@@ -1015,9 +1020,9 @@ impl BatchSeq {
         self.0.len()
     }
 
-    /// Whether it holds a snapshot of its recurrent state.
-    pub(crate) fn has_snapshot(&self) -> bool {
-        self.0.has_snapshot()
+    /// How many snapshots of its recurrent state it holds.
+    pub(crate) fn n_snapshots(&self) -> usize {
+        self.0.n_snapshots()
     }
 
     /// How many blocks it holds, reserved ones included.
@@ -1092,6 +1097,13 @@ impl Session {
         match &mut self.pool {
             Some(pool) => pool.snapshot(&mut self.seq).map_err(err),
             None => Ok(()),
+        }
+    }
+
+    /// A [`snapshot`](Self::snapshot) that may fail without harm.
+    fn try_snapshot(&mut self) {
+        if let Some(pool) = &mut self.pool {
+            pool.try_snapshot(&mut self.seq);
         }
     }
 
@@ -1171,7 +1183,16 @@ impl aie_backend::Session for Session {
             // state keeps its one prefill: it needs no snapshot.)
             let split = prompt.len() - 1;
             if reused < split {
-                model.forward_chunks(self, &prompt[reused..split])?;
+                // and one where the last chunk before it starts, for a later
+                // prompt that differs a little before the end (see `batch`)
+                let last = batch::last_chunk_start(reused, split, model.prefill_chunk);
+                if reused < last {
+                    model.forward_chunks(self, &prompt[reused..last])?;
+                }
+                if last > 0 {
+                    self.try_snapshot();
+                }
+                model.forward_chunks(self, &prompt[last..split])?;
             }
             self.snapshot()?;
             model.forward_chunks(self, &prompt[split..])?

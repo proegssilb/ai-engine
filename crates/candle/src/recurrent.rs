@@ -18,29 +18,34 @@
 //!   slot, the same in every slab, and views of its rows. The slot is taken
 //!   (and zeroed) when the sequence first runs, and freed when the state is
 //!   dropped.
-//! - A sequence may also hold one **snapshot**: a copy of all its state at
-//!   some length. It is the only way back.
+//! - A sequence may also hold a few **snapshots** (at most [`MAX_SNAPSHOTS`]):
+//!   copies of all its state at some lengths, in host memory (the GPU has
+//!   none to spare). They are the only way back.
 //!
 //! # Rolling back
 //!
 //! `BlockPool::truncate` keeps "the first `n` positions" for a model with
 //! KV only. With recurrent state it can only go back to a length at which a
-//! snapshot was taken, so it keeps the snapshot's length if that is not past
+//! snapshot was taken, so it keeps the longest snapshot that is not past
 //! `n`, and otherwise starts the sequence over (length 0). It returns the
 //! length that was really kept, and the caller must run the tokens after
-//! that length again. A snapshot is used up by going back to it.
+//! that length again. Going back does not use a snapshot up; it drops the
+//! longer ones, which hold tokens that are gone.
 //!
-//! Not supported (yet): several snapshots per sequence, and sharing one
-//! snapshot between sequences (prefix sharing for state).
+//! Not supported (yet): sharing a snapshot between sequences (prefix sharing
+//! for state).
 
 use candle_core::{DType, Device, Error, Result, Tensor};
 use std::sync::{Arc, Mutex, PoisonError};
 
+/// The most snapshots one sequence holds. One more drops the shortest.
+pub(crate) const MAX_SNAPSHOTS: usize = 4;
+
 /// The device gate, shared (see `weights::GATE`), for the GPU work done here
 /// between forward passes: an owned step of another sequence may be capturing
 /// a graph, which would record it and replay it at every token. Callers of
-/// [`StateSlabs::take`], [`SeqState::copy`] and [`SeqState::restore`] must
-/// not hold the gate already.
+/// [`StateSlabs::take`], [`SeqState::snapshot`] and [`SeqState::restore`]
+/// must not hold the gate already.
 fn gate() -> std::sync::RwLockReadGuard<'static, ()> {
     crate::weights::GATE
         .read()
@@ -201,7 +206,7 @@ impl StateSlabs {
         Ok(SeqState {
             len: 0,
             bufs,
-            snapshot: None,
+            snapshots: Vec::new(),
             _slot: slot,
         })
     }
@@ -227,7 +232,7 @@ impl Drop for Slot {
 #[derive(Debug)]
 pub(crate) enum Buf {
     /// Flat `(elems,)`: in a [`SeqState`], a view of the sequence's slot; in
-    /// a [`Snapshot`], a copy of its own.
+    /// a [`Snapshot`], a copy of its own in host memory.
     Device(Tensor),
     Host(Vec<u32>),
 }
@@ -247,8 +252,9 @@ pub(crate) struct SeqState {
     pub(crate) len: usize,
     /// `[layer][buffer]`, as in the [`StateLayout`].
     pub(crate) bufs: Vec<Vec<Buf>>,
-    /// The way back; never longer than `len`.
-    pub(crate) snapshot: Option<Snapshot>,
+    /// The ways back, shortest first, no two of one length, none longer than
+    /// `len`.
+    snapshots: Vec<Snapshot>,
     _slot: Slot,
 }
 
@@ -259,13 +265,15 @@ impl SeqState {
         self._slot.index
     }
 
-    /// A deep copy of the state as it is now.
-    pub(crate) fn copy(&self) -> Result<Snapshot> {
+    /// A deep copy of the state as it is now, in host memory.
+    fn copy(&self) -> Result<Snapshot> {
         let _gate = gate();
         let copy = |b: &Buf| -> Result<Buf> {
             Ok(match b {
-                // (candle's `copy` of a view would copy the whole slab)
-                Buf::Device(t) => Buf::Device(t.force_contiguous()?),
+                // `force_contiguous` always makes new storage, so the copy
+                // shares nothing with the slot on any device. (Moving the
+                // view itself to the host would copy the whole slab.)
+                Buf::Device(t) => Buf::Device(t.force_contiguous()?.to_device(&Device::Cpu)?),
                 Buf::Host(ids) => Buf::Host(ids.clone()),
             })
         };
@@ -280,19 +288,56 @@ impl SeqState {
         })
     }
 
-    /// Write `snap` back into the sequence's slot.
-    pub(crate) fn restore(&mut self, snap: Snapshot) -> Result<()> {
+    /// Keep a snapshot of the state as it is now. It replaces one of the same
+    /// length; past [`MAX_SNAPSHOTS`] the shortest goes. Nothing changes if
+    /// the copy fails.
+    pub(crate) fn snapshot(&mut self) -> Result<()> {
+        let snap = self.copy()?;
+        match self.snapshots.binary_search_by_key(&snap.len, |s| s.len) {
+            Ok(at) => self.snapshots[at] = snap,
+            Err(at) => {
+                self.snapshots.insert(at, snap);
+                if self.snapshots.len() > MAX_SNAPSHOTS {
+                    self.snapshots.remove(0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// How many snapshots are held.
+    pub(crate) fn n_snapshots(&self) -> usize {
+        self.snapshots.len()
+    }
+
+    /// The lengths of the snapshots, shortest first.
+    pub(crate) fn snapshot_lens(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        self.snapshots.iter().map(|s| s.len)
+    }
+
+    /// Write the snapshot at `len` back into the sequence's slot, and drop
+    /// the longer ones. The snapshot itself stays. After an error the slot
+    /// holds no particular state.
+    pub(crate) fn restore(&mut self, len: usize) -> Result<()> {
         let _gate = gate();
-        for (layer, saved) in self.bufs.iter_mut().zip(snap.bufs) {
+        let at = self
+            .snapshots
+            .binary_search_by_key(&len, |s| s.len)
+            .map_err(|_| Error::msg(format!("no snapshot at {len} positions")))?;
+        self.snapshots.truncate(at + 1);
+        for (layer, saved) in self.bufs.iter_mut().zip(&self.snapshots[at].bufs) {
             for (buf, saved) in layer.iter_mut().zip(saved) {
                 match (buf, saved) {
-                    (Buf::Device(view), Buf::Device(t)) => view.slice_set(&t, 0, 0)?,
-                    (Buf::Host(ids), Buf::Host(saved)) => *ids = saved,
+                    // `slice_set` copies into the view's own storage
+                    (Buf::Device(view), Buf::Device(t)) => {
+                        view.slice_set(&t.to_device(view.device())?, 0, 0)?
+                    }
+                    (Buf::Host(ids), Buf::Host(saved)) => ids.clone_from(saved),
                     _ => return Err(Error::msg("a snapshot of another layout")),
                 }
             }
         }
-        self.len = snap.len;
+        self.len = len;
         Ok(())
     }
 }
@@ -435,7 +480,7 @@ mod tests {
         let mut a = SeqKv::new();
         toy_step(&mut pool, &mut [(&mut a, vec![1.0, 2.0])]);
         pool.snapshot(&mut a).unwrap();
-        assert_eq!(pool.snapshot_len(&a), Some(2));
+        assert_eq!(pool.snapshot_lens(&a), [2]);
         toy_step(&mut pool, &mut [(&mut a, vec![10.0, 10.0])]);
         assert_eq!(sum_of(&pool, &a), 23.0);
 
@@ -446,9 +491,58 @@ mod tests {
         assert_eq!(sum_of(&pool, &a), 3.0);
         // and the sequence goes on from there as if the rest never happened
         assert_eq!(toy_step(&mut pool, &mut [(&mut a, vec![4.0])]), [[7.0]]);
-        // the snapshot was used up
-        assert_eq!(pool.snapshot_len(&a), None);
+        // the snapshot is not used up: it is there to go back to again
+        assert_eq!(pool.snapshot_lens(&a), [2]);
+        assert_eq!(pool.truncate(&mut a, 2), 2);
+        assert_eq!(sum_of(&pool, &a), 3.0);
+    }
+
+    #[test]
+    fn snapshots_are_ordered_capped_and_dropped_past_the_cut() {
+        let mut pool = pool();
+        let one = (ELEMS as u64 + 1) * 4;
+        let mut a = SeqKv::new();
+        for i in 1..=6 {
+            toy_step(&mut pool, &mut [(&mut a, vec![i as f32])]);
+            pool.snapshot(&mut a).unwrap();
+        }
+        // the shortest went first
+        assert_eq!(pool.snapshot_lens(&a), [3, 4, 5, 6]);
+        assert_eq!(pool.state_bytes_in_use(), 5 * one);
+        assert_eq!(pool.reusable_len(&a, 100), 6);
+        assert_eq!(pool.reusable_len(&a, 5), 5);
         assert_eq!(pool.reusable_len(&a, 2), 0);
+        // back to 4: the longer ones are gone, 3 and 4 stay
+        assert_eq!(pool.truncate(&mut a, 4), 4);
+        assert_eq!(pool.snapshot_lens(&a), [3, 4]);
+        assert_eq!(pool.state_bytes_in_use(), 3 * one);
+        assert_eq!(sum_of(&pool, &a), 10.0);
+        // other tokens from there, and back twice more
+        for _ in 0..2 {
+            toy_step(&mut pool, &mut [(&mut a, vec![100.0])]);
+            assert_eq!(pool.truncate(&mut a, 3), 3);
+            assert_eq!(sum_of(&pool, &a), 6.0);
+            assert_eq!(pool.snapshot_lens(&a), [3]);
+        }
+        pool.release(&mut a);
+        assert_eq!(pool.state_bytes_in_use(), 0);
+    }
+
+    #[test]
+    fn neither_a_snapshot_nor_what_was_restored_from_it_is_shared() {
+        let mut pool = pool();
+        let mut a = SeqKv::new();
+        toy_step(&mut pool, &mut [(&mut a, vec![1.0])]);
+        pool.snapshot(&mut a).unwrap();
+        // the slot is written in place after the snapshot, and after each
+        // restore from it
+        for _ in 0..3 {
+            let slot = pool.state_tensor(&a, 1, "sum").unwrap().clone();
+            slot.slice_set(&slot.ones_like().unwrap(), 0, 0).unwrap();
+            pool.finish_step(&mut a, 2);
+            assert_eq!(pool.truncate(&mut a, 1), 1);
+            assert_eq!(sum_of(&pool, &a), 1.0);
+        }
     }
 
     #[test]
@@ -458,7 +552,7 @@ mod tests {
         toy_step(&mut pool, &mut [(&mut a, vec![1.0, 2.0, 3.0])]);
         pool.snapshot(&mut a).unwrap();
         assert_eq!(pool.truncate(&mut a, 1), 0);
-        assert_eq!(pool.snapshot_len(&a), None);
+        assert!(pool.snapshot_lens(&a).is_empty());
         assert_eq!(pool.state_bytes_in_use(), 0);
     }
 

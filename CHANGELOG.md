@@ -10,6 +10,12 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Fixed
 
+- Qwen 4 reread the whole conversation (minutes, for a long one) after a
+  reply was cancelled and the chat went on with another message. It now
+  goes back to a point shortly before the end of the earlier prompt. The
+  saved copies of its recurrent state (up to four per conversation) are in
+  host memory, no longer on the GPU, and the memory report counts them
+  there.
 - The owned decode path keeps at most 8 CUDA graphs (was up to 128; about 30 MiB each on Qwen4), so the
   GPU memory they hold stops growing sooner. `AIE_OWNED_MAX_GRAPHS` changes
   the number.
