@@ -8,6 +8,13 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ## [Unreleased]
 
+### Changed
+
+- Penalties are applied on the candle backend instead of being refused. This
+  includes ollama's `repeat_penalty` 1.1, which used to be accepted and have
+  no effect, and penalties in a model's registry params or GGUF keys, which
+  used to be ignored.
+
 ### Fixed
 
 - Two or more Qwen 4 replies at once left the owned decode path
@@ -60,6 +67,13 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
+- Sampling penalties (#131): `presence_penalty`, `frequency_penalty` and
+  `repetition_penalty` on the OpenAI API, and `repeat_penalty`,
+  `presence_penalty`, `frequency_penalty` and `repeat_last_n` in ollama's
+  `options`. Special and end-of-generation tokens are never penalised. The
+  llama.cpp backend refuses a request's penalties.
+- `model_defaults` in config.toml: sampling defaults per model, penalties
+  included.
 - `AIE_GPU_MEM_LOG=<seconds>` makes a candle worker log its GPUs' memory
   (free and total, CUDA graphs, KV blocks, retained sequences and snapshots)
   when it changes.
@@ -85,7 +99,7 @@ stage of [docs/vision.md](docs/vision.md)).
   `required` and named function) is now enforced, on the candle backend; where
   it can't be, the request is refused.
 - Request fields that would change the answer and aren't supported (images,
-  penalties, `logit_bias`, `logprobs`, ...) are now refused rather than
+  `logit_bias`, `logprobs`, ...) are now refused rather than
   ignored.
 - The OpenAI and ollama routes take bodies up to 32 MB, not 2 MB.
 - A tool call cut off by `max_tokens` no longer appears as text.

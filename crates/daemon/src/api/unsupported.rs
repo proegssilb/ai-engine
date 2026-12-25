@@ -22,14 +22,11 @@ fn refuse(field: &str, why: &str) -> ApiError {
     ApiError::bad_request(format!("{field} isn't supported: {why}"))
 }
 
-const NO_PENALTY: &str = "no penalties are applied";
 const NO_LOGPROBS: &str = "token probabilities aren't returned";
 
 /// An OpenAI `/v1/chat/completions` or `/v1/completions` body.
 pub fn openai(body: &Value) -> Result<(), ApiError> {
     for (field, why) in [
-        ("presence_penalty", NO_PENALTY),
-        ("frequency_penalty", NO_PENALTY),
         ("logit_bias", "tokens can't be biased"),
         ("logprobs", NO_LOGPROBS),
         ("top_logprobs", NO_LOGPROBS),
@@ -88,22 +85,6 @@ pub fn ollama(rest: &serde_json::Map<String, Value>) -> Result<(), ApiError> {
 pub fn ollama_messages(messages: &[Value]) -> Result<(), ApiError> {
     if messages.iter().any(|m| set(&m["images"])) {
         return Err(refuse("images", "this server takes no image input"));
-    }
-    Ok(())
-}
-
-/// ollama's `options` that penalise repetition. 1.1 is ollama's own default
-/// `repeat_penalty`, which clients send; like 1.0 it is accepted.
-pub fn ollama_options(options: &serde_json::Map<String, Value>) -> Result<(), ApiError> {
-    if let Some(v) = options.get("repeat_penalty").and_then(Value::as_f64)
-        && ![0.0, 1.0, 1.1].iter().any(|d| (v - d).abs() < 1e-6)
-    {
-        return Err(refuse("options.repeat_penalty", NO_PENALTY));
-    }
-    for field in ["presence_penalty", "frequency_penalty"] {
-        if options.get(field).is_some_and(set) {
-            return Err(refuse(&format!("options.{field}"), NO_PENALTY));
-        }
     }
     Ok(())
 }

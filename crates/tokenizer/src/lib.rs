@@ -405,11 +405,14 @@ pub fn markup_texts(g: &Gguf) -> Result<Vec<String>> {
     Ok(texts
         .into_iter()
         .zip(attrs)
-        .filter(|(t, a)| {
-            a & SPECIAL != 0 && !t.chars().all(|c| c.is_whitespace() || c == '\u{2581}')
-        })
+        .filter(|(t, a)| is_markup(t, *a))
         .map(|(t, _)| t)
         .collect())
+}
+
+/// Whether a token is special: what [`markup_texts`] lists.
+fn is_markup(text: &str, attrs: u32) -> bool {
+    attrs & SPECIAL != 0 && !text.chars().all(|c| c.is_whitespace() || c == '\u{2581}')
 }
 
 /// The attributes of tokens split out of text whole.
@@ -570,6 +573,16 @@ impl Tokenizer {
     /// the markers in `EOG_TEXTS`.
     pub fn is_eog(&self, t: Token) -> bool {
         self.eog.contains(&t)
+    }
+
+    /// Whether `t` is a special token of the model (control, unknown or
+    /// user-defined, such as `<|im_end|>`, `<think>` or `<tool_call>`), as
+    /// [`markup_texts`] has them.
+    pub fn is_special(&self, t: Token) -> bool {
+        usize::try_from(t)
+            .ok()
+            .and_then(|i| Some(is_markup(self.texts.get(i)?, self.attrs[i])))
+            .unwrap_or(false)
     }
 
     /// How many tokens the vocabulary has.
@@ -1123,6 +1136,25 @@ mod tests {
             .into_iter()
             .map(|(piece, _, _)| piece.to_string())
             .collect()
+    }
+
+    #[test]
+    fn special_tokens_are_the_control_and_user_defined_ones() {
+        // Qwen's GGUFs type `<think>` and `<tool_call>` as user-defined (4)
+        let g = vocab(
+            &[
+                ("a", 1),
+                ("<|im_start|>", 3),
+                ("<think>", 4),
+                ("<tool_call>", 4),
+                ("\n\n", 4),
+            ],
+            &[],
+        );
+        let t = Tokenizer::from_gguf(&g).unwrap();
+        let special: Vec<bool> = (0..6).map(|i| t.is_special(i)).collect();
+        assert_eq!(special, [false, true, true, true, false, false]);
+        assert!(!t.is_special(-1));
     }
 
     #[test]
