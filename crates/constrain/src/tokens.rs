@@ -40,6 +40,22 @@ pub struct Vocab {
 }
 
 impl Vocab {
+    /// The bytes of a token as it appears in output; `None` for an id
+    /// outside the vocabulary.
+    pub(crate) fn bytes(&self, token: Token) -> Option<&[u8]> {
+        let i = usize::try_from(token).ok()?;
+        self.bytes.get(i).map(Vec::as_slice)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// The model's `</think>` token, if it has one.
+    pub(crate) fn think_close(&self) -> Option<Token> {
+        self.think_close
+    }
+
     /// `piece(t, special)` is [`aie_backend::Model::piece`].
     pub fn new(
         n_vocab: usize,
@@ -245,16 +261,15 @@ impl TokenConstraint {
     /// reasoning.
     fn open(&mut self, bytes: &[u8]) {
         self.tail.extend_from_slice(bytes);
-        if self.may_think && !self.begun {
-            let text = self.tail.trim_ascii_start();
-            if let Some(rest) = text.strip_prefix(THINK_OPEN) {
-                let rest = rest.to_vec();
-                self.tail.clear();
-                self.phase = Phase::Reasoning;
-                self.reason(&rest);
-                return;
-            }
-            self.begun = !text.is_empty() && !THINK_OPEN.starts_with(text);
+        if self.may_think
+            && !self.begun
+            && let Some(rest) = reasoning_start(&self.tail, &mut self.begun)
+        {
+            let rest = rest.to_vec();
+            self.tail.clear();
+            self.phase = Phase::Reasoning;
+            self.reason(&rest);
+            return;
         }
         match find_call(&self.tail) {
             Found::Call(at) => {
@@ -286,13 +301,10 @@ impl TokenConstraint {
 
     /// Bytes of reasoning: look for its end.
     fn reason(&mut self, bytes: &[u8]) {
-        let before = self.tail.len();
-        self.tail.extend_from_slice(bytes);
-        if let Some(at) = find(&self.tail, THINK_CLOSE) {
+        if let Some(at) = reasoning_end(&mut self.tail, bytes) {
             self.may_think = false;
             // what the same token wrote after the tag is answer
-            let rest = &bytes[at + THINK_CLOSE.len() - before..];
-            self.tail.clear();
+            let rest = &bytes[at..];
             if self.structured {
                 self.phase = Phase::Answer;
                 self.answer(rest);
@@ -300,9 +312,6 @@ impl TokenConstraint {
                 self.phase = Phase::Open;
                 self.open(rest);
             }
-        } else {
-            let keep = self.tail.len().saturating_sub(THINK_CLOSE.len() - 1);
-            self.tail.drain(..keep);
         }
     }
 
@@ -511,6 +520,33 @@ impl Constraint for TokenConstraint {
                 None => self.answer(bytes),
             },
         }
+    }
+}
+
+/// Whether the answer so far, `text`, opens reasoning: what follows the tag
+/// if so. Else `begun` says that the answer has started and no longer can.
+pub(crate) fn reasoning_start<'a>(text: &'a [u8], begun: &mut bool) -> Option<&'a [u8]> {
+    let text = text.trim_ascii_start();
+    let rest = text.strip_prefix(THINK_OPEN);
+    if rest.is_none() {
+        *begun = !text.is_empty() && !THINK_OPEN.starts_with(text);
+    }
+    rest
+}
+
+/// Read more reasoning, `bytes`, after `tail`, the end of what came before.
+/// If it closes, where in `bytes` the text after the tag starts, and `tail`
+/// is emptied; else `tail` keeps enough to find a tag across tokens.
+pub(crate) fn reasoning_end(tail: &mut Vec<u8>, bytes: &[u8]) -> Option<usize> {
+    let before = tail.len();
+    tail.extend_from_slice(bytes);
+    if let Some(at) = find(tail, THINK_CLOSE) {
+        tail.clear();
+        Some(at + THINK_CLOSE.len() - before)
+    } else {
+        let keep = tail.len().saturating_sub(THINK_CLOSE.len() - 1);
+        tail.drain(..keep);
+        None
     }
 }
 

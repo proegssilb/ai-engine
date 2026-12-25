@@ -383,6 +383,11 @@ struct Loaded {
     vocab: std::sync::OnceLock<Arc<aie_constrain::Vocab>>,
     /// Set once the log has said that penalties are ignored.
     penalties_warned: std::sync::Once,
+    /// The tokens that end reasoning, read on the first thinking budget.
+    /// By [`chat::ThinkTags`], as a model's templates may differ.
+    think_close: [std::sync::OnceLock<Option<Arc<aie_constrain::ThinkClose>>>; 2],
+    /// Set once the log has said that thinking budgets are ignored.
+    budget_warned: std::sync::Once,
 }
 
 /// What the serving path needs from a GGUF's metadata to render chats.
@@ -517,6 +522,8 @@ struct RequestStream {
     cancelled: bool,
     /// Ended here: the one call allowed has been made.
     one_call_made: bool,
+    /// Set while a thinking budget writes the end of the reasoning.
+    forced: Option<Arc<AtomicBool>>,
 }
 
 impl RequestStream {
@@ -524,6 +531,7 @@ impl RequestStream {
         loaded: Arc<Loaded>,
         stops: Vec<String>,
         chat: Option<ChatStream>,
+        forced: Option<Arc<AtomicBool>>,
         send: impl FnMut(Event) -> bool + Send + 'static,
     ) -> RequestStream {
         RequestStream {
@@ -535,6 +543,7 @@ impl RequestStream {
             hit_stop: false,
             cancelled: false,
             one_call_made: false,
+            forced,
         }
     }
 
@@ -572,7 +581,14 @@ impl RequestStream {
                 piece = special;
             }
         }
-        let (out, hit) = self.scan.push(&self.utf8.push(&piece));
+        let text = self.utf8.push(&piece);
+        let forced = |f: &Arc<AtomicBool>| f.load(Ordering::Relaxed);
+        // a stop string ends the model's text, not the server's
+        let (out, hit) = if self.forced.as_ref().is_some_and(forced) {
+            (self.scan.pass(&text), false)
+        } else {
+            self.scan.push(&text)
+        };
         if !self.emit(out) {
             self.cancelled = true;
             return false;
@@ -958,6 +974,8 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
         },
         vocab: Default::default(),
         penalties_warned: std::sync::Once::new(),
+        think_close: Default::default(),
+        budget_warned: std::sync::Once::new(),
     })
 }
 
@@ -1077,6 +1095,32 @@ impl Loaded {
         sampling.repetition_penalty = 1.0;
         Ok(())
     }
+
+    /// Whether to cap this reply's thinking. llama.cpp can't, nor can a
+    /// template with other tags: a budget the request insists on is then
+    /// refused, any other ignored with one warning.
+    fn can_budget(&self, shape: &Shape, requested: bool) -> Result<bool, Status> {
+        // thinking is switched off: nothing to cap
+        if shape.start == (aie_constrain::Start::Answer { may_think: false }) {
+            return Ok(false);
+        }
+        let why = if self.candle.is_none() {
+            "this backend (llama.cpp)"
+        } else if shape.think_tags.is_none() {
+            "a model whose chat template doesn't use <think>...</think>"
+        } else {
+            return Ok(true);
+        };
+        if requested {
+            return Err(Status::invalid_argument(format!(
+                "thinking_token_budget is not supported on {why}"
+            )));
+        }
+        self.budget_warned.call_once(|| {
+            eprintln!("warning: thinking budgets are not supported on {why}; ignoring them");
+        });
+        Ok(false)
+    }
 }
 
 #[tonic::async_trait]
@@ -1190,6 +1234,7 @@ impl Worker for Service {
         let mut shape = Shape {
             start: aie_constrain::Start::Answer { may_think: false },
             tools: false,
+            think_tags: None,
         };
         // the grammar of the tool calls, where one holds them
         let mut calls = Grammar::Free;
@@ -1254,6 +1299,17 @@ impl Worker for Service {
         let requested = req.sampling.as_ref().is_some_and(|s| s.penalties_requested);
         let mut sampling = sampling(req.sampling);
         self.0.penalties(&mut sampling, requested)?;
+        // a raw prompt's reply isn't read for reasoning, so has no cap
+        let budget = match req.thinking_budget {
+            Some(n)
+                if chat.is_some()
+                    && self.0.can_budget(&shape, req.thinking_budget_requested)? =>
+            {
+                shape.think_tags.map(|tags| (tags, n))
+            }
+            _ => None,
+        };
+        let start = shape.start;
         // a forced call leaves no answer for a JSON schema to hold
         let constraint = match (calls, &req.json_schema) {
             (Grammar::Forced(calls), _) => {
@@ -1269,6 +1325,15 @@ impl Worker for Service {
             }
             (Grammar::Free, None) => None,
         };
+        let mut forced = None;
+        let constraint = match budget {
+            Some((tags, n)) => {
+                let b = budgeted(&self.0, constraint, start, tags, (n, max)).await?;
+                forced = Some(b.forced());
+                Some(Box::new(b) as Box<dyn aie_backend::Constraint>)
+            }
+            None => constraint,
+        };
         let stops = req.stop;
         let cache_key = req.cache_key;
 
@@ -1277,6 +1342,7 @@ impl Worker for Service {
             max,
             sampling,
             constraint,
+            forced,
             stops,
             cache_key,
             retain: !req.no_retain,
@@ -1320,6 +1386,8 @@ impl Service {
 struct Shape {
     start: aie_constrain::Start,
     tools: bool,
+    /// The template writes reasoning as `<think>...</think>`.
+    think_tags: Option<chat::ThinkTags>,
 }
 
 impl Shape {
@@ -1335,6 +1403,7 @@ impl Shape {
         Shape {
             start,
             tools: r.tools,
+            think_tags: r.think_tags,
         }
     }
 }
@@ -1417,6 +1486,66 @@ enum Holds<'a> {
     Strict(Option<&'a str>, aie_constrain::Schema),
 }
 
+/// The model's tokens as constraints need them, read on first use.
+async fn vocab(
+    loaded: &Arc<Loaded>,
+    candle: Arc<aie_candle::Model>,
+) -> Result<Arc<aie_constrain::Vocab>, Status> {
+    let loaded = loaded.clone();
+    tokio::task::spawn_blocking(move || {
+        loaded
+            .vocab
+            .get_or_init(|| {
+                Arc::new(aie_constrain::Vocab::new(
+                    candle.tokenizer().n_vocab(),
+                    |t, special| loaded.model.piece(t, special),
+                    |t| candle.is_eog(t),
+                ))
+            })
+            .clone()
+    })
+    .await
+    .map_err(|e| Status::internal(format!("reading the vocabulary: {e}")))
+}
+
+/// `inner` with the reasoning held to `budget` tokens, of a reply of at most
+/// `max`: a budget that ends inside it leaves room to close the reasoning.
+async fn budgeted(
+    loaded: &Arc<Loaded>,
+    inner: Option<Box<dyn aie_backend::Constraint>>,
+    start: aie_constrain::Start,
+    tags: chat::ThinkTags,
+    (budget, max): (u32, usize),
+) -> Result<aie_constrain::ThinkingBudget, Status> {
+    let candle = loaded
+        .candle
+        .clone()
+        .ok_or_else(|| Status::internal("a thinking budget needs the candle backend"))?;
+    let vocab = vocab(loaded, candle).await?;
+    let own_line = tags == chat::ThinkTags::OwnLine;
+    let close = loaded.think_close[usize::from(own_line)].get_or_init(|| {
+        let tokenize = |s: &str| loaded.model.tokenize(s, false).ok();
+        aie_constrain::ThinkClose::new(&vocab, own_line, tokenize).map(Arc::new)
+    });
+    let close = close
+        .clone()
+        .ok_or_else(|| Status::internal("the model can't tokenize </think>"))?;
+    let budget = within(budget, max, close.len());
+    Ok(aie_constrain::ThinkingBudget::new(
+        vocab, close, inner, start, budget,
+    ))
+}
+
+/// The budget, or less if the reply's `max` tokens would end before the
+/// `close` tokens after it. One of `max` or more never comes into play.
+fn within(budget: u32, max: usize, close: usize) -> u32 {
+    if budget as usize >= max {
+        return budget;
+    }
+    let room = u32::try_from(max.saturating_sub(close)).unwrap_or(u32::MAX);
+    budget.min(room)
+}
+
 /// The token mask that holds a request's answer.
 async fn constraint(
     loaded: &Arc<Loaded>,
@@ -1441,23 +1570,9 @@ async fn constraint(
         Holds::Json(s) | Holds::Strict(Some(s), _) => Some(parse(s)?),
         _ => None,
     };
-    let loaded = loaded.clone();
-    let vocab = tokio::task::spawn_blocking(move || {
-        loaded
-            .vocab
-            .get_or_init(|| {
-                Arc::new(aie_constrain::Vocab::new(
-                    candle.tokenizer().n_vocab(),
-                    |t, special| loaded.model.piece(t, special),
-                    |t| candle.is_eog(t),
-                ))
-            })
-            .clone()
-    })
-    .await
-    .map_err(|e| Status::internal(format!("reading the vocabulary: {e}")))?;
+    let vocab = vocab(loaded, candle).await?;
     use aie_constrain::TokenConstraint;
-    let Shape { start, tools } = shape;
+    let Shape { start, tools, .. } = shape;
     Ok(Box::new(match (holds, answer) {
         (Holds::Calls(calls), _) => TokenConstraint::tool_calls(vocab, calls, start),
         (Holds::Strict(_, calls), Some(answer)) => {
@@ -1478,6 +1593,8 @@ struct Job {
     max: usize,
     sampling: Sampling,
     constraint: Option<Box<dyn aie_backend::Constraint>>,
+    /// Whether a thinking budget wrote the last token.
+    forced: Option<Arc<AtomicBool>>,
     stops: Vec<String>,
     cache_key: Option<u64>,
     /// Keep the cache for a later request with the same key (batch path).
@@ -1552,7 +1669,7 @@ impl Service {
                 }
                 *lock() = job.cache_key;
                 let send = move |e: Event| tx2.blocking_send(event(e)).is_ok();
-                let mut stream = RequestStream::new(loaded, job.stops, job.chat, send);
+                let mut stream = RequestStream::new(loaded, job.stops, job.chat, job.forced, send);
                 let g = ctx.generate_constrained(
                     &job.prompt,
                     job.max,
@@ -1595,6 +1712,7 @@ impl Service {
             self.0.clone(),
             job.stops,
             job.chat,
+            job.forced,
             send,
         ))));
         let on_token = {
@@ -1787,6 +1905,16 @@ fn reuses_cache(owner: Option<u64>, key: Option<u64>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_thinking_budget_leaves_room_to_close() {
+        assert_eq!(within(1024, 4096, 24), 1024);
+        assert_eq!(within(1024, 1040, 24), 1016);
+        assert_eq!(within(5, 10, 24), 0);
+        // the reply ends first: nothing to cap
+        assert_eq!(within(8192, 1000, 24), 8192);
+        assert_eq!(within(8192, u32::MAX as usize, 24), 8192);
+    }
+
     #[test]
     fn the_backend_comes_from_the_intent_and_defaults_to_llama() {
         use super::{Config, Placement};
@@ -2092,6 +2220,7 @@ mod tests {
             prompt: String::new(),
             breaks: Vec::new(),
             thinking_open: false,
+            think_tags: None,
             tools: false,
             tool_specs: Vec::new(),
             call_syntax: Some(aie_constrain::CallSyntax::Json),
@@ -2118,6 +2247,7 @@ mod tests {
         let mut r = chat::Rendered {
             prompt: String::new(),
             thinking_open: false,
+            think_tags: None,
             breaks: Vec::new(),
             tools: true,
             tool_specs: vec![tool("f", text.clone()), tool("g", text)],
@@ -2160,6 +2290,7 @@ mod tests {
                 prompt: String::new(),
                 breaks: Vec::new(),
                 thinking_open: false,
+                think_tags: None,
                 tools: true,
                 tool_specs: Vec::new(),
                 call_syntax: Some(aie_constrain::CallSyntax::Json),

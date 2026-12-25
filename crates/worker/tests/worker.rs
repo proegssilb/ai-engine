@@ -46,6 +46,8 @@ fn chat(text: &str, max: u32, stop: Vec<String>) -> GenerateRequest {
         cache_key: None,
         no_retain: false,
         json_schema: None,
+        thinking_budget: None,
+        thinking_budget_requested: false,
     }
 }
 

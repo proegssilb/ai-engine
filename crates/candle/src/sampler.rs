@@ -911,7 +911,9 @@ mod constrained_tests {
     use std::sync::Arc;
     use std::time::Instant;
 
-    use aie_constrain::{CallSyntax, Schema, Start, TokenConstraint, Tool, Vocab};
+    use aie_constrain::{
+        CallSyntax, Schema, Start, ThinkClose, ThinkingBudget, TokenConstraint, Tool, Vocab,
+    };
     use serde_json::{Value, json};
 
     use super::test_sampler::plain;
@@ -972,6 +974,63 @@ mod constrained_tests {
 
     fn random(rng: &mut Rng, n: usize) -> Vec<f32> {
         (0..n).map(|_| rng.next_f64() as f32 * 12.0).collect()
+    }
+
+    /// Greedy or random, the sampler writes the end of the reasoning at the
+    /// budget, whatever the logits favour, and then goes on to the answer.
+    #[test]
+    fn a_thinking_budget_forces_the_close() {
+        let mut p = pieces(0);
+        let close = p.len() as Token;
+        p.push(b"</think>".to_vec());
+        let v = vocab(&p);
+        let newline = Token::from(b'\n') + 1;
+        // the newline, and a token for the sentence after it
+        let sentence = Token::from(b'.') + 1;
+        let tokenize = |s: &str| Some(vec![if s == "\n" { newline } else { sentence }]);
+        let tags = Arc::new(ThinkClose::new(&v, false, tokenize).unwrap());
+        for temperature in [0.0, 1.5] {
+            let cfg = Sampling {
+                temperature,
+                top_k: 0,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: 4,
+                ..Sampling::default()
+            };
+            let mut sampler = plain(&cfg);
+            let answer = TokenConstraint::new(
+                v.clone(),
+                Schema::new(&json!({ "type": "boolean" })).unwrap(),
+                Start::Reasoning,
+                false,
+            );
+            let mut c = ThinkingBudget::new(
+                v.clone(),
+                tags.clone(),
+                Some(Box::new(answer)),
+                Start::Reasoning,
+                5,
+            );
+            // a word that neither closes reasoning nor ends the reply
+            let mut logits = vec![0.0; p.len()];
+            logits[usize::from(b'a') + 1] = 30.0;
+            let out: Vec<Token> = (0..8)
+                .map(|_| sampler.next(&logits, Some(&mut c)).unwrap())
+                .collect();
+            assert_eq!(
+                out[5..],
+                [newline, sentence, close],
+                "temperature {temperature}"
+            );
+            let mut text = Vec::new();
+            while !c.finished() {
+                let t = sampler.next(&logits, Some(&mut c)).unwrap();
+                text.extend_from_slice(&p[t as usize]);
+                assert!(text.len() <= 5);
+            }
+            assert!(text == b"true" || text == b"false", "{text:?}");
+        }
     }
 
     #[test]

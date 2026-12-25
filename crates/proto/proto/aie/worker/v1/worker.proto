@@ -175,6 +175,11 @@ message GenerateRequest {
   // Structured output: a JSON Schema (as JSON text) the answer must match
   // (Ollama's `format`, OpenAI's `response_format`). The candle engine only.
   optional string json_schema = 9;
+  // The most tokens a chat's reasoning may take, after which it is closed.
+  optional uint32 thinking_budget = 10;
+  // The request asked for the budget in a way that must be followed: a
+  // worker that can't cap thinking refuses it, and otherwise ignores one.
+  bool thinking_budget_requested = 11;
 }
 
 message Done {

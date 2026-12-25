@@ -190,6 +190,12 @@ impl ModelDefaults {
             .unwrap_or_default()
     }
 
+    /// config.toml's cap on thinking tokens (not a model's own).
+    pub fn thinking_budget(&self) -> Option<u32> {
+        let n = self.config.get("thinking_token_budget")?.as_u64()?;
+        Some(u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
     /// The sampling a request gets: its own fields, then these, then
     /// llama.cpp's defaults ([`default_sampling`]).
     pub fn apply(&self, r: &Requested) -> Sampling {
@@ -306,6 +312,7 @@ pub fn check_setting(key: &str, v: &Value) -> Result<(), String> {
         "repeat_penalty" => (number(|x| x >= 0.0), "a number, 0 or more"),
         "presence_penalty" | "frequency_penalty" => (number(|_| true), "a number"),
         "repeat_last_n" => (v.as_i64().is_some(), "a whole number"),
+        "thinking_token_budget" => (whole(0, i64::MAX), "a whole number, 0 or more"),
         _ => return Err(format!("unknown setting {key:?}")),
     };
     if ok {
