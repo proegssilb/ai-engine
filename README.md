@@ -152,8 +152,10 @@ the log.
 ### Thinking budgets
 
 A budget caps how many tokens a reply's `<think>...</think>` block may take.
-At the budget the model is made to write a newline and `</think>`, and then
-goes on to its answer or tool call as usual. A model that closes the block
+At the budget the model is made to write a short closing sentence (Qwen's own:
+"Considering the limited time by the user, I have to give the solution based on
+the thinking directly now.") and `</think>`, laid out as the template does, and then goes on to its answer or
+tool call as usual. A model that closes the block
 sooner is left alone, and 0 closes it at once.
 
 | Set by | Value |
@@ -167,8 +169,8 @@ three APIs; ollama has no field of its own. Raw prompts (`/v1/completions`,
 ollama `raw: true`) are never capped, and `/v1/completions` refuses the field.
 
 The count is of the tokens between the tags, whether the template or the model
-opened the block. The newline (left out if there is nothing before it or it is
-already there), the closing tag and the answer don't count against it. A
+opened the block. The closing sentence (left out if nothing was thought), the
+tag and the answer don't count against it. A
 character split over tokens is finished first, so the block can run up to 3
 tokens over. It has no effect with thinking switched off.
 

@@ -384,7 +384,8 @@ struct Loaded {
     /// Set once the log has said that penalties are ignored.
     penalties_warned: std::sync::Once,
     /// The tokens that end reasoning, read on the first thinking budget.
-    think_close: std::sync::OnceLock<Option<Arc<aie_constrain::ThinkClose>>>,
+    /// By [`chat::ThinkTags`], as a model's templates may differ.
+    think_close: [std::sync::OnceLock<Option<Arc<aie_constrain::ThinkClose>>>; 2],
     /// Set once the log has said that thinking budgets are ignored.
     budget_warned: std::sync::Once,
 }
@@ -1094,7 +1095,7 @@ impl Loaded {
         }
         let why = if self.candle.is_none() {
             "this backend (llama.cpp)"
-        } else if !shape.think_tags {
+        } else if shape.think_tags.is_none() {
             "a model whose chat template doesn't use <think>...</think>"
         } else {
             return Ok(true);
@@ -1222,7 +1223,7 @@ impl Worker for Service {
         let mut shape = Shape {
             start: aie_constrain::Start::Answer { may_think: false },
             tools: false,
-            think_tags: false,
+            think_tags: None,
         };
         // the grammar of the tool calls, where one holds them
         let mut calls = Grammar::Free;
@@ -1289,10 +1290,12 @@ impl Worker for Service {
         self.0.penalties(&mut sampling, requested)?;
         // a raw prompt's reply isn't read for reasoning, so has no cap
         let budget = match req.thinking_budget {
-            Some(n) if chat.is_some() => self
-                .0
-                .can_budget(&shape, req.thinking_budget_requested)?
-                .then_some(n),
+            Some(n)
+                if chat.is_some()
+                    && self.0.can_budget(&shape, req.thinking_budget_requested)? =>
+            {
+                shape.think_tags.map(|tags| (tags, n))
+            }
             _ => None,
         };
         let start = shape.start;
@@ -1312,7 +1315,7 @@ impl Worker for Service {
             (Grammar::Free, None) => None,
         };
         let constraint = match budget {
-            Some(n) => budgeted(&self.0, constraint, start, n).await?,
+            Some((tags, n)) => budgeted(&self.0, constraint, start, tags, n).await?,
             None => constraint,
         };
         let stops = req.stop;
@@ -1367,7 +1370,7 @@ struct Shape {
     start: aie_constrain::Start,
     tools: bool,
     /// The template writes reasoning as `<think>...</think>`.
-    think_tags: bool,
+    think_tags: Option<chat::ThinkTags>,
 }
 
 impl Shape {
@@ -1493,6 +1496,7 @@ async fn budgeted(
     loaded: &Arc<Loaded>,
     inner: Option<Box<dyn aie_backend::Constraint>>,
     start: aie_constrain::Start,
+    tags: chat::ThinkTags,
     budget: u32,
 ) -> Result<Option<Box<dyn aie_backend::Constraint>>, Status> {
     // no candle: `can_budget` has said no already
@@ -1500,9 +1504,10 @@ async fn budgeted(
         return Ok(inner);
     };
     let vocab = vocab(loaded, candle).await?;
-    let close = loaded.think_close.get_or_init(|| {
-        aie_constrain::ThinkClose::new(&vocab, |s| loaded.model.tokenize(s, false).ok())
-            .map(Arc::new)
+    let own_line = tags == chat::ThinkTags::OwnLine;
+    let close = loaded.think_close[usize::from(own_line)].get_or_init(|| {
+        let tokenize = |s: &str| loaded.model.tokenize(s, false).ok();
+        aie_constrain::ThinkClose::new(&vocab, own_line, tokenize).map(Arc::new)
     });
     let close = close
         .clone()
@@ -2166,7 +2171,7 @@ mod tests {
             prompt: String::new(),
             breaks: Vec::new(),
             thinking_open: false,
-            think_tags: true,
+            think_tags: None,
             tools: false,
             tool_specs: Vec::new(),
             call_syntax: Some(aie_constrain::CallSyntax::Json),
@@ -2193,7 +2198,7 @@ mod tests {
         let mut r = chat::Rendered {
             prompt: String::new(),
             thinking_open: false,
-            think_tags: true,
+            think_tags: None,
             breaks: Vec::new(),
             tools: true,
             tool_specs: vec![tool("f", text.clone()), tool("g", text)],
@@ -2236,7 +2241,7 @@ mod tests {
                 prompt: String::new(),
                 breaks: Vec::new(),
                 thinking_open: false,
-                think_tags: true,
+                think_tags: None,
                 tools: true,
                 tool_specs: Vec::new(),
                 call_syntax: Some(aie_constrain::CallSyntax::Json),

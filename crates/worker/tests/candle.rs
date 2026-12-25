@@ -945,9 +945,11 @@ async fn thinking_is_capped() {
         let (some, answer, at_8) = parts(&mut client, chat(Some(8), false)).await;
         assert!(!some.is_empty(), "{name}");
         assert!(answer == "true" || answer == "false", "{name}: {answer:?}");
-        // 8 of reasoning, maybe a newline, and up to 3 to finish a character
+        let (_, wrap_up) = some.split_once("Considering the limited").unwrap();
+        assert!(wrap_up.trim_end().ends_with("directly now."), "{name}");
+        // 8 of reasoning, the sentence, and up to 3 to finish a character
         assert!(
-            (at_0 + 8..=at_0 + 12).contains(&at_8),
+            (at_0 + 8..=at_0 + 120).contains(&at_8),
             "{name}: {at_0} {at_8}"
         );
         // uncapped, the random model thinks on to the limit

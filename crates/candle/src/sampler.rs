@@ -985,7 +985,10 @@ mod constrained_tests {
         p.push(b"</think>".to_vec());
         let v = vocab(&p);
         let newline = Token::from(b'\n') + 1;
-        let tags = Arc::new(ThinkClose::new(&v, |_| Some(vec![newline])).unwrap());
+        // the newline, and a token for the sentence after it
+        let sentence = Token::from(b'.') + 1;
+        let tokenize = |s: &str| Some(vec![if s == "\n" { newline } else { sentence }]);
+        let tags = Arc::new(ThinkClose::new(&v, false, tokenize).unwrap());
         for temperature in [0.0, 1.5] {
             let cfg = Sampling {
                 temperature,
@@ -1012,10 +1015,14 @@ mod constrained_tests {
             // a word that neither closes reasoning nor ends the reply
             let mut logits = vec![0.0; p.len()];
             logits[usize::from(b'a') + 1] = 30.0;
-            let out: Vec<Token> = (0..7)
+            let out: Vec<Token> = (0..8)
                 .map(|_| sampler.next(&logits, Some(&mut c)).unwrap())
                 .collect();
-            assert_eq!(out[5..], [newline, close], "temperature {temperature}");
+            assert_eq!(
+                out[5..],
+                [newline, sentence, close],
+                "temperature {temperature}"
+            );
             let mut text = Vec::new();
             while !c.finished() {
                 let t = sampler.next(&logits, Some(&mut c)).unwrap();

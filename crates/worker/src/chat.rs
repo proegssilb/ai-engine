@@ -27,6 +27,31 @@ const TEMPLATE: &str = "chat";
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 
+/// How a template writes a block of reasoning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThinkTags {
+    /// The closing tag right after the last thought (Qwen 4).
+    Inline,
+    /// The closing tag on a line of its own (Qwen 3).
+    OwnLine,
+}
+
+/// Read from the template's source. A newline in an empty block, which only
+/// switches thinking off, says nothing about a real one.
+fn think_tags(source: &str) -> Option<ThinkTags> {
+    let mut found = None;
+    for (at, _) in source.match_indices(THINK_CLOSE) {
+        let before = &source[..at];
+        // a newline as written in a Jinja string, or as itself
+        let text = before.trim_end_matches("\\n").trim_end_matches('\n');
+        if text.len() < before.len() && !text.ends_with(THINK_OPEN) {
+            return Some(ThinkTags::OwnLine);
+        }
+        found = Some(ThinkTags::Inline);
+    }
+    found
+}
+
 /// Template instructions one render may run. Real templates use a few
 /// hundred per message, so this allows conversations far past any context
 /// window, while a runaway loop stops after a few seconds of CPU at most.
@@ -237,8 +262,8 @@ pub struct Template {
     /// The effort levels the template names (from [`EFFORT_LEVELS`]), if
     /// it names two or more; empty if it takes any.
     efforts: Vec<&'static str>,
-    /// Whether the template writes reasoning as `<think>...</think>`.
-    think_tags: bool,
+    /// How the template writes reasoning as `<think>...</think>`, if it does.
+    think_tags: Option<ThinkTags>,
     /// See [`inline_reasoning_tags`].
     reasoning_tags: Option<(&'static str, &'static str)>,
     markup: Markup,
@@ -259,8 +284,8 @@ pub struct Rendered {
     /// The template opened a `<think>` block itself: the output starts
     /// inside it.
     pub thinking_open: bool,
-    /// Whether the template writes reasoning as `<think>...</think>`.
-    pub think_tags: bool,
+    /// How the template writes reasoning as `<think>...</think>`, if it does.
+    pub think_tags: Option<ThinkTags>,
     /// The request offered tools, so `<tool_call>` blocks are tool calls.
     pub tools: bool,
     /// The tools offered (OpenAI's shape), for their parameters' types.
@@ -741,7 +766,7 @@ impl Template {
             eos: eos.into(),
             effort_off,
             efforts,
-            think_tags: source.contains(THINK_CLOSE),
+            think_tags: think_tags(source),
             reasoning_tags: inline_reasoning_tags(source),
             markup: Markup::default(),
             call_syntax: call_syntax(source),
@@ -1141,6 +1166,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn think_tags_follow_the_template() {
+        use ThinkTags::{Inline, OwnLine};
+        for (source, want) in [
+            // Qwen 3: escaped, and as it is
+            (r"{{ '<think>\n' + r + '\n</think>\n\n' }}", Some(OwnLine)),
+            ("<think>\n{{ r }}\n</think>", Some(OwnLine)),
+            // Qwen 4
+            ("{{ '<think>' + r + '</think>' }}", Some(Inline)),
+            // an empty block says nothing, whatever comes first
+            (
+                r"{{ '<think>\n\n</think>\n\n' }}{{ r + '</think>' }}",
+                Some(Inline),
+            ),
+            (
+                r"{{ '<think>\n\n</think>' }}{{ r + '\n</think>' }}",
+                Some(OwnLine),
+            ),
+            ("{{ content }}", None),
+        ] {
+            assert_eq!(think_tags(source), want, "{source}");
+        }
+    }
+
+    #[test]
     fn the_call_syntax_is_the_templates() {
         assert_eq!(call_syntax(QWEN), Some(CallSyntax::Json));
         let xml = "<tool_call>\n<function=x>\n<parameter=y>";
@@ -1530,7 +1579,7 @@ mod tests {
             prompt: String::new(),
             breaks: Vec::new(),
             thinking_open,
-            think_tags: true,
+            think_tags: None,
             tools,
             tool_specs: Vec::new(),
             call_syntax: None,

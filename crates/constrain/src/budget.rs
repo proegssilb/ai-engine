@@ -7,25 +7,49 @@ use aie_backend::{Constraint, Token};
 
 use crate::tokens::{Start, Vocab, reasoning_end, reasoning_start};
 
-/// The tokens that end a model's reasoning: a newline, then `</think>`.
+/// What the model is made to think last, before `</think>`. Without it, the
+/// thinking stops in the middle of a thought, and the model may take that
+/// for its answer. The words are those Qwen gives for its own models.
+const WRAP_UP: &str = "Considering the limited time by the user, I have to give the solution \
+     based on the thinking directly now.";
+
+/// The tokens that end a model's reasoning: a newline, [`WRAP_UP`], then
+/// `</think>`, on a line of its own if that is how the model writes it.
 pub struct ThinkClose {
     tokens: Vec<Token>,
-    /// How many of them are the newline.
-    newline: usize,
+    /// Where in them the sentence starts, after the newline.
+    sentence: usize,
+    /// Where the tag starts.
+    tag: usize,
 }
 
 impl ThinkClose {
-    /// `tokenize` reads text as the model would write it. The tag is the
-    /// model's special token where it has one. `None` if either part gives
+    /// `own_line`: the model's template puts a newline before the tag. A model
+    /// that never saw one there may lose its way. `tokenize` reads text as the model would write it. The tag is the
+    /// model's special token where it has one. `None` if any part gives
     /// no tokens.
-    pub fn new(vocab: &Vocab, tokenize: impl Fn(&str) -> Option<Vec<Token>>) -> Option<ThinkClose> {
-        let mut tokens = tokenize("\n").filter(|t| !t.is_empty())?;
-        let newline = tokens.len();
+    pub fn new(
+        vocab: &Vocab,
+        own_line: bool,
+        tokenize: impl Fn(&str) -> Option<Vec<Token>>,
+    ) -> Option<ThinkClose> {
+        let part = |text| tokenize(text).filter(|t| !t.is_empty());
+        let mut tokens = part("\n")?;
+        let sentence = tokens.len();
+        tokens.extend(part(WRAP_UP)?);
+        if own_line {
+            tokens.extend(part("\n")?);
+        }
+        let tag = tokens.len();
         match vocab.think_close() {
             Some(t) => tokens.push(t),
-            None => tokens.extend(tokenize("</think>").filter(|t| !t.is_empty())?),
+            None => tokens.extend(part("</think>")?),
         }
-        Some(ThinkClose { tokens, newline })
+        Some(ThinkClose {
+            tokens,
+            sentence,
+            tag,
+        })
     }
 }
 
@@ -93,9 +117,12 @@ impl ThinkingBudget {
         if self.used < self.budget.saturating_add(FINISH_CHAR) && cut_off(&self.tail) {
             return;
         }
-        // no newline before the tag if there is one, or nothing at all
-        let newline = self.tail.last().is_some_and(|&b| b != b'\n');
-        self.phase = Phase::Closing(if newline { 0 } else { self.close.newline });
+        self.phase = Phase::Closing(match self.tail.last() {
+            // nothing was thought: nothing to wrap up
+            None => self.close.tag,
+            Some(b'\n') => self.close.sentence,
+            Some(_) => 0,
+        });
     }
 
     /// One token of reasoning.
@@ -201,6 +228,13 @@ mod tests {
 
     const EOS: Token = 0;
 
+    /// What is written at the budget, after thinking that ends in no newline.
+    /// (`Model::new` has the tag on its own line when `special`.)
+    fn ending(own_line: bool) -> Vec<u8> {
+        let newline = if own_line { "\n" } else { "" };
+        format!("\n{WRAP_UP}{newline}</think>").into_bytes()
+    }
+
     /// A model of EOS, every byte, and the think tags as one token each when
     /// `special`.
     struct Model {
@@ -222,7 +256,8 @@ mod tests {
                 |t, _| pieces[t as usize].clone(),
                 |t| t == EOS,
             ));
-            let close = ThinkClose::new(&vocab, |s| Some(s.bytes().map(byte).collect())).unwrap();
+            let close =
+                ThinkClose::new(&vocab, special, |s| Some(s.bytes().map(byte).collect())).unwrap();
             Model {
                 pieces,
                 vocab,
@@ -289,7 +324,7 @@ mod tests {
             m.write(&mut c, b"ab");
             assert!(!c.active() && !closed(&c));
             m.write(&mut c, b"c");
-            assert_eq!(m.forced(&mut c), b"\n</think>");
+            assert_eq!(m.forced(&mut c), ending(special));
             // nothing is held after it
             assert!(closed(&c) && !c.active() && !c.finished());
             m.write(&mut c, b"a long answer, as long as it likes");
@@ -302,8 +337,8 @@ mod tests {
         let m = Model::new(true);
         let mut c = m.budget(None, Start::Reasoning, 2);
         m.write(&mut c, b"a\n");
-        assert_eq!(m.forced(&mut c), b"</think>");
-        // a budget of 0 closes at once
+        assert_eq!(m.forced(&mut c), &ending(true)[1..]);
+        // a budget of 0 closes at once, with no thought to wrap up
         let mut c = m.budget(None, Start::Reasoning, 0);
         assert_eq!(m.forced(&mut c), b"</think>");
         assert!(closed(&c));
@@ -324,7 +359,7 @@ mod tests {
         let mut c = m.budget(None, Start::Reasoning, 2);
         m.write(&mut c, b"ab");
         assert!(c.allows(byte(b'\n')) && !c.allows(tag));
-        assert_eq!(m.forced(&mut c), b"\n</think>");
+        assert_eq!(m.forced(&mut c), ending(true));
         // split over tokens, the last of which closes
         let mut c = m.budget(None, Start::Reasoning, 9);
         m.write(&mut c, b"a</think>");
@@ -356,10 +391,10 @@ mod tests {
         m.write(&mut c, b"\n\n");
         c.accept(m.token("<think>"));
         m.write(&mut c, b"ab");
-        assert_eq!(m.forced(&mut c), b"\n</think>");
+        assert_eq!(m.forced(&mut c), ending(true));
         let mut c = m.budget(None, may, 2);
         m.write(&mut c, b" <think>ab");
-        assert_eq!(m.forced(&mut c), b"\n</think>");
+        assert_eq!(m.forced(&mut c), ending(true));
         let mut c = m.budget(None, may, 0);
         c.accept(m.token("<think>"));
         assert_eq!(m.forced(&mut c), b"</think>");
@@ -380,7 +415,7 @@ mod tests {
         let emoji = "\u{1f600}".as_bytes();
         let mut c = m.budget(None, Start::Reasoning, 1);
         m.write(&mut c, emoji);
-        assert_eq!(m.forced(&mut c), b"\n</think>");
+        assert_eq!(m.forced(&mut c), ending(true));
         // bytes that never make a character: three more and no further
         let mut c = m.budget(None, Start::Reasoning, 1);
         m.write(&mut c, &[0xf0]);
@@ -413,7 +448,7 @@ mod tests {
             let after = |inner: TokenConstraint| {
                 let mut c = m.budget(Some(Box::new(inner)), Start::Reasoning, 2);
                 m.write(&mut c, b"hm");
-                assert_eq!(m.forced(&mut c), b"\n</think>");
+                assert_eq!(m.forced(&mut c), ending(special));
                 c
             };
             // a JSON schema
