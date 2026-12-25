@@ -18,6 +18,7 @@ llama.cpp tool. llama.cpp is used only for its converter
 | `make_tiny.py` | builds `tiny-qwen3` and `tiny-qwen4` as HF checkpoints, seeded, plus a toy 512-token byte-level BPE tokenizer |
 | `convert_tiny.py` | runs the vendored converter (f32) with one patch: it declares the BPE pre-tokenizer `qwen2`, since the converter identifies it by a hash of a probe text that a toy vocabulary can't match |
 | `dump_goldens.py` | runs transformers on fixed token ids and writes the goldens |
+| `dump_image_goldens.py` | runs the tiny Qwen4 text model with two pictures in the prompt and writes their goldens |
 | `regenerate.sh` | all of the above, into `fixtures/goldens/` (default venv `~/.cache/aie-goldens-venv`, override with `GOLDENS_VENV`) |
 
 Output, all under `fixtures/goldens/`: `tiny-qwen3.gguf` (572 KB),
@@ -111,6 +112,23 @@ The hook that produces the order inside a layer: PLE contribution is added to
 the streams, then `attn_hc` mixes, the mixer runs, its output is injected back
 (`out = streams + mixer_out * inject_w`), then `mlp_hc` and the MoE the same
 way.
+
+## Pictures (`tiny-qwen4-image.goldens.safetensors`, 412 KB)
+
+The same model as `tiny-qwen4`, with a 52-token prompt holding two pictures of
+grids 3x5 and 4x2 (rows x columns of tokens), then 6 forced decode steps. The
+vision tower is not run: `image.<i>.embeddings` [rows*cols, H] are seeded
+noise that replaces the placeholders' embeddings, PLE reads the placeholder
+ids, and the M-RoPE ids are the model's own `get_rope_index`. The dump checks
+this against the model's image path run uncached.
+
+| Name | Shape | Meaning |
+|---|---|---|
+| `image.<i>.span` | int64 [3] | first token index, rows, columns |
+| `image.<i>.embeddings` | [rows*cols, H] | the picture's embeddings |
+| `position_ids` | int64 [3, 52+6] | time, height and width ids of every token |
+| `<p>logits`, `<p>layer.<i>.{in, attn_hc.pre, mlp_hc.pre, mixer.out, moe.out, ple.out, indexer.topk}` | as above | `<p>` is `prefill.` or `decode.<s>.`, steps 0-5 |
+| `rope.positions`, `rope.cos`, `rope.sin` | int64 [4, 3], [4, 32] | the production rotation sizes (64 values, sections [11,11,10]), since the tiny model turns too few pairs to use the width |
 
 ## Checks
 
