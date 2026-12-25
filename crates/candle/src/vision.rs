@@ -47,6 +47,10 @@ const CHUNK_ROWS: usize = 1024;
 /// first: about two steps' time, so that replies go on while a picture is
 /// encoded.
 const SLICE: Duration = Duration::from_millis(30);
+/// After how many chunks the tower looks at the clock. It must wait for the
+/// GPU to do so, and waiting after every one made a picture take up to half
+/// again as long; so many of the largest take about 20 ms.
+const CHUNKS_PER_LOOK: usize = 8;
 /// The widest `smart_resize` lets a picture be.
 const MAX_ASPECT: usize = 200;
 
@@ -173,6 +177,8 @@ struct Turn<'a> {
     device: &'a Device,
     gate: Cell<Option<RwLockReadGuard<'static, ()>>>,
     since: Cell<Instant>,
+    /// Chunks queued since the last look at the clock.
+    chunks: Cell<usize>,
 }
 
 impl<'a> Turn<'a> {
@@ -181,6 +187,7 @@ impl<'a> Turn<'a> {
             device,
             gate: Cell::new(None),
             since: Cell::new(Instant::now()),
+            chunks: Cell::new(0),
         };
         turn.take();
         turn
@@ -192,6 +199,16 @@ impl<'a> Turn<'a> {
                 .set(Some(GATE.read().unwrap_or_else(|e| e.into_inner())));
             self.since.set(Instant::now());
         }
+    }
+
+    /// Between two chunks: [`pause`](Self::pause), every so many of them.
+    fn chunk_done(&self) -> candle_core::Result<()> {
+        self.chunks.set(self.chunks.get() + 1);
+        if self.chunks.get() < CHUNKS_PER_LOOK {
+            return Ok(());
+        }
+        self.chunks.set(0);
+        self.pause()
     }
 
     /// Between two pieces of work: when this turn has taken [`SLICE`], let a
@@ -600,7 +617,7 @@ impl Vision {
 
     /// Run `f`, which does all its device work and frees what it uploaded,
     /// without any owned decode step running at the same time, except where
-    /// it calls [`Turn::pause`].
+    /// it calls [`Turn::chunk_done`].
     fn on_device<T>(&self, f: impl FnOnce(&Turn) -> candle_core::Result<T>) -> Result<T> {
         let turn = Turn::start(&self.device);
         let result = f(&turn);
@@ -857,7 +874,7 @@ fn in_chunks(
         .step_by(rows)
         .map(|start| {
             let part = f(start, &x.narrow(0, start, rows.min(n - start))?)?;
-            turn.pause()?;
+            turn.chunk_done()?;
             Ok(part)
         })
         .collect::<candle_core::Result<Vec<_>>>()?;
