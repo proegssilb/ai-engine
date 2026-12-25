@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// A map of at most `cap` entries that drops the least recently used one to
 /// make room.
@@ -85,6 +86,55 @@ pub(crate) fn graph_cap(possible: usize, asked: Option<&str>) -> usize {
         .unwrap_or(DEFAULT_MAX_GRAPHS)
         .min(possible)
         .max(1)
+}
+
+/// Failed captures in a row before captures are paused.
+const MAX_CAPTURE_FAILURES: u32 = 3;
+/// The first pause; each failed retry doubles it, up to the longest.
+const FIRST_CAPTURE_PAUSE: Duration = Duration::from_secs(60);
+const LONGEST_CAPTURE_PAUSE: Duration = Duration::from_secs(600);
+
+/// When to try capturing a graph. A capture fails most likely for want of GPU
+/// memory, which may come back, so giving up is never for good: after
+/// [`MAX_CAPTURE_FAILURES`] in a row there is a pause, then one retry, and a
+/// longer pause if that fails too. The caller passes the time in.
+#[derive(Default)]
+pub(crate) struct CaptureBackoff {
+    failures: u32,
+    /// The current pause's length and start.
+    paused: Option<(Duration, Instant)>,
+}
+
+impl CaptureBackoff {
+    /// Whether a capture may be tried at `now`.
+    pub(crate) fn allows(&self, now: Instant) -> bool {
+        self.paused
+            .is_none_or(|(pause, since)| now.saturating_duration_since(since) >= pause)
+    }
+
+    /// Count a failed capture. Returns the pause it starts, if it starts one.
+    pub(crate) fn failed(&mut self, now: Instant) -> Option<Duration> {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures < MAX_CAPTURE_FAILURES {
+            return None;
+        }
+        let pause = self.paused.map_or(FIRST_CAPTURE_PAUSE, |(last, _)| {
+            (last * 2).min(LONGEST_CAPTURE_PAUSE)
+        });
+        self.paused = Some((pause, now));
+        Some(pause)
+    }
+
+    /// Failed captures since the last reset.
+    pub(crate) fn failures(&self) -> u32 {
+        self.failures
+    }
+
+    /// Forget the failures (a capture succeeded, or memory was freed).
+    /// Returns whether captures had been paused.
+    pub(crate) fn reset(&mut self) -> bool {
+        std::mem::take(self).paused.is_some()
+    }
 }
 
 /// `Err` when a pool row index is outside a pool of `capacity` rows (the
@@ -186,6 +236,42 @@ mod tests {
         assert_eq!(graph_cap(4096, Some("0")), DEFAULT_MAX_GRAPHS);
         assert_eq!(graph_cap(4096, Some("x")), DEFAULT_MAX_GRAPHS);
         assert_eq!(graph_cap(0, Some("5")), 1);
+    }
+
+    #[test]
+    fn captures_pause_after_repeated_failures_and_the_pause_doubles() {
+        let s = Duration::from_secs;
+        let mut b = CaptureBackoff::default();
+        let mut now = Instant::now();
+        for _ in 1..MAX_CAPTURE_FAILURES {
+            assert_eq!(b.failed(now), None);
+            assert!(b.allows(now));
+        }
+        for pause in [60, 120, 240, 480, 600, 600] {
+            assert_eq!(b.failed(now), Some(s(pause)));
+            assert!(!b.allows(now));
+            assert!(!b.allows(now + s(pause - 1)));
+            now += s(pause);
+            assert!(b.allows(now));
+        }
+    }
+
+    #[test]
+    fn a_reset_starts_the_capture_backoff_over() {
+        let mut b = CaptureBackoff::default();
+        let now = Instant::now();
+        b.failed(now);
+        assert!(!b.reset()); // nothing was paused
+        for _ in 0..MAX_CAPTURE_FAILURES + 1 {
+            b.failed(now);
+        }
+        assert!(b.reset());
+        assert!(b.allows(now));
+        assert_eq!(b.failures(), 0);
+        for _ in 1..MAX_CAPTURE_FAILURES {
+            assert_eq!(b.failed(now), None);
+        }
+        assert_eq!(b.failed(now), Some(FIRST_CAPTURE_PAUSE));
     }
 
     #[test]
