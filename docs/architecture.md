@@ -194,6 +194,17 @@ Where the first implementation refined the design above:
 
 How each placement promise in the UI is held and checked (weights, RAM tier, disk tier, host socket): [reference/placement-guarantees.md](reference/placement-guarantees.md).
 
+## When a step or a worker fails
+
+The candle batch engine survives a step that runs out of GPU memory: the
+requests of the step feed their tokens again, one request a step for a while
+(`crates/candle/src/batch.rs`, "Running out of GPU memory"). Any other failed
+step, or running out again and again, fails every request and ends the worker,
+and the next request starts a new one. A stream that loses its worker ends with
+an error in the API's own shape. The daemon reports a worker that exited by
+itself on its stderr, and keeps the last 3 logs of each worker
+(`logs/<model>.log.1` to `.3`).
+
 ## The owned GPU decode path (spike)
 
 `AIE_OWNED_DECODE=1` runs the decode step of a Qwen 3 MoE model on one GPU
@@ -235,6 +246,12 @@ What it reuses and what is new:
   whole cache into padded buffers in every layer, and the q/k norms and
   rotations are separate launches. The step is launch-bound no more, but it
   is not yet a lean decode kernel set.
+
+Graphs hold GPU memory outside candle's memory pool, so at most 8 are kept (about 30 MiB each on Qwen4)
+(`AIE_OWNED_MAX_GRAPHS`), the least recently used going first.
+`AIE_GPU_MEM_LOG=<seconds>` logs the driver's free and total memory, the
+graph count and what the batcher holds; free memory falling with the graph
+count points at them.
 
 ## Unsafe code
 

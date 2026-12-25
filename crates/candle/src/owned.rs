@@ -42,8 +42,8 @@ use crate::blocks::ple::{Ple, ngram_rows};
 use crate::fused::FusedMoe;
 use crate::kv::{BlockPool, SeqKv};
 use crate::owned_steps::{self, Op, Planned, Resid, StepKind};
-use crate::owned_util::BUCKET;
-use crate::owned_util::{Lru, Switch, check_slots};
+use crate::owned_util::{BUCKET, GRAPHS_CAPTURED, GRAPHS_EVICTED, GRAPHS_LIVE};
+use crate::owned_util::{Lru, Switch, check_slots, graph_cap};
 use aie_kernels::owned::{self, AttnPlan, AttnScratch, Graph, MoeScratch};
 use candle_core::cuda::cudarc::driver::CudaSlice;
 use candle_core::cuda::{CudaDevice, WrapErr};
@@ -58,9 +58,6 @@ use std::sync::{Arc, Mutex};
 /// says otherwise (for `qwen4exp`: unless the model's file or that says
 /// otherwise); longer sequences run on candle's path.
 const DEFAULT_MAX_CTX: usize = 32 * 1024;
-/// The most graphs kept (one per pool and bucket); the least recently used
-/// goes first. The cap is the context's buckets, up to this.
-const MAX_GRAPHS: usize = 128;
 /// Failed captures tolerated before graphs are given up for good.
 const MAX_CAPTURE_FAILURES: u8 = 3;
 
@@ -133,6 +130,25 @@ impl Owned {
         Owned {
             status: AtomicU8::new(UNTRIED),
             state: Mutex::new(State::Untried),
+        }
+    }
+
+    /// Drop the recorded graphs, to give their memory back; later steps
+    /// capture them again.
+    pub(super) fn drop_graphs(&self) {
+        if self.status.load(Ordering::Acquire) != ON {
+            return;
+        }
+        let _gate = super::GATE.write().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let State::On(exec) = &mut *state {
+            // (nothing queued may still use them)
+            let _ = exec.plan.dev.cuda_stream().synchronize();
+            exec.graphs.clear();
+            GRAPHS_LIVE.store(0, Ordering::Relaxed);
+            // (captures that failed most likely failed for the memory that is
+            // free again now)
+            exec.capture_failures = 0;
         }
     }
 
@@ -480,7 +496,10 @@ impl Exec {
         let arena = Arena::new(w, &plan)?;
         // one sequence's state slot at a time, mostly: room for a few
         let slots = if plan.q4.is_some() { 4 } else { 1 };
-        let cap = (arena.max_pad / BUCKET * slots).clamp(1, MAX_GRAPHS);
+        let cap = graph_cap(
+            (arena.max_pad / BUCKET).saturating_mul(slots),
+            std::env::var("AIE_OWNED_MAX_GRAPHS").ok().as_deref(),
+        );
         Ok(Exec {
             plan,
             arena,
@@ -671,11 +690,26 @@ impl Exec {
         if GRAPHS.get(|| true) && self.capture_failures < MAX_CAPTURE_FAILURES && self.warm {
             if !self.graphs.contains(&key) {
                 let plan = attn_plan(arena)?;
+                // for the memory log: what one graph takes from the driver
+                let free = || Some(dev.cuda_stream().context().mem_get_info().ok()?.0 as i64);
+                let before = crate::gpu::memory_log_interval().and_then(|_| free());
                 let recorded =
                     owned::capture(&dev, || record(&cx, arena, &self.plan, plan.as_ref()));
                 match recorded {
                     Ok(g) => {
-                        self.graphs.insert(key, g);
+                        if self.graphs.insert(key, g).is_some() {
+                            GRAPHS_EVICTED.fetch_add(1, Ordering::Relaxed);
+                        }
+                        GRAPHS_CAPTURED.fetch_add(1, Ordering::Relaxed);
+                        GRAPHS_LIVE.store(self.graphs.len() as u64, Ordering::Relaxed);
+                        if let Some((before, after)) = before.zip(free()) {
+                            eprintln!(
+                                "aie-candle: gpu memory: captured a graph (bucket {total_pad}, state slot {}); {} kept; free fell by {} KiB",
+                                key.2,
+                                self.graphs.len(),
+                                (before - after) / 1024
+                            );
+                        }
                     }
                     Err(e) => {
                         self.capture_failures += 1;

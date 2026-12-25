@@ -733,7 +733,16 @@ async fn two_requests_at_once_get_their_own_streams() {
     assert_eq!((&a, &b), (&alone_a, &alone_b));
     assert_eq!((da.completion_tokens, db.completion_tokens), (10, 10));
 
-    let st = client.status(StatusRequest {}).await.unwrap().into_inner();
+    // the engine sends Done during its last step, and counts who is active
+    // after it, so a busy machine can show a request for a moment more
+    let mut st = client.status(StatusRequest {}).await.unwrap().into_inner();
+    for _ in 0..500 {
+        if st.active_requests == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        st = client.status(StatusRequest {}).await.unwrap().into_inner();
+    }
     assert_eq!(st.requests, 4);
     assert_eq!(st.active_requests, 0);
 }

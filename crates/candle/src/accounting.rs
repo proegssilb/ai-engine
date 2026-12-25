@@ -31,7 +31,8 @@
 //!
 //! Only layers whose blocks declare a KV need ([`StateNeed::Kv`]) hold keys
 //! and values; a layer that keeps recurrent state counts it per sequence
-//! ([`Allocated::recurrent_per_seq`]). Both the loader and [`predict`] get
+//! ([`Allocated::recurrent_per_seq`]): one state on the layer's place, and up
+//! to [`MAX_SNAPSHOTS`] snapshots of it in host memory. Both the loader and [`predict`] get
 //! the declarations from the same place (`weights::declared_state`).
 //!
 //! The KV cache is not a weight: it depends on the context, so it is given
@@ -47,6 +48,7 @@ use crate::config::{Arch, Config};
 use crate::kv::BLOCK_SIZE;
 use crate::owned_util::qsa_dense_keys;
 use crate::placement::{Place, Placement};
+use crate::recurrent::MAX_SNAPSHOTS;
 use aie_gguf::{GgmlType, Shard, TensorInfo};
 use std::collections::BTreeMap;
 
@@ -125,16 +127,24 @@ impl Allocated {
             .collect()
     }
 
-    /// Bytes of recurrent state per place for `n_seqs` sequences, each with
-    /// its state and one snapshot of it (two copies).
+    /// Bytes of recurrent state per place for `n_seqs` sequences: each has
+    /// its state on the layers' places, and at most [`MAX_SNAPSHOTS`]
+    /// snapshots of all of it in host memory.
     pub fn recurrent_pool_bytes(&self, n_seqs: u64) -> BTreeMap<Place, u64> {
-        self.recurrent_per_seq
+        let mut bytes: BTreeMap<Place, u64> = self
+            .recurrent_per_seq
             .iter()
-            .map(|(p, b)| (*p, 2 * b * n_seqs))
-            .collect()
+            .map(|(p, b)| (*p, b * n_seqs))
+            .collect();
+        let per_seq: u64 = self.recurrent_per_seq.values().sum();
+        if per_seq > 0 {
+            *bytes.entry(Place::Cpu).or_insert(0) += MAX_SNAPSHOTS as u64 * per_seq * n_seqs;
+        }
+        bytes
     }
 
-    /// Every place that holds anything.
+    /// Every place that holds anything. With recurrent state the host does:
+    /// the snapshots are there.
     pub fn places(&self) -> Vec<Place> {
         let mut v: Vec<Place> = self
             .weights
@@ -142,6 +152,7 @@ impl Allocated {
             .chain(self.kv_per_token.keys())
             .chain(self.recurrent_per_seq.keys())
             .copied()
+            .chain((!self.recurrent_per_seq.is_empty()).then_some(Place::Cpu))
             .collect();
         v.sort_unstable();
         v.dedup();
@@ -602,9 +613,23 @@ mod tests {
         assert_eq!(a.recurrent_per_seq.get(&Place::Cuda(0)), Some(&44));
         assert_eq!(a.recurrent_per_seq.get(&Place::Cpu), Some(&84));
         assert_eq!(a.recurrent_per_seq.get(&Place::Cuda(1)), Some(&124));
-        // each sequence holds a state and a snapshot
+        // each sequence holds a state on its layers' places, and up to four
+        // snapshots of all of it on the host
         let pool = a.recurrent_pool_bytes(3);
-        assert_eq!(pool.get(&Place::Cpu), Some(&(2 * 3 * 84)));
+        assert_eq!(pool.get(&Place::Cuda(0)), Some(&(3 * 44)));
+        assert_eq!(pool.get(&Place::Cuda(1)), Some(&(3 * 124)));
+        assert_eq!(
+            pool.get(&Place::Cpu),
+            Some(&(3 * 84 + 4 * 3 * (44 + 84 + 124)))
+        );
+        // all on a GPU: the host still has the snapshots
+        a.recurrent_per_seq.retain(|p, _| *p == Place::Cuda(0));
+        a.kv_per_token.clear();
+        assert_eq!(a.places(), [Place::Cpu, Place::Cuda(0)]);
+        assert_eq!(
+            a.recurrent_pool_bytes(3).get(&Place::Cpu),
+            Some(&(4 * 3 * 44))
+        );
     }
 
     /// The tiny Qwen 4's file at Qwen4-35B-A3B's sizes: past the lengths the
