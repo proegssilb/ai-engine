@@ -6,6 +6,7 @@
 //! llama.cpp's defaults.
 
 use crate::Resolved;
+use crate::workers::Sharing;
 use aie_proto::worker::penalty_scope::Scope;
 use aie_proto::worker::{PenaltyScope, Sampling};
 use serde_json::Value;
@@ -292,6 +293,17 @@ fn usable(key: &str, v: &Value) -> bool {
     }
 }
 
+/// The settings of a model's `model_defaults` that apply when it loads, not
+/// to a request.
+pub fn sharing(config: &BTreeMap<String, Value>) -> Sharing {
+    Sharing {
+        reply_share: config.get("reply_share").and_then(finite_f32),
+        chunk_tokens: config
+            .get("shared_chunk_tokens")
+            .and_then(|v| usize::try_from(v.as_u64()?).ok()),
+    }
+}
+
 /// Whether config.toml may set `key` to `v` in a model's defaults.
 pub fn check_setting(key: &str, v: &Value) -> Result<(), String> {
     let number = |ok: fn(f32) -> bool| finite_f32(v).is_some_and(ok);
@@ -313,6 +325,16 @@ pub fn check_setting(key: &str, v: &Value) -> Result<(), String> {
         "presence_penalty" | "frequency_penalty" => (number(|_| true), "a number"),
         "repeat_last_n" => (v.as_i64().is_some(), "a whole number"),
         "thinking_token_budget" => (whole(0, i64::MAX), "a whole number, 0 or more"),
+        "reply_share" => (
+            number(|x| aie_worker::check_reply_share(x).is_ok()),
+            "a number from 0 to 0.9",
+        ),
+        "shared_chunk_tokens" => (
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .is_some_and(|n| aie_worker::check_prefill_chunk(n).is_ok()),
+            "a whole number from 64 to 8192",
+        ),
         _ => return Err(format!("unknown setting {key:?}")),
     };
     if ok {

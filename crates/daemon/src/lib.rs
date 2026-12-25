@@ -255,6 +255,12 @@ impl Daemon {
         wide
     }
 
+    /// What config.toml's `model_defaults` say about sharing time between
+    /// prompts and replies.
+    pub fn sharing(&self, r: &Resolved) -> workers::Sharing {
+        sampling::sharing(&self.configured(r))
+    }
+
     fn placement_path(&self, name: &str) -> PathBuf {
         let safe: String = name
             .chars()
@@ -327,6 +333,7 @@ impl Daemon {
             path: r.path.clone(),
             placement,
             n_ctx,
+            sharing: self.sharing(r),
         })
     }
 
@@ -826,8 +833,24 @@ mod tests {
         // the full name wins
         cfg.model_defaults
             .insert("local/m:latest".to_string(), set("top_k", 3));
-        let d = Daemon::new(cfg).unwrap();
+        let d = Daemon::new(cfg.clone()).unwrap();
         assert_eq!(d.configured(&r), set("top_k", 3));
+        // what applies at load goes with the load
+        let default = d.load_spec(&r, None).unwrap().sharing;
+        assert_eq!(default, super::workers::Sharing::default());
+        cfg.model_defaults.insert(
+            "local/m:latest".to_string(),
+            BTreeMap::from([
+                ("reply_share".to_string(), Value::from(0.5)),
+                ("shared_chunk_tokens".to_string(), Value::from(256)),
+            ]),
+        );
+        let d = Daemon::new(cfg).unwrap();
+        let sharing = d.load_spec(&r, None).unwrap().sharing;
+        assert_eq!(
+            (sharing.reply_share, sharing.chunk_tokens),
+            (Some(0.5), Some(256))
+        );
         std::fs::remove_dir_all(&home).ok();
     }
 }

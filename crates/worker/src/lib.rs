@@ -79,7 +79,10 @@ pub struct Config {
     pub candle: CandleSettings,
 }
 
-pub use aie_candle::{DEFAULT_PREFILL_CHUNK, check_prefill_chunk};
+pub use aie_candle::{
+    DEFAULT_PREFILL_CHUNK, DEFAULT_REPLY_SHARE, DEFAULT_SHARED_CHUNK, check_prefill_chunk,
+    check_reply_share,
+};
 
 /// What the daemon tells a candle worker beyond the placement.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -98,6 +101,11 @@ pub struct CandleSettings {
     /// ([`MIN_PREFILL_CHUNK`](aie_candle::MIN_PREFILL_CHUNK) to
     /// [`MAX_PREFILL_CHUNK`](aie_candle::MAX_PREFILL_CHUNK)).
     pub prefill_chunk_tokens: usize,
+    /// The same while other requests' replies are being written (never more
+    /// than `prefill_chunk_tokens`): see `aie_candle::BatchOptions`.
+    pub shared_chunk_tokens: usize,
+    /// The part of the time replies get to themselves while a prompt is read.
+    pub reply_share: f32,
 }
 
 impl Default for CandleSettings {
@@ -106,6 +114,8 @@ impl Default for CandleSettings {
             drop_page_cache: true,
             routing_profile: None,
             prefill_chunk_tokens: DEFAULT_PREFILL_CHUNK,
+            shared_chunk_tokens: DEFAULT_SHARED_CHUNK,
+            reply_share: DEFAULT_REPLY_SHARE,
         }
     }
 }
