@@ -42,7 +42,7 @@ use crate::blocks::ple::{Ple, ngram_rows};
 use crate::fused::FusedMoe;
 use crate::kv::{BlockPool, SeqKv};
 use crate::owned_steps::{self, Op, Planned, Resid, StepKind};
-use crate::owned_util::{BUCKET, GRAPHS_CAPTURED, GRAPHS_EVICTED, GRAPHS_LIVE};
+use crate::owned_util::{BUCKET, CaptureBackoff, GRAPHS_CAPTURED, GRAPHS_EVICTED, GRAPHS_LIVE};
 use crate::owned_util::{Lru, Switch, check_slots, graph_cap};
 use aie_kernels::owned::{self, AttnPlan, AttnScratch, Graph, MoeScratch};
 use candle_core::cuda::cudarc::driver::CudaSlice;
@@ -52,14 +52,13 @@ use candle_core::{Result, Tensor, bail};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Keys per bucket (the attention kernels' padding).
 /// The longest context the buffers are made for unless `AIE_OWNED_MAX_CTX`
 /// says otherwise (for `qwen4exp`: unless the model's file or that says
 /// otherwise); longer sequences run on candle's path.
 const DEFAULT_MAX_CTX: usize = 32 * 1024;
-/// Failed captures tolerated before graphs are given up for good.
-const MAX_CAPTURE_FAILURES: u8 = 3;
 
 /// Whether steps are recorded into graphs and replayed (a test turns it off
 /// to run the same launches directly).
@@ -148,7 +147,11 @@ impl Owned {
             GRAPHS_LIVE.store(0, Ordering::Relaxed);
             // (captures that failed most likely failed for the memory that is
             // free again now)
-            exec.capture_failures = 0;
+            if exec.backoff.reset() {
+                eprintln!(
+                    "aie-candle: owned decode: graph capture resumed (graph memory was freed)"
+                );
+            }
         }
     }
 
@@ -468,9 +471,8 @@ struct Exec {
     /// Whether any step has run yet (the first runs eagerly, loading every
     /// module, before anything is captured).
     warm: bool,
-    /// How many captures failed. After [`MAX_CAPTURE_FAILURES`], launches
-    /// run directly from then on.
-    capture_failures: u8,
+    /// Pauses captures for a while after repeated failures.
+    backoff: CaptureBackoff,
     /// Pools found usable, and pools and reasons already reported.
     pools_ok: HashSet<u64>,
     noted: HashSet<(u64, &'static str)>,
@@ -505,7 +507,7 @@ impl Exec {
             arena,
             graphs: Lru::new(cap),
             warm: false,
-            capture_failures: 0,
+            backoff: CaptureBackoff::default(),
             pools_ok: HashSet::new(),
             noted: HashSet::new(),
             rows_host: Vec::new(),
@@ -687,8 +689,8 @@ impl Exec {
                 .map(|s| s.plan(attend_keys))
                 .transpose()
         };
-        if GRAPHS.get(|| true) && self.capture_failures < MAX_CAPTURE_FAILURES && self.warm {
-            if !self.graphs.contains(&key) {
+        if GRAPHS.get(|| true) && self.warm {
+            if !self.graphs.contains(&key) && self.backoff.allows(Instant::now()) {
                 let plan = attn_plan(arena)?;
                 // for the memory log: what one graph takes from the driver
                 let free = || Some(dev.cuda_stream().context().mem_get_info().ok()?.0 as i64);
@@ -697,6 +699,9 @@ impl Exec {
                     owned::capture(&dev, || record(&cx, arena, &self.plan, plan.as_ref()));
                 match recorded {
                     Ok(g) => {
+                        if self.backoff.reset() {
+                            eprintln!("aie-candle: owned decode: graph capture resumed");
+                        }
                         if self.graphs.insert(key, g).is_some() {
                             GRAPHS_EVICTED.fetch_add(1, Ordering::Relaxed);
                         }
@@ -712,15 +717,16 @@ impl Exec {
                         }
                     }
                     Err(e) => {
-                        self.capture_failures += 1;
-                        let n = self.capture_failures;
-                        let then = if n >= MAX_CAPTURE_FAILURES {
-                            "giving up on graphs"
-                        } else {
-                            "trying again later"
+                        let then = match self.backoff.failed(Instant::now()) {
+                            Some(pause) => format!(
+                                "graph capture paused for {} s (graphs already captured are still replayed)",
+                                pause.as_secs()
+                            ),
+                            None => "trying again later".to_owned(),
                         };
                         eprintln!(
-                            "aie-candle: owned decode: capturing a graph failed ({e}; failure {n} of {MAX_CAPTURE_FAILURES}); running its launches directly, {then}"
+                            "aie-candle: owned decode: capturing a graph failed ({e}; {} in a row); running its launches directly, {then}",
+                            self.backoff.failures()
                         );
                     }
                 }
