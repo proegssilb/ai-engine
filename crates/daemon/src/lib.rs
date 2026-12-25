@@ -122,6 +122,11 @@ pub struct GenOptions {
     /// Structured output: the JSON Schema the answer must match, as JSON
     /// text, already checked.
     pub json_schema: Option<String>,
+    /// The request's own cap on thinking tokens; without one, config.toml's
+    /// `thinking_token_budget`. Chats only.
+    pub thinking_budget: Option<u32>,
+    /// The cap must be followed: refused where it can't be, not ignored.
+    pub thinking_budget_required: bool,
 }
 
 impl Daemon {
@@ -369,6 +374,7 @@ impl Daemon {
         let mut defaults = self.defaults.get(&r).await;
         defaults.config = self.configured(&r);
         let sampling = defaults.apply(&o.sampling);
+        let (thinking_budget, thinking_budget_requested) = thinking_budget(&input, &o, &defaults);
         // an omitted stop list takes the model's; an explicit [] means none
         let stop = o.stop.unwrap_or_else(|| defaults.stop());
         let spec = self.load_spec(&r, o.n_ctx)?;
@@ -397,6 +403,8 @@ impl Daemon {
             // request's cache: the engine need not keep it
             no_retain: o.session.is_none() && !self.cfg.anonymous_cache,
             json_schema: o.json_schema,
+            thinking_budget,
+            thinking_budget_requested,
         };
         let unload_after = o.keep_alive == Some(Duration::ZERO);
         let mut answer = lease.client().generate(req.clone()).await;
@@ -446,6 +454,21 @@ impl Daemon {
             },
             guarded.map(|item| item.map_err(|s| ApiError::from_worker(&s))),
         ))
+    }
+}
+
+/// A request's cap on thinking tokens, and whether it must be followed: its
+/// own, else config.toml's. A raw prompt's reply isn't read for reasoning,
+/// so has none.
+fn thinking_budget(
+    input: &Input,
+    o: &GenOptions,
+    defaults: &sampling::ModelDefaults,
+) -> (Option<u32>, bool) {
+    match (input, o.thinking_budget) {
+        (Input::Prompt(_), _) => (None, false),
+        (_, Some(n)) => (Some(n), o.thinking_budget_required),
+        (_, None) => (defaults.thinking_budget(), false),
     }
 }
 
@@ -695,6 +718,39 @@ mod tests {
         assert_eq!(events(vec![Ok(text.clone()), Ok(done)]).await.len(), 2);
         let boom = || Err(tonic::Status::internal("boom"));
         assert_eq!(events(vec![Ok(text), boom(), boom()]).await.len(), 2);
+    }
+
+    #[test]
+    fn a_requests_thinking_budget_beats_the_configured_one() {
+        use super::{GenOptions, Input, thinking_budget};
+        let of = |input: &Input, asked, required, config: Option<u64>| {
+            let o = GenOptions {
+                sampling: Default::default(),
+                max_tokens: 0,
+                stop: None,
+                n_ctx: None,
+                keep_alive: None,
+                session: None,
+                json_schema: None,
+                thinking_budget: asked,
+                thinking_budget_required: required,
+            };
+            let mut defaults = crate::sampling::ModelDefaults::default();
+            if let Some(n) = config {
+                let key = "thinking_token_budget".to_string();
+                defaults.config.insert(key, n.into());
+            }
+            thinking_budget(input, &o, &defaults)
+        };
+        let chat = Input::ChatJson(String::new());
+        assert_eq!(of(&chat, None, true, None), (None, false));
+        assert_eq!(of(&chat, None, true, Some(100)), (Some(100), false));
+        assert_eq!(of(&chat, Some(5), true, Some(100)), (Some(5), true));
+        assert_eq!(of(&chat, Some(500), false, Some(0)), (Some(500), false));
+        assert_eq!(of(&chat, Some(0), true, Some(100)), (Some(0), true));
+        // never a raw prompt
+        let raw = Input::Prompt(String::new());
+        assert_eq!(of(&raw, Some(5), true, Some(100)), (None, false));
     }
 
     #[test]

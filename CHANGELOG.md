@@ -62,6 +62,11 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
+- Thinking budgets (#132): the candle backend closes a reply's reasoning at a
+  cap, set by Anthropic's `thinking.budget_tokens`, vLLM's
+  `thinking_token_budget` on the OpenAI chat API, or `model_defaults`.
+  `budget_tokens` now has to be at least 1024 and, without interleaved
+  thinking, under `max_tokens`, as Anthropic requires.
 - Sampling penalties (#131): `presence_penalty`, `frequency_penalty` and
   `repetition_penalty` on the OpenAI API, and `repeat_penalty`,
   `presence_penalty`, `frequency_penalty` and `repeat_last_n` in ollama's

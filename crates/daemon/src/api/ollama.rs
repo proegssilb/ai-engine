@@ -217,6 +217,9 @@ fn gen_options(
         keep_alive: keep_alive(ka, d.cfg.keep_alive)?,
         session: None,
         json_schema: None,
+        // ollama has no such field: only the model's default
+        thinking_budget: None,
+        thinking_budget_required: false,
     })
 }
 

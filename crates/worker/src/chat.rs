@@ -27,6 +27,15 @@ const TEMPLATE: &str = "chat";
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 
+/// How a template writes a block of reasoning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThinkTags {
+    /// The closing tag right after the last thought (Qwen 4).
+    Inline,
+    /// The closing tag on a line of its own (Qwen 3).
+    OwnLine,
+}
+
 /// Template instructions one render may run. Real templates use a few
 /// hundred per message, so this allows conversations far past any context
 /// window, while a runaway loop stops after a few seconds of CPU at most.
@@ -237,6 +246,8 @@ pub struct Template {
     /// The effort levels the template names (from [`EFFORT_LEVELS`]), if
     /// it names two or more; empty if it takes any.
     efforts: Vec<&'static str>,
+    /// How the template writes reasoning as `<think>...</think>`, if it does.
+    think_tags: Option<ThinkTags>,
     /// See [`inline_reasoning_tags`].
     reasoning_tags: Option<(&'static str, &'static str)>,
     markup: Markup,
@@ -257,6 +268,8 @@ pub struct Rendered {
     /// The template opened a `<think>` block itself: the output starts
     /// inside it.
     pub thinking_open: bool,
+    /// How the template writes reasoning as `<think>...</think>`, if it does.
+    pub think_tags: Option<ThinkTags>,
     /// The request offered tools, so `<tool_call>` blocks are tool calls.
     pub tools: bool,
     /// The tools offered (OpenAI's shape), for their parameters' types.
@@ -731,16 +744,42 @@ impl Template {
         let effort_off = source.contains("reasoning_effort")
             && (source.contains("'off'") || source.contains("\"off\""));
         let efforts = named_efforts(source);
-        Ok(Template {
+        let mut t = Template {
             env,
             bos: bos.into(),
             eos: eos.into(),
             effort_off,
             efforts,
+            think_tags: None,
             reasoning_tags: inline_reasoning_tags(source),
             markup: Markup::default(),
             call_syntax: call_syntax(source),
-        })
+        };
+        if source.contains(THINK_CLOSE) {
+            t.think_tags = Some(t.think_layout());
+        }
+        Ok(t)
+    }
+
+    /// How the template closes a block of reasoning, seen by rendering one.
+    /// One that leaves it out is taken to close it on its own line, as most
+    /// models do.
+    fn think_layout(&self) -> ThinkTags {
+        const THOUGHT: &str = "a thought";
+        let probe = json!({ "messages": [
+            { "role": "user", "content": "a question" },
+            { "role": "assistant", "content": "an answer", "reasoning_content": THOUGHT },
+        ] });
+        let inline = self.render(&probe).is_ok_and(|r| {
+            r.prompt
+                .split_once(THOUGHT)
+                .is_some_and(|(_, after)| after.starts_with(THINK_CLOSE))
+        });
+        if inline {
+            ThinkTags::Inline
+        } else {
+            ThinkTags::OwnLine
+        }
     }
 
     /// Keep these special tokens' names (`aie_tokenizer::markup_texts`), when
@@ -858,6 +897,7 @@ impl Template {
             prompt,
             breaks,
             thinking_open,
+            think_tags: self.think_tags,
             tools: !tools.is_empty(),
             tool_specs: tools,
             call_syntax: self.call_syntax,
@@ -1133,6 +1173,42 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn think_tags_follow_the_template() {
+        use ThinkTags::{Inline, OwnLine};
+        let each = |body: &str| format!("{{% for m in messages %}}{body}{{% endfor %}}");
+        let r = "{% if m.reasoning_content %}";
+        for (source, want) in [
+            // Qwen 3
+            (
+                each(&format!(
+                    r"{r}{{{{ '<think>\n' + m.reasoning_content + '\n</think>\n\n' }}}}{{% endif %}}"
+                )),
+                Some(OwnLine),
+            ),
+            // Qwen 4, with an empty block elsewhere
+            (
+                each(&format!(
+                    r"{r}{{{{ '<think>' + m.reasoning_content + '</think>' }}}}{{% else %}}{{{{ '<think>\n\n</think>' }}}}{{% endif %}}"
+                )),
+                Some(Inline),
+            ),
+            // in pieces, the tag in a variable
+            (
+                each(&format!(
+                    r"{{% set end = '</think>' %}}{r}{{{{ m.reasoning_content + '\n' + end }}}}{{% endif %}}"
+                )),
+                Some(OwnLine),
+            ),
+            // only looked for: the reasoning is left out
+            (each("{{ m.content.split('</think>')[-1] }}"), Some(OwnLine)),
+            (each("{{ m.content }}"), None),
+        ] {
+            let t = Template::new(&source, "", "").unwrap();
+            assert_eq!(t.think_tags, want, "{source}");
+        }
+    }
 
     #[test]
     fn the_call_syntax_is_the_templates() {
@@ -1524,6 +1600,7 @@ mod tests {
             prompt: String::new(),
             breaks: Vec::new(),
             thinking_open,
+            think_tags: None,
             tools,
             tool_specs: Vec::new(),
             call_syntax: None,

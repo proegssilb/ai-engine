@@ -108,6 +108,8 @@ fn request(input: Input, max: u32, stop: Vec<String>, key: Option<u64>) -> Gener
         cache_key: key,
         no_retain: false,
         json_schema: None,
+        thinking_budget: None,
+        thinking_budget_requested: false,
     }
 }
 
@@ -902,4 +904,95 @@ async fn penalties_by_backend() {
         let (text, _) = collect(&mut client, r).await;
         assert_eq!(text, plain);
     }
+}
+
+/// A thinking budget: the tiny model's reasoning ends at the cap and an
+/// answer follows, one at a time and batched. llama.cpp, and a template
+/// without the tags, refuse one the request insists on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn thinking_is_capped() {
+    let _serial = serial();
+    let thinks = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n<think>\n{% endif %}{# </think> #}";
+    let tweak = Tweak {
+        chat_template: Some(thinks),
+        ..Default::default()
+    };
+    let Some(model) = tiny_with(Kind::Qwen3, Kind::Qwen3.default_vocab(), &tweak).map(Remove)
+    else {
+        return;
+    };
+    let chat = |budget: Option<u32>, requested: bool| {
+        let body = serde_json::json!({ "messages": [{ "role": "user", "content": TEXT }] });
+        let mut r = request(Input::ChatJson(body.to_string()), 400, vec![], None);
+        // an answer that shows where the reasoning ended
+        r.json_schema = Some(r#"{"type":"boolean"}"#.into());
+        r.thinking_budget = budget;
+        r.thinking_budget_requested = requested;
+        r
+    };
+    async fn parts(client: &mut Client, req: GenerateRequest) -> (String, String, u32) {
+        let mut stream = client.generate(req).await.unwrap().into_inner();
+        let (mut reasoning, mut text) = (String::new(), String::new());
+        while let Some(ev) = stream.message().await.unwrap() {
+            match ev.event.unwrap() {
+                Event::Text(t) => text.push_str(&t),
+                Event::Reasoning(t) => reasoning.push_str(&t),
+                Event::Done(d) => return (reasoning, text, d.completion_tokens),
+                Event::ToolCallsJson(_) => {}
+            }
+        }
+        panic!("stream ended without Done")
+    }
+    for (name, cfg) in [
+        ("budget-queue", config(model.0.clone(), candle_intent(1024))),
+        ("budget-batch", batched(model.0.clone(), 1024, 2)),
+    ] {
+        let (mut client, _socket) = start(cfg, name).await;
+        let (none, answer, at_0) = parts(&mut client, chat(Some(0), true)).await;
+        assert_eq!(none, "", "{name}");
+        assert!(answer == "true" || answer == "false", "{name}: {answer:?}");
+        let (some, answer, at_8) = parts(&mut client, chat(Some(8), false)).await;
+        assert!(!some.is_empty(), "{name}");
+        assert!(answer == "true" || answer == "false", "{name}: {answer:?}");
+        let (_, wrap_up) = some.split_once("Considering the limited").unwrap();
+        assert!(wrap_up.trim_end().ends_with("directly now."), "{name}");
+        // 8 of reasoning, the sentence, and up to 3 to finish a character
+        assert!(
+            (at_0 + 8..=at_0 + 120).contains(&at_8),
+            "{name}: {at_0} {at_8}"
+        );
+        // a stop string in the closing sentence doesn't end the reply
+        let mut stop = chat(Some(8), true);
+        stop.stop = vec!["solution".into()];
+        let (reasoning, answer, _) = parts(&mut client, stop).await;
+        assert!(reasoning.contains("solution"), "{name}: {reasoning:?}");
+        assert!(answer == "true" || answer == "false", "{name}: {answer:?}");
+        // uncapped, the random model thinks on to the limit
+        let (_, answer, all) = parts(&mut client, chat(None, false)).await;
+        assert_eq!((answer.as_str(), all), ("", 400), "{name}");
+    }
+
+    let llama = config(model.0.clone(), Intent::all_on(Tier::Ram, 1024));
+    let (mut client, _socket) = start(llama, "budget-llama").await;
+    let mut asked = chat(Some(8), true);
+    asked.json_schema = None;
+    let err = client.generate(asked.clone()).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+    assert!(err.message().contains("llama.cpp"), "{err}");
+    asked.thinking_budget_requested = false;
+    asked.max_tokens = 4;
+    parts(&mut client, asked.clone()).await;
+    drop(client);
+
+    // a template with no think tags
+    let Some(model) = model_file(Kind::Qwen3) else {
+        return;
+    };
+    let cfg = config(model.0.clone(), candle_intent(1024));
+    let (mut client, _socket) = start(cfg, "budget-tags").await;
+    asked.thinking_budget_requested = true;
+    let err = client.generate(asked.clone()).await.unwrap_err();
+    assert!(err.message().contains("<think>"), "{err}");
+    asked.thinking_budget_requested = false;
+    parts(&mut client, asked).await;
 }
