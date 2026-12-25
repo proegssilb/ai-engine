@@ -515,11 +515,12 @@ struct Recovery {
 }
 
 impl Recovery {
-    /// After a failure; `last` is where things stood, `full` the configured
-    /// step.
+    /// After a failure; `last` is where things stood, `full` the most rows
+    /// the failed step could have had without it.
     fn after_failure(last: Option<&Recovery>, full: usize) -> Recovery {
         let (step, hold) = last.map_or((full, RECOVERY_TOKENS), |r| {
-            (r.step_tokens, (r.hold * 2).min(MAX_RECOVERY_TOKENS))
+            let step = r.step_tokens.min(full);
+            (step, (r.hold * 2).min(MAX_RECOVERY_TOKENS))
         });
         Recovery {
             // (a step configured below the floor stays as it is)
@@ -813,8 +814,7 @@ impl Scheduler {
             .filter(|a| matches!(a.phase, Phase::Decode { .. }))
             .count();
         let mut room = step_tokens.saturating_sub(n_decoding).max(1);
-        // (what goes on after a lack of memory has its own rules)
-        let sharing = n_decoding > 0 && self.recovery.is_none();
+        let sharing = n_decoding > 0;
         if sharing {
             room = room.min(self.shared.opts.shared_chunk);
         }
@@ -978,6 +978,16 @@ impl Scheduler {
     /// (with `e`) if that has happened too often.
     fn recover(&mut self, e: Error, feeds: &[Option<Feed>]) -> Result<()> {
         self.oom_without_token += 1;
+        // a piece of a prompt beside replies was a small one already
+        let opts = &self.shared.opts;
+        let mut took_part = self.running.iter().zip(feeds).filter(|(_, f)| f.is_some());
+        let shared = took_part.any(|(a, _)| matches!(a.phase, Phase::Decode { .. }))
+            && feeds.iter().flatten().any(|f| f.tokens.len() > 1);
+        let full = if shared {
+            opts.step_tokens.min(opts.shared_chunk)
+        } else {
+            opts.step_tokens
+        };
         let floor = MIN_RECOVERY_CHUNK.min(self.shared.opts.step_tokens);
         if let Some(r) = &self.recovery
             && r.alone
@@ -1001,7 +1011,7 @@ impl Scheduler {
             self.pool.release(&mut r.seq);
         }
         self.model.free_for_retry();
-        let next = Recovery::after_failure(self.recovery.as_ref(), self.shared.opts.step_tokens);
+        let next = Recovery::after_failure(self.recovery.as_ref(), full);
         let step_tokens = next.step_tokens;
         self.recovery = Some(next);
         let n_ctx = self.shared.opts.n_ctx as usize;
@@ -1194,6 +1204,9 @@ mod tests {
         let r = r.after_tokens(32, full).unwrap();
         assert_eq!((r.step_tokens, r.alone), (128, false));
         assert_eq!(r.after_tokens(32, full), None);
+        // held at 512, but the step that failed was a piece of 256
+        let held = Recovery::after_failure(None, 1024);
+        assert_eq!(Recovery::after_failure(Some(&held), 256).step_tokens, 128);
         // a step below the floor stays as it is
         assert_eq!(Recovery::after_failure(None, 8).step_tokens, 8);
     }
