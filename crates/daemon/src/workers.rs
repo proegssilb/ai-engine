@@ -153,6 +153,8 @@ impl std::ops::Deref for Lease {
 pub struct LoadSpec {
     pub name: String,
     pub path: PathBuf,
+    /// The model's vision file, if it has one.
+    pub vision: Option<PathBuf>,
     pub placement: Placement,
     pub n_ctx: u32,
 }
@@ -619,6 +621,9 @@ impl Manager {
                 // the worker reads it when it plans; a missing or unfitting
                 // file is ignored there
                 routing_profile: self.profile_path(&spec.path),
+                vision: spec.vision.clone(),
+                max_image_tokens: self.cfg.max_image_tokens,
+                model_name: spec.name.clone(),
             },
         }
     }
@@ -1174,6 +1179,7 @@ mod tests {
         let spec = LoadSpec {
             name: "m".into(),
             path: home.join("m.gguf"),
+            vision: None,
             placement: Placement::Auto {
                 n_ctx_min: 512,
                 margin: 0,
@@ -1382,6 +1388,7 @@ mod tests {
         let spec = LoadSpec {
             name: "m".into(),
             path: PathBuf::new(),
+            vision: None,
             placement: Placement::Auto {
                 n_ctx_min: 0,
                 margin: 0,

@@ -9,6 +9,7 @@
 
 mod candle_backend;
 pub mod chat;
+mod images;
 pub mod numa;
 pub mod profile;
 /// llama.cpp's dry-run memory row, for callers of [`dry_run`].
@@ -81,6 +82,9 @@ pub struct Config {
 
 pub use aie_candle::{DEFAULT_PREFILL_CHUNK, check_prefill_chunk};
 
+/// The default of `max_image_tokens`: llama.cpp's cap for this vision tower.
+pub const DEFAULT_MAX_IMAGE_TOKENS: usize = 4096;
+
 /// What the daemon tells a candle worker beyond the placement.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -98,6 +102,13 @@ pub struct CandleSettings {
     /// ([`MIN_PREFILL_CHUNK`](aie_candle::MIN_PREFILL_CHUNK) to
     /// [`MAX_PREFILL_CHUNK`](aie_candle::MAX_PREFILL_CHUNK)).
     pub prefill_chunk_tokens: usize,
+    /// The model's vision file (an `mmproj` GGUF), if it has one.
+    pub vision: Option<PathBuf>,
+    /// The most tokens one picture may take; bigger pictures are scaled
+    /// down. 0 turns image input off.
+    pub max_image_tokens: usize,
+    /// The model's name, for errors that say how to fetch a vision file.
+    pub model_name: String,
 }
 
 impl Default for CandleSettings {
@@ -106,6 +117,9 @@ impl Default for CandleSettings {
             drop_page_cache: true,
             routing_profile: None,
             prefill_chunk_tokens: DEFAULT_PREFILL_CHUNK,
+            vision: None,
+            max_image_tokens: DEFAULT_MAX_IMAGE_TOKENS,
+            model_name: String::new(),
         }
     }
 }
@@ -388,6 +402,9 @@ struct Loaded {
     think_close: [std::sync::OnceLock<Option<Arc<aie_constrain::ThinkClose>>>; 2],
     /// Set once the log has said that thinking budgets are ignored.
     budget_warned: std::sync::Once,
+    /// The vision tower and its cache of encoded pictures, or why pictures
+    /// can't be taken.
+    images: images::Images,
 }
 
 /// What the serving path needs from a GGUF's metadata to render chats.
@@ -402,6 +419,8 @@ struct ChatMeta {
     tool_template: Option<Arc<chat::Template>>,
     /// The BOS token's id, if the file names one.
     bos: Option<aie_backend::Token>,
+    /// The token a picture's place is marked with, if the model has one.
+    image_pad: Option<aie_backend::Token>,
     /// For llama.cpp, whose tokenizer can't be told where a client's text is:
     /// ours, which reads text the same. `None` with candle (it has this one
     /// already) or if it doesn't support the model's.
@@ -416,9 +435,23 @@ impl ChatMeta {
             bos: meta
                 .get_u64("tokenizer.ggml.bos_token_id")
                 .and_then(|id| aie_backend::Token::try_from(id).ok()),
+            image_pad: image_pad(meta),
             tokenizer: None,
         }
     }
+}
+
+/// The image placeholder's id: what the model names, else the vocabulary's
+/// `<|image_pad|>`.
+fn image_pad(meta: &aie_gguf::Gguf) -> Option<aie_backend::Token> {
+    let id = meta.arch_u64("ple.image_token_id").or_else(|| {
+        let tokens = meta.get("tokenizer.ggml.tokens")?.as_array()?;
+        let at = tokens
+            .iter()
+            .position(|t| t.as_str() == Some("<|image_pad|>"))?;
+        u64::try_from(at).ok()
+    })?;
+    aie_backend::Token::try_from(id).ok()
 }
 
 /// A chat template from a GGUF's metadata, with its BOS and EOS texts: the
@@ -453,8 +486,11 @@ fn chat_template(g: &aie_gguf::Gguf, variant: Option<&str>) -> Result<Arc<chat::
 
 /// Render a chat template off the async runtime: a costly template can take
 /// seconds (up to its fuel cap), which would stall other RPCs on the thread.
-async fn render(t: Arc<chat::Template>, req: serde_json::Value) -> Result<chat::Rendered, Status> {
-    tokio::task::spawn_blocking(move || t.render(&req))
+async fn render(
+    t: Arc<chat::Template>,
+    req: serde_json::Value,
+) -> Result<(chat::Rendered, serde_json::Value), Status> {
+    tokio::task::spawn_blocking(move || t.render(&req).map(|r| (r, req)))
         .await
         .map_err(|e| Status::internal(format!("rendering the chat template: {e}")))?
         .map_err(Status::invalid_argument)
@@ -976,6 +1012,9 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
         penalties_warned: std::sync::Once::new(),
         think_close: Default::default(),
         budget_warned: std::sync::Once::new(),
+        images: images::Images::unavailable(
+            "images need the candle backend: set \"backend\": \"candle\" in this model's placement",
+        ),
     })
 }
 
@@ -1130,6 +1169,10 @@ impl Worker for Service {
         _: Request<pb::StatusRequest>,
     ) -> Result<Response<pb::StatusReply>, Status> {
         let mut st = self.0.status.clone();
+        match self.0.images.check() {
+            Ok(()) => st.vision = true,
+            Err(e) => st.vision_unavailable = e.message().to_string(),
+        }
         {
             let s = self.0.stats.lock().unwrap();
             st.requests = s.requests;
@@ -1207,17 +1250,22 @@ impl Worker for Service {
     ) -> Result<Response<pb::TokenizeReply>, Status> {
         let req = r.into_inner();
         let chat = req.chat_json.is_some();
-        let (text, breaks) = match req.chat_json {
+        let (text, breaks, pictures) = match req.chat_json {
             // rendered and tokenized as `generate` would
             Some(j) => {
-                let r = self.render_chat_json(&j).await?;
-                (r.prompt, r.breaks)
+                let (r, _, pictures) = self.render_chat_json(&j).await?;
+                (r.prompt, r.breaks, pictures)
             }
-            None => (req.text, Vec::new()),
+            None => (req.text, Vec::new(), Vec::new()),
         };
         let mut tokens = self.0.tokenize_prompt(&text, &breaks)?;
         if chat {
             dedupe_bos(&mut tokens, self.0.chat.bos);
+        }
+        // the pictures are counted, not encoded; a count may pass the context
+        if !pictures.is_empty() {
+            let images = &self.0.images;
+            tokens = images.layout(tokens, pictures, u32::MAX).await?.tokens;
         }
         Ok(Response::new(pb::TokenizeReply { tokens }))
     }
@@ -1238,6 +1286,8 @@ impl Worker for Service {
         };
         // the grammar of the tool calls, where one holds them
         let mut calls = Grammar::Free;
+        // a chat's pictures, in the order the template marks their places
+        let mut pictures = Vec::new();
         let (text, breaks) = match req.input {
             // used as is: whoever sends it writes the template's markup too
             Some(Input::Prompt(p)) => (p, Vec::new()),
@@ -1254,7 +1304,7 @@ impl Worker for Service {
                     .template
                     .clone()
                     .map_err(Status::invalid_argument)?;
-                let r = render(t, serde_json::json!({ "messages": messages })).await?;
+                let (r, _) = render(t, serde_json::json!({ "messages": messages })).await?;
                 shape = Shape::of_chat(&r);
                 chat = Some(ChatStream {
                     parser: chat::Parser::new(&r),
@@ -1263,12 +1313,14 @@ impl Worker for Service {
                 (r.prompt, r.breaks)
             }
             Some(Input::ChatJson(j)) => {
-                let r = self.render_chat_json(&j).await?;
+                let (r, chat_req, found) = self.render_chat_json(&j).await?;
+                pictures = found;
                 // building the grammar walks every tool's schema
-                let ((grammar, one_call), r) =
-                    tokio::task::spawn_blocking(move || call_grammar(&j, &r).map(|g| (g, r)))
-                        .await
-                        .map_err(|e| Status::internal(format!("tool calls: {e}")))??;
+                let ((grammar, one_call), r) = tokio::task::spawn_blocking(move || {
+                    call_grammar(&chat_req, &r).map(|g| (g, r))
+                })
+                .await
+                .map_err(|e| Status::internal(format!("tool calls: {e}")))??;
                 calls = grammar;
                 shape = Shape::of_chat(&r);
                 chat = Some(ChatStream {
@@ -1285,6 +1337,19 @@ impl Worker for Service {
         if chat.is_some() {
             dedupe_bos(&mut prompt, self.0.chat.bos);
         }
+        // Each picture's place becomes one token per patch of it. Encoding
+        // is left until the request is known to fit.
+        let layout = match pictures.is_empty() {
+            true => None,
+            false => {
+                let taken = std::mem::take(&mut prompt);
+                let images = &self.0.images;
+                let n_ctx = self.0.status.n_ctx;
+                let mut layout = images.layout(taken, pictures, n_ctx).await?;
+                prompt = std::mem::take(&mut layout.tokens);
+                Some(layout)
+            }
+        };
         // Refuse an oversized prompt here, before the stream starts, so the
         // daemon can answer with a client error instead of a stream that
         // fails (issue #13). Context::generate keeps its own check.
@@ -1336,9 +1401,14 @@ impl Worker for Service {
         };
         let stops = req.stop;
         let cache_key = req.cache_key;
+        let images = match layout {
+            Some(layout) => self.0.images.encode(layout).await?,
+            None => Vec::new(),
+        };
 
         let job = Job {
             prompt,
+            images,
             max,
             sampling,
             constraint,
@@ -1363,10 +1433,18 @@ impl Worker for Service {
 }
 
 impl Service {
-    /// Render a `chat_json` request with the template it calls for.
-    async fn render_chat_json(&self, j: &str) -> Result<chat::Rendered, Status> {
-        let v: serde_json::Value = serde_json::from_str(j)
+    /// Render a `chat_json` request with the template it calls for. Also the
+    /// request, and its pictures' data, taken out of it before rendering.
+    async fn render_chat_json(
+        &self,
+        j: &str,
+    ) -> Result<(chat::Rendered, serde_json::Value, Vec<String>), Status> {
+        let mut v: serde_json::Value = serde_json::from_str(j)
             .map_err(|e| Status::invalid_argument(format!("chat request: {e}")))?;
+        let pictures = images::take(&mut v).map_err(Status::invalid_argument)?;
+        if !pictures.is_empty() {
+            self.0.images.check()?;
+        }
         let offers_tools =
             v["tools"].as_array().is_some_and(|t| !t.is_empty()) && v["tool_choice"] != "none";
         let t = match &self.0.chat.tool_template {
@@ -1378,7 +1456,8 @@ impl Service {
                 .clone()
                 .map_err(Status::invalid_argument)?,
         };
-        render(t, v).await
+        let (r, v) = render(t, v).await?;
+        Ok((r, v, pictures))
     }
 }
 
@@ -1419,11 +1498,9 @@ enum Grammar {
 
 /// The grammar of a chat's tool calls, and whether only one call may be
 /// made.
-fn call_grammar(chat_json: &str, r: &chat::Rendered) -> Result<(Grammar, bool), Status> {
-    let req: serde_json::Value = serde_json::from_str(chat_json)
-        .map_err(|e| Status::invalid_argument(format!("chat request: {e}")))?;
+fn call_grammar(req: &serde_json::Value, r: &chat::Rendered) -> Result<(Grammar, bool), Status> {
     let one_call = req["parallel_tool_calls"] == false;
-    let forced = chat::forced_call(&req).map_err(Status::invalid_argument)?;
+    let forced = chat::forced_call(req).map_err(Status::invalid_argument)?;
     let strict = |name: &str| {
         req["strict_tools"]
             .as_array()
@@ -1589,6 +1666,8 @@ async fn constraint(
 /// A request ready to run: the prompt is tokenized and the options read.
 struct Job {
     prompt: Vec<aie_backend::Token>,
+    /// The pictures at their places in `prompt`; only the batch path takes any.
+    images: Vec<aie_backend::ImageSpan>,
     /// `max_tokens`, with 0 (no limit) already turned into a big number.
     max: usize,
     sampling: Sampling,
@@ -1750,7 +1829,7 @@ impl Service {
         );
         let request = aie_backend::Request {
             prompt: job.prompt,
-            images: Vec::new(),
+            images: job.images,
             max_tokens: job.max,
             sampling: job.sampling,
             constraint: job.constraint,
@@ -2214,6 +2293,10 @@ mod tests {
         assert!(reuses_cache(None, None));
     }
 
+    fn json(s: &str) -> serde_json::Value {
+        serde_json::from_str(s).unwrap()
+    }
+
     /// What the OpenAI API's `required` and named choices rely on.
     #[test]
     fn a_forced_call_with_no_tools_is_refused() {
@@ -2231,7 +2314,7 @@ mod tests {
             r#"{"type":"function","function":{"name":"f"}}"#,
         ] {
             let req = format!(r#"{{"tool_choice":{choice},"tools":[]}}"#);
-            let e = call_grammar(&req, &r).map(|_| ()).unwrap_err();
+            let e = call_grammar(&json(&req), &r).map(|_| ()).unwrap_err();
             assert_eq!(e.code(), tonic::Code::InvalidArgument, "{choice}");
         }
     }
@@ -2255,7 +2338,7 @@ mod tests {
             call_syntax: Some(CallSyntax::Xml),
         };
         let strict = |r: &chat::Rendered, req: &str| {
-            matches!(call_grammar(req, r).unwrap().0, Grammar::Strict(_))
+            matches!(call_grammar(&json(req), r).unwrap().0, Grammar::Strict(_))
         };
         assert!(strict(&r, r#"{"strict_tools":["f"]}"#));
         assert!(strict(&r, r#"{"tool_choice":"auto","strict_tools":["g"]}"#));
@@ -2270,7 +2353,7 @@ mod tests {
             "f",
             serde_json::json!({ "type": "object", "not": {} }),
         )];
-        let e = call_grammar(r#"{"strict_tools":["f"]}"#, &r)
+        let e = call_grammar(&json(r#"{"strict_tools":["f"]}"#), &r)
             .map(|_| ())
             .unwrap_err();
         assert_eq!(e.code(), tonic::Code::InvalidArgument, "{e}");

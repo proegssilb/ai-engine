@@ -336,3 +336,47 @@ async fn collection_drops_an_interrupted_adds_copy_but_keeps_downloads() {
     assert!(!orphan.exists());
     assert!(download.exists());
 }
+
+fn projector(path: &Path) {
+    Writer::new()
+        .str("general.architecture", "clip")
+        .tensor("v.patch_embd.bias", GgmlType::F32, &[4])
+        .write_file(path)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn takes_the_vision_file_named_or_beside_the_model() {
+    let d = dir("vision");
+    let src = d.0.join("src/model.gguf");
+    std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+    gguf(&src, None, "a");
+    let store = Store::open(d.0.join("store")).unwrap();
+    let add = async |vision: Option<&Path>| {
+        let r = added("seeing");
+        store
+            .add_with_vision(&src, vision, &r, AddMode::Copy, &mut |_| {})
+            .await
+    };
+    assert_eq!(add(None).await.unwrap().vision, None);
+
+    let beside = src.with_file_name("mmproj-F16.gguf");
+    projector(&beside);
+    let m = add(None).await.unwrap();
+    assert_eq!(m.manifest.files.len(), 1);
+    let vision = m.vision.unwrap();
+    assert_eq!(
+        std::fs::read(&vision).unwrap(),
+        std::fs::read(&beside).unwrap()
+    );
+
+    // two beside it: neither is guessed
+    let second = src.with_file_name("mmproj-F32.gguf");
+    projector(&second);
+    assert_eq!(add(None).await.unwrap().vision, None);
+    assert!(add(Some(&second)).await.unwrap().vision.is_some());
+
+    // a named file must be a vision file
+    let e = add(Some(&src)).await.unwrap_err().to_string();
+    assert!(e.contains("not a vision file"), "{e}");
+}

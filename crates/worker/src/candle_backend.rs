@@ -426,6 +426,125 @@ fn host_scratch(p: &Prepared, a: &aie_candle::Allocated, n_ctx: u64, chunk: usiz
         + aie_candle::expert_cache_bytes(a, p.plan.expert_ram_cache_bytes)
 }
 
+/// Device memory to allow for the vision tower before it is loaded and can
+/// say ([`aie_candle::vision::Vision::scratch_bytes`]): the bound its design
+/// aims for with the largest picture.
+const VISION_SCRATCH_ESTIMATE: u64 = 300 << 20;
+
+/// Add the vision tower's memory to the rows: its weights, which stay in host
+/// memory, and the scratch of encoding, on the first GPU that runs layers
+/// (in host memory when none does). The host row counts the weights under
+/// `compute`: the daemon's RAM check adds up its context and compute, and
+/// takes weights from the plan, which has none of these.
+fn add_vision(rows: &mut [aie_llama::fit::Measured], host: u64, scratch: u64) {
+    let gpu = rows
+        .iter()
+        .position(|r| r.kind == "device" && r.compute > 0);
+    if let Some(g) = gpu {
+        rows[g].compute += scratch;
+    }
+    if let Some(row) = rows.iter_mut().find(|r| r.kind == "host") {
+        row.compute += host + if gpu.is_none() { scratch } else { 0 };
+    }
+}
+
+/// Whether a GPU with `free` bytes can hold `scratch` more. A device that
+/// doesn't say (`None`) is taken to.
+fn vision_fits(free: Option<u64>, scratch: u64) -> Result<(), String> {
+    match free {
+        Some(free) if free < scratch => Err(format!(
+            "encoding a picture takes {} MiB of GPU memory and {} MiB are free",
+            scratch >> 20,
+            free >> 20
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The GPU that encodes pictures, if the model runs any layer on one.
+fn vision_gpu(rows: &[aie_llama::fit::Measured]) -> Option<usize> {
+    rows.iter()
+        .find(|r| r.kind == "device" && r.compute > 0)
+        .and_then(|r| r.name.strip_prefix("CUDA")?.parse().ok())
+}
+
+/// Why pictures can't be taken, for a model that has no vision file to load
+/// or isn't to use it.
+fn no_vision(cfg: &Config, batched: bool) -> Option<String> {
+    let name = &cfg.candle.model_name;
+    if cfg.candle.max_image_tokens == 0 {
+        return Some("image input is turned off on this server (max_image_tokens = 0)".into());
+    }
+    if cfg.candle.vision.is_none() {
+        let how = if name.starts_with("local/") {
+            "add it again with `ai-engine add --vision <mmproj file>`".to_string()
+        } else if name.is_empty() || Path::new(name).is_absolute() {
+            "put its mmproj*.gguf file beside it".to_string()
+        } else {
+            format!("run `ai-engine pull {name}` again to fetch it, if its repository has one")
+        };
+        return Some(format!("this model has no vision file; {how}"));
+    }
+    (!batched).then(|| {
+        "images need the candle backend's batching engine (max_batch 1 or more, and a model \
+         it serves itself)"
+            .into()
+    })
+}
+
+/// Load the vision tower, if the model has one that can be used. It never
+/// stops the model from loading: what goes wrong is warned about, and told to
+/// whoever sends a picture.
+fn load_vision(
+    cfg: &Config,
+    model: &std::sync::Arc<aie_candle::Model>,
+    image_pad: Option<aie_backend::Token>,
+    batched: bool,
+    rows: &mut [aie_llama::fit::Measured],
+    warnings: &mut Vec<String>,
+) -> crate::images::Images {
+    use crate::images::Images;
+    if let Some(why) = no_vision(cfg, batched) {
+        return Images::unavailable(why);
+    }
+    let Some(path) = &cfg.candle.vision else {
+        return Images::unavailable("this model has no vision file");
+    };
+    let loaded = (|| {
+        let placeholder = image_pad
+            // a token text can spell must not stand for a picture
+            .filter(|&t| model.tokenizer().is_special(t))
+            .ok_or("the model names no image placeholder token")?;
+        let file = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let available = crate::machine().ram.free;
+        if available > 0 && file.len() > available {
+            return Err(format!(
+                "its {} MiB don't fit in the {} MiB of free memory",
+                file.len() >> 20,
+                available >> 20
+            ));
+        }
+        let vision = aie_candle::vision::Vision::load(path, model).map_err(|e| e.to_string())?;
+        // the weights of the model and its cache are allocated by now
+        let free = vision_gpu(rows).and_then(aie_candle::gpu::mem_info);
+        vision_fits(free.map(|(free, _)| free), vision.scratch_bytes())?;
+        Ok::<_, String>((vision, placeholder))
+    })();
+    match loaded {
+        Ok((vision, placeholder)) => {
+            add_vision(rows, vision.host_bytes(), vision.scratch_bytes());
+            let tower = crate::images::Candle::new(vision, cfg.candle.max_image_tokens);
+            Images::new(std::sync::Arc::new(tower), placeholder)
+        }
+        Err(e) => {
+            let why = format!("this model's vision file didn't load: {e}");
+            eprintln!("warning: {why}; serving text only");
+            warnings.push(format!("{why}; serving text only"));
+            Images::unavailable(why)
+        }
+    }
+}
+
 /// Plan and memory for a placement, without loading the weights.
 pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
     let p = prepare(cfg)?;
@@ -442,20 +561,45 @@ pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
         vocab_size(&p.shards),
         cfg.candle.prefill_chunk_tokens,
     );
-    Ok(DryRun {
-        measured: memory_rows(
+    let batched = cfg.context.max_batch >= 1 && own;
+    let mut measured = memory_rows(
+        &predicted,
+        kv,
+        state_seqs(&cfg.context, batched),
+        scratch,
+        host_scratch(
+            &p,
             &predicted,
-            kv,
-            state_seqs(&cfg.context, cfg.context.max_batch >= 1 && own),
-            scratch,
-            host_scratch(
-                &p,
-                &predicted,
-                cfg.context.n_ctx.into(),
-                cfg.candle.prefill_chunk_tokens,
-            ),
-            aie_candle::gpu::mem_info,
+            cfg.context.n_ctx.into(),
+            cfg.candle.prefill_chunk_tokens,
         ),
+        aie_candle::gpu::mem_info,
+    );
+    // Counted only where it fits: a model that fits without pictures must
+    // not be refused for them (it then loads without).
+    let file = cfg
+        .candle
+        .vision
+        .as_ref()
+        .filter(|_| no_vision(cfg, batched).is_none());
+    if let Some(bytes) = file
+        .and_then(|f| std::fs::metadata(f).ok())
+        .map(|m| m.len())
+    {
+        let fits = vision_gpu(&measured).is_none_or(|n| {
+            let name = format!("CUDA{n}");
+            measured.iter().find(|r| r.name == name).is_none_or(|r| {
+                let free = r.free + cfg.reclaim.get(&name).copied().unwrap_or(0);
+                let free = free.saturating_sub(r.need());
+                r.total == 0 || vision_fits(Some(free), VISION_SCRATCH_ESTIMATE).is_ok()
+            })
+        });
+        if fits {
+            add_vision(&mut measured, bytes, VISION_SCRATCH_ESTIMATE);
+        }
+    }
+    Ok(DryRun {
+        measured,
         plan: p.plan,
     })
 }
@@ -532,13 +676,23 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
     }
     let weight_bytes = files_size(&p.shards)?;
     let disk_scratch = host_scratch(&p, model.allocated(), n_ctx.into(), chunk);
-    let rows = memory_rows(
+    let mut rows = memory_rows(
         model.allocated(),
         kv_tokens,
         state_seqs(&cfg.context, batched),
         scratch,
         disk_scratch,
         aie_candle::gpu::mem_info,
+    );
+    let chat = ChatMeta::read(&p.shards.first().ok_or("the model has no files")?.gguf);
+    let mut warnings = p.warnings.clone();
+    let images = load_vision(
+        cfg,
+        &model,
+        chat.image_pad,
+        batched,
+        &mut rows,
+        &mut warnings,
     );
     let kv_on_host = rows
         .iter()
@@ -572,13 +726,12 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
         misplaced: 0,
         load_ms,
         plan_json,
-        warnings: p.warnings,
+        warnings,
         memory_json,
         // the engine placed each tensor as the plan says, by construction
         plan_measured: true,
         ..Default::default()
     };
-    let meta = &p.shards.first().ok_or("the model has no files")?.gguf;
     Ok(Loaded {
         serving,
         in_flight: Default::default(),
@@ -597,11 +750,12 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
             // as the dry run counts them
             compute: disk_scratch,
         },
-        chat: ChatMeta::read(meta),
+        chat,
         vocab: Default::default(),
         penalties_warned: std::sync::Once::new(),
         think_close: Default::default(),
         budget_warned: std::sync::Once::new(),
+        images,
     })
 }
 
@@ -865,6 +1019,61 @@ mod tests {
         assert_eq!(state_seqs(&ctx, false), 1);
         let rows = memory_rows(&a, 16, 1, 0, 0, |_| None);
         assert_eq!((rows[0].context, rows[1].context), (4000, 128 + 1000));
+    }
+
+    #[test]
+    fn vision_memory_is_counted_and_never_required() {
+        let mut a = aie_candle::Allocated::default();
+        a.add_weights(Place::Cpu, 100);
+        a.add_weights(Place::Cuda(1), 40);
+        a.kv_per_token.insert(Place::Cuda(1), 8);
+        let mut rows = memory_rows(&a, 10, 1, 7, 5, |_| Some((50, 1000)));
+        assert_eq!(vision_gpu(&rows), Some(1));
+        add_vision(&mut rows, 900, 300);
+        assert_eq!((rows[0].compute, rows[1].compute), (905, 307));
+        // no GPU runs layers: the scratch is host memory too
+        let mut rows = memory_rows(
+            &aie_candle::Allocated {
+                weights: [(Place::Cpu, 100)].into(),
+                ..Default::default()
+            },
+            10,
+            1,
+            7,
+            5,
+            |_| None,
+        );
+        assert_eq!(vision_gpu(&rows), None);
+        add_vision(&mut rows, 900, 300);
+        assert_eq!(rows[0].compute, 1205);
+        assert!(vision_fits(Some(300), 300).is_ok() && vision_fits(None, 300).is_ok());
+        let e = vision_fits(Some(100 << 20), 300 << 20).unwrap_err();
+        assert!(e.contains("300 MiB") && e.contains("100 MiB"), "{e}");
+    }
+
+    #[test]
+    fn why_pictures_are_refused() {
+        let mut cfg = Config {
+            model: "m.gguf".into(),
+            placement: Placement::Auto {
+                n_ctx_min: 1,
+                margin: 0,
+            },
+            pin: Default::default(),
+            context: Default::default(),
+            reclaim: Default::default(),
+            candle: Default::default(),
+        };
+        cfg.candle.model_name = "hf.co/o/r:Q4_K_M".into();
+        let why = |cfg: &Config| no_vision(cfg, true).unwrap_or_default();
+        assert!(why(&cfg).contains("`ai-engine pull hf.co/o/r:Q4_K_M` again"));
+        cfg.candle.model_name = "local/m:latest".into();
+        assert!(why(&cfg).contains("--vision"));
+        cfg.candle.vision = Some("v.gguf".into());
+        assert_eq!(why(&cfg), "");
+        assert!(no_vision(&cfg, false).unwrap().contains("batching"));
+        cfg.candle.max_image_tokens = 0;
+        assert!(why(&cfg).contains("turned off"));
     }
 
     #[test]

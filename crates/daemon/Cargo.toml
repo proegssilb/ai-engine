@@ -15,6 +15,7 @@ aie-proto = { path = "../proto" }
 aie-store = { path = "../store" }
 aie-worker = { path = "../worker" }
 axum = "0.8"
+base64 = "0.22"
 futures-util = "0.3"
 aie-sys = { path = "../sys" }
 serde = { version = "1", features = ["derive"] }

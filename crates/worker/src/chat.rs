@@ -553,8 +553,11 @@ const ROLES: &[&str] = &[
 
 /// Messages as templates expect them: text content as a string, and tool
 /// call arguments as objects (OpenAI sends them as JSON text).
-/// Content parts other than text (images, audio) are refused rather than
-/// dropped, so the model never answers without what it was sent.
+/// A content with pictures stays a list of parts, as templates for models
+/// that see expect, each picture only marking its place
+/// (`{"type": "image"}`; the worker keeps the data). Other content parts
+/// (audio) are refused rather than dropped, so the model never answers
+/// without what it was sent.
 fn template_messages(messages: &[Json]) -> Result<Vec<Json>, String> {
     messages
         .iter()
@@ -568,9 +571,19 @@ fn template_messages(messages: &[Json]) -> Result<Vec<Json>, String> {
             }
             if let Some(parts) = m.get("content").and_then(Json::as_array) {
                 let mut text = String::new();
+                let mut list = Vec::new();
+                let mut pictures = false;
                 for p in parts {
                     match p["type"].as_str() {
-                        Some("text") => text.push_str(p["text"].as_str().unwrap_or("")),
+                        Some("text") => {
+                            let t = p["text"].as_str().unwrap_or("");
+                            text.push_str(t);
+                            list.push(json!({ "type": "text", "text": t }));
+                        }
+                        Some("image") => {
+                            pictures = true;
+                            list.push(json!({ "type": "image" }));
+                        }
                         other => {
                             return Err(format!(
                                 "content part type {} isn't supported",
@@ -579,7 +592,7 @@ fn template_messages(messages: &[Json]) -> Result<Vec<Json>, String> {
                         }
                     }
                 }
-                m["content"] = json!(text);
+                m["content"] = if pictures { json!(list) } else { json!(text) };
             }
             if m.get("content").is_none_or(Json::is_null) {
                 m["content"] = json!("");
@@ -1797,6 +1810,24 @@ mod tests {
         // but not the separator after </think>
         let (c, r, _) = run(&rendered(false, false), &["<think>\n  a\n</think>\n\n  b"]);
         assert_eq!((c.as_str(), r.as_str()), ("b", "a\n"));
+    }
+
+    #[test]
+    fn pictures_keep_their_places_among_the_parts() {
+        let source = "{% for m in messages %}{% if m.content is string %}[{{ m.content }}]\
+            {% else %}{% for p in m.content %}{% if p.type == 'image' %}<img{{ p.data }}>\
+            {% else %}{{ p.text }}{% endif %}{% endfor %}{% endif %}{% endfor %}";
+        let t = Template::new(source, "", "").unwrap();
+        let r = t
+            .render(&json!({ "messages": [
+                { "role": "user", "content": [
+                    { "type": "text", "text": "a" }, { "type": "image", "data": "AAAA" },
+                    { "type": "text", "text": "b" } ] },
+                { "role": "user", "content": [{ "type": "text", "text": "c" }] },
+            ] }))
+            .unwrap();
+        // the data never reaches the template
+        assert_eq!(r.prompt, "a<img>b[c]");
     }
 
     #[test]

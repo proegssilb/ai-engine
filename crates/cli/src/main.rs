@@ -54,6 +54,10 @@ enum Cmd {
         /// NAME or NAME:TAG (default: the file name, tag latest).
         #[arg(long)]
         name: Option<String>,
+        /// The model's vision file (mmproj GGUF), for image input. Without
+        /// it, a single mmproj*.gguf beside the model is taken.
+        #[arg(long)]
+        vision: Option<PathBuf>,
         /// Copy even when a hard link would do, so the store doesn't share
         /// the original file.
         #[arg(long)]
@@ -175,9 +179,10 @@ fn main() {
             Cmd::Add {
                 path,
                 name,
+                vision,
                 copy,
                 store,
-            } => add(&mgmt, &path, name, copy, store).await,
+            } => add(&mgmt, &path, vision.as_deref(), name, copy, store).await,
             Cmd::List => list(&cli.host).await,
             Cmd::Rm { model } => {
                 call(
@@ -326,6 +331,7 @@ fn default_add_name(path: &std::path::Path) -> String {
 async fn add(
     host: &str,
     path: &std::path::Path,
+    vision: Option<&std::path::Path>,
     name: Option<String>,
     copy: bool,
     store: Option<String>,
@@ -337,8 +343,12 @@ async fn add(
     if !abs.is_file() {
         return Err(format!("{}: not a file", path.display()));
     }
+    let vision = vision
+        .map(|v| std::path::absolute(v).map_err(|e| format!("{}: {e}", v.display())))
+        .transpose()?;
     let name = name.unwrap_or_else(|| default_add_name(&abs));
-    let body = json!({ "path": abs, "name": name, "copy": copy, "store": store, "stream": true });
+    let body = json!({ "path": abs, "vision": vision, "name": name, "copy": copy,
+        "store": store, "stream": true });
     progress_call(host, "/api/aie/add", body).await
 }
 

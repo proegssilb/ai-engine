@@ -171,6 +171,39 @@ fn is_model_gguf(path: &str) -> bool {
     name.ends_with(".gguf") && !name.starts_with("mmproj") && !name.contains("-mmproj")
 }
 
+/// The repo's vision file (`mmproj*.gguf`), if it has one: F16, then BF16,
+/// then F32, else the only one there is. It is never a quantization of the
+/// model ([`is_model_gguf`] leaves it out).
+pub fn select_vision(files: &[RepoFile]) -> Result<Option<&RepoFile>, Error> {
+    let projectors: Vec<&RepoFile> = files
+        .iter()
+        .filter(|f| f.path.ends_with(".gguf") && !is_model_gguf(&f.path))
+        // one file only: a split one isn't something to hand the worker
+        .filter(|f| strip_split(f.path.trim_end_matches(".gguf")).is_none())
+        .collect();
+    let rank = |f: &RepoFile| {
+        let stem = stem_of(&f.path).unwrap_or_default().to_ascii_uppercase();
+        let has = |t: &str| stem.split(['-', '_', '.']).any(|part| part == t);
+        ["F16", "BF16", "F32"].iter().position(|&t| has(t))
+    };
+    let best = projectors
+        .iter()
+        .filter_map(|&f| rank(f).map(|r| (r, f.path.matches('/').count(), &f.path, f)))
+        .min_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)))
+        .map(|(_, _, _, f)| f)
+        .or(match projectors.as_slice() {
+            [only] => Some(*only),
+            _ => None,
+        });
+    if let Some(f) = best.filter(|f| f.sha256.is_none()) {
+        return Err(Error::Http(format!(
+            "{}: no SHA-256 (not stored with Git LFS), can't verify it",
+            f.path
+        )));
+    }
+    Ok(best)
+}
+
 /// The tags a repo offers, sorted: model file names with the part they all
 /// share removed (`Qwen3-30B-A3B-UD-Q4_K_XL` -> `UD-Q4_K_XL`).
 pub fn tags(files: &[RepoFile]) -> Vec<String> {
@@ -347,6 +380,36 @@ mod tests {
         assert_eq!(pick_tag(&files, Some("bf16")).unwrap(), "bf16");
         // a missing split part is caught
         assert!(select(&files[..4], Some("BF16")).is_err());
+    }
+
+    #[test]
+    fn the_vision_file_is_picked_apart_from_the_model() {
+        let pick = |paths: &[&str]| {
+            let files: Vec<RepoFile> = paths.iter().map(|p| f(p)).collect();
+            select_vision(&files).unwrap().map(|f| f.path.clone())
+        };
+        let all = [
+            "M-Q4_K_M.gguf",
+            "mmproj-F32.gguf",
+            "mmproj-BF16.gguf",
+            "mmproj-F16.gguf",
+        ];
+        assert_eq!(pick(&all).as_deref(), Some("mmproj-F16.gguf"));
+        assert_eq!(pick(&all[..3]).as_deref(), Some("mmproj-BF16.gguf"));
+        assert_eq!(pick(&all[..2]).as_deref(), Some("mmproj-F32.gguf"));
+        assert_eq!(pick(&all[..1]), None);
+        assert_eq!(
+            pick(&["M-mmproj-f16.gguf"]).as_deref(),
+            Some("M-mmproj-f16.gguf")
+        );
+        assert_eq!(
+            pick(&["mmproj-model.gguf"]).as_deref(),
+            Some("mmproj-model.gguf")
+        );
+        // two of no known type: neither
+        assert_eq!(pick(&["mmproj-Q8_0.gguf", "mmproj-Q4_0.gguf"]), None);
+        let files = [f("mmproj-F16.gguf")];
+        assert!(tags(&files).is_empty());
     }
 
     #[test]

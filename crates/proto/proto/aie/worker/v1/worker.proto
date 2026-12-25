@@ -100,6 +100,9 @@ message StatusReply {
   // Reads the cache did not keep: the experts they would have pushed out
   // were used more (admission by usage counts).
   uint64 expert_cache_rejected = 37;
+  // Whether pictures can be sent to this worker, and if not, why.
+  bool vision = 38;
+  string vision_unavailable = 39;
 }
 
 message ChatMessage {

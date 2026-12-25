@@ -96,6 +96,8 @@ pub struct Resolved {
     pub name: String,
     pub path: PathBuf,
     pub manifest: Option<aie_store::Manifest>,
+    /// The model's vision file, if it has one.
+    pub vision: Option<PathBuf>,
 }
 
 /// A generation that has begun.
@@ -159,6 +161,7 @@ impl Daemon {
                 }
                 Ok(Resolved {
                     name: p.display().to_string(),
+                    vision: aie_store::vision_beside(&p),
                     path: p,
                     manifest: None,
                 })
@@ -174,6 +177,7 @@ impl Daemon {
                 Ok(Resolved {
                     name: m.manifest.name.clone(),
                     path: m.path,
+                    vision: m.vision,
                     manifest: Some(m.manifest),
                 })
             }
@@ -216,6 +220,7 @@ impl Daemon {
                 Ok(Resolved {
                     name: m.manifest.name.clone(),
                     path: m.path,
+                    vision: m.vision,
                     manifest: Some(m.manifest),
                 })
             }
@@ -325,6 +330,7 @@ impl Daemon {
         Ok(LoadSpec {
             name: r.name.clone(),
             path: r.path.clone(),
+            vision: r.vision.clone(),
             placement,
             n_ctx,
         })
@@ -775,6 +781,7 @@ mod tests {
                 name: name.into(),
                 path: "/x".into(),
                 manifest: None,
+                vision: None,
             })
         };
         // whatever else is pulled, and nothing pulled here
