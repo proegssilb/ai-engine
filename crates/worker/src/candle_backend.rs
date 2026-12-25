@@ -305,6 +305,45 @@ fn state_seqs(ctx: &aie_llama::ContextParams, batched: bool) -> u64 {
     }
 }
 
+/// Print each GPU's memory, and what the batcher holds, every `every`, when
+/// it differs from the last line printed (`AIE_GPU_MEM_LOG`). The thread
+/// lives as long as the worker.
+fn log_gpu_memory(
+    every: std::time::Duration,
+    gpus: Vec<usize>,
+    engine: Option<std::sync::Arc<dyn aie_backend::Engine>>,
+) -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("aie-gpu-mem-log".into())
+        .spawn(move || {
+            let mut last = String::new();
+            loop {
+                let mut now: Vec<String> = gpus
+                    .iter()
+                    .filter_map(|&n| aie_candle::gpu::memory_report(n))
+                    .collect();
+                if let Some(s) = engine.as_ref().map(|e| e.stats()) {
+                    now.push(format!(
+                        "KV blocks {} of {} used, {} retained sequences (the prompt cache), {} snapshots, {} requests active",
+                        s.kv_blocks_total.saturating_sub(s.kv_blocks_free),
+                        s.kv_blocks_total,
+                        s.retained,
+                        s.snapshots,
+                        s.active
+                    ));
+                }
+                let now = now.join("; ");
+                if now != last {
+                    eprintln!("aie-candle: gpu memory: {now}");
+                    last = now;
+                }
+                std::thread::sleep(every);
+            }
+        })
+        .map(drop)
+        .map_err(|e| format!("cannot start the GPU memory log: {e}"))
+}
+
 /// One memory row per place the model uses: the weights, the KV pool
 /// for `n_ctx` tokens (rounded up to whole blocks) and the recurrent state of
 /// `n_seqs` sequences that the engine's accounting gives for it.
@@ -474,6 +513,22 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
     } else {
         Serving::queue(model.new_session(n_ctx))
     };
+    if let Some(every) = aie_candle::gpu::memory_log_interval() {
+        let gpus: Vec<usize> = model
+            .allocated()
+            .places()
+            .into_iter()
+            .filter_map(|place| match place {
+                Place::Cuda(n) => Some(n),
+                Place::Cpu => None,
+            })
+            .collect();
+        let engine = match &serving {
+            Serving::Batch(engine) => Some(engine.clone()),
+            _ => None,
+        };
+        log_gpu_memory(every, gpus, engine)?;
+    }
     let weight_bytes = files_size(&p.shards)?;
     let disk_scratch = host_scratch(&p, model.allocated(), n_ctx.into(), chunk);
     let rows = memory_rows(

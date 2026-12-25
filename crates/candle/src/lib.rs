@@ -1015,6 +1015,11 @@ impl BatchSeq {
         self.0.len()
     }
 
+    /// Whether it holds a snapshot of its recurrent state.
+    pub(crate) fn has_snapshot(&self) -> bool {
+        self.0.has_snapshot()
+    }
+
     /// How many blocks it holds, reserved ones included.
     pub(crate) fn n_blocks(&self) -> usize {
         self.0.n_blocks()

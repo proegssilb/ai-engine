@@ -10,6 +10,9 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Fixed
 
+- The owned decode path keeps at most 8 CUDA graphs (was up to 128; about 30 MiB each on Qwen4), so the
+  GPU memory they hold stops growing sooner. `AIE_OWNED_MAX_GRAPHS` changes
+  the number.
 - Security: special token names in a chat (`<|im_end|>`, `<tool_call>`,
   `<think>` and the like) in messages, tool results, tool calls or tool
   definitions were read as the tokens themselves, so a file or web page
@@ -30,6 +33,9 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
+- `AIE_GPU_MEM_LOG=<seconds>` makes a candle worker log its GPUs' memory
+  (free and total, CUDA graphs, KV blocks, retained sequences and snapshots)
+  when it changes.
 - `strict` tools are enforced under `tool_choice` `auto` too (Anthropic's and
   OpenAI's): a call the model starts is held to the tool-call syntax, and a
   strict tool's arguments to its schema. A strict tool whose schema can't be
