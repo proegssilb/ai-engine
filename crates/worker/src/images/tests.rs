@@ -145,22 +145,6 @@ fn the_cache_drops_the_least_recently_used() {
     assert!(c.get(&[4; 32]).is_none() && c.bytes == 32);
 }
 
-#[test]
-fn a_lower_cap_shrinks_the_largest_picture() {
-    let p = Params {
-        patch: 16,
-        merge: 2,
-        min_pixels: 8 * 1024,
-        max_pixels: 4096 * 1024,
-        mean: [0.5; 3],
-        std: [0.5; 3],
-    };
-    assert_eq!(capped(p.clone(), 4096).max_pixels, 4096 * 1024);
-    assert_eq!(capped(p.clone(), 100).max_pixels, 100 * 1024);
-    assert_eq!(capped(p.clone(), 1).max_pixels, p.min_pixels);
-    assert_eq!(capped(p.clone(), usize::MAX).max_pixels, p.max_pixels);
-}
-
 /// A real vocabulary: text a client writes that spells the placeholder, or
 /// the markers around it, is never taken for a picture's place.
 #[tokio::test]

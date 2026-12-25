@@ -6,9 +6,9 @@ mod common;
 #[path = "common/goldens.rs"]
 mod goldens;
 
-use aie_backend::Error;
+use aie_backend::{Engine, Error, ImageSpan, Request, Sampling};
 use aie_candle::vision::{Trace, Vision};
-use aie_candle::{LoadOptions, Model};
+use aie_candle::{BatchOptions, LoadOptions, Model};
 use aie_gguf::write::Writer;
 use aie_gguf::{GgmlType, Gguf, Value};
 use aie_image::Prepared;
@@ -57,7 +57,7 @@ fn matches_transformers(path: &Path, label: &str, tol: Tol) {
     let vision = Vision::load(path, &model).unwrap();
     let params = vision.params().clone();
     assert_eq!((params.patch, params.merge), (4, 2));
-    assert_eq!((params.min_pixels, params.max_pixels), (8 * 64, 4096 * 64));
+    assert_eq!((params.min_pixels, params.max_pixels), (64 * 64, 4096 * 64));
     for n in 0..3 {
         let picture = golden_picture(&g, n);
         let Trace {
@@ -97,6 +97,75 @@ fn matches_transformers(path: &Path, label: &str, tol: Tol) {
 fn the_tiny_tower_matches_transformers() {
     let _serial = serial();
     matches_transformers(&mmproj(), "f32", TOL_F32);
+}
+
+#[test]
+fn a_lower_cap_shrinks_the_largest_picture_and_the_scratch() {
+    let _serial = serial();
+    let mut vision = Vision::load(&mmproj(), &text_model()).unwrap();
+    let (max, scratch) = (vision.params().max_pixels, vision.scratch_bytes());
+    vision.lower_max_tokens(usize::MAX);
+    assert_eq!(vision.params().max_pixels, max);
+    vision.lower_max_tokens(100);
+    assert_eq!(vision.params().max_pixels, 100 * 64);
+    assert!(vision.scratch_bytes() < scratch);
+    vision.lower_max_tokens(1);
+    assert_eq!(vision.params().max_pixels, vision.params().min_pixels);
+}
+
+/// All of it together: a picture file is prepared, encoded, and answered
+/// about by the batching engine, and another picture changes the logits.
+#[test]
+fn a_picture_file_reaches_the_answer() {
+    let _serial = serial();
+    let model = text_model();
+    let vision = Vision::load(&mmproj(), &model).unwrap();
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../image/tests/data");
+    let logits = |file: &str| {
+        let bytes = std::fs::read(data.join(file)).unwrap();
+        let picture = aie_image::prepare(&bytes, vision.params()).unwrap();
+        let (rows, cols) = picture.grid(vision.params());
+        // 509 is the tiny model's image placeholder
+        let mut prompt = vec![5, 6, 7];
+        prompt.extend(vec![509; rows * cols]);
+        prompt.extend([8, 9]);
+        let engine = model
+            .batcher(BatchOptions {
+                max_batch: 1,
+                kv_tokens: 16384,
+                n_ctx: 8192,
+                ..BatchOptions::default()
+            })
+            .unwrap();
+        engine.record_logits();
+        let (tx, rx) = std::sync::mpsc::channel();
+        engine
+            .submit(Request {
+                prompt,
+                images: vec![ImageSpan {
+                    start: 3,
+                    rows,
+                    cols,
+                    id: picture.id,
+                    embeddings: vision.encode(&picture).unwrap().into(),
+                }],
+                max_tokens: 3,
+                sampling: Sampling::greedy(),
+                constraint: None,
+                cache_key: None,
+                retain: false,
+                cancel: Default::default(),
+                on_token: Box::new(|_| true),
+                done: Box::new(move |r| tx.send(r).unwrap()),
+            })
+            .unwrap();
+        rx.recv().unwrap().unwrap();
+        engine.take_logits().remove(0).1
+    };
+    let one = logits("source-noise.png");
+    assert!(one.iter().all(|l| l.is_finite()));
+    assert_eq!(one, logits("source-noise.png"));
+    assert_ne!(one, logits("source-down.png"));
 }
 
 /// A change to make to the tiny tower's file.

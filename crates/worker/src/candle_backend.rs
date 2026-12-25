@@ -427,9 +427,9 @@ fn host_scratch(p: &Prepared, a: &aie_candle::Allocated, n_ctx: u64, chunk: usiz
 }
 
 /// Device memory to allow for the vision tower before it is loaded and can
-/// say ([`aie_candle::vision::Vision::scratch_bytes`]): the bound its design
-/// aims for with the largest picture.
-const VISION_SCRATCH_ESTIMATE: u64 = 300 << 20;
+/// say ([`aie_candle::vision::Vision::scratch_bytes`]): what it says for Qwen4's
+/// tower with the largest picture.
+const VISION_SCRATCH_ESTIMATE: u64 = 700 << 20;
 
 /// Add the vision tower's memory to the rows: its weights, which stay in host
 /// memory, and the scratch of encoding, on the first GPU that runs layers
@@ -524,7 +524,10 @@ fn load_vision(
                 available >> 20
             ));
         }
-        let vision = aie_candle::vision::Vision::load(path, model).map_err(|e| e.to_string())?;
+        let mut vision =
+            aie_candle::vision::Vision::load(path, model).map_err(|e| e.to_string())?;
+        // before asking for its scratch, which depends on it
+        vision.lower_max_tokens(cfg.candle.max_image_tokens);
         // the weights of the model and its cache are allocated by now
         let free = vision_gpu(rows).and_then(aie_candle::gpu::mem_info);
         vision_fits(free.map(|(free, _)| free), vision.scratch_bytes())?;
@@ -533,8 +536,7 @@ fn load_vision(
     match loaded {
         Ok((vision, placeholder)) => {
             add_vision(rows, vision.host_bytes(), vision.scratch_bytes());
-            let tower = crate::images::Candle::new(vision, cfg.candle.max_image_tokens);
-            Images::new(std::sync::Arc::new(tower), placeholder)
+            Images::new(std::sync::Arc::new(vision), placeholder)
         }
         Err(e) => {
             let why = format!("this model's vision file didn't load: {e}");

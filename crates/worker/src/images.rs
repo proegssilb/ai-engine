@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use aie_backend::{ImageSpan, Token};
-use aie_image::{Params, Prepared};
+use aie_image::Prepared;
 use aie_proto::IMAGE_BASE64;
 use base64::Engine as _;
 use serde_json::Value;
@@ -33,39 +33,17 @@ pub(crate) trait Tower: Send + Sync {
     fn encode(&self, picture: &Prepared) -> Result<Vec<f32>, String>;
 }
 
-/// The candle engine's tower, with `max_image_tokens` applied.
-pub(crate) struct Candle {
-    vision: aie_candle::vision::Vision,
-    params: Params,
-}
-
-impl Candle {
-    pub(crate) fn new(vision: aie_candle::vision::Vision, max_image_tokens: usize) -> Candle {
-        let params = capped(vision.params().clone(), max_image_tokens);
-        Candle { vision, params }
-    }
-}
-
-/// `params` for pictures of at most `tokens` tokens, though never below the
-/// smallest the tower takes.
-fn capped(mut params: Params, tokens: usize) -> Params {
-    let pixels_per_token = (params.patch * params.merge).pow(2);
-    let cap = tokens.saturating_mul(pixels_per_token);
-    params.max_pixels = params.max_pixels.min(cap).max(params.min_pixels);
-    params
-}
-
-impl Tower for Candle {
+impl Tower for aie_candle::vision::Vision {
     fn prepare(&self, file: &[u8]) -> Result<Prepared, String> {
-        aie_image::prepare(file, &self.params).map_err(|e| e.to_string())
+        aie_image::prepare(file, self.params()).map_err(|e| e.to_string())
     }
 
     fn grid(&self, picture: &Prepared) -> (usize, usize) {
-        picture.grid(&self.params)
+        picture.grid(self.params())
     }
 
     fn encode(&self, picture: &Prepared) -> Result<Vec<f32>, String> {
-        self.vision.encode(picture).map_err(|e| e.to_string())
+        aie_candle::vision::Vision::encode(self, picture).map_err(|e| e.to_string())
     }
 }
 
