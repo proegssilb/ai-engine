@@ -96,7 +96,7 @@ Settings go in `~/.ai-engine/config.toml` (`listen`, `management_listen`, `store
 | --- | --- | --- |
 | `max_batch` | `1` | Requests a model on the candle backend runs at once (continuous batching); more wait their turn. `1` is one at a time. llama.cpp always runs one at a time and ignores it. |
 | `kv_tokens` | `0` | Token positions of KV cache the candle backend shares between those requests; `0` means `n_ctx * max_batch`. Memory for all of them is allocated when the model loads, and the placement check counts it. |
-| `prefill_chunk_tokens` | `1024` | Prompt tokens the candle backend prefills in one model step, 64 to 8192 (`AIE_PREFILL_CHUNK_TOKENS`). Longer steps are fuller and can prefill faster, but need more GPU memory (which the placement's headroom must cover) and need no thought for other requests' replies: while one is being written, prompts are read at most 512 tokens at a time. llama.cpp ignores it (see `n_batch`). |
+| `prefill_chunk_tokens` | `1024` | Prompt tokens the candle backend prefills in one model step, 64 to 8192 (`AIE_PREFILL_CHUNK_TOKENS`). Longer steps are fuller and can prefill faster, but need more GPU memory (which the placement's headroom must cover). While another request's reply is being written, the model's `shared_chunk_tokens` applies instead ([below](#replies-while-a-prompt-is-read)). llama.cpp ignores it (see `n_batch`). |
 
 ### Model defaults and penalties
 
@@ -112,8 +112,9 @@ temperature = 0.7
 
 The names are ollama's options: `temperature`, `top_k`, `top_p`, `min_p`,
 `seed`, `stop`, `repeat_penalty`, `repeat_last_n`, `presence_penalty` and
-`frequency_penalty`, and `thinking_token_budget`
-([below](#thinking-budgets)). An unknown name or a value out of range stops the daemon
+`frequency_penalty`, and also `thinking_token_budget`
+([below](#thinking-budgets)), `reply_share` and `shared_chunk_tokens`
+([below](#replies-while-a-prompt-is-read)). An unknown name or a value out of range stops the daemon
 from starting. A request's own field wins (an explicit 0 or 1.0 too), then
 `model_defaults`, then the model's registry params, then its GGUF
 `general.sampling.*` keys, then llama.cpp's defaults. `model_defaults` applies
@@ -180,6 +181,36 @@ Budgets need the candle backend and a chat template that uses
 `<think>...</think>`. Without them, a request with `thinking_token_budget` is
 refused, while `budget_tokens` (which clients such as Claude Code always send)
 and `model_defaults` are ignored with one warning in the log.
+
+### Replies while a prompt is read
+
+When a model on the candle backend writes one request's reply and reads
+another's prompt, the two share its time. Two settings of a model's
+`model_defaults` say how:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `reply_share` | a third | The part of the time, 0 to 0.9, that the replies get to themselves. More makes them faster and the prompt slower. With 0 a reply gets one token per piece of the prompt. |
+| `shared_chunk_tokens` | `512` | The most prompt tokens read in one piece, 64 to 8192 (and never more than `prefill_chunk_tokens`). The replies pause for that long; smaller pieces read the prompt more slowly. |
+
+```toml
+[model_defaults."hf.co/unsloth/Qwen4-35B-A3B-GGUF"]
+reply_share = 0.5
+```
+
+Qwen4-35B-A3B on a V100, an 88,000-token chat replying while a new
+25,000-token prompt is read:
+
+| `reply_share` | `shared_chunk_tokens` | Reply | Longest pause | Time to read the prompt |
+| --- | --- | --- | --- | --- |
+| a third | 512 | 21 tokens/s | 0.9 s | 59 s |
+| a third | 256 | 21 tokens/s | 0.5 s | 70 s |
+| 0.5 | 512 | 30 tokens/s | 0.9 s | 79 s |
+| 0.5 | 256 | 30 tokens/s | 0.5 s | 93 s |
+
+A prompt with no reply beside it is read at full speed (36 s here), and so is
+a reply with no prompt. They apply when the model loads; requests can't change
+them. `max_batch` must be above 1 for two requests to run together at all.
 
 ### A separate management address
 

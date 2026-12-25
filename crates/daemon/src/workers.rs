@@ -155,6 +155,18 @@ pub struct LoadSpec {
     pub path: PathBuf,
     pub placement: Placement,
     pub n_ctx: u32,
+    pub sharing: Sharing,
+}
+
+/// How a candle model shares its time while it reads one request's prompt and
+/// writes another's reply: `reply_share` and `shared_chunk_tokens` of its
+/// `model_defaults`. `None`: the engine's default.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sharing {
+    /// The part of the time the replies get to themselves.
+    pub reply_share: Option<f32>,
+    /// The most prompt tokens in one step meanwhile.
+    pub chunk_tokens: Option<usize>,
 }
 
 impl LoadSpec {
@@ -616,6 +628,14 @@ impl Manager {
             candle: aie_worker::CandleSettings {
                 drop_page_cache: self.cfg.candle_drop_page_cache,
                 prefill_chunk_tokens: self.cfg.prefill_chunk_tokens,
+                shared_chunk_tokens: spec
+                    .sharing
+                    .chunk_tokens
+                    .unwrap_or(aie_worker::DEFAULT_SHARED_CHUNK),
+                reply_share: spec
+                    .sharing
+                    .reply_share
+                    .unwrap_or(aie_worker::DEFAULT_REPLY_SHARE),
                 // the worker reads it when it plans; a missing or unfitting
                 // file is ignored there
                 routing_profile: self.profile_path(&spec.path),
@@ -1171,7 +1191,7 @@ mod tests {
     #[test]
     fn candle_settings_reach_the_worker_and_profiles_can_be_switched_off() {
         let home = std::env::temp_dir().join("aie-workers-test-settings");
-        let spec = LoadSpec {
+        let mut spec = LoadSpec {
             name: "m".into(),
             path: home.join("m.gguf"),
             placement: Placement::Auto {
@@ -1179,6 +1199,7 @@ mod tests {
                 margin: 0,
             },
             n_ctx: 512,
+            sharing: Sharing::default(),
         };
         let mut cfg = Config::new(home.clone());
         let on = Manager::new(cfg.clone()).worker_config(&spec);
@@ -1189,6 +1210,12 @@ mod tests {
         assert_eq!(on.candle.routing_profile, Some(want));
         cfg.candle_drop_page_cache = false;
         cfg.routing_profiles = false;
+        let sharing = |c: &aie_worker::Config| (c.candle.reply_share, c.candle.shared_chunk_tokens);
+        assert_eq!(sharing(&on), (1.0 / 3.0, 512));
+        spec.sharing = Sharing {
+            reply_share: Some(0.5),
+            chunk_tokens: Some(256),
+        };
         let off = Manager::new(cfg).worker_config(&spec);
         assert!(!off.candle.drop_page_cache);
         assert_eq!(off.candle.routing_profile, None);
@@ -1196,6 +1223,7 @@ mod tests {
         let back: aie_worker::Config =
             serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
         assert!(!back.candle.drop_page_cache);
+        assert_eq!(sharing(&back), (0.5, 256));
     }
 
     #[test]
@@ -1387,6 +1415,7 @@ mod tests {
                 margin: 0,
             },
             n_ctx: 0,
+            sharing: Sharing::default(),
         };
         let got = m.claim_copy(&spec, 1).await.unwrap();
         assert_eq!((got.copy, got.queued()), (1, 1));

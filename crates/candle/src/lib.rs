@@ -93,7 +93,8 @@ pub use accounting::{
     Allocated, disk_scratch_bytes, expert_cache_bytes, kv_per_token, predict, scratch_bytes,
 };
 pub use batch::{
-    BatchOptions, Batcher, DEFAULT_REPLY_SHARE, DEFAULT_SHARED_CHUNK, max_retained, max_state_seqs,
+    BatchOptions, Batcher, DEFAULT_REPLY_SHARE, DEFAULT_SHARED_CHUNK, MAX_REPLY_SHARE,
+    check_reply_share, max_retained, max_state_seqs,
 };
 pub use cache::CacheStats;
 pub use config::{Arch, Config, ExpertGating, IndexerConfig, PleConfig, Qwen4Config, SsmConfig};

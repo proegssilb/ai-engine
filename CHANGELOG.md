@@ -22,8 +22,9 @@ stage of [docs/vision.md](docs/vision.md)).
   The prompt is now read in pieces of at most 512 tokens while another request
   is replying, with steps for the replies alone in between, for a third of the
   time. On a V100 the reply then runs at 21 tokens/s, and a 25,000-token prompt
-  takes 59 seconds instead of 36. With no reply going on, prompts are read as
-  fast as before.
+  takes 59 seconds instead of 36. `reply_share` and `shared_chunk_tokens` in a
+  model's `model_defaults` change that split. With no reply going on, prompts
+  are read as fast as before.
 - Two or more Qwen 4 replies at once left the owned decode path
   (`AIE_OWNED_DECODE=1`) for one that is many times slower on a long
   conversation: 5 tokens/s each at 88,000 tokens on a V100, now 29.

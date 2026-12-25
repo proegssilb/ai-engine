@@ -148,6 +148,20 @@ const MIN_RECOVERY_CHUNK: usize = crate::MIN_PREFILL_CHUNK;
 pub const DEFAULT_SHARED_CHUNK: usize = 512;
 pub const DEFAULT_REPLY_SHARE: f32 = 1.0 / 3.0;
 
+/// The largest [`BatchOptions::reply_share`]: a prompt must get somewhere.
+pub const MAX_REPLY_SHARE: f32 = 0.9;
+
+/// `share` if it can be a [`BatchOptions::reply_share`], else why not.
+pub fn check_reply_share(share: f32) -> std::result::Result<f32, String> {
+    if (0.0..=MAX_REPLY_SHARE).contains(&share) {
+        Ok(share)
+    } else {
+        Err(format!(
+            "a reply share of {share} is outside 0 to {MAX_REPLY_SHARE}"
+        ))
+    }
+}
+
 /// How to run a [`Batcher`].
 #[derive(Clone, Debug)]
 pub struct BatchOptions {
@@ -165,7 +179,7 @@ pub struct BatchOptions {
     /// long they pause for a piece of a prompt. (Never more than
     /// `step_tokens`.)
     pub shared_chunk: usize,
-    /// The part of the time (0 up to, not including, 1) that goes to steps
+    /// The part of the time (0 to [`MAX_REPLY_SHARE`]) that goes to steps
     /// of the decoding requests alone while a prompt is being read. 0: they
     /// get one token per piece of the prompt.
     pub reply_share: f32,
@@ -292,10 +306,9 @@ impl Model {
     /// Start a continuous-batching engine on this model. Only our own model
     /// code can batch; upstream models give an error.
     pub fn batcher(self: &Arc<Self>, opts: BatchOptions) -> Result<Arc<Batcher>> {
-        if opts.shared_chunk == 0 || !(0.0..1.0).contains(&opts.reply_share) {
-            return Err(Error(
-                "shared_chunk must be above 0 and reply_share from 0 to below 1".into(),
-            ));
+        check_reply_share(opts.reply_share).map_err(Error)?;
+        if opts.shared_chunk == 0 {
+            return Err(Error("shared_chunk must be above 0".into()));
         }
         if opts.max_batch == 0 || opts.step_tokens == 0 || opts.kv_tokens == 0 || opts.n_ctx < 2 {
             return Err(Error(
@@ -1229,6 +1242,12 @@ mod tests {
         assert!(!t.replies_only());
         t.after_step(true, true, ms(300), 0.0);
         assert!(!t.replies_only());
+        for share in [0.0, 0.5, MAX_REPLY_SHARE] {
+            assert_eq!(check_reply_share(share), Ok(share));
+        }
+        for share in [-0.1, 0.91, 1.0, f32::NAN, f32::INFINITY] {
+            assert!(check_reply_share(share).is_err(), "{share}");
+        }
     }
 
     #[test]
