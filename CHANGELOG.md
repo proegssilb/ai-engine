@@ -10,10 +10,11 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Fixed
 
-- Two or more Qwen 4 replies at once, or a reply while another request's
-  prompt was read, left the owned decode path (`AIE_OWNED_DECODE=1`) for one
-  that is many times slower on a long conversation. Each reply now takes its
-  owned step in turn.
+- Two or more Qwen 4 replies at once left the owned decode path
+  (`AIE_OWNED_DECODE=1`) for one that is many times slower on a long
+  conversation: 5 tokens/s each at 88,000 tokens on a V100, now 29. A reply
+  still slows to about one token per prompt chunk while another request's
+  prompt is read.
 - Running out of GPU memory in a step of the candle batch engine failed every
   request and ended the worker process. The engine now frees what it can and
   goes on: the requests of that step process their prompt and generated text
