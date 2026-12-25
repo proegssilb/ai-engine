@@ -145,7 +145,7 @@ const MIN_RECOVERY_CHUNK: usize = crate::MIN_PREFILL_CHUNK;
 
 /// [`BatchOptions::shared_chunk`] and [`BatchOptions::reply_share`] unless
 /// set otherwise.
-pub const DEFAULT_SHARED_CHUNK: usize = 256;
+pub const DEFAULT_SHARED_CHUNK: usize = 512;
 pub const DEFAULT_REPLY_SHARE: f32 = 1.0 / 3.0;
 
 /// How to run a [`Batcher`].

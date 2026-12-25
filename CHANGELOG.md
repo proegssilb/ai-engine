@@ -19,14 +19,14 @@ stage of [docs/vision.md](docs/vision.md)).
 
 - A reply almost stopped (one token per 1024 prompt tokens, under one a second
   with Qwen 4) while another request's prompt was read on the candle backend.
-  The prompt is now read in pieces of at most 256 tokens while another request
+  The prompt is now read in pieces of at most 512 tokens while another request
   is replying, with steps for the replies alone in between, for a third of the
-  time. With no reply going on, prompts are read as before.
+  time. On a V100 the reply then runs at 21 tokens/s, and a 25,000-token prompt
+  takes 59 seconds instead of 36. With no reply going on, prompts are read as
+  fast as before.
 - Two or more Qwen 4 replies at once left the owned decode path
   (`AIE_OWNED_DECODE=1`) for one that is many times slower on a long
-  conversation: 5 tokens/s each at 88,000 tokens on a V100, now 29. A reply
-  still slows to about one token per prompt chunk while another request's
-  prompt is read.
+  conversation: 5 tokens/s each at 88,000 tokens on a V100, now 29.
 - Running out of GPU memory in a step of the candle batch engine failed every
   request and ended the worker process. The engine now frees what it can and
   goes on: the requests of that step process their prompt and generated text
