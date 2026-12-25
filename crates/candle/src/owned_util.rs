@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 /// A map of at most `cap` entries that drops the least recently used one to
 /// make room.
@@ -24,7 +24,6 @@ impl<K: Hash + Eq + Copy, V> Lru<K, V> {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.map.len()
     }
@@ -63,6 +62,29 @@ impl<K: Hash + Eq + Copy, V> Lru<K, V> {
         self.map.insert(k, (v, self.tick));
         dropped
     }
+}
+
+/// The CUDA graphs of this process, for the memory log: alive now, captured
+/// so far, and dropped to make room.
+pub(crate) static GRAPHS_LIVE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static GRAPHS_CAPTURED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static GRAPHS_EVICTED: AtomicU64 = AtomicU64::new(0);
+
+/// The most graphs kept unless `AIE_OWNED_MAX_GRAPHS` says otherwise. A graph
+/// holds GPU memory, and a missing one costs one capture per bucket (256
+/// tokens of a generation), so few are needed. Measured on Qwen4 on a V100:
+/// roughly 30 MiB per graph, so 8 graphs hold about 240 MiB.
+pub(crate) const DEFAULT_MAX_GRAPHS: usize = 8;
+
+/// How many graphs to keep: `asked` (`AIE_OWNED_MAX_GRAPHS`, at least 1) or
+/// [`DEFAULT_MAX_GRAPHS`], and no more than there can be (`possible`).
+pub(crate) fn graph_cap(possible: usize, asked: Option<&str>) -> usize {
+    asked
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_GRAPHS)
+        .min(possible)
+        .max(1)
 }
 
 /// `Err` when a pool row index is outside a pool of `capacity` rows (the
@@ -154,6 +176,16 @@ mod tests {
         l.insert(1, 1);
         assert_eq!(l.insert(2, 2), Some(1));
         assert_eq!(l.len(), 1);
+    }
+
+    #[test]
+    fn the_graph_cap_is_bounded() {
+        assert_eq!(graph_cap(4096, None), DEFAULT_MAX_GRAPHS);
+        assert_eq!(graph_cap(8, None), 8);
+        assert_eq!(graph_cap(4096, Some(" 100 ")), 100);
+        assert_eq!(graph_cap(4096, Some("0")), DEFAULT_MAX_GRAPHS);
+        assert_eq!(graph_cap(4096, Some("x")), DEFAULT_MAX_GRAPHS);
+        assert_eq!(graph_cap(0, Some("5")), 1);
     }
 
     #[test]

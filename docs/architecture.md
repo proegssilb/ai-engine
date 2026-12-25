@@ -247,6 +247,12 @@ What it reuses and what is new:
   rotations are separate launches. The step is launch-bound no more, but it
   is not yet a lean decode kernel set.
 
+Graphs hold GPU memory outside candle's memory pool, so at most 8 are kept (about 30 MiB each on Qwen4)
+(`AIE_OWNED_MAX_GRAPHS`), the least recently used going first.
+`AIE_GPU_MEM_LOG=<seconds>` logs the driver's free and total memory, the
+graph count and what the batcher holds; free memory falling with the graph
+count points at them.
+
 ## Unsafe code
 
 `unsafe` is allowed in three crates only:

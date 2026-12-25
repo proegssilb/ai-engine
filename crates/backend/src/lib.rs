@@ -213,6 +213,10 @@ pub struct EngineStats {
     /// the engine hands them out when it needs them).
     pub kv_blocks_total: usize,
     pub kv_blocks_free: usize,
+    /// Finished sequences whose cache is kept (the prompt cache's entries).
+    pub retained: usize,
+    /// Snapshots of recurrent state held, by running and retained sequences.
+    pub snapshots: usize,
 }
 
 /// How to pick the next token.
