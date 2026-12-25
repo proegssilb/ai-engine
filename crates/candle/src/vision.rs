@@ -791,10 +791,9 @@ impl Vision {
     /// widened, and transposed) and its activations. With `n` patches and
     /// `u = n * hidden * 4` bytes:
     ///
-    /// * attention: the input, the normed input, values, keys and a second
-    ///   copy of the keys while transposing (5 `u`), one piece of the scores
-    ///   and its softmax, and some rows of queries; or, joining the results,
-    ///   6 `u`;
+    /// * attention: the input, the normed input, values, keys and either a
+    ///   second copy of the keys while transposing or the output (5 `u`), one
+    ///   piece of the scores and its softmax, and some rows of queries;
     /// * MLP: 4 `u` and one chunk of the wide layer, twice;
     /// * merger: 4 `u` and the output.
     ///
@@ -812,7 +811,7 @@ impl Vision {
             .max(row_of_scores)
             .min(row_of_scores.saturating_mul(n));
         let rope = 2 * n * (hidden / self.heads) * 4;
-        let attention = (5 * u + 2 * score).max(6 * u) + 6 * chunk * hidden * 4 + rope;
+        let attention = 5 * u + 2 * score + 6 * chunk * hidden * 4 + rope;
         let mlp = 4 * u + chunk * (2 * ffn + hidden) * 4;
         let merger = 4 * u + tokens * self.out * 4;
 
@@ -862,6 +861,10 @@ pub fn token_limit(params: &Params) -> usize {
 
 /// `f` on `x`'s rows, `rows` at a time (with the first row's index), the
 /// results joined along `dim`. Replies' steps may run between the chunks.
+///
+/// Each result is copied into its place in one tensor made at the start,
+/// rather than kept for a join at the end: small results left between the
+/// large scratch buffers keep the driver from reusing the memory around them.
 fn in_chunks(
     turn: &Turn,
     x: &Tensor,
@@ -870,13 +873,20 @@ fn in_chunks(
     mut f: impl FnMut(usize, &Tensor) -> candle_core::Result<Tensor>,
 ) -> candle_core::Result<Tensor> {
     let n = x.dim(0)?;
-    let parts = (0..n)
-        .step_by(rows)
-        .map(|start| {
-            let part = f(start, &x.narrow(0, start, rows.min(n - start))?)?;
-            turn.chunk_done()?;
-            Ok(part)
-        })
-        .collect::<candle_core::Result<Vec<_>>>()?;
-    Tensor::cat(&parts, dim)
+    let mut joined: Option<Tensor> = None;
+    for start in (0..n).step_by(rows) {
+        let part = f(start, &x.narrow(0, start, rows.min(n - start))?)?;
+        let all = match &joined {
+            Some(all) => all,
+            None => {
+                let mut shape = part.dims().to_vec();
+                shape[dim] = n;
+                joined.insert(Tensor::zeros(shape, part.dtype(), part.device())?)
+            }
+        };
+        all.slice_set(&part.contiguous()?, dim, start)?;
+        drop(part);
+        turn.chunk_done()?;
+    }
+    joined.ok_or_else(|| candle_core::Error::msg("no rows to work on"))
 }
