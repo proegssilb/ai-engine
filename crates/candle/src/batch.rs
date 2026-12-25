@@ -921,7 +921,13 @@ impl Scheduler {
     fn plan_in_turn(&mut self) -> Vec<Option<Feed>> {
         let feeds = self.plan(true);
         let has_piece = feeds.iter().flatten().any(|f| f.tokens.len() > 1);
-        if !has_piece || !self.shared.scratch_turns.load(Ordering::SeqCst) {
+        if !has_piece {
+            // a place asked for by a prompt that is gone would keep others
+            // waiting, for ever if this scheduler goes to sleep with it
+            self.scratch = None;
+            return feeds;
+        }
+        if !self.shared.scratch_turns.load(Ordering::SeqCst) {
             return feeds;
         }
         let turn = self.scratch.get_or_insert_with(scratch::Turn::ask);
