@@ -28,10 +28,11 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 
-/// The most and fewest tokens a picture becomes (llama.cpp's limits for
-/// Qwen-VL; the model itself would take four times as many).
+/// The most tokens a picture becomes: llama.cpp's limit for Qwen-VL (the
+/// model itself would take four times as many). The fewest are those of
+/// Qwen4's own preprocessor, which scales smaller pictures up.
 const MAX_TOKENS: usize = 4096;
-const MIN_TOKENS: usize = 8;
+const MIN_TOKENS: usize = 64;
 /// Base of the vision rotary embedding's frequencies. Fixed in the reference
 /// implementations, and not written to the file.
 const ROPE_THETA: f64 = 10000.0;
@@ -377,7 +378,7 @@ impl Vision {
         &self.params
     }
 
-    /// Make pictures at most `tokens` tokens large (between 8 and the default,
+    /// Make pictures at most `tokens` tokens large (between 64 and the default,
     /// 4096), which also lowers [`scratch_bytes`](Self::scratch_bytes).
     pub fn lower_max_tokens(&mut self, tokens: usize) {
         let side = self.params.patch * self.params.merge;

@@ -42,6 +42,15 @@
 //! which is run again for its logits) and prefills the rest. When a request
 //! needs blocks, the retained sequences are given up oldest first.
 //!
+//! # Images
+//!
+//! A request's [`ImageSpan`](aie_backend::ImageSpan)s go with its sequence:
+//! their tokens take the image's embeddings, and positions follow the grids
+//! (see the `images` module). The placeholder tokens are the same for every
+//! picture, so a retained sequence remembers which pictures it holds, and a
+//! new request reuses nothing from the first one that differs. The embeddings
+//! are dropped when the request ends.
+//!
 //! # Recurrent state
 //!
 //! A model with recurrent layers (see [`crate::recurrent`]) also keeps state
@@ -170,6 +179,9 @@ impl Default for BatchOptions {
     }
 }
 
+/// A request's cache key and the logits one of its tokens was chosen from.
+type KeyLogits = (Option<u64>, Vec<f32>);
+
 /// What the callers and the thread share.
 struct Shared {
     inbox: Mutex<Inbox>,
@@ -182,6 +194,8 @@ struct Shared {
     retained: AtomicUsize,
     snapshots: AtomicUsize,
     total_blocks: usize,
+    /// The width of an image embedding, for a model that takes images.
+    image_width: Option<usize>,
     /// Test hook, see [`Batcher::inject_fault`]: 0 none, 1 error, 2 panic.
     fault: AtomicU8,
     /// Test hooks: how many of the next steps run out of memory, and whether
@@ -191,6 +205,8 @@ struct Shared {
     /// this length.
     oom_past: AtomicUsize,
     snapshot_fault: AtomicBool,
+    /// Test hook: the logits tokens were chosen from, when recorded.
+    logits: Mutex<Option<Vec<KeyLogits>>>,
     opts: BatchOptions,
     n_vocab: usize,
 }
@@ -208,6 +224,10 @@ struct Inbox {
 impl Shared {
     fn inbox(&self) -> MutexGuard<'_, Inbox> {
         self.inbox.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn recorded(&self) -> MutexGuard<'_, Option<Vec<KeyLogits>>> {
+        self.logits.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -292,10 +312,12 @@ impl Model {
             retained: AtomicUsize::new(0),
             snapshots: AtomicUsize::new(0),
             total_blocks,
+            image_width: self.image_width(),
             fault: AtomicU8::new(0),
             oom_faults: AtomicU32::new(0),
             oom_past: AtomicUsize::new(0),
             snapshot_fault: AtomicBool::new(false),
+            logits: Mutex::new(None),
             n_vocab: self.tokenizer().n_vocab(),
             opts,
         });
@@ -352,6 +374,24 @@ impl Batcher {
         self.shared.oom_faults.load(Ordering::SeqCst)
     }
 
+    /// For tests: from now on keep the logits each token is chosen from, for
+    /// [`take_logits`](Self::take_logits).
+    #[doc(hidden)]
+    pub fn record_logits(&self) {
+        *self.shared.recorded() = Some(Vec::new());
+    }
+
+    /// For tests: the logits kept since the last call, in order, each with
+    /// its request's cache key.
+    #[doc(hidden)]
+    pub fn take_logits(&self) -> Vec<(Option<u64>, Vec<f32>)> {
+        self.shared
+            .recorded()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
     /// For tests: make the next snapshot fail.
     #[doc(hidden)]
     pub fn inject_snapshot_fault(&self) {
@@ -381,9 +421,6 @@ impl Engine for Batcher {
         if r.prompt.is_empty() {
             return Err(Error("empty prompt".into()));
         }
-        if !r.images.is_empty() {
-            return Err(Error("this model takes no images".into()));
-        }
         if r.prompt.len() >= n_ctx {
             return Err(Error(format!(
                 "prompt is {} tokens, context is {n_ctx}",
@@ -397,6 +434,7 @@ impl Engine for Batcher {
         {
             return Err(Error(format!("token {t} is outside the vocabulary")));
         }
+        check_images(&r, sh.image_width)?;
         // a request that could not run even in an empty pool would wait forever
         let worst = blocks_for(worst_len(&r, n_ctx));
         if worst > sh.total_blocks {
@@ -428,6 +466,41 @@ impl Engine for Batcher {
             snapshots: sh.snapshots.load(Ordering::SeqCst),
         }
     }
+}
+
+/// Whether the model takes `r`'s images and they fit its prompt: in order,
+/// apart, inside it but not on its last token (whose logits are wanted), and
+/// with one embedding of `width` values for each token. What a client sends
+/// ends up here, so nothing is assumed.
+fn check_images(r: &Request, width: Option<usize>) -> Result<()> {
+    if r.images.is_empty() {
+        return Ok(());
+    }
+    let Some(width) = width else {
+        return Err(Error("this model takes no images".into()));
+    };
+    // where the previous image ends
+    let mut free = 0;
+    for (i, image) in r.images.iter().enumerate() {
+        let bad = |what: &str| Error(format!("image {i}: {what}"));
+        let tokens = image
+            .rows
+            .checked_mul(image.cols)
+            .filter(|&n| n > 0)
+            .ok_or_else(|| bad("its grid is empty or too large"))?;
+        if image.start < free {
+            return Err(bad("it overlaps the one before, or is out of order"));
+        }
+        free = image
+            .start
+            .checked_add(tokens)
+            .filter(|&end| end < r.prompt.len())
+            .ok_or_else(|| bad("it reaches the end of the prompt, or past it"))?;
+        if tokens.checked_mul(width) != Some(image.embeddings.len()) {
+            return Err(bad("the embeddings don't match its grid"));
+        }
+    }
+    Ok(())
 }
 
 /// The most positions a request can fill: its prompt and every token it may
@@ -692,7 +765,10 @@ impl Scheduler {
             // kept, the retained blocks past it are freed.
             let (lcp, own_tail) = match self.retained.get(&r.cache_key) {
                 Some(e) => {
-                    let lcp = common_prefix(&e.tokens, &r.prompt).min(r.prompt.len() - 1);
+                    let lcp = common_prefix(&e.tokens, &r.prompt)
+                        .min(r.prompt.len() - 1)
+                        // other pictures have the same tokens
+                        .min(self.pool.image_reusable(&e.seq, &r.images));
                     // a sequence with recurrent state goes back to a snapshot
                     let lcp = self.pool.reusable_len(&e.seq, lcp);
                     (lcp, e.seq.n_blocks().saturating_sub(blocks_for(lcp)))
@@ -709,13 +785,14 @@ impl Scheduler {
             if need > self.pool.free_blocks() + own_tail + others {
                 break; // first come, first served: the rest waits too
             }
-            let r = self.waiting.pop_front().expect("peeked above");
+            let mut r = self.waiting.pop_front().expect("peeked above");
             let mut seq = BatchSeq::new();
             if let Some(e) = self.retained.remove(&r.cache_key) {
                 seq = e.seq;
             }
             // (shorter than asked if restoring the snapshot failed)
             let lcp = self.pool.truncate(&mut seq, lcp);
+            seq.set_images(std::mem::take(&mut r.images));
             while self.pool.free_blocks() < need_total.saturating_sub(seq.n_blocks()) {
                 let oldest = self
                     .retained
@@ -890,6 +967,9 @@ impl Scheduler {
             }
             let l = logits.next().expect("one result per sequence");
             let a = &mut self.running[i];
+            if let (Some(l), Some(kept)) = (&l, self.shared.recorded().as_mut()) {
+                kept.push((a.key, l.clone()));
+            }
             let before = a.out.len();
             stops[i] = a.advance(&self.model, f.tokens.len(), l, took, n_ctx)?;
             generated += a.out.len() - before;
@@ -978,6 +1058,7 @@ impl Scheduler {
         // written are of no use to anyone: keep what the cache really holds.
         let held = seq.len();
         self.pool.truncate(&mut seq, held);
+        seq.clear_images();
         if held == 0 || !retain {
             self.pool.release(&mut seq);
         } else {

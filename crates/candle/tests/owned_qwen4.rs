@@ -486,6 +486,67 @@ mod gpu {
         );
     }
 
+    /// Decode steps after a prompt with pictures: the rotation positions are
+    /// no longer the indices, and a single token inside a picture is left to
+    /// candle's path. The same bits as the reference.
+    #[test]
+    fn owned_qwen4_decode_after_an_image_matches_candle() {
+        let _serial = serial();
+        if candle_core::Device::new_cuda(0).is_err() {
+            eprintln!("no CUDA device: skipped");
+            return;
+        }
+        let path = synthetic(true);
+        let _remove = Remove(path.clone());
+        let model = load_gpu(&path);
+        let mut rng = Rng(7);
+        let mut picture = |start: usize, rows: usize, cols: usize| aie_backend::ImageSpan {
+            start,
+            rows,
+            cols,
+            id: [start as u8; 32],
+            embeddings: (0..rows * cols * N).map(|_| rng.next(1.0)).collect(),
+        };
+        // the second picture lies past the length at which the indexer drops
+        // blocks, and some tokens follow it
+        const LEN: usize = 344;
+        let images = [picture(20, 3, 7), picture(295, 4, 5)];
+        let prompt: Vec<_> = (0..LEN).map(token).collect();
+        // the prompt up to inside the second picture at once, then by token
+        const CHUNK: usize = 300;
+        let run = || {
+            let mut pool = model.new_batch_pool(KEYS).unwrap();
+            let mut seq = BatchSeq::new();
+            seq.set_images(images.to_vec());
+            let mut feed = |tokens: &[aie_backend::Token]| {
+                let mut work = [(&mut seq, tokens, true)];
+                let mut out = model.forward_batch_logits(&mut pool, &mut work).unwrap();
+                out.pop().flatten().expect("logits")
+            };
+            let mut out = vec![feed(&prompt[..CHUNK])];
+            out.extend(prompt[CHUNK..].iter().map(|&t| feed(&[t])));
+            out
+        };
+        reference();
+        let want = run();
+        set_owned_decode(Some(true));
+        let before = owned_decode_steps();
+        let got = run();
+        let steps = owned_decode_steps() - before;
+        set_owned_decode(None);
+        set_decode_reference(false);
+        // all single tokens but those of the second picture
+        let in_picture = 295 + 20 - CHUNK;
+        assert_eq!(steps as usize, prompt.len() - CHUNK - in_picture);
+        for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                got == want,
+                "step {i}: {}",
+                compare(std::slice::from_ref(got), std::slice::from_ref(want))
+            );
+        }
+    }
+
     /// Two sequences decoding in one step, then beside a third one's prompt
     /// chunk: each takes owned steps, with the bits it has when it runs alone.
     #[test]

@@ -207,7 +207,8 @@ impl Owned {
             return Ok(None);
         };
         let start = kv.len();
-        if !exec.accepts(w, pool, kv, start) {
+        // an image's row takes its embedding, which candle's path puts there
+        if kv.images.takes_embedding(start) || !exec.accepts(w, pool, kv, start) {
             return Ok(None);
         }
         let logits = exec.run(w, pool, kv, token, want_logits).inspect_err(|_| {
@@ -602,22 +603,25 @@ impl Exec {
             let emb = ple.table.read_rows(&rows, &Device::Cpu)?;
             f_host.extend(emb.flatten_all()?.to_vec1::<f32>()?);
         }
-        // the rotation rows, `rope_row`'s of the candle path
-        let mut row = |position: usize, dim: usize| {
-            let (cos, sin) = crate::ops::rope_row(position, dim, c.rope_base, c.rope_scale, None);
+        // the rotation rows, `mrope_row`'s of the candle path (without
+        // sections, and so for Qwen 3 MoE, `rope_row`'s)
+        let sections = c.qwen4.as_ref().map_or([0; 4], |q| q.rope_sections);
+        let mut row = |position: [usize; 3], dim: usize| {
+            let (cos, sin) =
+                crate::ops::mrope_row(position, dim, c.rope_base, c.rope_scale, sections);
             f_host.extend(cos);
             f_host.extend(sin);
         };
         match self.plan.q4.as_ref().map(|q| q.qsa) {
-            None => row(start, c.head_dim),
+            None => row(kv.images.position(start), c.head_dim),
             // QSA: the head's keys, the indexer's queries, and the indexer's
             // key of the block this token completes, at its first position
             Some(Some(q)) => {
                 let complete = (start + 1).is_multiple_of(q.ratio);
                 let first = if complete { start + 1 - q.ratio } else { 0 };
-                row(start, q.rot);
-                row(start, q.index_rot);
-                row(first, q.index_rot);
+                row(kv.images.position(start), q.rot);
+                row(kv.images.position(start), q.index_rot);
+                row(kv.images.position(first), q.index_rot);
             }
             Some(None) => {}
         }
