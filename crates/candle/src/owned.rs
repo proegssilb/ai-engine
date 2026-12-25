@@ -145,6 +145,7 @@ impl Owned {
             // (nothing queued may still use them)
             let _ = exec.plan.dev.cuda_stream().synchronize();
             exec.graphs.clear();
+            GRAPHS_LIVE.store(0, Ordering::Relaxed);
             // (captures that failed most likely failed for the memory that is
             // free again now)
             exec.capture_failures = 0;

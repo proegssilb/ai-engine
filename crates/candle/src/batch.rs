@@ -91,7 +91,8 @@
 //!
 //! The engine dies after all if [`MAX_OOM_WITHOUT_TOKEN`] steps run out of
 //! memory with no token generated in between, or if a request alone in the
-//! smallest steps can't get past the same place ([`MAX_OOM_STUCK`]). A new process gets the memory back. So that a long
+//! smallest steps can't get past the same place ([`MAX_OOM_STUCK`]). A new
+//! process gets the memory back. So that a long
 //! prefill does get further each time, it keeps a snapshot of recurrent state
 //! every [`RECOVERY_SNAPSHOT`] tokens while steps are held small.
 //!
