@@ -4,6 +4,7 @@ pub mod aie;
 pub mod anthropic;
 pub mod auth;
 pub mod chat;
+pub mod images;
 pub mod ollama;
 pub mod openai;
 pub mod ui;
@@ -19,9 +20,10 @@ use std::sync::Arc;
 
 pub type State = axum::extract::State<Arc<Daemon>>;
 
-/// The largest body of an inference request: Anthropic's own limit. Agents
-/// send long conversations, far past axum's 2 MB.
-pub const MAX_BODY: usize = 32 << 20;
+/// The largest body of an inference request. Agents send long conversations,
+/// far past axum's 2 MB, and every turn sends all earlier pictures again:
+/// twice Anthropic's limit of 32 MB.
+pub const MAX_BODY: usize = 64 << 20;
 
 /// How long a stream stays silent (a long prefill, a tool call being
 /// written) before an OpenAI or ollama client is sent something.
@@ -166,11 +168,7 @@ pub fn content_text(v: &serde_json::Value) -> Result<String, ApiError> {
                     Some("text") => {
                         out.push_str(p.get("text").and_then(|t| t.as_str()).unwrap_or(""))
                     }
-                    Some(other) => {
-                        return Err(ApiError::bad_request(format!(
-                            "content part type {other:?} isn't supported"
-                        )));
-                    }
+                    Some(other) => return Err(unsupported_part(other)),
                     None => return Err(ApiError::bad_request("content part without a type")),
                 }
             }
@@ -180,6 +178,18 @@ pub fn content_text(v: &serde_json::Value) -> Result<String, ApiError> {
             "message content must be a string or an array of parts",
         )),
     }
+}
+
+/// The refusal of a content part that can't be taken here.
+pub fn unsupported_part(kind: &str) -> ApiError {
+    let why = match kind {
+        "image_url" => "; send images in this API's own form",
+        "input_audio" | "audio" | "audio_url" => "; audio isn't taken, send its transcript as text",
+        "video" | "video_url" => "; video isn't taken, send frames as images",
+        "file" | "document" => "; documents aren't taken, send their text (or pages as images)",
+        _ => "",
+    };
+    ApiError::bad_request(format!("content part type {kind:?} isn't supported{why}"))
 }
 
 /// The client's session, for either API: the `X-Session-Id` header (#18).
@@ -396,10 +406,6 @@ mod tests {
             ),
             (
                 "/api/generate",
-                r#"{"model":"local/x","prompt":"a","images":["aGk="]}"#,
-            ),
-            (
-                "/api/generate",
                 r#"{"model":"local/x","prompt":"a","suffix":"b"}"#,
             ),
             (
@@ -409,10 +415,6 @@ mod tests {
             (
                 "/api/generate",
                 r#"{"model":"local/x","prompt":"a","context":[1,2]}"#,
-            ),
-            (
-                "/api/chat",
-                r#"{"model":"local/x","messages":[{"role":"user","content":"hi","images":["aGk="]}]}"#,
             ),
             ("/v1/chat/completions", "{"),
         ] {
@@ -498,6 +500,65 @@ mod tests {
             );
             let (code, text) = post(path, body).await;
             assert_eq!(code, 404, "{path} {}", &text[..text.len().min(200)]);
+        }
+        // images in each API's form get as far as looking the model up
+        let big = &"A".repeat(10 << 20);
+        let pictures = [
+            (
+                "/api/generate",
+                r#"{"model":"local/x","prompt":"a","images":["DATA"]}"#,
+            ),
+            ("/api/generate", r#"{"model":"local/x","images":["DATA"]}"#),
+            (
+                "/api/chat",
+                r#"{"model":"local/x","messages":[{"role":"user","content":"hi","images":["DATA"]}]}"#,
+            ),
+            (
+                "/v1/chat/completions",
+                r#"{"model":"local/x","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,DATA"}}]}]}"#,
+            ),
+            (
+                "/v1/messages",
+                r#"{"model":"local/x","max_tokens":5,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"DATA"}}]}]}"#,
+            ),
+            (
+                "/v1/messages/count_tokens",
+                r#"{"model":"local/x","messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"DATA"}}]}]}"#,
+            ),
+        ];
+        for (path, body) in pictures {
+            let (code, text) = post(path, body.replace("DATA", "aGVs")).await;
+            assert_eq!(code, 404, "{path} {text}");
+            // what isn't base64 is refused, in the API's shape, unrepeated
+            let (code, text) = post(path, body.replace("DATA", "se!cret")).await;
+            assert_eq!(code, 400, "{path} {text}");
+            assert!(!text.contains("se!cret"), "{text}");
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                v["error"]["message"].is_string(),
+                path.starts_with("/v1"),
+                "{text}"
+            );
+        }
+        // a 10 MiB image is within the body limit
+        let (code, text) = post(pictures[2].0, pictures[2].1.replace("DATA", big)).await;
+        assert_eq!(code, 404, "{}", &text[..text.len().min(200)]);
+        for (path, body) in [
+            (
+                "/api/generate",
+                r#"{"model":"local/x","prompt":"a","raw":true,"images":["aGk="]}"#,
+            ),
+            (
+                "/api/chat",
+                r#"{"model":"local/x","messages":[{"role":"user","content":"hi"}],"images":["aGk="]}"#,
+            ),
+            (
+                "/v1/completions",
+                r#"{"model":"local/x","prompt":[{"type":"image_url"}]}"#,
+            ),
+        ] {
+            let (code, text) = post(path, body.into()).await;
+            assert_eq!(code, 400, "{path} {body} {text}");
         }
         let (code, _) = post("/v1/chat/completions", " ".repeat(MAX_BODY + 1)).await;
         assert_eq!(code, 413);

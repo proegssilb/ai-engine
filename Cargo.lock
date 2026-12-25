@@ -107,6 +107,7 @@ dependencies = [
  "aie-sys",
  "aie-worker",
  "axum",
+ "base64 0.22.1",
  "futures-util",
  "reqwest",
  "serde",
@@ -172,6 +173,7 @@ dependencies = [
 name = "aie-proto"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "prost",
  "tonic",
  "tonic-prost",
@@ -223,6 +225,7 @@ dependencies = [
  "aie-proto",
  "aie-sys",
  "aie-tokenizer",
+ "base64 0.22.1",
  "hyper-util",
  "libc",
  "minijinja",

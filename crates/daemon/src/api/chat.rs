@@ -184,11 +184,13 @@ pub fn from_openai(body: &Map<String, Value>) -> Result<Value, ApiError> {
             if m["role"] == "developer" {
                 m["role"] = json!("system");
             }
-            // a string, text parts, or null (an assistant's tool calls):
-            // anything else is refused, not dropped or passed on
-            match m.get("content") {
-                None | Some(Value::Null | Value::String(_)) => {}
-                Some(c) => m["content"] = json!(super::content_text(c)?),
+            // a string, text and image parts, or null (an assistant's tool
+            // calls): anything else is refused, not dropped or passed on
+            let content = m.get_mut("content").map(Value::take);
+            match content {
+                None => {}
+                Some(c @ (Value::Null | Value::String(_))) => m["content"] = c,
+                Some(c) => m["content"] = openai_content(&c)?,
             }
             Ok(m)
         })
@@ -208,7 +210,37 @@ pub fn from_openai(body: &Map<String, Value>) -> Result<Value, ApiError> {
     let mut out = Value::Object(out);
     let strict = openai_strict(&out);
     strict_tools(&mut out, strict)?;
+    super::images::check_count(&out)?;
     Ok(out)
+}
+
+/// An OpenAI content array: its text joined, or with pictures among it, the
+/// list of parts the worker takes.
+fn openai_content(content: &Value) -> Result<Value, ApiError> {
+    let is_image = |p: &Value| p["type"] == "image_url";
+    let Some(parts) = content
+        .as_array()
+        .filter(|parts| parts.iter().any(is_image))
+    else {
+        return Ok(json!(super::content_text(content)?));
+    };
+    let parts = parts
+        .iter()
+        .map(|p| {
+            if !is_image(p) {
+                let text = super::content_text(&json!([p]))?;
+                return Ok(json!({ "type": "text", "text": text }));
+            }
+            // `{"url": ...}`, or the URL itself; `detail` changes nothing
+            let image = &p["image_url"];
+            let url = image
+                .as_str()
+                .or_else(|| image["url"].as_str())
+                .ok_or_else(|| ApiError::bad_request("image_url part without a url"))?;
+            super::images::from_url(url)
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    Ok(Value::Array(parts))
 }
 
 /// The worker's chat request from an ollama /api/chat body: its messages
@@ -234,12 +266,8 @@ pub fn from_ollama(
     for m in messages {
         let mut o = Map::new();
         o.insert("role".into(), m["role"].clone());
-        o.insert(
-            "content".into(),
-            json!(super::content_text(
-                m.get("content").unwrap_or(&Value::Null)
-            )?),
-        );
+        let text = super::content_text(m.get("content").unwrap_or(&Value::Null))?;
+        o.insert("content".into(), ollama_content(text, &m["images"])?);
         if let Some(t) = m.get("thinking").and_then(Value::as_str) {
             o.insert("reasoning_content".into(), json!(t));
         }
@@ -298,7 +326,37 @@ pub fn from_ollama(
             ));
         }
     }
-    Ok(Value::Object(out))
+    let out = Value::Object(out);
+    super::images::check_count(&out)?;
+    Ok(out)
+}
+
+/// An ollama message's content: its `images` go before its text, as ollama's
+/// own renderer for Qwen writes them.
+fn ollama_content(text: String, images: &Value) -> Result<Value, ApiError> {
+    let images = match images {
+        Value::Null => return Ok(json!(text)),
+        Value::Array(a) if a.is_empty() => return Ok(json!(text)),
+        Value::Array(a) => a,
+        _ => {
+            return Err(ApiError::bad_request(
+                "images must be a list of base64 strings",
+            ));
+        }
+    };
+    let mut parts = images
+        .iter()
+        .map(|i| {
+            let data = i
+                .as_str()
+                .ok_or_else(|| ApiError::bad_request("images must be a list of base64 strings"))?;
+            super::images::from_base64(data)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if !text.is_empty() {
+        parts.push(json!({ "type": "text", "text": text }));
+    }
+    Ok(Value::Array(parts))
 }
 
 #[cfg(test)]
@@ -328,16 +386,67 @@ mod tests {
         let max =
             json!({ "messages": [{ "role": "user", "content": "hi" }], "reasoning_effort": "max" });
         assert!(from_openai(max.as_object().unwrap()).is_ok());
-        let image = json!({ "messages": [{ "role": "user", "content": [
-            { "type": "text", "text": "what is this?" },
-            { "type": "image_url", "image_url": { "url": "data:," } }
+        let audio = json!({ "messages": [{ "role": "user", "content": [
+            { "type": "input_audio", "input_audio": { "data": "aGk=" } }
         ] }] });
-        assert!(from_openai(image.as_object().unwrap()).is_err());
+        assert!(from_openai(audio.as_object().unwrap()).is_err());
         let parts = json!({ "messages": [{ "role": "user", "content": [
             { "type": "text", "text": "a" }, { "type": "text", "text": "b" }
         ] }] });
         let r = from_openai(parts.as_object().unwrap()).unwrap();
         assert_eq!(r["messages"][0]["content"], "ab");
+    }
+
+    #[test]
+    fn openai_images_keep_their_place_among_the_text() {
+        let url = "data:image/png;base64,aGk=";
+        let body = |part: Value| {
+            json!({ "messages": [{ "role": "user", "content": [
+                { "type": "text", "text": "a" }, part, { "type": "text", "text": "b" }
+            ] }] })
+        };
+        let get = |part| from_openai(body(part).as_object().unwrap());
+        for image in [json!({ "url": url, "detail": "high" }), json!(url)] {
+            let r = get(json!({ "type": "image_url", "image_url": image })).unwrap();
+            assert_eq!(
+                r["messages"][0]["content"],
+                json!([
+                    { "type": "text", "text": "a" },
+                    { "type": "image", "data": "aGk=" },
+                    { "type": "text", "text": "b" },
+                ])
+            );
+        }
+        for part in [
+            json!({ "type": "image_url", "image_url": { "url": "https://x/a.png" } }),
+            json!({ "type": "image_url", "image_url": { "url": "data:image/png;base64,!!" } }),
+            json!({ "type": "image_url" }),
+            // the worker's own form isn't the API's: nothing gets past the checks
+            json!({ "type": "image", "data": "aGk=" }),
+        ] {
+            assert_eq!(get(part.clone()).unwrap_err().0, 400, "{part}");
+        }
+    }
+
+    #[test]
+    fn ollama_images_go_before_the_text() {
+        let messages = vec![
+            json!({ "role": "user", "content": "both?", "images": ["aGk=", "data:image/png;base64,eW8="] }),
+            json!({ "role": "tool", "content": "", "images": ["aGk="] }),
+            json!({ "role": "user", "content": "no", "images": [] }),
+        ];
+        let r = from_ollama(&messages, None, None).unwrap();
+        let image = |d: &str| json!({ "type": "image", "data": d });
+        assert_eq!(
+            r["messages"][0]["content"],
+            json!([image("aGk="), image("eW8="), { "type": "text", "text": "both?" }])
+        );
+        assert_eq!(r["messages"][1]["content"], json!([image("aGk=")]));
+        assert_eq!(r["messages"][2]["content"], "no");
+        for images in [json!("aGk="), json!([1]), json!(["!!"])] {
+            let m = vec![json!({ "role": "user", "content": "hi", "images": images })];
+            assert_eq!(from_ollama(&m, None, None).unwrap_err().0, 400, "{images}");
+        }
     }
 
     #[test]

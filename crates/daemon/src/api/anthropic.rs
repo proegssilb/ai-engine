@@ -5,8 +5,8 @@
 //! Fields this server has no use for and that don't change the answer
 //! (`cache_control`, `metadata` beyond the session, `service_tier`, the
 //! `anthropic-beta` header, ...) are accepted and ignored. What it can't do
-//! (images, documents, server tools, MCP servers, a `strict` tool it can't
-//! enforce) is refused.
+//! (documents, images by URL or file id, server tools, MCP servers, a
+//! `strict` tool it can't enforce) is refused.
 
 use super::{State, session_header};
 use crate::{ApiError, CONTEXT_LENGTH_EXCEEDED, GenOptions};
@@ -23,6 +23,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasher;
 use std::time::Duration;
@@ -256,6 +257,7 @@ fn translate(body: &[u8]) -> Result<Translated, ApiError> {
 
     let mut chat = Value::Object(chat);
     super::chat::strict_tools(&mut chat, strict)?;
+    super::images::check_count(&chat)?;
 
     Ok(Translated {
         model: r.model,
@@ -307,11 +309,12 @@ fn tool(t: &Value) -> Result<Value, ApiError> {
     Ok(json!({ "type": "function", "function": f }))
 }
 
-/// The blocks of a `content` that is a string or a list of blocks.
-fn blocks(content: &Value) -> Result<Vec<Value>, ApiError> {
+/// The blocks of a `content` that is a string or a list of blocks. Borrowed
+/// where it can be: an image block is large.
+fn blocks(content: &Value) -> Result<Cow<'_, [Value]>, ApiError> {
     match content {
-        Value::String(s) => Ok(vec![json!({ "type": "text", "text": s })]),
-        Value::Array(a) => Ok(a.clone()),
+        Value::String(s) => Ok(Cow::Owned(vec![json!({ "type": "text", "text": s })])),
+        Value::Array(a) => Ok(Cow::Borrowed(a)),
         _ => Err(bad("content must be a string or a list of blocks")),
     }
 }
@@ -330,40 +333,97 @@ fn text_of(b: &Value) -> Result<&str, ApiError> {
 
 fn unsupported(kind: &str) -> ApiError {
     match kind {
-        "image" => bad("image content isn't supported: this server takes no image input"),
+        "image" => bad(
+            "image content isn't supported here: put images in a user message \
+             or a tool_result",
+        ),
+        "document" => bad(
+            "document blocks aren't supported: send the text in a text block, or pages as \
+             image blocks",
+        ),
         _ => bad(format!("content block type {kind:?} isn't supported here")),
     }
+}
+
+/// An `image` block's picture.
+fn image(b: &Value) -> Result<Value, ApiError> {
+    let source = &b["source"];
+    match source["type"].as_str() {
+        Some("base64") => {}
+        Some(kind @ ("url" | "file")) => {
+            return Err(bad(format!(
+                "image source type {kind:?} isn't supported, this server fetches nothing: \
+                 send the image as a base64 source"
+            )));
+        }
+        _ => return Err(bad("image.source.type must be base64")),
+    }
+    if let Some(media) = source["media_type"].as_str()
+        && !media.starts_with("image/")
+    {
+        return Err(bad("image.source.media_type must be an image type"));
+    }
+    let data = source["data"]
+        .as_str()
+        .ok_or_else(|| bad("image.source.data is missing"))?;
+    super::images::from_base64(data)
+}
+
+/// A turn's text and pictures as a message's content: without pictures, the
+/// texts joined by newlines; else the parts, with neighbouring texts joined.
+fn content_of(parts: Vec<Value>) -> Value {
+    let mut out: Vec<Value> = Vec::new();
+    for part in parts {
+        match (out.last_mut(), part["text"].as_str()) {
+            (Some(last), Some(text)) if last["type"] == "text" => {
+                let joined = format!("{}\n{text}", last["text"].as_str().unwrap_or(""));
+                last["text"] = json!(joined);
+            }
+            _ => out.push(part),
+        }
+    }
+    match out.as_slice() {
+        [] => json!(""),
+        [only] if only["type"] == "text" => only["text"].clone(),
+        _ => Value::Array(out),
+    }
+}
+
+fn text_part(text: &str) -> Value {
+    json!({ "type": "text", "text": text })
 }
 
 /// A `content` that may only hold text, joined by newlines.
 fn only_text(content: &Value) -> Result<String, ApiError> {
     let mut out = Vec::new();
-    for b in blocks(content)? {
-        match block_type(&b)? {
-            "text" => out.push(text_of(&b)?.to_string()),
+    for b in blocks(content)?.iter() {
+        match block_type(b)? {
+            "text" => out.push(text_of(b)?.to_string()),
             other => return Err(unsupported(other)),
         }
     }
     Ok(out.join("\n"))
 }
 
-/// A `tool_result`'s text. A `tool_reference` (Claude Code's tool search)
-/// names a tool it has just loaded, whose definition is now among `tools`.
-fn tool_result_text(content: &Value) -> Result<String, ApiError> {
+/// A `tool_result`'s text and pictures. A `tool_reference` (Claude Code's
+/// tool search) names a tool it has just loaded, whose definition is now
+/// among `tools`.
+fn tool_result_parts(content: &Value) -> Result<Vec<Value>, ApiError> {
     let mut out = Vec::new();
-    for b in blocks(content)? {
-        match block_type(&b)? {
-            "text" => out.push(text_of(&b)?.to_string()),
+    for b in blocks(content)?.iter() {
+        match block_type(b)? {
+            "text" => out.push(text_part(text_of(b)?)),
+            "image" => out.push(image(b)?),
             "tool_reference" => {
                 let name = b["tool_name"]
                     .as_str()
                     .ok_or_else(|| bad("tool_reference without a tool_name"))?;
-                out.push(format!("Loaded tool: {name}"));
+                out.push(text_part(&format!("Loaded tool: {name}")));
             }
             other => return Err(unsupported(other)),
         }
     }
-    Ok(out.join("\n"))
+    Ok(out)
 }
 
 /// The conversation in OpenAI's shape: `system` first, `tool_use` as tool
@@ -393,30 +453,37 @@ fn conversation(system: &Value, input: &[Value]) -> Result<Vec<Value>, ApiError>
                 }
             }
             Some("user") => {
-                let mut text: Vec<String> = Vec::new();
-                let flush = |text: &mut Vec<String>, out: &mut Vec<Value>| {
-                    if !text.is_empty() {
-                        out.push(json!({ "role": "user", "content": text.join("\n") }));
-                        text.clear();
+                let mut parts: Vec<Value> = Vec::new();
+                let flush = |parts: &mut Vec<Value>, out: &mut Vec<Value>| {
+                    if !parts.is_empty() {
+                        let content = content_of(std::mem::take(parts));
+                        out.push(json!({ "role": "user", "content": content }));
                     }
                 };
-                for b in blocks(content)? {
-                    match block_type(&b)? {
-                        "text" => text.push(text_of(&b)?.to_string()),
+                for b in blocks(content)?.iter() {
+                    match block_type(b)? {
+                        "text" => parts.push(text_part(text_of(b)?)),
+                        "image" => parts.push(image(b)?),
                         "tool_result" => {
-                            flush(&mut text, &mut out);
+                            flush(&mut parts, &mut out);
                             let id = b["tool_use_id"]
                                 .as_str()
                                 .ok_or_else(|| bad("tool_result without a tool_use_id"))?;
                             let mut result = match &b["content"] {
-                                Value::Null => String::new(),
-                                c => tool_result_text(c)?,
+                                Value::Null => Vec::new(),
+                                c => tool_result_parts(c)?,
                             };
                             if b["is_error"] == true {
-                                result = format!("Error: {result}");
+                                match result.first_mut().filter(|p| p["type"] == "text") {
+                                    Some(p) => {
+                                        let text = p["text"].as_str().unwrap_or("");
+                                        p["text"] = json!(format!("Error: {text}"));
+                                    }
+                                    None => result.insert(0, text_part("Error: ")),
+                                }
                             }
-                            let mut msg =
-                                json!({ "role": "tool", "tool_call_id": id, "content": result });
+                            let mut msg = json!({ "role": "tool", "tool_call_id": id,
+                                "content": content_of(result) });
                             if let Some(n) = names.get(id) {
                                 msg["name"] = json!(n);
                             }
@@ -425,15 +492,15 @@ fn conversation(system: &Value, input: &[Value]) -> Result<Vec<Value>, ApiError>
                         other => return Err(unsupported(other)),
                     }
                 }
-                flush(&mut text, &mut out);
+                flush(&mut parts, &mut out);
             }
             Some("assistant") => {
                 let mut text = String::new();
                 let mut reasoning = String::new();
                 let mut calls = Vec::new();
-                for b in blocks(content)? {
-                    match block_type(&b)? {
-                        "text" => text.push_str(text_of(&b)?),
+                for b in blocks(content)?.iter() {
+                    match block_type(b)? {
+                        "text" => text.push_str(text_of(b)?),
                         "thinking" => reasoning.push_str(b["thinking"].as_str().unwrap_or("")),
                         // nothing in it that could be read back
                         "redacted_thinking" => {}

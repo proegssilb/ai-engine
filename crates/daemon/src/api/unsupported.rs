@@ -67,7 +67,7 @@ pub fn openai(body: &Value) -> Result<(), ApiError> {
 /// types don't name.
 pub fn ollama(rest: &serde_json::Map<String, Value>) -> Result<(), ApiError> {
     for (field, why) in [
-        ("images", "this server takes no image input"),
+        ("images", "put them in a message of `messages`"),
         ("suffix", "there is no fill-in-the-middle"),
         ("template", "the model's own template is used"),
         ("context", "send the conversation as messages to /api/chat"),
@@ -77,14 +77,6 @@ pub fn ollama(rest: &serde_json::Map<String, Value>) -> Result<(), ApiError> {
         if rest.get(field).is_some_and(set) {
             return Err(refuse(field, why));
         }
-    }
-    Ok(())
-}
-
-/// Images in ollama's messages.
-pub fn ollama_messages(messages: &[Value]) -> Result<(), ApiError> {
-    if messages.iter().any(|m| set(&m["images"])) {
-        return Err(refuse("images", "this server takes no image input"));
     }
     Ok(())
 }
