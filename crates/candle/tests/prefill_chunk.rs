@@ -71,6 +71,7 @@ fn batched(model: &Arc<Model>, step_tokens: usize) -> Vec<Token> {
     engine
         .submit(Request {
             prompt: prompt(model),
+            images: Vec::new(),
             max_tokens: DECODE,
             sampling: Sampling::greedy(),
             constraint: None,

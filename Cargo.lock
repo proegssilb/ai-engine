@@ -66,6 +66,7 @@ dependencies = [
  "aie-backend",
  "aie-constrain",
  "aie-gguf",
+ "aie-image",
  "aie-kernels",
  "aie-llama",
  "aie-sys",
@@ -113,6 +114,10 @@ dependencies = [
 
 [[package]]
 name = "aie-gguf"
+version = "0.1.0"
+
+[[package]]
+name = "aie-image"
 version = "0.1.0"
 
 [[package]]
@@ -202,6 +207,7 @@ dependencies = [
  "aie-candle",
  "aie-constrain",
  "aie-gguf",
+ "aie-image",
  "aie-llama",
  "aie-plan",
  "aie-proto",

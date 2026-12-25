@@ -1750,6 +1750,7 @@ impl Service {
         );
         let request = aie_backend::Request {
             prompt: job.prompt,
+            images: Vec::new(),
             max_tokens: job.max,
             sampling: job.sampling,
             constraint: job.constraint,

@@ -79,6 +79,7 @@ mod testhooks;
 pub use testhooks::StateBits;
 mod upstream;
 pub mod usage;
+pub mod vision;
 mod weights;
 
 use aie_backend::{Error, Generation, Result, Sampling, Stop, Token};

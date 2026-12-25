@@ -16,6 +16,7 @@ aie-backend = { path = "../backend" }
 aie-constrain = { path = "../constrain" }
 aie-candle = { path = "../candle" }
 aie-gguf = { path = "../gguf" }
+aie-image = { path = "../image" }
 aie-llama = { path = "../llama" }
 aie-plan = { path = "../plan" }
 aie-proto = { path = "../proto" }

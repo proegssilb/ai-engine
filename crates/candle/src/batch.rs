@@ -381,6 +381,9 @@ impl Engine for Batcher {
         if r.prompt.is_empty() {
             return Err(Error("empty prompt".into()));
         }
+        if !r.images.is_empty() {
+            return Err(Error("this model takes no images".into()));
+        }
         if r.prompt.len() >= n_ctx {
             return Err(Error(format!(
                 "prompt is {} tokens, context is {n_ctx}",
