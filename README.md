@@ -181,7 +181,7 @@ here does:
   tools, `mcp_servers`, `container`, OpenAI `functions` (use `tools`).
 - A `strict` tool whose schema can't be enforced, and a structured-output
   schema with a keyword that isn't supported (see below).
-- Penalties, `logit_bias`, `logprobs`, `suffix`, `echo`, `best_of` over 1;
+- Penalties, `logit_bias`, `logprobs`, `suffix`, `echo`, `n` and `best_of` over 1;
   ollama `template` and `context`. Defaults (0, false, empty, and
   `repeat_penalty` 1.0 or ollama's 1.1, which has no effect) are accepted.
 - Prefilling the answer.
