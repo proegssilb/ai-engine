@@ -53,6 +53,14 @@ impl StopScanner {
         (out, false)
     }
 
+    /// Text the model didn't write: no stop string is looked for in it, nor
+    /// across its ends. Returns it after what was held back.
+    pub fn pass(&mut self, text: &str) -> String {
+        let mut out = std::mem::take(&mut self.held);
+        out.push_str(text);
+        out
+    }
+
     /// The stop string that was hit, if one was.
     pub fn matched(&self) -> Option<&str> {
         self.hit.map(|i| self.stops[i].as_str())
@@ -67,6 +75,15 @@ impl StopScanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_passed_through_never_stops() {
+        let mut s = StopScanner::new(vec!["solution".into()]);
+        assert_eq!(s.push("a so"), ("a ".into(), false));
+        assert_eq!(s.pass("lution, the solu"), "solution, the solu");
+        assert_eq!(s.push("tion"), ("tion".into(), false));
+        assert_eq!(s.push(" solution"), (" ".into(), true));
+    }
 
     #[test]
     fn stops_and_holds_back() {

@@ -2,6 +2,7 @@
 //! at the budget, write its end for the model.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use aie_backend::{Constraint, Token};
 
@@ -51,6 +52,15 @@ impl ThinkClose {
             tag,
         })
     }
+
+    /// The most tokens it takes.
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
 }
 
 /// The most tokens past the budget that may finish a character.
@@ -81,6 +91,8 @@ pub struct ThinkingBudget {
     tail: Vec<u8>,
     /// Whether the answer began, so `<think>` is only text now.
     begun: bool,
+    /// See [`ThinkingBudget::forced`].
+    forced: Arc<AtomicBool>,
 }
 
 impl ThinkingBudget {
@@ -104,9 +116,16 @@ impl ThinkingBudget {
             },
             tail: Vec::new(),
             begun: false,
+            forced: Arc::default(),
         };
         b.check();
         b
+    }
+
+    /// Whether the last token accepted was written for the model, for whoever
+    /// reads the output token by token: it isn't the model's own text.
+    pub fn forced(&self) -> Arc<AtomicBool> {
+        self.forced.clone()
     }
 
     /// Start closing once the budget is spent.
@@ -212,6 +231,8 @@ impl Constraint for ThinkingBudget {
     }
 
     fn accept(&mut self, token: Token) {
+        let forced = matches!(self.phase, Phase::Closing(_));
+        self.forced.store(forced, Ordering::Relaxed);
         self.follow(token);
         if let Some(c) = &mut self.inner {
             c.accept(token);
@@ -321,13 +342,17 @@ mod tests {
         for special in [true, false] {
             let m = Model::new(special);
             let mut c = m.budget(None, Start::Reasoning, 3);
+            let written_for_it = c.forced();
             m.write(&mut c, b"ab");
             assert!(!c.active() && !closed(&c));
             m.write(&mut c, b"c");
+            assert!(!written_for_it.load(Ordering::Relaxed));
             assert_eq!(m.forced(&mut c), ending(special));
+            assert!(written_for_it.load(Ordering::Relaxed));
             // nothing is held after it
             assert!(closed(&c) && !c.active() && !c.finished());
             m.write(&mut c, b"a long answer, as long as it likes");
+            assert!(!written_for_it.load(Ordering::Relaxed));
             assert!(c.allows(EOS));
         }
     }

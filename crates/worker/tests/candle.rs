@@ -735,7 +735,16 @@ async fn two_requests_at_once_get_their_own_streams() {
     assert_eq!((&a, &b), (&alone_a, &alone_b));
     assert_eq!((da.completion_tokens, db.completion_tokens), (10, 10));
 
-    let st = client.status(StatusRequest {}).await.unwrap().into_inner();
+    // the engine sends Done during its last step, and counts who is active
+    // after it, so a busy machine can show a request for a moment more
+    let mut st = client.status(StatusRequest {}).await.unwrap().into_inner();
+    for _ in 0..500 {
+        if st.active_requests == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        st = client.status(StatusRequest {}).await.unwrap().into_inner();
+    }
     assert_eq!(st.requests, 4);
     assert_eq!(st.active_requests, 0);
 }
@@ -952,6 +961,12 @@ async fn thinking_is_capped() {
             (at_0 + 8..=at_0 + 120).contains(&at_8),
             "{name}: {at_0} {at_8}"
         );
+        // a stop string in the closing sentence doesn't end the reply
+        let mut stop = chat(Some(8), true);
+        stop.stop = vec!["solution".into()];
+        let (reasoning, answer, _) = parts(&mut client, stop).await;
+        assert!(reasoning.contains("solution"), "{name}: {reasoning:?}");
+        assert!(answer == "true" || answer == "false", "{name}: {answer:?}");
         // uncapped, the random model thinks on to the limit
         let (_, answer, all) = parts(&mut client, chat(None, false)).await;
         assert_eq!((answer.as_str(), all), ("", 400), "{name}");

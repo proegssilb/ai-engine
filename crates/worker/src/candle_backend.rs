@@ -294,7 +294,7 @@ fn vocab_size(shards: &[aie_gguf::Shard]) -> u64 {
         .unwrap_or(0)
 }
 
-/// How many sequences hold recurrent state (and a snapshot of it) at once:
+/// How many sequences hold recurrent state (and snapshots of it) at once:
 /// the batcher's running and retained ones (`aie_candle::max_state_seqs`), or
 /// the one of a session. Only matters for models with recurrent layers.
 fn state_seqs(ctx: &aie_llama::ContextParams, batched: bool) -> u64 {
@@ -303,6 +303,45 @@ fn state_seqs(ctx: &aie_llama::ContextParams, batched: bool) -> u64 {
     } else {
         1
     }
+}
+
+/// Print each GPU's memory, and what the batcher holds, every `every`, when
+/// it differs from the last line printed (`AIE_GPU_MEM_LOG`). The thread
+/// lives as long as the worker.
+fn log_gpu_memory(
+    every: std::time::Duration,
+    gpus: Vec<usize>,
+    engine: Option<std::sync::Arc<dyn aie_backend::Engine>>,
+) -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("aie-gpu-mem-log".into())
+        .spawn(move || {
+            let mut last = String::new();
+            loop {
+                let mut now: Vec<String> = gpus
+                    .iter()
+                    .filter_map(|&n| aie_candle::gpu::memory_report(n))
+                    .collect();
+                if let Some(s) = engine.as_ref().map(|e| e.stats()) {
+                    now.push(format!(
+                        "KV blocks {} of {} used, {} retained sequences (the prompt cache), {} snapshots, {} requests active",
+                        s.kv_blocks_total.saturating_sub(s.kv_blocks_free),
+                        s.kv_blocks_total,
+                        s.retained,
+                        s.snapshots,
+                        s.active
+                    ));
+                }
+                let now = now.join("; ");
+                if now != last {
+                    eprintln!("aie-candle: gpu memory: {now}");
+                    last = now;
+                }
+                std::thread::sleep(every);
+            }
+        })
+        .map(drop)
+        .map_err(|e| format!("cannot start the GPU memory log: {e}"))
 }
 
 /// One memory row per place the model uses: the weights, the KV pool
@@ -314,7 +353,8 @@ fn state_seqs(ctx: &aie_llama::ContextParams, batched: bool) -> u64 {
 /// (the daemon ignores a device row whose total is 0) and the engine's
 /// scratch estimate as `compute`: candle allocates its temporaries as it
 /// goes (and candle's fused expert kernel its buffers), so `scratch` is an
-/// estimate, not a measurement. The host row has `host_scratch` (the buffers
+/// estimate, not a measurement. The host row has, as context, the snapshots
+/// of recurrent state, and `host_scratch` (the buffers
 /// that read experts from disk, zero when none are); experts on disk are in no
 /// row: they are not in memory (the status carries them as `disk_tier_bytes`).
 fn memory_rows(
@@ -326,8 +366,8 @@ fn memory_rows(
     gpu_mem: impl Fn(usize) -> Option<(u64, u64)>,
 ) -> Vec<aie_llama::fit::Measured> {
     let kv = a.kv_pool_bytes(n_ctx);
-    // recurrent state of every sequence that can be alive, each with its
-    // snapshot (none for most models)
+    // recurrent state of every sequence that can be alive, and the snapshots
+    // of it in host memory (none for most models)
     let recurrent = a.recurrent_pool_bytes(n_seqs);
     a.places()
         .into_iter()
@@ -474,6 +514,22 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
     } else {
         Serving::queue(model.new_session(n_ctx))
     };
+    if let Some(every) = aie_candle::gpu::memory_log_interval() {
+        let gpus: Vec<usize> = model
+            .allocated()
+            .places()
+            .into_iter()
+            .filter_map(|place| match place {
+                Place::Cuda(n) => Some(n),
+                Place::Cpu => None,
+            })
+            .collect();
+        let engine = match &serving {
+            Serving::Batch(engine) => Some(engine.clone()),
+            _ => None,
+        };
+        log_gpu_memory(every, gpus, engine)?;
+    }
     let weight_bytes = files_size(&p.shards)?;
     let disk_scratch = host_scratch(&p, model.allocated(), n_ctx.into(), chunk);
     let rows = memory_rows(
@@ -795,15 +851,20 @@ mod tests {
             max_batch: 4,
             ..Default::default()
         };
-        // batched: 4 running and 4 retained, each with a snapshot: 8 * 2 copies
+        // batched: 4 running and 4 retained, one state each on the GPU and up
+        // to 4 snapshots each on the host
         let n = state_seqs(&ctx, true);
         assert_eq!(n, 8);
         let rows = memory_rows(&a, 16, n, 0, 0, |_| None);
-        assert_eq!(rows[0].context, 128 + 16_000);
-        // one session: its state and a snapshot
+        assert_eq!((rows[0].name.as_str(), rows[0].context), ("Host", 32_000));
+        assert_eq!(
+            (rows[1].name.as_str(), rows[1].context),
+            ("CUDA1", 128 + 8000)
+        );
+        // one session: its state and its snapshots
         assert_eq!(state_seqs(&ctx, false), 1);
         let rows = memory_rows(&a, 16, 1, 0, 0, |_| None);
-        assert_eq!(rows[0].context, 128 + 2000);
+        assert_eq!((rows[0].context, rows[1].context), (4000, 128 + 1000));
     }
 
     #[test]

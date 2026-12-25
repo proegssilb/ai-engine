@@ -522,6 +522,8 @@ struct RequestStream {
     cancelled: bool,
     /// Ended here: the one call allowed has been made.
     one_call_made: bool,
+    /// Set while a thinking budget writes the end of the reasoning.
+    forced: Option<Arc<AtomicBool>>,
 }
 
 impl RequestStream {
@@ -529,6 +531,7 @@ impl RequestStream {
         loaded: Arc<Loaded>,
         stops: Vec<String>,
         chat: Option<ChatStream>,
+        forced: Option<Arc<AtomicBool>>,
         send: impl FnMut(Event) -> bool + Send + 'static,
     ) -> RequestStream {
         RequestStream {
@@ -540,6 +543,7 @@ impl RequestStream {
             hit_stop: false,
             cancelled: false,
             one_call_made: false,
+            forced,
         }
     }
 
@@ -577,7 +581,14 @@ impl RequestStream {
                 piece = special;
             }
         }
-        let (out, hit) = self.scan.push(&self.utf8.push(&piece));
+        let text = self.utf8.push(&piece);
+        let forced = |f: &Arc<AtomicBool>| f.load(Ordering::Relaxed);
+        // a stop string ends the model's text, not the server's
+        let (out, hit) = if self.forced.as_ref().is_some_and(forced) {
+            (self.scan.pass(&text), false)
+        } else {
+            self.scan.push(&text)
+        };
         if !self.emit(out) {
             self.cancelled = true;
             return false;
@@ -1314,8 +1325,13 @@ impl Worker for Service {
             }
             (Grammar::Free, None) => None,
         };
+        let mut forced = None;
         let constraint = match budget {
-            Some((tags, n)) => budgeted(&self.0, constraint, start, tags, n).await?,
+            Some((tags, n)) => {
+                let b = budgeted(&self.0, constraint, start, tags, (n, max)).await?;
+                forced = Some(b.forced());
+                Some(Box::new(b) as Box<dyn aie_backend::Constraint>)
+            }
             None => constraint,
         };
         let stops = req.stop;
@@ -1326,6 +1342,7 @@ impl Worker for Service {
             max,
             sampling,
             constraint,
+            forced,
             stops,
             cache_key,
             retain: !req.no_retain,
@@ -1491,18 +1508,19 @@ async fn vocab(
     .map_err(|e| Status::internal(format!("reading the vocabulary: {e}")))
 }
 
-/// `inner` with the reasoning held to `budget` tokens.
+/// `inner` with the reasoning held to `budget` tokens, of a reply of at most
+/// `max`: a budget that ends inside it leaves room to close the reasoning.
 async fn budgeted(
     loaded: &Arc<Loaded>,
     inner: Option<Box<dyn aie_backend::Constraint>>,
     start: aie_constrain::Start,
     tags: chat::ThinkTags,
-    budget: u32,
-) -> Result<Option<Box<dyn aie_backend::Constraint>>, Status> {
-    // no candle: `can_budget` has said no already
-    let Some(candle) = loaded.candle.clone() else {
-        return Ok(inner);
-    };
+    (budget, max): (u32, usize),
+) -> Result<aie_constrain::ThinkingBudget, Status> {
+    let candle = loaded
+        .candle
+        .clone()
+        .ok_or_else(|| Status::internal("a thinking budget needs the candle backend"))?;
     let vocab = vocab(loaded, candle).await?;
     let own_line = tags == chat::ThinkTags::OwnLine;
     let close = loaded.think_close[usize::from(own_line)].get_or_init(|| {
@@ -1512,9 +1530,20 @@ async fn budgeted(
     let close = close
         .clone()
         .ok_or_else(|| Status::internal("the model can't tokenize </think>"))?;
-    Ok(Some(Box::new(aie_constrain::ThinkingBudget::new(
+    let budget = within(budget, max, close.len());
+    Ok(aie_constrain::ThinkingBudget::new(
         vocab, close, inner, start, budget,
-    ))))
+    ))
+}
+
+/// The budget, or less if the reply's `max` tokens would end before the
+/// `close` tokens after it. One of `max` or more never comes into play.
+fn within(budget: u32, max: usize, close: usize) -> u32 {
+    if budget as usize >= max {
+        return budget;
+    }
+    let room = u32::try_from(max.saturating_sub(close)).unwrap_or(u32::MAX);
+    budget.min(room)
 }
 
 /// The token mask that holds a request's answer.
@@ -1564,6 +1593,8 @@ struct Job {
     max: usize,
     sampling: Sampling,
     constraint: Option<Box<dyn aie_backend::Constraint>>,
+    /// Whether a thinking budget wrote the last token.
+    forced: Option<Arc<AtomicBool>>,
     stops: Vec<String>,
     cache_key: Option<u64>,
     /// Keep the cache for a later request with the same key (batch path).
@@ -1586,6 +1617,10 @@ impl Drop for InFlight {
         self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
     }
 }
+
+/// The end of the error for a request that came to a worker which is about to
+/// exit; the daemon asks a fresh one instead.
+pub const RESTARTS: &str = "; the worker restarts";
 
 type Events = ReceiverStream<Result<pb::GenerateEvent, Status>>;
 
@@ -1634,7 +1669,7 @@ impl Service {
                 }
                 *lock() = job.cache_key;
                 let send = move |e: Event| tx2.blocking_send(event(e)).is_ok();
-                let mut stream = RequestStream::new(loaded, job.stops, job.chat, send);
+                let mut stream = RequestStream::new(loaded, job.stops, job.chat, job.forced, send);
                 let g = ctx.generate_constrained(
                     &job.prompt,
                     job.max,
@@ -1677,6 +1712,7 @@ impl Service {
             self.0.clone(),
             job.stops,
             job.chat,
+            job.forced,
             send,
         ))));
         let on_token = {
@@ -1703,8 +1739,8 @@ impl Service {
                     (Ok(g), Some(s)) => event(Event::Done(s.finish(&g))),
                     (Ok(_), None) => Err(Status::internal("request finished twice")),
                     (Err(e), _) => {
-                        if eng.failed().is_some() {
-                            exit_soon(&loaded, "the batching engine failed");
+                        if let Some(why) = eng.failed() {
+                            exit_soon(&loaded, &format!("the batching engine failed: {why}"));
                         }
                         Err(Status::internal(e.to_string()))
                     }
@@ -1726,7 +1762,7 @@ impl Service {
         if let Err(e) = engine.submit(request) {
             if let Some(why) = engine.failed() {
                 exit_soon(&self.0, &format!("the batching engine has stopped: {why}"));
-                return Err(Status::internal(format!("{e}; the worker restarts")));
+                return Err(Status::internal(format!("{e}{RESTARTS}")));
             }
             // a request the pool is too small for is a limit of this
             // server, not a mistake of the client's
@@ -1779,7 +1815,10 @@ impl Service {
 /// with the next request.
 fn exit_soon(loaded: &Arc<Loaded>, why: &str) {
     use std::time::{Duration, Instant};
-    eprintln!("fatal: {why}; exiting so the daemon starts a fresh worker");
+    eprintln!(
+        "fatal: {why}; exiting so the daemon starts a fresh worker ({})",
+        aie_sys::rfc3339(std::time::SystemTime::now())
+    );
     let loaded = loaded.clone();
     std::thread::spawn(move || {
         // wait for the requests in flight to get their error, at most 5 s
@@ -1866,6 +1905,16 @@ fn reuses_cache(owner: Option<u64>, key: Option<u64>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_thinking_budget_leaves_room_to_close() {
+        assert_eq!(within(1024, 4096, 24), 1024);
+        assert_eq!(within(1024, 1040, 24), 1016);
+        assert_eq!(within(5, 10, 24), 0);
+        // the reply ends first: nothing to cap
+        assert_eq!(within(8192, 1000, 24), 8192);
+        assert_eq!(within(8192, u32::MAX as usize, 24), 8192);
+    }
+
     #[test]
     fn the_backend_comes_from_the_intent_and_defaults_to_llama() {
         use super::{Config, Placement};

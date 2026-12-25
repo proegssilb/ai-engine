@@ -13,10 +13,13 @@ pub mod sampling;
 pub mod stores;
 pub mod workers;
 
+pub use aie_sys::rfc3339;
 pub use config::Config;
 
 use aie_plan::Intent;
-use aie_proto::worker::{GenerateEvent, GenerateRequest, TokenizeRequest, generate_request::Input};
+use aie_proto::worker::{
+    GenerateEvent, GenerateRequest, TokenizeRequest, generate_event::Event, generate_request::Input,
+};
 use aie_store::ModelRef;
 use aie_worker::Placement;
 use futures_util::{Stream, StreamExt};
@@ -375,12 +378,13 @@ impl Daemon {
         // an omitted stop list takes the model's; an explicit [] means none
         let stop = o.stop.unwrap_or_else(|| defaults.stop());
         let spec = self.load_spec(&r, o.n_ctx)?;
-        let lease = self
-            .workers
-            .lease_for(&spec, o.keep_alive, o.session.as_deref())
-            .await
-            .map_err(ApiError::internal)?;
-        let mut client = lease.client();
+        let lease_one = async || {
+            self.workers
+                .lease_for(&spec, o.keep_alive, o.session.as_deref())
+                .await
+                .map_err(ApiError::internal)
+        };
+        let mut lease = lease_one().await?;
         let req = GenerateRequest {
             input: Some(input),
             sampling: Some(sampling),
@@ -403,7 +407,17 @@ impl Daemon {
             thinking_budget_requested,
         };
         let unload_after = o.keep_alive == Some(Duration::ZERO);
-        let (prompt_tokens, stream) = match client.generate(req).await {
+        let mut answer = lease.client().generate(req.clone()).await;
+        if let Err(s) = &answer
+            && workers::is_ending(&lease, s).await
+        {
+            // The worker was on its way out when it got the request (another
+            // one ended it a moment ago), and nothing of a reply has been
+            // sent: ask a fresh worker, once.
+            lease = lease_one().await?;
+            answer = lease.client().generate(req).await;
+        }
+        let (prompt_tokens, stream) = match answer {
             Ok(s) => {
                 let prompt_tokens = s
                     .metadata()
@@ -428,6 +442,8 @@ impl Daemon {
         let copy = lease.0.clone();
         let guarded = LeasedStream {
             inner: stream,
+            answered: false,
+            failed: false,
             _lease: Some(lease),
             on_end: unload_after.then_some((workers, copy)),
         };
@@ -456,16 +472,26 @@ fn thinking_budget(
     }
 }
 
-/// A worker's event stream that keeps the worker leased until it ends.
-struct LeasedStream {
-    inner: tonic::Streaming<GenerateEvent>,
+/// The error for a reply whose worker went away.
+const CUT_OFF: &str = "the model process stopped before the reply was finished; try again";
+
+/// A worker's event stream that keeps the worker leased until it ends. One
+/// that ends with neither `Done` nor an error gets an error, so that no API
+/// passes a cut-off reply for a whole one. Nothing follows an error.
+struct LeasedStream<S> {
+    inner: S,
+    /// `Done` or an error has been passed on.
+    answered: bool,
+    /// An error has been: the stream is over (tonic can give a lost
+    /// connection's error twice).
+    failed: bool,
     _lease: Option<Lease>,
     /// keep_alive 0: unload this copy once it's idle. Only this copy: the
     /// model's others may be serving requests of their own.
     on_end: Option<(Arc<Manager>, Arc<Worker>)>,
 }
 
-impl LeasedStream {
+impl<S> LeasedStream<S> {
     /// Release the worker, and unload it if the request asked (keep_alive 0).
     fn finish(&mut self) {
         self._lease = None;
@@ -479,15 +505,42 @@ impl LeasedStream {
     }
 }
 
-impl Stream for LeasedStream {
+impl<S> Stream for LeasedStream<S>
+where
+    S: Stream<Item = Result<GenerateEvent, tonic::Status>> + Unpin,
+{
     type Item = Result<GenerateEvent, tonic::Status>;
     fn poll_next(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        let r = std::pin::Pin::new(&mut self.inner).poll_next(cx);
-        if let std::task::Poll::Ready(None) = r {
+        if self.failed {
             self.finish();
+            return std::task::Poll::Ready(None);
+        }
+        let mut r = std::pin::Pin::new(&mut self.inner).poll_next(cx);
+        if let std::task::Poll::Ready(Some(Err(s))) = &mut r
+            && std::error::Error::source(s).is_some()
+        {
+            // the connection broke; how (`h2 protocol error: ...`) says
+            // nothing to a client
+            *s = tonic::Status::internal(CUT_OFF);
+        }
+        match &r {
+            std::task::Poll::Ready(Some(Ok(e))) => {
+                self.answered |= matches!(e.event, Some(Event::Done(_)));
+            }
+            std::task::Poll::Ready(Some(Err(_))) => {
+                self.answered = true;
+                self.failed = true;
+            }
+            std::task::Poll::Ready(None) => {
+                self.finish();
+                if !std::mem::replace(&mut self.answered, true) {
+                    return std::task::Poll::Ready(Some(Err(tonic::Status::internal(CUT_OFF))));
+                }
+            }
+            std::task::Poll::Pending => {}
         }
         r
     }
@@ -495,7 +548,7 @@ impl Stream for LeasedStream {
 
 /// Non-streaming handlers stop reading at the final event and drop the
 /// stream rather than draining it; finish then too.
-impl Drop for LeasedStream {
+impl<S> Drop for LeasedStream<S> {
     fn drop(&mut self) {
         self.finish();
     }
@@ -627,41 +680,44 @@ async fn run(
     r
 }
 
-/// RFC 3339 UTC timestamp with microseconds, as ollama writes them.
-pub fn rfc3339(t: std::time::SystemTime) -> String {
-    let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let secs = d.as_secs() as i64;
-    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
-    // civil-from-days (Howard Hinnant)
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:06}Z",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60,
-        d.subsec_micros()
-    )
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn timestamps() {
-        let t = std::time::UNIX_EPOCH + std::time::Duration::from_micros(1_700_000_000_123_456);
-        assert_eq!(super::rfc3339(t), "2023-11-14T22:13:20.123456Z");
-        assert_eq!(
-            super::rfc3339(std::time::UNIX_EPOCH),
-            "1970-01-01T00:00:00.000000Z"
-        );
+    use super::*;
+    use aie_proto::worker::Done;
+
+    async fn events(
+        items: Vec<Result<GenerateEvent, tonic::Status>>,
+    ) -> Vec<Result<GenerateEvent, tonic::Status>> {
+        LeasedStream {
+            inner: futures_util::stream::iter(items),
+            answered: false,
+            failed: false,
+            _lease: None,
+            on_end: None,
+        }
+        .collect()
+        .await
+    }
+
+    /// A stream that stops with neither `Done` nor an error gets an error.
+    #[tokio::test]
+    async fn a_cut_off_stream_ends_with_an_error() {
+        let text = GenerateEvent {
+            event: Some(Event::Text("hi".into())),
+        };
+        let done = GenerateEvent {
+            event: Some(Event::Done(Done::default())),
+        };
+        for cut in [vec![], vec![Ok(text.clone())]] {
+            let n = cut.len();
+            let got = events(cut).await;
+            assert_eq!(got.len(), n + 1);
+            let e = got[n].as_ref().expect_err("an error at the end");
+            assert!(e.message().contains("stopped before"), "{e}");
+        }
+        assert_eq!(events(vec![Ok(text.clone()), Ok(done)]).await.len(), 2);
+        let boom = || Err(tonic::Status::internal("boom"));
+        assert_eq!(events(vec![Ok(text), boom(), boom()]).await.len(), 2);
     }
 
     #[test]

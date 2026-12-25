@@ -170,7 +170,9 @@ ollama `raw: true`) are never capped, and `/v1/completions` refuses the field.
 
 The count is of the tokens between the tags, whether the template or the model
 opened the block. The closing sentence (left out if nothing was thought), the
-tag and the answer don't count against it. A
+tag and the answer don't count against it. They do count towards
+`max_tokens`, so a budget just under it ends a little sooner to leave room for
+them. Stop strings aren't looked for in the closing sentence. A
 character split over tokens is finished first, so the block can run up to 3
 tokens over. It has no effect with thinking switched off.
 
@@ -262,7 +264,7 @@ here does:
   tools, `mcp_servers`, `container`, OpenAI `functions` (use `tools`).
 - A `strict` tool whose schema can't be enforced, and a structured-output
   schema with a keyword that isn't supported (see below).
-- `logit_bias`, `logprobs`, `suffix`, `echo`, `best_of` over 1; ollama
+- `logit_bias`, `logprobs`, `suffix`, `echo`, `n` and `best_of` over 1; ollama
   `template` and `context`. Defaults (0, false, empty) are accepted.
 - Penalties on the llama.cpp backend (see [above](#model-defaults-and-penalties)).
 - Prefilling the answer.
