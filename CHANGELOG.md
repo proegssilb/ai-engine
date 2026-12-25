@@ -14,8 +14,8 @@ stage of [docs/vision.md](docs/vision.md)).
   request and ended the worker process. The engine now frees what it can and
   goes on: the requests of that step process their prompt and generated text
   again (one request a step, in smaller chunks, for a while), with no token
-  lost or repeated. It gives up after 4 such steps in a row, 16 with no new
-  token, or when a prompt can't get past the same place. A failed copy of recurrent state (qwen4exp) is only logged.
+  lost or repeated. It gives up after 16 such steps with no new token, or
+  when a prompt can't get past the same place in the smallest steps. A failed copy of recurrent state (qwen4exp) is only logged.
 - A reply cut off by its worker stopping could end without an error on the
   OpenAI and Ollama routes, and a lost connection's error could be sent
   twice. Every cut-off stream now ends with exactly one error.

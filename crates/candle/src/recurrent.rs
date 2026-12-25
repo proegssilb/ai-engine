@@ -207,6 +207,7 @@ impl StateSlabs {
             len: 0,
             bufs,
             snapshots: Vec::new(),
+            dirty: false,
             _slot: slot,
         })
     }
@@ -255,6 +256,9 @@ pub(crate) struct SeqState {
     /// The ways back, shortest first, no two of one length, none longer than
     /// `len`.
     snapshots: Vec<Snapshot>,
+    /// A failed step left the slot in no particular state: it has to be
+    /// restored from the snapshot at `len` before it is used.
+    pub(crate) dirty: bool,
     _slot: Slot,
 }
 
@@ -289,10 +293,14 @@ impl SeqState {
     }
 
     /// Keep a snapshot of the state as it is now. It replaces one of the same
-    /// length; past [`MAX_SNAPSHOTS`] the shortest goes. Nothing changes if
-    /// the copy fails.
-    pub(crate) fn snapshot(&mut self) -> Result<()> {
+    /// length, and the one at `instead_of`; past [`MAX_SNAPSHOTS`] the
+    /// shortest goes. Nothing changes if the copy fails.
+    pub(crate) fn snapshot(&mut self, instead_of: Option<usize>) -> Result<()> {
+        if self.dirty {
+            return Ok(()); // there is one at this length: it is to be restored
+        }
         let snap = self.copy()?;
+        self.snapshots.retain(|s| Some(s.len) != instead_of);
         match self.snapshots.binary_search_by_key(&snap.len, |s| s.len) {
             Ok(at) => self.snapshots[at] = snap,
             Err(at) => {
@@ -338,7 +346,20 @@ impl SeqState {
             }
         }
         self.len = len;
+        self.dirty = false;
         Ok(())
+    }
+
+    /// After a failed step: go back to the longest snapshot at or before
+    /// `len`, and say where that is. The copy into the slot is left for the
+    /// next step ([`dirty`](Self::dirty)), as there may be no memory for it
+    /// before more has been freed.
+    pub(crate) fn go_back_later(&mut self, len: usize) -> Option<usize> {
+        let at = self.snapshot_lens().rev().find(|&l| l <= len)?;
+        self.snapshots.retain(|s| s.len <= at);
+        self.len = at;
+        self.dirty = true;
+        Some(at)
     }
 }
 
@@ -671,12 +692,61 @@ mod tests {
         // `truncate` would believe the length and keep the junk
         assert_eq!(pool.reusable_len(&a, 2), 2);
         assert_eq!(pool.roll_back_dirty(&mut a, 2), 2);
-        assert_eq!((a.len(), a.n_blocks(), sum_of(&pool, &a)), (2, 1, 3.0));
+        assert_eq!((a.len(), a.n_blocks()), (2, 1));
+        pool.ensure_state(&mut a).unwrap(); // the next step does this
+        assert_eq!(sum_of(&pool, &a), 3.0);
         // the snapshot is kept: a second failed step goes back to it too
         assert_eq!(pool.snapshot_lens(&a), [2]);
         toy_step(&mut pool, &mut [(&mut a, vec![5.0])]);
         assert_eq!(pool.roll_back_dirty(&mut a, 3), 2);
         assert_eq!(toy_step(&mut pool, &mut [(&mut a, vec![4.0])]), [[7.0]]);
+    }
+
+    #[test]
+    fn a_dirty_state_that_cannot_be_copied_back_yet_is_tried_again() {
+        let mut pool = pool();
+        let mut a = SeqKv::new();
+        toy_step(&mut pool, &mut [(&mut a, vec![1.0, 2.0])]);
+        pool.snapshot(&mut a).unwrap();
+        dirty(&mut pool, &a);
+        assert_eq!(pool.roll_back_dirty(&mut a, 2), 2);
+        // no copy into the slot works (as when the GPU has no room for it)
+        let bufs = std::mem::take(&mut a.state.as_mut().unwrap().snapshots[0].bufs);
+        let bad = Tensor::zeros((1, ELEMS + 1), DType::F32, &Device::Cpu).unwrap();
+        a.state.as_mut().unwrap().snapshots[0].bufs = bufs
+            .iter()
+            .map(|l| l.iter().map(|_| Buf::Device(bad.clone())).collect())
+            .collect();
+        for _ in 0..2 {
+            assert!(pool.ensure_state(&mut a).is_err());
+            // a snapshot now would keep the junk
+            pool.snapshot(&mut a).unwrap();
+            assert_eq!(pool.roll_back_dirty(&mut a, 2), 2);
+            assert_eq!(pool.snapshot_lens(&a), [2]);
+        }
+        a.state.as_mut().unwrap().snapshots[0].bufs = bufs;
+        assert_eq!(toy_step(&mut pool, &mut [(&mut a, vec![4.0])]), [[7.0]]);
+    }
+
+    #[test]
+    fn a_snapshot_for_recovery_takes_the_place_of_the_last_one() {
+        let mut pool = pool();
+        let mut a = SeqKv::new();
+        for _ in 0..2 {
+            toy_step(&mut pool, &mut [(&mut a, vec![1.0])]);
+            pool.snapshot(&mut a).unwrap();
+        }
+        let mut last = None;
+        for _ in 0..5 {
+            toy_step(&mut pool, &mut [(&mut a, vec![1.0])]);
+            assert!(pool.try_snapshot(&mut a, last));
+            last = Some(a.len());
+        }
+        assert_eq!(pool.snapshot_lens(&a), [1, 2, 7]);
+        // nothing to do, so not one of its own
+        assert!(!pool.try_snapshot(&mut a, last));
+        pool.release(&mut a);
+        assert_eq!(pool.state_bytes_in_use(), 0);
     }
 
     #[test]

@@ -970,8 +970,10 @@ impl BatchPool {
     }
 
     /// A [`snapshot`](Self::snapshot) that may fail without harm.
-    pub(crate) fn try_snapshot(&mut self, seq: &mut BatchSeq) {
-        self.pool.try_snapshot(&mut seq.0);
+    /// It takes the place of the one at length `instead_of`. Whether one was
+    /// taken.
+    pub(crate) fn try_snapshot(&mut self, seq: &mut BatchSeq, instead_of: Option<usize>) -> bool {
+        self.pool.try_snapshot(&mut seq.0, instead_of)
     }
 }
 
@@ -1139,7 +1141,7 @@ impl Session {
     /// A [`snapshot`](Self::snapshot) that may fail without harm.
     fn try_snapshot(&mut self) {
         if let Some(pool) = &mut self.pool {
-            pool.try_snapshot(&mut self.seq);
+            pool.try_snapshot(&mut self.seq, None);
         }
     }
 

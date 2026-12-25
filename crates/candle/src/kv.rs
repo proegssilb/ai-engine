@@ -89,7 +89,7 @@ pub struct SeqKv {
     len: usize,
     /// Recurrent state; `None` until the sequence first runs on a pool that
     /// has any, and again after it is released.
-    state: Option<SeqState>,
+    pub(crate) state: Option<SeqState>,
 }
 
 impl SeqKv {
@@ -365,20 +365,19 @@ impl BlockPool {
     ///
     /// The live recurrent state can't be trusted then, whatever length it
     /// says it is at (so [`truncate`](Self::truncate) won't do): it is
-    /// restored from the longest snapshot at or before `len`, if there is one,
-    /// and dropped (length 0) otherwise. The snapshot is kept. Keys and values
+    /// restored from the longest snapshot at or before `len`, if there is one
+    /// (by [`ensure_state`](Self::ensure_state), at the next step), and
+    /// dropped (length 0) otherwise. The snapshot is kept. Keys and values
     /// before `len` were not touched by the step.
     pub(crate) fn roll_back_dirty(&mut self, seq: &mut SeqKv, len: usize) -> usize {
         if !self.has_state() {
             return self.truncate(seq, len);
         }
         let restored = seq.state.as_mut().and_then(|st| {
-            let at = st.snapshot_lens().rev().find(|&l| l <= len)?;
             let before = st.n_snapshots();
-            let ok = st.restore(at).is_ok();
-            // (there should be none longer, but a restore drops them)
+            let at = st.go_back_later(len)?;
             self.state_copies -= (before - st.n_snapshots()) as u64;
-            ok.then_some(at)
+            Some(at)
         });
         match restored {
             Some(at) => {
@@ -446,6 +445,10 @@ impl BlockPool {
                 "recurrent state holds {} positions, the sequence {}",
                 st.len, seq.len
             ))),
+            Some(st) if st.dirty => {
+                let len = st.len;
+                seq.state.as_mut().expect("just seen").restore(len)
+            }
             Some(_) => Ok(()),
             None if seq.len != 0 => Err(Error::msg(format!(
                 "a sequence of {} positions has no recurrent state",
@@ -467,6 +470,12 @@ impl BlockPool {
     ///
     /// [`MAX_SNAPSHOTS`]: crate::recurrent::MAX_SNAPSHOTS
     pub fn snapshot(&mut self, seq: &mut SeqKv) -> Result<()> {
+        self.snapshot_instead(seq, None)
+    }
+
+    /// [`snapshot`](Self::snapshot), which takes the place of the one at
+    /// length `instead_of`.
+    fn snapshot_instead(&mut self, seq: &mut SeqKv, instead_of: Option<usize>) -> Result<()> {
         let Some(st) = seq.state.as_mut() else {
             return Ok(());
         };
@@ -474,25 +483,28 @@ impl BlockPool {
             return Err(Error::msg("injected snapshot failure"));
         }
         let before = st.n_snapshots();
-        st.snapshot()?;
-        self.state_copies += (st.n_snapshots() - before) as u64;
+        st.snapshot(instead_of)?;
+        self.state_copies = self.state_copies + st.n_snapshots() as u64 - before as u64;
         Ok(())
     }
 
     /// [`snapshot`](Self::snapshot) where a later request can do without it:
     /// nothing if there is one at this length, and a failure is only logged
-    /// (once per pool).
-    pub(crate) fn try_snapshot(&mut self, seq: &mut SeqKv) {
+    /// (once per pool). It takes the place of the one at length `instead_of`.
+    /// Whether one was taken.
+    pub(crate) fn try_snapshot(&mut self, seq: &mut SeqKv, instead_of: Option<usize>) -> bool {
         let len = seq.len;
-        if self.snapshot_lens(seq).contains(&len) {
-            return;
+        if seq.state.is_none() || self.snapshot_lens(seq).contains(&len) {
+            return false;
         }
-        if let Err(e) = self.snapshot(seq)
+        let taken = self.snapshot_instead(seq, instead_of);
+        if let Err(e) = &taken
             && !self.snapshot_failed
         {
             self.snapshot_failed = true;
             eprintln!("aie-candle: no snapshot of the recurrent state at {len} tokens: {e}");
         }
+        taken.is_ok()
     }
 
     /// The lengths at which `seq` has snapshots, shortest first.

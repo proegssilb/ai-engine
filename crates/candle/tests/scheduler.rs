@@ -959,7 +959,7 @@ fn running_out_of_memory_again_and_again_kills_the_engine() {
     let _serial = serial();
     for (name, model) in oom_models() {
         let engine = model.batcher(options(2, 32)).unwrap();
-        engine.inject_oom(5);
+        engine.inject_oom(100);
         let (tx, rx) = mpsc::channel();
         for i in 0..3 {
             let r = raw(
@@ -1040,6 +1040,28 @@ fn a_failed_snapshot_costs_nothing_but_reuse() {
     s.key = Some(7);
     let again = submit(&engine, s).wait().unwrap();
     assert_eq!((again.reused_tokens, again.tokens), (0, first.tokens));
+}
+
+/// Every size of step from the largest down gets its try, also in the default
+/// setup (1024, 512, 256, 128, and 64 tokens).
+#[test]
+fn the_smallest_step_is_tried_before_giving_up() {
+    let _serial = serial();
+    for (name, model) in oom_models() {
+        let engine = model
+            .batcher(BatchOptions {
+                max_batch: 1,
+                kv_tokens: 1600,
+                step_tokens: 1024,
+                n_ctx: 1600,
+            })
+            .unwrap();
+        let p = prompt(&model, 1400, 5);
+        engine.inject_oom(4);
+        let got = submit(&engine, spec(p, 6)).wait();
+        assert_eq!(got.expect(name).tokens.len(), 6, "{name}");
+        assert_eq!(engine.oom_left(), 0, "{name}");
+    }
 }
 
 /// A long prompt that runs out of memory at one length: it goes on from where

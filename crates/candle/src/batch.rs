@@ -89,10 +89,9 @@
 //! [`MAX_RECOVERY_TOKENS`]), so that requests which do not fit together don't
 //! fail again and again. All of it is forgotten when nothing is running.
 //!
-//! The engine dies after all if [`MAX_OOM_IN_A_ROW`] steps in a row run out
-//! of memory, or [`MAX_OOM_WITHOUT_TOKEN`] steps with no token generated in
-//! between, or a prefill in the smallest steps can't get past the same place
-//! ([`MAX_OOM_STUCK`]). A new process gets the memory back. So that a long
+//! The engine dies after all if [`MAX_OOM_WITHOUT_TOKEN`] steps run out of
+//! memory with no token generated in between, or if a request alone in the
+//! smallest steps can't get past the same place ([`MAX_OOM_STUCK`]). A new process gets the memory back. So that a long
 //! prefill does get further each time, it keeps a snapshot of recurrent state
 //! every [`RECOVERY_SNAPSHOT`] tokens while steps are held small.
 //!
@@ -127,9 +126,6 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// Out-of-memory steps in a row (no successful one between) that kill the
-/// engine.
-const MAX_OOM_IN_A_ROW: u32 = 4;
 /// Out-of-memory steps with no token generated between that kill the engine.
 const MAX_OOM_WITHOUT_TOKEN: u32 = 16;
 /// Failures of the smallest step, with one request, that came no further than
@@ -309,7 +305,6 @@ impl Model {
             ending: Vec::new(),
             tick: 0,
             recovery: None,
-            oom_in_a_row: 0,
             oom_without_token: 0,
             oom_reach: 0,
             oom_stuck: 0,
@@ -471,6 +466,8 @@ struct Active {
     /// Tokens generated so far.
     out: Vec<Token>,
     reused: usize,
+    /// Where the snapshot kept for recovery is (see [`RECOVERY_SNAPSHOT`]).
+    recovery_snapshot: Option<usize>,
     prefill: Duration,
     decode: Duration,
 }
@@ -553,9 +550,7 @@ struct Scheduler {
     ending: Vec<(Active, Stop)>,
     tick: u64,
     recovery: Option<Recovery>,
-    /// Out-of-memory steps since the last successful one, and since the last
-    /// generated token.
-    oom_in_a_row: u32,
+    /// Out-of-memory steps since the last generated token.
     oom_without_token: u32,
     /// How far the oldest request had come at the furthest failure of the
     /// smallest step, and the failures since that came no further.
@@ -663,7 +658,6 @@ impl Scheduler {
         if self.running.is_empty() {
             // whatever ran short of memory is gone
             self.recovery = None;
-            self.oom_in_a_row = 0;
             self.oom_without_token = 0;
         }
         while !self.ending.is_empty() {
@@ -737,6 +731,7 @@ impl Scheduler {
                 seq,
                 out: Vec::new(),
                 reused: lcp,
+                recovery_snapshot: None,
                 prefill: Duration::ZERO,
                 decode: Duration::ZERO,
             });
@@ -824,7 +819,9 @@ impl Scheduler {
                     && wants_early_snapshot(a.reused, *next, next + f.tokens.len(), stop)
                     && *next < stop
                 {
-                    self.pool.try_snapshot(&mut a.seq);
+                    self.pool.try_snapshot(&mut a.seq, None);
+                    // one there for recovery only is now to stay
+                    a.recovery_snapshot.take_if(|at| *at == *next);
                 }
             }
         }
@@ -845,7 +842,6 @@ impl Scheduler {
             Err(e) => return Err(e),
         };
         let took = t0.elapsed();
-        self.oom_in_a_row = 0;
 
         // Sample for each request that took part; collect the ones that end.
         let n_ctx = self.shared.opts.n_ctx as usize;
@@ -861,14 +857,20 @@ impl Scheduler {
                 && let Phase::Prefill { next } = a.phase
                 && next + f.tokens.len() + 1 == a.prompt.len()
             {
-                snapshot(&mut self.pool, &self.shared, &mut self.running[i].seq);
+                let a = &mut self.running[i];
+                snapshot(&mut self.pool, &self.shared, &mut a.seq);
+                let len = a.seq.len();
+                a.recovery_snapshot.take_if(|at| *at == len);
             }
             // held small: keep what a long prefill has done
             if self.has_state && self.recovery.is_some() && f.tokens.len() > 1 {
-                let seq = &mut self.running[i].seq;
-                let last = self.pool.last_snapshot(seq);
-                if seq.len() >= last + RECOVERY_SNAPSHOT {
-                    self.pool.try_snapshot(seq);
+                let a = &mut self.running[i];
+                let last = self.pool.last_snapshot(&a.seq);
+                // (one at a time, so that those a later prompt needs stay)
+                if a.seq.len() >= last + RECOVERY_SNAPSHOT
+                    && self.pool.try_snapshot(&mut a.seq, a.recovery_snapshot)
+                {
+                    a.recovery_snapshot = Some(a.seq.len());
                 }
             }
             let l = logits.next().expect("one result per sequence");
@@ -879,6 +881,7 @@ impl Scheduler {
         }
         if generated > 0 {
             self.oom_without_token = 0;
+            self.oom_reach = 0;
             self.oom_stuck = 0;
             let full = self.shared.opts.step_tokens;
             self.recovery = self
@@ -894,7 +897,6 @@ impl Scheduler {
     /// its requests to feed again what their sequences no longer hold. `Err`
     /// (with `e`) if that has happened too often.
     fn recover(&mut self, e: Error, feeds: &[Option<Feed>]) -> Result<()> {
-        self.oom_in_a_row += 1;
         self.oom_without_token += 1;
         let floor = MIN_RECOVERY_CHUNK.min(self.shared.opts.step_tokens);
         if let Some(r) = &self.recovery
@@ -912,10 +914,7 @@ impl Scheduler {
                 self.oom_stuck += 1;
             }
         }
-        if self.oom_in_a_row >= MAX_OOM_IN_A_ROW
-            || self.oom_without_token >= MAX_OOM_WITHOUT_TOKEN
-            || self.oom_stuck >= MAX_OOM_STUCK
-        {
+        if self.oom_without_token >= MAX_OOM_WITHOUT_TOKEN || self.oom_stuck >= MAX_OOM_STUCK {
             return Err(e);
         }
         for (_, mut r) in self.retained.drain() {
@@ -938,10 +937,10 @@ impl Scheduler {
             self.pool.reserve(&mut a.seq, worst)?;
         }
         eprintln!(
-            "{} aie-candle: a step ran out of GPU memory (attempt {} of {MAX_OOM_IN_A_ROW}); \
+            "{} aie-candle: a step ran out of GPU memory (for the {}. time without a new token); \
              {affected} requests feed again, one per step, {step_tokens} tokens a step: {e}",
             aie_sys::rfc3339(std::time::SystemTime::now()),
-            self.oom_in_a_row,
+            self.oom_without_token,
         );
         Ok(())
     }
