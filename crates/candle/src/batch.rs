@@ -137,6 +137,8 @@ struct Shared {
     active: AtomicUsize,
     waiting: AtomicUsize,
     free_blocks: AtomicUsize,
+    retained: AtomicUsize,
+    snapshots: AtomicUsize,
     total_blocks: usize,
     /// Test hook, see [`Batcher::inject_fault`]: 0 none, 1 error, 2 panic.
     fault: AtomicU8,
@@ -238,6 +240,8 @@ impl Model {
             active: AtomicUsize::new(0),
             waiting: AtomicUsize::new(0),
             free_blocks: AtomicUsize::new(total_blocks),
+            retained: AtomicUsize::new(0),
+            snapshots: AtomicUsize::new(0),
             total_blocks,
             fault: AtomicU8::new(0),
             n_vocab: self.tokenizer().n_vocab(),
@@ -334,6 +338,8 @@ impl Engine for Batcher {
             queued: in_inbox + sh.waiting.load(Ordering::SeqCst),
             kv_blocks_total: sh.total_blocks,
             kv_blocks_free: sh.free_blocks.load(Ordering::SeqCst),
+            retained: sh.retained.load(Ordering::SeqCst),
+            snapshots: sh.snapshots.load(Ordering::SeqCst),
         }
     }
 }
@@ -468,6 +474,11 @@ impl Scheduler {
         sh.waiting.store(self.waiting.len(), Ordering::SeqCst);
         sh.free_blocks
             .store(self.pool.free_blocks(), Ordering::SeqCst);
+        sh.retained.store(self.retained.len(), Ordering::SeqCst);
+        let seqs = self.running.iter().map(|a| &a.seq);
+        let seqs = seqs.chain(self.retained.values().map(|e| &e.seq));
+        sh.snapshots
+            .store(seqs.map(|s| s.n_snapshots()).sum(), Ordering::SeqCst);
     }
 
     /// End the queued requests that were cancelled; they never ran.

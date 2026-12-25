@@ -102,6 +102,11 @@ impl SeqKv {
         self.len
     }
 
+    /// How many snapshots of its recurrent state it holds.
+    pub(crate) fn n_snapshots(&self) -> usize {
+        self.state.as_ref().map_or(0, SeqState::n_snapshots)
+    }
+
     /// Whether it holds recurrent state now.
     pub(crate) fn has_state(&self) -> bool {
         self.state.is_some()

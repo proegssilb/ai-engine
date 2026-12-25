@@ -11,6 +11,13 @@
 //! GPU a model uses (the worker does, at a dry run and at a load), not in a
 //! loop over every visible GPU or per status request.
 
+#[cfg(feature = "cuda")]
+use crate::owned_util::{GRAPHS_CAPTURED, GRAPHS_EVICTED, GRAPHS_LIVE};
+use std::sync::OnceLock;
+#[cfg(feature = "cuda")]
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
 /// Whether this build can run on a GPU (the `cuda` feature).
 pub const BUILT_WITH_CUDA: bool = cfg!(feature = "cuda");
 
@@ -47,6 +54,58 @@ pub fn mem_info(ordinal: usize) -> Option<(u64, u64)> {
     }
 }
 
+/// How often to log GPU memory: `AIE_GPU_MEM_LOG=<seconds>`; `None` when
+/// unset, 0 or not a number.
+pub fn memory_log_interval() -> Option<Duration> {
+    static EVERY: OnceLock<Option<Duration>> = OnceLock::new();
+    *EVERY.get_or_init(|| parse_interval(std::env::var("AIE_GPU_MEM_LOG").ok().as_deref()))
+}
+
+fn parse_interval(v: Option<&str>) -> Option<Duration> {
+    v.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .map(Duration::from_secs)
+}
+
+/// One line about GPU `ordinal`'s memory: the driver's free and total bytes,
+/// and the owned decode path's CUDA graphs. `None` without the `cuda`
+/// feature, or when there is no such device. Unlike [`mem_info`] it opens no
+/// stream (a second one would turn on cudarc's cross-stream event waits), so
+/// it is fine to call in a loop.
+///
+/// The counters of the memory pool candle allocates from (reserved, used) are
+/// not here: cudarc has only `unsafe` calls for them.
+pub fn memory_report(ordinal: usize) -> Option<String> {
+    #[cfg(feature = "cuda")]
+    {
+        use candle_core::cuda_backend::cudarc::driver::CudaContext;
+        let ctx = CudaContext::new(ordinal).ok()?;
+        let (free, total) = ctx.mem_get_info().ok()?;
+        let load = |c: &std::sync::atomic::AtomicU64| c.load(Ordering::Relaxed);
+        let graphs = [
+            load(&GRAPHS_LIVE),
+            load(&GRAPHS_CAPTURED),
+            load(&GRAPHS_EVICTED),
+        ];
+        Some(format_report(ordinal, free as u64, total as u64, graphs))
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = ordinal;
+        None
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn format_report(ordinal: usize, free: u64, total: u64, graphs: [u64; 3]) -> String {
+    let [live, captured, evicted] = graphs;
+    format!(
+        "GPU {ordinal}: {} MiB free of {}; graphs {live} kept, {captured} captured, {evicted} evicted",
+        free >> 20,
+        total >> 20,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -54,6 +113,23 @@ mod tests {
     fn there_are_no_gpus_without_cuda() {
         assert_eq!(super::device_count(), 0);
         assert_eq!(super::mem_info(0), None);
+    }
+
+    #[test]
+    fn the_log_interval_is_a_positive_number_of_seconds() {
+        let secs = |s| Some(std::time::Duration::from_secs(s));
+        assert_eq!(super::parse_interval(Some(" 30 ")), secs(30));
+        assert_eq!(super::parse_interval(Some("0")), None);
+        assert_eq!(super::parse_interval(Some("yes")), None);
+        assert_eq!(super::parse_interval(None), None);
+    }
+
+    #[test]
+    fn the_report_line() {
+        assert_eq!(
+            super::format_report(0, 200 << 20, 1000 << 20, [3, 5, 2]),
+            "GPU 0: 200 MiB free of 1000; graphs 3 kept, 5 captured, 2 evicted"
+        );
     }
 
     /// Only where a GPU exists; with the feature but no GPU there is
