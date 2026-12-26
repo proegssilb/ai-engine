@@ -239,6 +239,8 @@ pub struct Progress {
     pub file: String,
     pub done: u64,
     pub total: u64,
+    /// Being received from a remote, not read from this machine.
+    pub downloading: bool,
 }
 
 /// A store rooted in one directory.
@@ -453,6 +455,7 @@ impl Store {
                 file: name.into(),
                 done: size,
                 total: size,
+                downloading: false,
             });
             return Ok(());
         }
@@ -498,6 +501,7 @@ impl Store {
             file: name.into(),
             done: have,
             total: size,
+            downloading: true,
         });
         while let Some(chunk) = resp.chunk().await? {
             hasher.update(&chunk);
@@ -507,6 +511,7 @@ impl Store {
                 file: name.into(),
                 done: have,
                 total: size,
+                downloading: true,
             });
         }
         out.flush().await?;
@@ -1062,6 +1067,7 @@ async fn hash_file(
         file: name.into(),
         done,
         total,
+        downloading: false,
     });
     loop {
         let n = f.read(&mut buf).await?;
@@ -1074,6 +1080,7 @@ async fn hash_file(
             file: name.into(),
             done,
             total,
+            downloading: false,
         });
     }
     if done != total {
@@ -1120,6 +1127,7 @@ async fn copy_hashed(
         file: name.into(),
         done,
         total,
+        downloading: false,
     });
     loop {
         let n = f.read(&mut buf).await?;
@@ -1133,6 +1141,7 @@ async fn copy_hashed(
             file: name.into(),
             done,
             total,
+            downloading: false,
         });
     }
     out.flush().await?;

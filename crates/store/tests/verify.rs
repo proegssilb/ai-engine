@@ -195,8 +195,37 @@ async fn damaged_and_missing_blobs_are_found_and_repaired() {
     assert_eq!(snapshot(&store), before, "report only changes nothing");
     assert!(repo.take().is_empty());
 
-    let r = verify(&store, &hub, true, false).await;
+    assert_eq!(
+        r.findings
+            .iter()
+            .map(|f| (f.size, f.download, f.unavailable.as_deref()))
+            .collect::<Vec<_>>(),
+        [(100, 100, None), (60, 60, None)]
+    );
+
+    // each file is read once: the damaged one checked, then downloaded
+    let mut started = Vec::new();
+    let opts = VerifyOptions {
+        repair: true,
+        quick: false,
+    };
+    let r = store
+        .verify(&hub, &target(), opts, &mut |p| {
+            if p.done == 0 {
+                started.push((p.file, p.downloading));
+            }
+        })
+        .await
+        .unwrap();
     assert!(r.ok(), "{r:?}");
+    assert_eq!(
+        started,
+        [
+            (PART1.into(), false),
+            (PART1.into(), true),
+            (PART2.into(), true)
+        ]
+    );
     assert_eq!(repo.take(), [PART1, PART2]);
     assert_eq!(std::fs::read(blob(0)).unwrap(), vec![1u8; 100]);
     assert_eq!(found(&verify(&store, &hub, false, false).await), []);
@@ -223,6 +252,39 @@ async fn a_failed_repair_keeps_what_was_there() {
 }
 
 #[tokio::test]
+async fn a_part_the_manifest_cant_take_is_removed_and_said_so() {
+    let files = [(PART1, vec![1u8; 100]), (PART2, vec![2u8; 60])];
+    let (hub, repo, store, model) = pulled("unadopted", &files).await;
+    // a manifest with neither part's blob, nor the second part
+    let mut m = model.manifest.clone();
+    let second = m.files.pop().unwrap();
+    m.files[0].sha256 = "0".repeat(64);
+    let path = store.root().join("manifests/hf.co/o/r/Q4_K_M.json");
+    std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+    std::fs::remove_file(store.blob_path(&second.sha256)).unwrap();
+    std::fs::remove_file(store.blob_path(&model.manifest.files[0].sha256)).unwrap();
+    // the second part fails
+    repo.hashes
+        .lock()
+        .unwrap()
+        .insert(PART2.into(), second.sha256.clone());
+    repo.put(PART2, vec![8u8; 60]);
+
+    let r = verify(&store, &hub, true, false).await;
+    assert_eq!(
+        found(&r),
+        [
+            (Problem::Damaged, PART1, false),
+            (Problem::Missing, PART2, false)
+        ]
+    );
+    let why = r.findings[0].error.as_deref().unwrap();
+    assert!(why.starts_with("downloaded, then removed"), "{why}");
+    assert!(!store.blob_path(&model.manifest.files[0].sha256).exists());
+    assert_eq!(store.manifest(&target()).unwrap().unwrap(), m);
+}
+
+#[tokio::test]
 async fn a_gone_commit_is_reported_and_nothing_downloaded() {
     let files = [("M-Q4_K_M.gguf", vec![1u8; 100])];
     let (hub, repo, store, model) = pulled("gone", &files).await;
@@ -233,6 +295,9 @@ async fn a_gone_commit_is_reported_and_nothing_downloaded() {
     let r = verify(&store, &hub, true, false).await;
     assert!(!r.complete && !r.ok());
     assert!(r.notes[0].contains("no longer on the Hub"), "{r:?}");
+    let why = r.findings[0].unavailable.as_deref().unwrap();
+    assert!(why.contains("no longer on the Hub"), "{r:?}");
+    assert_eq!((r.findings[0].size, r.findings[0].download), (100, 0));
     assert_eq!(found(&r), [(Problem::Missing, "M-Q4_K_M.gguf", false)]);
     assert!(repo.take().is_empty());
     assert_eq!(snapshot(&store), before);

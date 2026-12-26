@@ -15,6 +15,7 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 /// The ollama release whose API shapes this compatibility layer follows.
@@ -894,6 +895,22 @@ fn installed(stores: &crate::stores::Stores, target: ModelRef) -> Result<ModelRe
     Ok(ModelRef::Hf(h))
 }
 
+/// Marks the holder of the `pulling` lock as a verify, for those refused.
+struct Verifying<'a>(&'a AtomicBool);
+
+impl<'a> Verifying<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Verifying(flag)
+    }
+}
+
+impl Drop for Verifying<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Check the model in every store that has it.
 async fn verify_all(
     d: &crate::Daemon,
@@ -935,12 +952,23 @@ pub async fn verify(st: State, Body(r): Body<VerifyReq>) -> Result<Response, Api
     tokio::spawn(async move {
         // as a pull: no other change to the stores meanwhile
         let _one = d.pulling.lock().await;
+        let _verifying = Verifying::new(&d.verifying);
         let tx2 = tx.clone();
         let mut last = std::time::Instant::now() - Duration::from_secs(1);
+        let mut shown = String::new();
         let mut progress = |p: aie_store::Progress| {
-            if p.done == p.total || last.elapsed() > Duration::from_millis(250) {
+            let doing = if p.downloading {
+                "downloading"
+            } else {
+                "checking"
+            };
+            let status = format!("{doing} {}", p.file);
+            // a new file or step is shown at once
+            if status != shown || p.done == p.total || last.elapsed() > Duration::from_millis(250) {
                 last = std::time::Instant::now();
-                let _ = tx2.try_send(json!({ "status": format!("checking {}", p.file), "total": p.total, "completed": p.done }));
+                shown.clone_from(&status);
+                let _ = tx2
+                    .try_send(json!({ "status": status, "total": p.total, "completed": p.done }));
             }
         };
         let _ = match verify_all(&d, target, &r.model, opts, &mut progress).await {
@@ -981,7 +1009,11 @@ pub async fn delete(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiE
     // pull can take many minutes, so say so rather than wait behind it.
     let Ok(_one) = st.0.pulling.try_lock() else {
         return Err(ApiError::conflict(
-            "a pull or add is in progress; try again when it has finished",
+            if st.0.verifying.load(Ordering::SeqCst) {
+                "a verify is in progress; try again when it has finished"
+            } else {
+                "a pull or add is in progress; try again when it has finished"
+            },
         ));
     };
     let res = st.0.resolve(&r.model)?;
@@ -1214,12 +1246,70 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rm.status().as_u16(), 409);
+        let why = rm.text().await.unwrap();
+        assert!(why.contains("a verify is in progress"), "{why}");
         assert!(manifests.join("Q8_0.json").exists());
         answer.notify_one();
         let done: Value = verify.await.unwrap().unwrap().json().await.unwrap();
         assert_eq!(done["reports"][0]["complete"], false, "{done}");
         assert_eq!(done["reports"][0]["findings"][0]["problem"], "missing");
         assert!(d.pulling.try_lock().is_ok());
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test]
+    async fn a_repair_says_when_it_is_downloading() {
+        use axum::routing::get;
+        // the SHA-256 of "x"
+        const X: &str = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
+        let app = axum::Router::new()
+            .route(
+                "/api/models/o/r/tree/abc",
+                get(|| async {
+                    Json(json!([{ "type": "file", "path": "M-Q8_0.gguf", "size": 1,
+                        "lfs": { "oid": X } }]))
+                }),
+            )
+            .route("/o/r/resolve/abc/M-Q8_0.gguf", get(|| async { "x" }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+        let home = std::env::temp_dir().join(format!("aie-ollama-repair-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let mut d = crate::Daemon::new(crate::Config::new(home.clone())).unwrap();
+        std::sync::Arc::get_mut(&mut d).unwrap().hub = aie_store::hf::Hub::new(base, None).unwrap();
+        let root = d.stores.roots().next().unwrap().to_path_buf();
+        let manifests = root.join("manifests/hf.co/o/r");
+        std::fs::create_dir_all(&manifests).unwrap();
+        let manifest = json!({
+            "schema": 1, "name": "hf.co/o/r:Q8_0", "pulled_at": 0,
+            "source": { "kind": "hf", "repo": "o/r", "tag": "Q8_0", "revision": "abc" },
+            "files": [{ "path": "M-Q8_0.gguf", "sha256": X, "size": 1 }],
+        });
+        std::fs::write(manifests.join("Q8_0.json"), manifest.to_string()).unwrap();
+
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", l.local_addr().unwrap());
+        let router = crate::api::router(d.clone());
+        tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let out = c
+            .post(format!("{api}/api/aie/verify"))
+            .body(r#"{"model":"hf.co/o/r:Q8_0","repair":true}"#)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(out.contains("downloading M-Q8_0.gguf"), "{out}");
+        assert!(
+            !out.contains("checking"),
+            "nothing was there to check: {out}"
+        );
+        assert!(out.contains(r#""repaired":true"#), "{out}");
+        assert!(!d.verifying.load(Ordering::SeqCst));
         std::fs::remove_dir_all(&home).ok();
     }
 

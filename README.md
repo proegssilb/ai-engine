@@ -262,7 +262,11 @@ and SHA-256. It reports what is missing, damaged, or extra.
 - If the commit is no longer on the Hub, it says so, checks only what is
   installed, and downloads nothing.
 - `local/` and registry models have only their installed files checked, and
-  aren't repaired.
+  nothing is downloaded for them. `--repair` does restore their missing or
+  wrong links in the model's folder.
+- Weight parts enter the manifest only all together. If one fails to
+  download, parts downloaded for a new set are removed again, and the report
+  says so.
 - Hashing reads every byte: for 24 GB, about 15 s from a fast NVMe disk on a
   CPU with SHA extensions, about a minute from a SATA SSD, and several from a
   hard disk. `--quick` checks sizes only, which misses changed content.

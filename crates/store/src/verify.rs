@@ -38,6 +38,14 @@ pub struct Finding {
     pub file: String,
     pub detail: String,
     pub repaired: bool,
+    /// The size of a missing or damaged file; 0 for other findings.
+    pub size: u64,
+    /// The bytes a repair has to download for it: 0 when a good copy is
+    /// in the store already, or when it can't be downloaded.
+    pub download: u64,
+    /// Why it can't be downloaded, when it would have to be.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
     /// Why a repair didn't work.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -72,6 +80,9 @@ impl Report {
             file: file.into(),
             detail: detail.into(),
             repaired: false,
+            size: 0,
+            download: 0,
+            unavailable: None,
             error: None,
         });
         self.findings.len() - 1
@@ -82,8 +93,14 @@ impl Report {
 struct Wanted {
     file: FileEntry,
     vision: bool,
-    /// The finding about its blob, if it isn't good.
-    bad: Option<usize>,
+    /// The finding about it, if there is one.
+    finding: Option<usize>,
+    /// Not repaired (yet).
+    bad: bool,
+    /// Its blob is there with the right content, as far as was checked.
+    stored: bool,
+    /// This repair downloaded its blob.
+    downloaded: bool,
 }
 
 /// The files a repo has for a model at its recorded commit.
@@ -212,12 +229,29 @@ impl Store {
                 None
             }
         };
+        // why nothing of the model can be downloaded, if nothing can
+        let mut no_download = match &m.source {
+            Source::Hf { .. } => None,
+            Source::Local { origin, .. } => Some(format!(
+                "a local model has no repo to download from; add it again (it was added from {origin})"
+            )),
+            Source::Oci { .. } => Some(
+                "verify doesn't download from registries; remove the model and pull it again"
+                    .into(),
+            ),
+        };
         let mut want = None;
         if let Some((repo, tag, revision)) = &source {
             match hub.files(repo, revision).await {
                 Ok(files) => want = Some(expected(files, tag, &mut report.notes)),
                 Err(e) => {
                     report.complete = false;
+                    no_download = Some(match &e {
+                        Error::NotFound(_) => {
+                            format!("commit {revision} is no longer on the Hub")
+                        }
+                        e => format!("couldn't list the repo at {revision}: {e}"),
+                    });
                     report.notes.push(match e {
                         Error::NotFound(_) => format!(
                             "commit {revision} is no longer on the Hub: only the installed files are checked, and nothing is downloaded (another commit is never used)"
@@ -227,8 +261,6 @@ impl Store {
                 }
             }
         }
-        // only what the commit listed can be downloaded
-        let download = want.is_some();
         if want.as_ref().is_some_and(|w| w.files.is_none()) {
             report.complete = false;
         }
@@ -267,7 +299,8 @@ impl Store {
             };
             let had = had.filter(|h| h.path == file.path);
             let problem = self.check_blob(&file, opts.quick, progress).await?;
-            let bad = match had {
+            let stored = problem.is_none();
+            let finding = match had {
                 None => Some(report.find(
                     Problem::Missing,
                     &file.path,
@@ -280,7 +313,28 @@ impl Store {
                 )),
                 Some(_) => problem.map(|(p, d)| report.find(p, &file.path, d)),
             };
-            wanted.push(Wanted { file, vision, bad });
+            if let Some(i) = finding {
+                report.findings[i].size = file.size;
+                if !stored {
+                    // only what the commit lists can be downloaded
+                    let why = no_download.clone().or_else(|| {
+                        (!(at_commit(&file) && is_sha256(&file.sha256)))
+                            .then(|| "the commit it was pulled at doesn't have this file".into())
+                    });
+                    match why {
+                        Some(why) => report.findings[i].unavailable = Some(why),
+                        None => report.findings[i].download = file.size,
+                    }
+                }
+            }
+            wanted.push(Wanted {
+                file,
+                vision,
+                finding,
+                bad: finding.is_some(),
+                stored,
+                downloaded: false,
+            });
         }
 
         // installed and listed, but not the model's
@@ -306,6 +360,8 @@ impl Store {
             .iter()
             .map(|f| base(&f.path).to_string())
             .chain(m.vision.iter().map(|v| vision_name(&m, v)))
+            // a file the model should have isn't extra, listed or not
+            .chain(wanted.iter().map(|w| link_name(&m, w)))
             .collect();
         match std::fs::read_dir(&dir) {
             Ok(entries) => {
@@ -321,7 +377,7 @@ impl Store {
         }
         // the links of files whose blob is fine
         let mut links = Vec::new();
-        for w in wanted.iter().filter(|w| w.bad.is_none()) {
+        for w in wanted.iter().filter(|w| !w.bad) {
             let name = link_name(&m, w);
             let link = dir.join(&name);
             let problem = match std::fs::read_link(&link) {
@@ -337,54 +393,65 @@ impl Store {
             return Ok(report);
         }
 
-        if let Some((repo, _, revision)) = source.as_ref().filter(|_| download) {
-            for w in &mut wanted {
-                let Some(i) = w.bad else { continue };
-                match self
-                    .restore(hub, repo, revision, &w.file, opts.quick, progress)
-                    .await
-                {
-                    Ok(()) => {
-                        w.bad = None;
-                        report.findings[i].repaired = true;
-                    }
-                    Err(e) => report.findings[i].error = Some(e.to_string()),
-                }
+        // files with the same content share a blob: downloaded once
+        let mut fetched = Vec::new();
+        for w in &mut wanted {
+            let Some(i) = w.finding else { continue };
+            if report.findings[i].unavailable.is_some() {
+                continue;
             }
+            if !w.stored && !fetched.contains(&w.file.sha256) {
+                let Some((repo, _, revision)) = &source else {
+                    continue;
+                };
+                if let Err(e) = self.restore(hub, repo, revision, &w.file, progress).await {
+                    report.findings[i].error = Some(e.to_string());
+                    continue;
+                }
+                fetched.push(w.file.sha256.clone());
+                w.downloaded = true;
+            }
+            w.bad = false;
+            report.findings[i].repaired = true;
         }
 
         // The weights change in the manifest only as a whole set: half a new
         // one would be no model at all.
         let before = m.clone();
-        if wanted.iter().filter(|w| !w.vision).all(|w| w.bad.is_none()) {
+        if wanted.iter().filter(|w| !w.vision).all(|w| !w.bad) {
             m.files = wanted
                 .iter()
                 .filter(|w| !w.vision)
                 .map(|w| w.file.clone())
                 .collect();
         }
-        if let Some(v) = wanted.iter().find(|w| w.vision && w.bad.is_none()) {
+        if let Some(v) = wanted.iter().find(|w| w.vision && !w.bad) {
             m.vision = Some(v.file.clone());
         }
-        // a downloaded file the manifest didn't take isn't repaired
+        // A file the manifest didn't take isn't repaired. If it was
+        // downloaded just now and nothing else uses it, it is removed here,
+        // rather than left for a later collection to delete unannounced.
         for w in &wanted {
             let taken = if w.vision {
                 m.vision.as_ref() == Some(&w.file)
             } else {
                 m.files.contains(&w.file)
             };
-            if !taken
-                && let Some(f) = report.findings.iter_mut().find(|f| f.file == w.file.path)
-                && f.repaired
-            {
-                f.repaired = false;
-                f.error = Some("downloaded, but the other weight files weren't".into());
-            }
+            let Some(i) = w.finding.filter(|_| !taken && !w.bad) else {
+                continue;
+            };
+            report.findings[i].repaired = false;
+            report.findings[i].error = Some(if w.downloaded && self.discard(&w.file)? {
+                report.findings[i].download = w.file.size;
+                "downloaded, then removed: the model takes its weight files only all together, and another one failed".into()
+            } else {
+                "the model takes its weight files only all together, and another one failed".into()
+            });
         }
 
         // links first, then the manifest, each replaced in one rename
         std::fs::create_dir_all(&dir)?;
-        for w in wanted.iter().filter(|w| w.bad.is_none()) {
+        for w in wanted.iter().filter(|w| !w.bad) {
             let used = if w.vision {
                 m.vision.as_ref() == Some(&w.file)
             } else {
@@ -457,7 +524,20 @@ impl Store {
         })
     }
 
-    /// Put a good blob for `f` in the store, downloading it if need be. A
+    /// Remove the blob of `f` unless a manifest uses it.
+    fn discard(&self, f: &FileEntry) -> Result<bool, Error> {
+        // strict: a blob an unreadable manifest uses must not look unused
+        let used = self
+            .scan(true)?
+            .iter()
+            .any(|m| m.manifest.blobs().any(|b| b.sha256 == f.sha256));
+        if !used {
+            std::fs::remove_file(self.blob_path(&f.sha256))?;
+        }
+        Ok(!used)
+    }
+
+    /// Download the blob of `f`, which was found missing or damaged. A
     /// damaged one is set aside, and put back if the download fails.
     async fn restore(
         &self,
@@ -465,13 +545,9 @@ impl Store {
         repo: &str,
         revision: &str,
         f: &FileEntry,
-        quick: bool,
         progress: &mut (dyn FnMut(Progress) + Send),
     ) -> Result<(), Error> {
         let dest = self.blob_path(&f.sha256);
-        if self.check_blob(f, quick, progress).await?.is_none() {
-            return Ok(());
-        }
         // named so that a later collection removes it if we don't
         let aside = dest.with_file_name(format!("add-damaged-{}.partial", f.sha256));
         let damaged = dest.try_exists()?;
