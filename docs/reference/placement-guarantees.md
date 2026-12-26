@@ -60,8 +60,10 @@ intents, which still load) is the user's choice. When it is unset, the worker
 picks:
 
 1. the node of the GPU holding the most of the model's layers (lowest GPU index
-   on a tie);
-2. else, if no layer is on a GPU or that GPU's node isn't known, the socket
+   on a tie). With no layer on a GPU, the GPU holding the most of the other
+   tensors, e.g. the experts. With nothing on a GPU, a llama.cpp model still
+   uses GPU 0, because llama.cpp copies weights there to read large prompts;
+2. else, if the model uses no GPU or that GPU's node isn't known, the socket
    with the most free memory.
 
 A GPU's node comes from `/sys/bus/pci/devices/<pci id>/numa_node`; `-1` or a
