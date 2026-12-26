@@ -169,7 +169,7 @@ pub struct Options {
     min_p: Option<f32>,
     seed: Option<i64>,
     num_predict: Option<i64>,
-    num_ctx: Option<u32>,
+    pub(super) num_ctx: Option<u32>,
     stop: Option<Vec<String>>,
     repeat_penalty: Option<f32>,
     presence_penalty: Option<f32>,
@@ -201,7 +201,10 @@ fn check_penalties(o: &Options) -> Result<(), ApiError> {
 }
 
 /// ollama's `keep_alive`: a duration string or seconds; negative = forever.
-fn keep_alive(v: &Option<Value>, default: Duration) -> Result<Option<Duration>, ApiError> {
+pub(super) fn keep_alive(
+    v: &Option<Value>,
+    default: Duration,
+) -> Result<Option<Duration>, ApiError> {
     match v {
         None | Some(Value::Null) => Ok(Some(default)),
         Some(Value::Number(n)) => {
@@ -416,6 +419,7 @@ pub async fn chat(
         }
         let d = &st.0;
         let res = d.resolve(&r.model)?;
+        d.embedders.load(&res.path).await;
         let spec = d.load_spec(&res, None)?;
         let ka = keep_alive(&r.keep_alive, d.cfg.keep_alive)?;
         if ka == Some(Duration::ZERO) {
@@ -651,10 +655,16 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
         .map(|m| SystemTime::UNIX_EPOCH + Duration::from_secs(m.pulled_at))
         .or_else(|| std::fs::metadata(&res.path).ok()?.modified().ok())
         .unwrap_or(SystemTime::UNIX_EPOCH);
-    let mut capabilities = capabilities(chat_templates(&g));
-    if sees(&st.0, &res).await? {
-        capabilities.push("vision");
-    }
+    // an embedding model serves nothing else, whatever its template says
+    let capabilities = if aie_gguf::embeds(&g) {
+        vec!["embedding"]
+    } else {
+        let mut c = capabilities(chat_templates(&g));
+        if sees(&st.0, &res).await? {
+            c.push("vision");
+        }
+        c
+    };
     Ok(Json(json!({
         "modelfile": "",
         "parameters": parameters,

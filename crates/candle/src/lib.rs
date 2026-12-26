@@ -58,6 +58,7 @@ mod batch;
 mod blocks;
 mod cache;
 mod config;
+mod embed;
 mod fused;
 pub mod gpu;
 mod images;
@@ -330,6 +331,8 @@ pub struct Model {
     pool: Option<rayon::ThreadPool>,
     /// [`LoadOptions::prefill_chunk_tokens`].
     prefill_chunk: usize,
+    /// An embedding model ([`aie_gguf::embeds`]).
+    embeds: bool,
 }
 
 impl Model {
@@ -359,6 +362,10 @@ impl Model {
         let code = opts
             .model_code
             .unwrap_or_else(|| default_model_code(cfg.arch, single));
+        let embeds = aie_gguf::embeds(header);
+        if embeds && code == ModelCode::Upstream {
+            return Err(at(&"embedding models need the engine's own model code"));
+        }
         // Our own code reads embedding rows on the host: when the whole model
         // is "on a GPU", the embeddings are the one thing that stays in RAM.
         let mut placement = placement;
@@ -462,6 +469,7 @@ impl Model {
             tokenizer,
             pool,
             prefill_chunk,
+            embeds,
         }))
     }
 
@@ -675,7 +683,11 @@ impl Model {
             .map(|((seq, _, want), ids)| weights::SeqWork {
                 kv: &mut seq.0,
                 tokens: ids,
-                want_logits: *want,
+                want: if *want {
+                    weights::Want::Logits
+                } else {
+                    weights::Want::Nothing
+                },
             })
             .collect();
         let mut out = self

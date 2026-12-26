@@ -650,11 +650,23 @@ fn state_buffers(layer: &Layer) -> Vec<StateBuf> {
 }
 
 /// One sequence's part of a batch step: its cache, the tokens to add to it,
-/// and whether the caller wants the logits after the last of them.
+/// and what the caller wants of the last of them.
 pub struct SeqWork<'a> {
     pub kv: &'a mut SeqKv,
     pub tokens: &'a [u32],
-    pub want_logits: bool,
+    pub want: Want,
+}
+
+/// What a step returns for a sequence, read after its last token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Want {
+    /// Nothing: a piece of a prompt.
+    Nothing,
+    /// The logits of the next token.
+    Logits,
+    /// The hidden state after the final norm (what an embedding is); the
+    /// output matrix isn't used.
+    Hidden,
 }
 
 /// A loaded model: the weights, read-only and shared by every session.
@@ -1898,10 +1910,15 @@ impl Weights {
         tokens: &[u32],
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>> {
+        let want = if want_logits {
+            Want::Logits
+        } else {
+            Want::Nothing
+        };
         let mut work = [SeqWork {
             kv: seq,
             tokens,
-            want_logits,
+            want,
         }];
         let mut out = self.forward_batch(pool, &mut work, usize::MAX)?;
         Ok(out.pop().flatten())
@@ -1914,8 +1931,8 @@ impl Weights {
     /// only attention, which depends on the sequence's own cache, runs per
     /// sequence.
     ///
-    /// The result has one entry per sequence: the logits after its last
-    /// token if it asked for them. No sequence may end up longer than
+    /// The result has one entry per sequence: what it asked for of its last
+    /// token ([`Want`]), `None` for nothing. No sequence may end up longer than
     /// `max_len`, and every one needs at least one token. If anything
     /// fails before the work starts (an empty list of tokens, too long, no
     /// room in the pool) no sequence has changed in length. If the step
@@ -2043,7 +2060,7 @@ impl Weights {
                         rest.push(SeqWork {
                             kv: &mut *w.kv,
                             tokens: w.tokens,
-                            want_logits: w.want_logits,
+                            want: w.want,
                         });
                         rest_spans.push(Span {
                             row: rest_rows,
@@ -2064,7 +2081,8 @@ impl Weights {
 
     /// Run the sequences of `work` that add one token on the owned decode
     /// path, when it is on, one after the other: `Some(logits)` for each that
-    /// ran, `None` for those left to the candle path.
+    /// ran, `None` for those left to the candle path (among them every one
+    /// that wants its hidden state: these kernels only give logits).
     ///
     /// In a batch only for `qwen4exp`. Its candle path attends each sequence
     /// by itself anyway, to all of its keys and with host round trips in every
@@ -2079,7 +2097,10 @@ impl Weights {
         let apart = work.len() == 1 || self.cfg.arch == Arch::Qwen4Exp;
         work.iter_mut()
             .map(|w| match w.tokens {
-                [token] if apart => self.owned.try_step(self, pool, w.kv, *token, w.want_logits),
+                [token] if apart && w.want != Want::Hidden => {
+                    let logits = w.want == Want::Logits;
+                    self.owned.try_step(self, pool, w.kv, *token, logits)
+                }
                 _ => Ok(None),
             })
             .collect()
@@ -2160,35 +2181,59 @@ impl Weights {
             pool.finish_step(w.kv, span.start + span.n);
         }
 
-        // the last row of every sequence that wants logits
-        let last_rows: Vec<u32> = spans
+        // the last row of every sequence that wants something of it
+        let wanting: Vec<(usize, u32)> = spans
             .iter()
             .zip(work.iter())
-            .filter(|(_, w)| w.want_logits)
-            .map(|(s, _)| (s.row + s.n - 1) as u32)
+            .enumerate()
+            .filter(|(_, (_, w))| w.want != Want::Nothing)
+            .map(|(i, (s, _))| (i, (s.row + s.n - 1) as u32))
             .collect();
         let mut out: Vec<Option<Vec<f32>>> = vec![None; work.len()];
-        if last_rows.is_empty() {
+        if wanting.is_empty() {
             timing.report(spans.len(), row);
             return Ok(out);
         }
         let h = self.move_to(h, at, self.out_place)?;
-        let index = Tensor::from_slice(&last_rows, last_rows.len(), self.device(self.out_place))?;
+        let device = self.device(self.out_place);
+        let last_rows: Vec<u32> = wanting.iter().map(|&(_, r)| r).collect();
+        let index = Tensor::from_slice(&last_rows, last_rows.len(), device)?;
         let rows = h.index_select(&index, 0)?;
         let kernels = ops::on_kernels(decode, &rows);
         let last = self.head_norm(&rows, kernels)?;
-        let mut logits = ops::matvec(&self.output, &last, kernels)?.to_dtype(DType::F32)?;
-        if let Some(cap) = c.logit_softcap {
-            logits = ((logits / f64::from(cap))?.tanh()? * f64::from(cap))?;
-        }
-        let logits = self.move_to(logits, self.out_place, Place::Cpu)?;
-        let rows = logits.to_vec2::<f32>()?;
-        let wanting = out
-            .iter_mut()
-            .zip(work.iter())
-            .filter(|(_, w)| w.want_logits);
-        for ((slot, _), row) in wanting.zip(rows) {
-            *slot = Some(row);
+        // which rows of `last` each kind takes, and whose they are
+        let of = |want: Want| -> (Vec<u32>, Vec<usize>) {
+            wanting
+                .iter()
+                .enumerate()
+                .filter(|&(_, &(i, _))| work[i].want == want)
+                .map(|(row, &(i, _))| (row as u32, i))
+                .unzip()
+        };
+        for want in [Want::Hidden, Want::Logits] {
+            let (at_rows, whose) = of(want);
+            if whose.is_empty() {
+                continue;
+            }
+            let mut y = if whose.len() == wanting.len() {
+                last.clone()
+            } else {
+                let index = Tensor::from_slice(&at_rows, at_rows.len(), device)?;
+                last.index_select(&index, 0)?
+            };
+            if want == Want::Logits {
+                y = ops::matvec(&self.output, &y, kernels)?;
+            }
+            y = y.to_dtype(DType::F32)?;
+            if want == Want::Logits
+                && let Some(cap) = c.logit_softcap
+            {
+                y = ((y / f64::from(cap))?.tanh()? * f64::from(cap))?;
+            }
+            let y = self.move_to(y, self.out_place, Place::Cpu)?;
+            for (i, values) in whose.into_iter().zip(y.to_vec2::<f32>()?) {
+                out[i] = Some(values);
+            }
         }
         timing.lap(Phase::Logits, self.device(Place::Cpu));
         timing.report(spans.len(), row);
@@ -2237,7 +2282,7 @@ impl Weights {
         let mut work = [SeqWork {
             kv: seq,
             tokens,
-            want_logits: false,
+            want: Want::Nothing,
         }];
         let spans = [Span { start, row: 0, n }];
         let tables = self.tables(home, &spans, &work, pool)?;

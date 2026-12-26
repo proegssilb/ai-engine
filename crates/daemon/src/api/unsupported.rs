@@ -80,3 +80,58 @@ pub fn ollama(rest: &serde_json::Map<String, Value>) -> Result<(), ApiError> {
     }
     Ok(())
 }
+
+/// Fields that would change an embedding, on any of the embedding endpoints:
+/// other servers' (vLLM's, mostly) and the other routes' of this one.
+pub fn embeddings(body: &Value, legacy: bool) -> Result<(), ApiError> {
+    for (field, why) in [
+        ("truncate_prompt_tokens", "inputs can't be cut to a length"),
+        ("input_type", "add the instruction to the text itself"),
+        ("prompt_name", "add the instruction to the text itself"),
+        ("instruction", "add the instruction to the text itself"),
+        ("task", "add the instruction to the text itself"),
+        ("messages", "send text, formatted as the model wants it"),
+        ("images", "only text is embedded"),
+        ("late_chunking", "each input is embedded on its own"),
+        ("output_dimension", "use dimensions"),
+        ("output_dtype", "values are floats"),
+    ] {
+        if set(&body[field]) {
+            return Err(refuse(field, why));
+        }
+    }
+    let other = if legacy {
+        [
+            ("input", "use prompt, or /api/embed"),
+            ("dimensions", "use /api/embed"),
+        ]
+    } else {
+        [
+            ("prompt", "use input"),
+            ("embedding_types", "values are floats"),
+        ]
+    };
+    for (field, why) in other {
+        if set(&body[field]) {
+            return Err(refuse(field, why));
+        }
+    }
+    // on unless switched off
+    if body["normalize"] == false {
+        return Err(refuse("normalize: false", "embeddings are normalized"));
+    }
+    if body["add_special_tokens"] == false {
+        return Err(refuse(
+            "add_special_tokens: false",
+            "send token ids to /v1/embeddings instead",
+        ));
+    }
+    if set(&body["embed_dtype"]) && body["embed_dtype"] != "float32" {
+        return Err(refuse("embed_dtype", "values are float32"));
+    }
+    if set(&body["endianness"]) && body["endianness"] != "little" && body["endianness"] != "native"
+    {
+        return Err(refuse("endianness", "base64 is little-endian"));
+    }
+    Ok(())
+}
