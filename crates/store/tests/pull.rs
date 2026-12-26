@@ -39,7 +39,11 @@ async fn tree(State(m): State<Arc<Mock>>) -> impl IntoResponse {
     let mut entries: Vec<serde_json::Value> = m
         .files
         .iter()
-        .map(|(p, d)| serde_json::json!({ "type": "file", "path": p, "size": d.len(), "oid": "x", "lfs": { "oid": m.hashes[p], "size": d.len() } }))
+        .map(|(p, d)| {
+            // a file without a hash is one not stored with Git LFS
+            let lfs = m.hashes.get(p).map(|h| serde_json::json!({ "oid": h, "size": d.len() }));
+            serde_json::json!({ "type": "file", "path": p, "size": d.len(), "oid": "x", "lfs": lfs })
+        })
         .collect();
     entries.push(serde_json::json!({ "type": "file", "path": "README.md", "size": 3, "oid": "y" }));
     entries.push(serde_json::json!({ "type": "directory", "path": "BF16", "size": 0, "oid": "z" }));
@@ -397,6 +401,7 @@ mod oci {
 #[tokio::test]
 async fn pulls_a_split_model_from_an_oci_registry_with_token_auth() {
     let (a, b, cfg) = (vec![5u8; 700], vec![6u8; 300], b"{}".to_vec());
+    let projector = vec![9u8; 40];
     // the model's default options (#15)
     let params: &[u8] = br#"{"temperature":1,"top_k":20,"top_p":0.95}"#;
     let layer = |d: &[u8], media: &str, title: &str| {
@@ -413,6 +418,7 @@ async fn pulls_a_split_model_from_an_oci_registry_with_token_auth() {
             layer(b"template", "application/vnd.ollama.image.template", "template"),
             layer(params, "application/vnd.ollama.image.params", "params"),
             layer(&a, "application/vnd.aie.model.gguf", "q-00001-of-00002.gguf"),
+            layer(&projector, "application/vnd.ollama.image.projector", "projector"),
         ]
     });
     let mut reg = oci::Reg {
@@ -422,6 +428,7 @@ async fn pulls_a_split_model_from_an_oci_registry_with_token_auth() {
     reg.blobs.insert(sha256(&a), a.clone());
     reg.blobs.insert(sha256(&b), b.clone());
     reg.blobs.insert(sha256(params), params.to_vec());
+    reg.blobs.insert(sha256(&projector), projector.clone());
     let addr = oci::serve(reg).await;
 
     let store = tmp_store("oci");
@@ -435,6 +442,11 @@ async fn pulls_a_split_model_from_an_oci_registry_with_token_auth() {
     assert_eq!(
         std::fs::read(model.path.with_file_name("q-00002-of-00002.gguf")).unwrap(),
         b
+    );
+    assert_eq!(model.manifest.files.len(), 2);
+    assert_eq!(
+        std::fs::read(model.vision.as_ref().unwrap()).unwrap(),
+        projector
     );
     assert_eq!(model.manifest.name, format!("{addr}/m/q:v1"));
     assert_eq!(
@@ -453,7 +465,7 @@ async fn pulls_a_split_model_from_an_oci_registry_with_token_auth() {
     );
     assert!(store.get(&ModelRef::Oci(r.clone())).unwrap().is_some());
     assert_eq!(store.list().unwrap().len(), 1);
-    assert_eq!(store.remove(&ModelRef::Oci(r)).unwrap(), 1000);
+    assert_eq!(store.remove(&ModelRef::Oci(r)).unwrap(), 1040);
 }
 
 #[tokio::test]
@@ -504,4 +516,110 @@ async fn a_params_layer_bigger_than_it_says_is_skipped_not_buffered() {
     let model = store.pull_oci(&r, &mut noop()).await.unwrap();
     assert!(model.manifest.params.is_empty());
     assert_eq!(std::fs::read(&model.path).unwrap(), a);
+}
+
+#[tokio::test]
+async fn pulls_the_vision_file_beside_the_model() {
+    let (model, f16) = (vec![1u8; 100], vec![2u8; 60]);
+    let (base, mock) = serve(mock_with(&[
+        ("M-Q4_K_M.gguf", model.clone()),
+        ("mmproj-BF16.gguf", vec![3u8; 70]),
+        ("mmproj-F16.gguf", f16.clone()),
+    ]))
+    .await;
+    let hub = Hub::new(base, None).unwrap();
+    let store = tmp_store("vision");
+    let r = hf("hf.co/o/r");
+    let pulled = store.pull(&hub, &r, &mut noop()).await.unwrap();
+    assert_eq!(pulled.manifest.files.len(), 1, "not a model part");
+    assert_eq!(pulled.manifest.size(), 160);
+    let vision = pulled.vision.expect("a vision file");
+    assert_eq!(std::fs::read(&vision).unwrap(), f16);
+    assert_eq!(store.list().unwrap().len(), 1);
+    assert_eq!(store.gc().unwrap(), 0, "the vision file is in use");
+
+    // gone: the model still serves, and another pull fetches just that file
+    std::fs::remove_file(store.blob_path(&sha256(&f16))).unwrap();
+    let tagged = ModelRef::Hf(hf("hf.co/o/r:Q4_K_M"));
+    assert_eq!(store.get(&tagged).unwrap().unwrap().vision, None);
+    mock.log.lock().unwrap().clear();
+    store.pull(&hub, &r, &mut noop()).await.unwrap();
+    let asked: Vec<String> = mock
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|l| l.0.clone())
+        .collect();
+    assert_eq!(asked, ["mmproj-F16.gguf"]);
+    assert!(store.get(&tagged).unwrap().unwrap().vision.is_some());
+    assert_eq!(store.remove(&tagged).unwrap(), 160);
+}
+
+/// A manifest from before vision files loads, and a pull completes it; a
+/// vision file that doesn't download fails the pull and changes nothing.
+#[tokio::test]
+async fn a_model_pulled_without_its_vision_file_gets_it_later() {
+    let files = [("M-Q4_K_M.gguf", vec![1u8; 100])];
+    let (base, _) = serve(mock_with(&files)).await;
+    let store = tmp_store("vision-later");
+    let r = hf("hf.co/o/r:Q4_K_M");
+    let old = store
+        .pull(&Hub::new(base, None).unwrap(), &r, &mut noop())
+        .await
+        .unwrap();
+    let json = serde_json::to_string(&old.manifest).unwrap();
+    assert!(!json.contains(r#""vision""#), "{json}");
+
+    let mut mock = mock_with(&[files[0].clone(), ("mmproj-F16.gguf", vec![2u8; 50])]);
+    mock.hashes.insert("mmproj-F16.gguf".into(), "0".repeat(64));
+    let (base, _) = serve(mock).await;
+    let hub = Hub::new(base, None).unwrap();
+    assert!(matches!(
+        store.pull(&hub, &r, &mut noop()).await,
+        Err(Error::Digest { .. })
+    ));
+    let still = store.get(&ModelRef::Hf(r)).unwrap().unwrap();
+    assert_eq!((still.manifest.vision, still.vision), (None, None));
+}
+
+/// A vision file without a SHA-256 can't be verified: the model is stored
+/// without it rather than the pull failing.
+#[tokio::test]
+async fn an_unverifiable_vision_file_is_left_out() {
+    let mut mock = mock_with(&[
+        ("M-Q4_K_M.gguf", vec![1u8; 100]),
+        ("mmproj-F16.gguf", vec![2u8; 50]),
+    ]);
+    mock.hashes.remove("mmproj-F16.gguf");
+    let (base, _) = serve(mock).await;
+    let hub = Hub::new(base, None).unwrap();
+    let store = tmp_store("vision-unverifiable");
+    let pulled = store
+        .pull(&hub, &hf("hf.co/o/r"), &mut noop())
+        .await
+        .unwrap();
+    assert_eq!((pulled.manifest.vision, pulled.vision), (None, None));
+
+    // the same for a registry's layer with another kind of digest
+    let weights = vec![5u8; 70];
+    let manifest = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "layers": [
+            { "mediaType": "application/vnd.aie.model.gguf", "digest": format!("sha256:{}", sha256(&weights)), "size": weights.len() },
+            { "mediaType": "application/vnd.ollama.image.projector", "digest": format!("sha512:{}", "a".repeat(128)), "size": 4 },
+        ]
+    });
+    let mut reg = oci::Reg {
+        manifest: manifest.to_string(),
+        ..Default::default()
+    };
+    reg.blobs.insert(sha256(&weights), weights);
+    let addr = oci::serve(reg).await;
+    let ModelRef::Oci(r) = ModelRef::parse(&format!("{addr}/m/q:v1")).unwrap() else {
+        panic!()
+    };
+    let pulled = store.pull_oci(&r, &mut noop()).await.unwrap();
+    assert_eq!((pulled.manifest.vision, pulled.vision), (None, None));
 }

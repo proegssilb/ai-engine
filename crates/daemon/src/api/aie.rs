@@ -617,6 +617,7 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
         let spec = crate::workers::LoadSpec {
             name: r.name.clone(),
             path: r.path.clone(),
+            vision: r.vision.clone(),
             placement,
             n_ctx,
             sharing: st.0.sharing(&r),

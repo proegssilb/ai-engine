@@ -89,14 +89,15 @@ target/release/ai-engine place hf.co/Qwen/Qwen3-8B-GGUF --set intent.json
 
 Settings go in `~/.ai-engine/config.toml` (`listen`, `management_listen`, `stores` (one per disk),
 `keep_alive`, `n_ctx`, `n_batch`, `threads`, `load_timeout`, `anonymous_cache`, `max_batch`,
-`kv_tokens`, `prefill_chunk_tokens`, `api_keys`, `model_defaults`) or `AIE_HOME` / `AIE_HOST` / `AIE_MANAGEMENT_HOST` / `AIE_API_KEY` /
-`AIE_MAX_BATCH` / `AIE_KV_TOKENS`.
+`kv_tokens`, `prefill_chunk_tokens`, `max_image_tokens`, `api_keys`, `model_defaults`) or `AIE_HOME` / `AIE_HOST` / `AIE_MANAGEMENT_HOST` / `AIE_API_KEY` /
+`AIE_MAX_BATCH` / `AIE_KV_TOKENS` / `AIE_MAX_IMAGE_TOKENS`.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `max_batch` | `1` | Requests a model on the candle backend runs at once (continuous batching); more wait their turn. `1` is one at a time. llama.cpp always runs one at a time and ignores it. |
 | `kv_tokens` | `0` | Token positions of KV cache the candle backend shares between those requests; `0` means `n_ctx * max_batch`. Memory for all of them is allocated when the model loads, and the placement check counts it. |
 | `prefill_chunk_tokens` | `1024` | Prompt tokens the candle backend prefills in one model step, 64 to 8192 (`AIE_PREFILL_CHUNK_TOKENS`). Longer steps are fuller and can prefill faster, but need more GPU memory (which the placement's headroom must cover). While another request's reply is being written, the model's `shared_chunk_tokens` applies instead ([below](#replies-while-a-prompt-is-read)). llama.cpp ignores it (see `n_batch`). |
+| `max_image_tokens` | `4096` | The most tokens one image may take ([image input](#image-input); `AIE_MAX_IMAGE_TOKENS`). Bigger images are scaled down (a token is 32x32 pixels with Qwen), so a lower cap means shorter prompts, faster replies and less detail. `0` turns image input off. |
 
 ### Model defaults and penalties
 
@@ -212,6 +213,37 @@ A prompt with no reply beside it is read at full speed (36 s here), and so is
 a reply with no prompt. They apply when the model loads; requests can't change
 them. `max_batch` must be above 1 for two requests to run together at all.
 
+### Image input
+
+A model with a vision file (an `mmproj` GGUF, as for Qwen 4) takes images,
+on the candle backend only: its placement says `"backend": "candle"`, and
+`max_batch` is 1 or more.
+
+- **Getting the vision file.** `pull` fetches it with the model when the
+  Hugging Face repo has one (F16, else BF16, else F32) or the registry
+  manifest has a projector layer; pulling a model you already have fetches
+  just that file, and a loaded copy takes it at its next load (an idle one
+  is unloaded). A file that can't be verified (no SHA-256) is left out, with
+  a warning. `add` takes `--vision FILE`, or a single `mmproj*.gguf` beside
+  the model; a model served by path uses the one beside it too.
+- **Sending images.** PNG, JPEG, WebP or GIF (first frame), in the request
+  itself: Ollama `images` (base64, on a message or on `/api/generate`),
+  OpenAI `image_url` parts with a `data:image/...;base64,` URL (`detail` is
+  accepted and ignored), Anthropic `image` blocks with a `base64` source, in
+  user messages and `tool_result`s. The server fetches nothing: `http(s)`
+  URLs and Anthropic `url` and `file` sources are refused. `/v1/completions`
+  and Ollama `raw` prompts take none.
+- **Limits.** 64 images per request (every turn sends the earlier ones
+  again), 20 MiB each, 64 MiB for the whole request. Each image counts in the
+  prompt's tokens, in `/v1/messages/count_tokens` too.
+- **Memory.** The vision weights stay in host memory, and encoding an image
+  takes some GPU memory for a moment. Where either doesn't fit, or the file
+  doesn't load, the model serves text only and says why, in its warnings and
+  in the answer to a request with an image. Encoded images are kept in RAM
+  (256 MiB), so a long chat doesn't encode them at every turn.
+- `/api/show` lists the `vision` capability for a model that takes images.
+  A vision file that fails to load is only known once the model is loaded.
+
 ### A separate management address
 
 By default everything, the web UI included, is on one address (`listen`).
@@ -290,7 +322,8 @@ These apply to the Anthropic, OpenAI (`/v1/chat/completions`,
 Refused with a 400, because following them would change the answer and nothing
 here does:
 
-- Images, documents and audio; ollama `images`.
+- Documents, audio and video; images by URL or file id, or for a model that
+  can't take them ([image input](#image-input)).
 - Server tools (`web_search`, ...), OpenAI `web_search_options` and custom
   tools, `mcp_servers`, `container`, OpenAI `functions` (use `tools`).
 - A `strict` tool whose schema can't be enforced, and a structured-output
@@ -414,7 +447,7 @@ busy). Against the MVP list in [features.md](docs/features.md):
 |---|---|---|
 | Install | one binary (daemon, worker, CLI); config file; CUDA build (links; GPU run pending); systemd unit (`contrib/systemd`); portable CPU builds (x86-64 v2/v3/v4, `AIE_CPU_TARGET`); `tools/release.sh` and `install.sh` (see below for what is verified) | CUDA release builds not yet run on a GPU; v4 build compiled but not run (no AVX-512 here) |
 | Models | pull by Hugging Face shorthand and from OCI registries (verified, resumable, split models); local GGUF files; list, remove; several stores, one per disk, chosen at pull (`--store`) | registry credentials (v1) |
-| Serving | ollama and OpenAI APIs with streaming; several models at once; keep-alive; one request at a time per model copy, with optional copies per model (#17) | |
+| Serving | ollama and OpenAI APIs with streaming; several models at once; keep-alive; one request at a time per model copy, with optional copies per model (#17); image input for models with a vision file, candle backend (#62) | image input on llama.cpp; audio and video |
 | Placement | anatomy; auto-place (llama.cpp's fit); intents by share per tier; fit check by our estimate, then llama.cpp's dry run before loading; apply on reload; every load verified weight by weight; web UI with machine view and placement editor (`/ui/`) | KV cache placement (v1) |
 | Monitoring | per model: requests, tokens, prompt and generation speed, disk-tier residency (`/api/aie/stats`, UI); per device: free memory and what each model holds (`/api/aie/machine`); the machine view's RAM bar shows the last minute of host memory (ours, free, other, disk cache; blurred by how much each border moved), per NUMA node on multi-socket machines (verified on a one-node machine only); placement panel shows per-device weights/KV/scratch, expert cache split and disk-tier residency | Prometheus (v1) |
 

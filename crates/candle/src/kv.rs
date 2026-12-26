@@ -33,6 +33,7 @@
 //! share the block list, and the attention mask is what hides positions that
 //! have slid out of the window.
 
+use crate::images::Images;
 use crate::recurrent::{Buf, SeqState, StateLayout, StateSlabs};
 use candle_core::{DType, Device, Error, Result, Tensor};
 use std::fmt;
@@ -90,6 +91,9 @@ pub struct SeqKv {
     /// Recurrent state; `None` until the sequence first runs on a pool that
     /// has any, and again after it is released.
     pub(crate) state: Option<SeqState>,
+    /// Its images, which give the rotation positions of its tokens. Cut
+    /// wherever the sequence is.
+    pub(crate) images: Images,
 }
 
 impl SeqKv {
@@ -359,6 +363,7 @@ impl BlockPool {
         // the state forced a shorter cut than asked: cut there
         let cut = if kept < n.min(seq.len) { kept } else { n };
         seq.len = seq.len.min(kept);
+        seq.images.cut(seq.len);
         let keep = self.blocks_for(cut).min(seq.blocks.len());
         // pushed in reverse, so the lowest of them comes out first again
         self.free.extend(seq.blocks.drain(keep..).rev());
@@ -387,6 +392,7 @@ impl BlockPool {
         match restored {
             Some(at) => {
                 seq.len = at;
+                seq.images.cut(at);
                 let keep = self.blocks_for(at).min(seq.blocks.len());
                 self.free.extend(seq.blocks.drain(keep..).rev());
                 at
@@ -395,16 +401,19 @@ impl BlockPool {
                 // `release` without trusting the state
                 self.drop_state(seq);
                 seq.len = 0;
+                seq.images.cut(0);
                 self.free.extend(seq.blocks.drain(..).rev());
                 0
             }
         }
     }
 
-    /// Give back all of `seq`'s blocks and its recurrent state.
+    /// Give back all of `seq`'s blocks and its recurrent state, and forget
+    /// its images.
     pub fn release(&mut self, seq: &mut SeqKv) {
         self.truncate(seq, 0);
         self.drop_state(seq);
+        seq.images = Images::default();
     }
 
     /// Put the state of `seq` back at `kept` positions, which

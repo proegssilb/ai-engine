@@ -58,7 +58,7 @@ Draft: stages marked **?** are open questions, not decisions.
 | Listens on localhost by default; the listen address is an ordinary setting. Optional second address for the web UI and model management (`management_listen`, `AIE_MANAGEMENT_HOST`): set, the main address serves only inference and model listing (for a gateway), and the management address serves everything; unset, everything is on one address. Optional API keys (`api_keys`, `AIE_API_KEY`): once one is set, the endpoints that pull, add or delete models or change placements need `Authorization: Bearer <key>` (the CLI sends `AIE_API_KEY`), and without one ollama's `keep_alive` can't unload or pin models. Access control for inference belongs in a gateway in front (as with vLLM, TGI and ollama deployments) | MVP |
 | API keys for inference too, several users with their own keys | later, if users ask |
 | Text-to-speech (the mockup's Kokoro) | v2 **?** |
-| Vision input (the mockup's vision encoders) | v2 **?** |
+| Image input for models with a vision file (`mmproj`), candle backend: Ollama, OpenAI and Anthropic forms, images sent in the request (nothing is fetched) (#62) | v1 |
 
 ## 4. Placement (the differentiator)
 

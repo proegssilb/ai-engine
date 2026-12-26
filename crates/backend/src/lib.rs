@@ -143,6 +143,32 @@ pub trait Session: Send {
     }
 }
 
+/// An image in a prompt, already turned into embeddings by the model's vision
+/// tower. It stands at a run of `rows * cols` placeholder tokens of
+/// [`Request::prompt`], which the engine replaces with `embeddings`.
+#[derive(Clone)]
+pub struct ImageSpan {
+    /// Index in the prompt of the first placeholder token.
+    pub start: usize,
+    /// The image's tokens, as a grid (row by row). The model's position ids
+    /// follow it.
+    pub rows: usize,
+    pub cols: usize,
+    /// Names the picture's content: two spans with the same `id` and grid
+    /// have the same embeddings, whatever the tokens (which are the same for
+    /// every image). The prompt cache compares it.
+    pub id: [u8; 32],
+    /// `rows * cols` rows of the model's embedding width.
+    pub embeddings: Arc<[f32]>,
+}
+
+impl ImageSpan {
+    /// How many prompt tokens it stands for.
+    pub fn tokens(&self) -> usize {
+        self.rows * self.cols
+    }
+}
+
 /// One generation, handed to an [`Engine`] that serves many at once.
 ///
 /// Unlike [`Session::generate`], which blocks the caller until the text is
@@ -155,6 +181,9 @@ pub struct Request {
     /// The prompt, in tokens. Must not be empty, and must be shorter than
     /// [`Engine::n_ctx`].
     pub prompt: Vec<Token>,
+    /// The images in the prompt, in order, not overlapping. Usually none. An
+    /// engine that can't take them refuses the request.
+    pub images: Vec<ImageSpan>,
     pub max_tokens: usize,
     pub sampling: Sampling,
     /// Keeps the output within a structure; `None` leaves it free.

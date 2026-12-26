@@ -8,6 +8,16 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ## [Unreleased]
 
+### Added
+
+- Image input (#62) for models with a vision file, on the candle backend:
+  Ollama `images`, OpenAI `image_url` data URLs and Anthropic `image` blocks
+  (also in `tool_result`s). `pull` fetches the repo's `mmproj` file (or the
+  registry's projector layer), again for a model pulled before; `add` takes
+  `--vision`. `/api/show` lists the `vision` capability.
+  `max_image_tokens` (`AIE_MAX_IMAGE_TOKENS`) caps an image's size, 0 turns
+  images off. Inference requests may now be 64 MiB (was 32). See the README.
+
 ### Changed
 
 - Penalties are applied on the candle backend instead of being refused. This

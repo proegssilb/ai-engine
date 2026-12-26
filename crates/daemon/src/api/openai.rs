@@ -191,7 +191,8 @@ type Parsed = Result<Body<Value>, ApiError>;
 fn parse(body: Parsed) -> Result<(Req, Value), ApiError> {
     let Body(body) = body?;
     super::unsupported::openai(&body)?;
-    let r: Req = serde_json::from_value(body.clone())
+    // from a reference: the body may hold pictures, not worth a copy
+    let r = Req::deserialize(&body)
         .map_err(|e| ApiError::bad_request(format!("invalid request: {e}")))?;
     check(&r)?;
     Ok((r, body))

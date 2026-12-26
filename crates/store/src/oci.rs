@@ -20,6 +20,9 @@ pub const GGUF_MEDIA_TYPES: &[&str] = &[
     "application/vnd.ollama.image.model",
 ];
 
+/// Media type of ollama's vision projector layer (an `mmproj` GGUF).
+pub const PROJECTOR_MEDIA_TYPE: &str = "application/vnd.ollama.image.projector";
+
 /// Media type of ollama's params layer: the model's default options as JSON.
 pub const PARAMS_MEDIA_TYPE: &str = "application/vnd.ollama.image.params";
 /// Bigger than any real params layer (a few hundred bytes); refuse past it.
@@ -122,6 +125,20 @@ pub struct Layer {
     pub size: u64,
 }
 
+/// What a reference resolved to.
+pub struct Resolved {
+    /// The manifest's digest.
+    pub digest: String,
+    /// The model's GGUF files; split parts in order.
+    pub layers: Vec<Layer>,
+    /// The params layer, if there is one. `Err` when the manifest lists one
+    /// this can't fetch (a digest other than SHA-256): optional, so callers
+    /// skip it.
+    pub params: Option<Result<Layer, Error>>,
+    /// The vision file, if there is one. `Err` as for `params`.
+    pub projector: Option<Result<Layer, Error>>,
+}
+
 /// A registry client; `http` for plain-HTTP registries (local testing).
 pub struct Client {
     http: reqwest::Client,
@@ -214,8 +231,8 @@ impl Client {
 
     /// Resolve a reference to its manifest digest and GGUF layers.
     pub async fn resolve(&self, r: &OciRef) -> Result<(String, Vec<Layer>), Error> {
-        let (digest, layers, _) = self.resolve_with_params(r).await?;
-        Ok((digest, layers))
+        let m = self.resolve_all(r).await?;
+        Ok((m.digest, m.layers))
     }
 
     /// The default options in a model's params layer, if it has one: a JSON
@@ -264,13 +281,8 @@ impl Client {
             .map_err(|e| Error::Manifest(format!("{r}: params layer isn't a JSON object: {e}")))
     }
 
-    /// [`Client::resolve`], plus the params layer if there is one.
-    /// The params layer is `Err` when the manifest lists one this can't
-    /// fetch (a digest other than SHA-256): optional, so callers skip it.
-    pub async fn resolve_with_params(
-        &self,
-        r: &OciRef,
-    ) -> Result<(String, Vec<Layer>, Option<Result<Layer, Error>>), Error> {
+    /// [`Client::resolve`], plus the params and vision layers if there are any.
+    pub async fn resolve_all(&self, r: &OciRef) -> Result<Resolved, Error> {
         let url = format!(
             "{}://{}/v2/{}/manifests/{}",
             self.scheme, r.registry, r.repository, r.reference
@@ -346,7 +358,27 @@ impl Client {
                     d.digest
                 ))),
             });
-        Ok((digest, layers, params))
+        let projector = m
+            .layers
+            .iter()
+            .find(|l| l.media_type == PROJECTOR_MEDIA_TYPE)
+            .map(|d| match d.digest.strip_prefix("sha256:") {
+                Some(sha) => Ok(Layer {
+                    file_name: "mmproj.gguf".into(),
+                    sha256: sha.to_string(),
+                    size: d.size,
+                }),
+                None => Err(Error::Manifest(format!(
+                    "projector layer digest {} isn't sha256",
+                    d.digest
+                ))),
+            });
+        Ok(Resolved {
+            digest,
+            layers,
+            params,
+            projector,
+        })
     }
 }
 

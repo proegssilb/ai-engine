@@ -22,9 +22,9 @@ use std::time::{Duration, SystemTime};
 /// refused old ollamas), so this is an ollama version, not ai-engine's.
 /// Going lower to claim only what is served isn't useful: `tools` arrived in
 /// 0.3.0, so any version clients accept implies features this API doesn't
-/// handle yet. Known gaps up to 0.9.0:
-/// `images`; each model's `capabilities` in `/api/show` says what it really
-/// serves. 0.9.0 added `think`, which the chat endpoints handle (#11).
+/// handle yet. Each model's `capabilities` in `/api/show` says what it really
+/// serves: `images`, say, only for a model with a vision file. 0.9.0 added
+/// `think`, which the chat endpoints handle (#11).
 pub const OLLAMA_API_VERSION: &str = "0.9.0";
 
 pub async fn version() -> Json<Value> {
@@ -90,8 +90,8 @@ pub fn file_type_name(ft: u64) -> Option<&'static str> {
 /// only when the template has it *and* it is in this list, so clients never
 /// get a plain completion back for a feature they were told works. Tool
 /// calls and thinking are handled by the chat endpoints (#11); `insert`
-/// needs `suffix` on `/api/generate`; `vision` needs projector
-/// (mmproj) support, which ollama keys it on rather than the template.
+/// needs `suffix` on `/api/generate`. `vision` isn't here: it depends on a
+/// vision file, not on the template (see [`sees`]).
 const SERVED: &[&str] = &["completion", "tools", "thinking"];
 
 /// ollama's `capabilities`, from what the chat templates can do (the
@@ -111,6 +111,40 @@ pub fn capabilities<'a>(templates: impl IntoIterator<Item = &'a str>) -> Vec<&'s
     }
     out.retain(|c| SERVED.contains(c));
     out
+}
+
+/// Whether pictures can be sent to a model, as ollama's `vision` capability
+/// says. A loaded copy knows. Otherwise: it has a vision file, pictures are
+/// on, and its placement is one that takes them (the candle backend,
+/// batched). A vision file that turns out not to load is only known then.
+async fn sees(d: &crate::Daemon, res: &crate::Resolved) -> Result<bool, ApiError> {
+    let loaded = d.workers.list().await;
+    if let Some(w) = loaded.iter().find(|w| w.name == res.name) {
+        return Ok(w.status.vision);
+    }
+    Ok(res.vision.is_some() && takes_pictures(d, &res.name)?)
+}
+
+/// Whether a model with a vision file, loaded now, would take pictures:
+/// pictures are on, and its placement is one that takes them (the candle
+/// backend, batched).
+fn takes_pictures(d: &crate::Daemon, name: &str) -> Result<bool, ApiError> {
+    let candle = d
+        .saved_intent(name)?
+        .is_some_and(|i| i.backend == aie_plan::Backend::Candle);
+    Ok(d.cfg.max_image_tokens > 0 && d.cfg.max_batch > 0 && candle)
+}
+
+/// Whether a pull gave a model a vision file it didn't have (`before`, the
+/// model as stored before the pull), or another one.
+fn new_vision(before: Option<&aie_store::Model>, now: &aie_store::Manifest) -> bool {
+    // one whose file was gone counts as none
+    let had = before
+        .filter(|m| m.vision.is_some())
+        .and_then(|m| m.manifest.vision.as_ref());
+    now.vision
+        .as_ref()
+        .is_some_and(|v| had.is_none_or(|had| had.sha256 != v.sha256))
 }
 
 /// Every chat template in the file: `tokenizer.chat_template` and the named
@@ -374,7 +408,6 @@ pub async fn chat(
     // without a key (when keys are set), keep_alive can't unload or pin
     let may_keep = super::auth::authorized(&st.0.cfg.api_keys, &headers);
     super::unsupported::ollama(&r.rest)?;
-    super::unsupported::ollama_messages(&r.messages)?;
     if r.messages.is_empty() {
         // ollama: an empty chat just loads the model
         if !may_keep && r.keep_alive.is_some() {
@@ -432,6 +465,9 @@ pub struct GenerateReq {
     system: Option<String>,
     #[serde(default)]
     raw: bool,
+    /// Base64 pictures that go with the prompt.
+    #[serde(default)]
+    images: Value,
     stream: Option<bool>,
     options: Option<Options>,
     keep_alive: Option<Value>,
@@ -448,7 +484,13 @@ pub async fn generate(
     Body(r): Body<GenerateReq>,
 ) -> Result<Response, ApiError> {
     super::unsupported::ollama(&r.rest)?;
-    if r.prompt.is_empty() {
+    let has_images = super::unsupported::set(&r.images);
+    if has_images && r.raw {
+        return Err(ApiError::bad_request(
+            "a raw prompt has no place for images: leave `raw` out",
+        ));
+    }
+    if r.prompt.is_empty() && !has_images {
         return chat(
             st,
             headers,
@@ -473,7 +515,7 @@ pub async fn generate(
         if let Some(s) = r.system {
             messages.push(json!({ "role": "system", "content": s }));
         }
-        messages.push(json!({ "role": "user", "content": r.prompt }));
+        messages.push(json!({ "role": "user", "content": r.prompt, "images": r.images }));
         let req = super::chat::from_ollama(&messages, None, r.think.as_ref())?;
         Input::ChatJson(req.to_string())
     };
@@ -608,13 +650,17 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
         .map(|m| SystemTime::UNIX_EPOCH + Duration::from_secs(m.pulled_at))
         .or_else(|| std::fs::metadata(&res.path).ok()?.modified().ok())
         .unwrap_or(SystemTime::UNIX_EPOCH);
+    let mut capabilities = capabilities(chat_templates(&g));
+    if sees(&st.0, &res).await? {
+        capabilities.push("vision");
+    }
     Ok(Json(json!({
         "modelfile": "",
         "parameters": parameters,
         "template": template,
         "details": details(&res.path),
         "model_info": info,
-        "capabilities": capabilities(chat_templates(&g)),
+        "capabilities": capabilities,
         "modified_at": rfc3339(modified),
     })))
 }
@@ -643,6 +689,8 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
                 let _ = tx2.try_send(json!({ "status": format!("pulling {}", p.file), "digest": p.file, "total": p.total, "completed": p.done }));
             }
         };
+        // to see afterwards what the pull changed
+        let before = d.stores.list().unwrap_or_default();
         let result = match &target {
             ModelRef::Hf(h) => {
                 d.stores
@@ -661,7 +709,17 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
             ModelRef::Local(_) | ModelRef::Added(_) => unreachable!(),
         };
         let _ = match result {
-            Ok(_) => {
+            Ok(m) => {
+                // A worker loaded before the model had this vision file takes
+                // it at its next load. Only an idle one is unloaded for that:
+                // a pull never cuts off a reply.
+                let name = &m.manifest.name;
+                let old = before.iter().find(|b| &b.manifest.name == name);
+                if new_vision(old, &m.manifest) && takes_pictures(&d, name).unwrap_or(false) {
+                    for w in d.workers.copies(name).await {
+                        d.workers.unload_if_idle(&w).await;
+                    }
+                }
                 let _ = tx
                     .send(json!({ "status": "verifying sha256 digest" }))
                     .await;
@@ -688,6 +746,9 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
 pub struct AddReq {
     /// The GGUF file on the daemon's machine (for a split model, its first part).
     path: String,
+    /// The model's vision file (`mmproj` GGUF) on the daemon's machine;
+    /// without one, a single `mmproj*.gguf` beside `path` is taken.
+    vision: Option<String>,
     /// `NAME` or `NAME:TAG`; the model is then `local/NAME:TAG`.
     name: String,
     /// Copy the file even when it could be hard-linked.
@@ -712,7 +773,8 @@ pub async fn add(st: State, Body(r): Body<AddReq>) -> Result<Response, ApiError>
     )
     .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let path = std::path::PathBuf::from(&r.path);
-    if !path.is_absolute() {
+    let vision = r.vision.as_ref().map(std::path::PathBuf::from);
+    if !path.is_absolute() || vision.as_ref().is_some_and(|v| !v.is_absolute()) {
         return Err(ApiError::bad_request(
             "path must be absolute (it is read by the daemon, not the client)",
         ));
@@ -761,7 +823,7 @@ pub async fn add(st: State, Body(r): Body<AddReq>) -> Result<Response, ApiError>
             .stores
             .pick(store.as_deref())
             .expect("store checked before the add started")
-            .add(&path, &target, mode, &mut progress)
+            .add_with_vision(&path, vision.as_deref(), &target, mode, &mut progress)
             .await;
         let _ = match result {
             Ok(m) => {
@@ -921,6 +983,34 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn vision_is_listed_only_where_pictures_are_taken() {
+        let dir = std::env::temp_dir().join(format!("aie-show-vision-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("m.gguf");
+        std::fs::copy(gguf("show", None), &model).unwrap();
+        let mut cfg = crate::Config::new(dir.join("home"));
+        cfg.max_image_tokens = 4096;
+        let d = crate::Daemon::new(cfg.clone()).unwrap();
+        let has = async |d: &crate::Daemon| {
+            let res = d.resolve(model.to_str().unwrap()).unwrap();
+            sees(d, &res).await.unwrap()
+        };
+        let name = model.display().to_string();
+        let mut intent = aie_plan::Intent::all_on(aie_plan::Tier::Ram, 512);
+        intent.backend = aie_plan::Backend::Candle;
+        d.save_intent(&name, Some(&intent)).unwrap();
+        assert!(!has(&d).await, "no vision file");
+        std::fs::write(dir.join("mmproj-F16.gguf"), b"x").unwrap();
+        assert!(has(&d).await);
+        cfg.max_image_tokens = 0;
+        assert!(!has(&crate::Daemon::new(cfg).unwrap()).await, "turned off");
+        // llama.cpp takes none
+        d.save_intent(&name, None).unwrap();
+        assert!(!has(&d).await);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn named_template_variants_are_read_too() {
         let w = aie_gguf::write::Writer::new()
@@ -948,5 +1038,46 @@ mod tests {
         );
         assert_eq!((s.repeat_last_n, s.windowed), (Some(128), true));
         std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn only_a_new_or_changed_vision_file_is_taken_after_a_pull() {
+        let stored = |vision: Option<&str>| {
+            let manifest = aie_store::Manifest {
+                schema: 1,
+                name: "hf.co/o/r:Q8_0".into(),
+                source: aie_store::Source::Hf {
+                    repo: "o/r".into(),
+                    tag: "Q8_0".into(),
+                    revision: "main".into(),
+                },
+                files: Vec::new(),
+                pulled_at: 0,
+                params: Default::default(),
+                vision: vision.map(|sha| aie_store::FileEntry {
+                    path: "mmproj.gguf".into(),
+                    sha256: sha.into(),
+                    size: 1,
+                }),
+            };
+            aie_store::Model {
+                manifest,
+                path: "m.gguf".into(),
+                vision: vision.map(|_| "mmproj.gguf".into()),
+            }
+        };
+        let (none, a, b) = (stored(None), stored(Some("a")), stored(Some("b")));
+        // added, or another one
+        assert!(new_vision(Some(&none), &a.manifest));
+        assert!(new_vision(Some(&a), &b.manifest));
+        assert!(new_vision(None, &a.manifest));
+        // the same again, or none: nothing to reload for
+        assert!(!new_vision(Some(&a), &a.manifest));
+        assert!(!new_vision(Some(&a), &none.manifest));
+        assert!(!new_vision(Some(&none), &none.manifest));
+        // its file was missing, and the pull fetched it again
+        let mut lost = a.clone();
+        lost.vision = None;
+        assert!(new_vision(Some(&lost), &a.manifest));
     }
 }

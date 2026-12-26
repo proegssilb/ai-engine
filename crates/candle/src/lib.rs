@@ -60,6 +60,7 @@ mod cache;
 mod config;
 mod fused;
 pub mod gpu;
+mod images;
 mod kv;
 mod moe;
 mod nudge;
@@ -74,14 +75,17 @@ mod placement;
 mod reader;
 mod recurrent;
 mod sampler;
+#[doc(hidden)]
+pub mod scratch;
 mod testhooks;
 #[doc(hidden)]
 pub use testhooks::StateBits;
 mod upstream;
 pub mod usage;
+pub mod vision;
 mod weights;
 
-use aie_backend::{Error, Generation, Result, Sampling, Stop, Token};
+use aie_backend::{Error, Generation, ImageSpan, Result, Sampling, Stop, Token};
 use aie_tokenizer::Tokenizer;
 use candle_core::Device;
 use std::collections::HashSet;
@@ -782,6 +786,16 @@ impl Model {
         }
     }
 
+    /// The width of an image's embeddings, for a model whose attention can
+    /// place images (Qwen 4 with `rope.dimension_sections`); `None` for the
+    /// others, which refuse them.
+    pub fn image_width(&self) -> Option<usize> {
+        let q = self.cfg.qwen4.as_ref()?;
+        // as llama.cpp's `use_mrope`
+        let mrope = q.rope_sections[0] > 0 && q.rope_sections[1] > 0;
+        (matches!(self.engine, Engine::Own(_)) && mrope).then_some(self.cfg.n_embd)
+    }
+
     /// Run `f` on our thread pool, if we have one.
     fn run<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
         match &self.pool {
@@ -946,6 +960,12 @@ impl BatchPool {
         self.pool.fail_snapshot = true;
     }
 
+    /// How long a start of `seq` a prompt with `images` may reuse, as far as
+    /// images go (see `Images::reusable`).
+    pub(crate) fn image_reusable(&self, seq: &BatchSeq, images: &[ImageSpan]) -> usize {
+        seq.0.images.reusable(images)
+    }
+
     /// Make sure `seq` has blocks for `n` positions.
     pub(crate) fn reserve(&mut self, seq: &mut BatchSeq, n: usize) -> Result<()> {
         self.pool.reserve(&mut seq.0, n).map_err(err)
@@ -1036,6 +1056,13 @@ impl BlockSession {
             .map_err(err)
     }
 
+    /// The images of the tokens later [`run`](Self::run)s of that block
+    /// feed (for their positions; the block gets its input from the caller).
+    pub fn set_images(&mut self, layer: usize, sub: usize, images: Vec<ImageSpan>) {
+        let seq = self.seqs.entry((layer, sub)).or_default();
+        seq.images.set_input(images);
+    }
+
     /// Start (or stop) keeping the token positions that the sparse-attention
     /// block of `layer`'s sublayer `sub` selects, for
     /// [`last_selection`](Self::last_selection).
@@ -1077,6 +1104,20 @@ impl BatchSeq {
     /// How many snapshots of its recurrent state it holds.
     pub(crate) fn n_snapshots(&self) -> usize {
         self.0.n_snapshots()
+    }
+
+    /// The images of the prompt it is fed from now on, where
+    /// [`ImageSpan::start`] counts from the sequence's first token. The
+    /// batcher sets them; they must be in order, not overlapping, and match
+    /// the embedding width (tests that call this check that themselves).
+    #[doc(hidden)]
+    pub fn set_images(&mut self, images: Vec<ImageSpan>) {
+        self.0.images.set_input(images);
+    }
+
+    /// Drop the embeddings, keeping which pictures the cache holds.
+    pub(crate) fn clear_images(&mut self) {
+        self.0.images.clear_input();
     }
 
     /// How many blocks it holds, reserved ones included.

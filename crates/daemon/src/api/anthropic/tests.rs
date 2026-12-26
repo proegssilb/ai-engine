@@ -501,3 +501,69 @@ fn tool_search_results_and_empty_system_messages() {
     assert_eq!(roles, ["user", "assistant", "tool"], "{m:?}");
     assert_eq!(m[2]["content"], "Loaded tool: WebFetch");
 }
+
+#[test]
+fn images_in_user_messages_and_tool_results() {
+    let image = |d: &str| {
+        json!({ "type": "image", "cache_control": { "type": "ephemeral" },
+            "source": { "type": "base64", "media_type": "image/png", "data": d } })
+    };
+    let part = |d: &str| json!({ "type": "image", "data": d });
+    let text = |t: &str| json!({ "type": "text", "text": t });
+    let t = tr(request(json!({ "messages": [
+        { "role": "user", "content": [text("a"), text("b"), image("aGk="), text("c")] },
+        { "role": "assistant", "content": [
+            { "type": "tool_use", "id": "t1", "name": "f", "input": {} },
+            { "type": "tool_use", "id": "t2", "name": "f", "input": {} } ] },
+        { "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": "t1", "content": [image("eW8=")] },
+            { "type": "tool_result", "tool_use_id": "t2", "is_error": true,
+              "content": [text("no"), image("aGk=")] } ] },
+    ] })))
+    .unwrap();
+    let m = &t.chat["messages"];
+    assert_eq!(
+        m[0]["content"],
+        json!([text("a\nb"), part("aGk="), text("c")])
+    );
+    assert_eq!(m[2]["role"], "tool");
+    assert_eq!(m[2]["content"], json!([part("eW8=")]));
+    assert_eq!(m[3]["content"], json!([text("Error: no"), part("aGk=")]));
+}
+
+#[test]
+fn images_that_cannot_be_taken_are_refused_with_what_to_send() {
+    let user = |block: Value| json!({ "messages": [{ "role": "user", "content": [block] }] });
+    let source = |s: Value| user(json!({ "type": "image", "source": s }));
+    let data = json!({ "type": "base64", "media_type": "image/png", "data": "aGk=" });
+    for (extra, says) in [
+        (
+            source(json!({ "type": "url", "url": "https://x/a.png" })),
+            "base64",
+        ),
+        (source(json!({ "type": "file", "file_id": "f" })), "base64"),
+        (
+            source(json!({ "type": "base64", "data": "!!" })),
+            "valid base64",
+        ),
+        (
+            source(json!({ "type": "base64", "media_type": "audio/wav", "data": "aGk=" })),
+            "image type",
+        ),
+        (source(json!({ "type": "base64" })), "data is missing"),
+        (user(json!({ "type": "document" })), "text block"),
+        (
+            json!({ "system": [{ "type": "image", "source": data }] }),
+            "user message",
+        ),
+        (
+            json!({ "messages": [{ "role": "assistant", "content": [
+                { "type": "image", "source": data } ] }] }),
+            "user message",
+        ),
+    ] {
+        let e = tr(request(extra.clone())).unwrap_err();
+        assert_eq!(e.0, 400, "{extra}");
+        assert!(e.1.contains(says), "{extra}: {}", e.1);
+    }
+}

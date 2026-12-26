@@ -68,6 +68,11 @@ pub struct Config {
     /// lowest numbers first and no profile is read or written.
     /// `AIE_ROUTING_PROFILES` (0 or 1) overrides the file.
     pub routing_profiles: bool,
+    /// The most tokens one picture may take on a candle worker (a token is
+    /// 32x32 pixels with Qwen's vision towers): bigger pictures are scaled
+    /// down. Default 4096; 0 turns image input off. `AIE_MAX_IMAGE_TOKENS`
+    /// overrides the file.
+    pub max_image_tokens: usize,
     /// API keys for the endpoints that change models or placements (see
     /// `api::auth`). Empty: they are open. From `api_keys` in config.toml
     /// plus `AIE_API_KEY`.
@@ -99,6 +104,7 @@ struct File {
     prefill_chunk_tokens: Option<usize>,
     candle_drop_page_cache: Option<bool>,
     routing_profiles: Option<bool>,
+    max_image_tokens: Option<usize>,
     api_keys: Option<Vec<String>>,
     model_defaults: Option<ModelSettings>,
 }
@@ -141,6 +147,7 @@ impl Config {
             prefill_chunk_tokens: aie_worker::DEFAULT_PREFILL_CHUNK,
             candle_drop_page_cache: true,
             routing_profiles: true,
+            max_image_tokens: aie_worker::DEFAULT_MAX_IMAGE_TOKENS,
             api_keys: Vec::new(),
             model_defaults: BTreeMap::new(),
             worker_exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ai-engine")),
@@ -210,6 +217,9 @@ impl Config {
             if let Some(v) = f.routing_profiles {
                 c.routing_profiles = v;
             }
+            if let Some(v) = f.max_image_tokens {
+                c.max_image_tokens = v;
+            }
             if let Some(v) = f.api_keys {
                 // a blank key would be one anybody could send
                 if v.iter().any(|k| k.trim().is_empty()) {
@@ -241,6 +251,12 @@ impl Config {
         }
         if let Ok(v) = std::env::var("AIE_PREFILL_CHUNK_TOKENS") {
             c.prefill_chunk_tokens = parse_prefill_chunk(&v)?;
+        }
+        if let Ok(v) = std::env::var("AIE_MAX_IMAGE_TOKENS") {
+            c.max_image_tokens = v
+                .trim()
+                .parse()
+                .map_err(|_| format!("AIE_MAX_IMAGE_TOKENS: not a number: {v:?}"))?;
         }
         for (var, field) in [
             ("AIE_CANDLE_DROP_PAGE_CACHE", &mut c.candle_drop_page_cache),
@@ -417,6 +433,14 @@ mod tests {
         }
         // a name no request could use
         assert!(parse("[model_defaults.\"qwen3\"]\ntop_k = 1").is_err());
+    }
+
+    #[test]
+    fn image_tokens_are_capped_at_4096_by_default() {
+        assert_eq!(Config::new("/x".into()).max_image_tokens, 4096);
+        let f: File = toml::from_str("max_image_tokens = 0").unwrap();
+        assert_eq!(f.max_image_tokens, Some(0));
+        assert!(toml::from_str::<File>("max_image_tokens = -1").is_err());
     }
 
     #[test]

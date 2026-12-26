@@ -7,6 +7,7 @@ mod common;
 use aie_backend::{
     Engine, Generation, PenaltyScope, Request, Result, Sampling, Session as _, Stop, Token,
 };
+use aie_candle::scratch::Turn;
 use aie_candle::{BatchOptions, Batcher, LoadOptions, Model, ModelCode};
 use common::{Kind, Remove, serial, tiny};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -92,6 +93,7 @@ fn try_submit(engine: &Batcher, s: Spec) -> aie_backend::Result<Handle> {
     let (seen2, mut hook, stop_after) = (seen.clone(), s.hook, s.stop_after);
     engine.submit(Request {
         prompt: s.prompt,
+        images: Vec::new(),
         max_tokens: s.max_tokens,
         sampling: Sampling::greedy(),
         constraint: None,
@@ -206,6 +208,53 @@ fn a_reply_gets_steps_of_its_own_while_a_prompt_is_read() {
     let want = alone(&model, &first, 200, 256).tokens;
     assert!(want.len() == 200, "the test needs a long reply");
     assert_eq!(reply.wait().unwrap().tokens, want);
+}
+
+#[test]
+fn a_prompt_waits_for_its_turn_at_scratch_memory_and_replies_go_on() {
+    let _serial = serial();
+    let model = load(Kind::Qwen3);
+    let mut o = options(2, 64);
+    o.shared_chunk = 8;
+    let engine = model.batcher(o).unwrap();
+    engine.take_scratch_turns();
+    let (first, second) = (prompt(&model, 10, 1), prompt(&model, 60, 2));
+
+    let reply = submit(&engine, spec(first.clone(), 40));
+    eventually("the reply starts", || {
+        !reply.seen.lock().unwrap().is_empty()
+    });
+    // as if a picture were encoded
+    let busy = Turn::ask();
+    busy.wait();
+    let other = submit(&engine, spec(second.clone(), 5));
+    // the reply ends, and then the prompt is all there is
+    let want = alone(&model, &first, 40, 256).tokens;
+    assert!(want.len() == 40, "the test needs a long reply");
+    assert_eq!(reply.wait().unwrap().tokens, want);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(other.seen.lock().unwrap().is_empty());
+    drop(busy);
+    let got = other.wait().unwrap();
+    assert_eq!(got.tokens, alone(&model, &second, 5, 256).tokens);
+
+    // a prompt cancelled while it waits gives up its place
+    let mut slow = spec(first, 40);
+    slow.hook = Some(Box::new(|_| std::thread::sleep(Duration::from_millis(5))));
+    let reply = submit(&engine, slow);
+    eventually("the reply starts", || {
+        !reply.seen.lock().unwrap().is_empty()
+    });
+    let busy = Turn::ask();
+    busy.wait();
+    let other = submit(&engine, spec(second, 5));
+    eventually("the prompt is admitted", || engine.stats().active == 2);
+    other.cancel.store(true, Ordering::SeqCst);
+    let _ = other.wait();
+    drop(busy);
+    let next = Turn::ask();
+    eventually("the queue is free", || next.has_come());
+    let _ = reply.wait();
 }
 
 #[test]
@@ -600,6 +649,7 @@ fn raw(
 ) -> Request {
     Request {
         prompt: prompt(model, 10, salt),
+        images: Vec::new(),
         max_tokens,
         sampling: Sampling::greedy(),
         constraint: None,
@@ -812,6 +862,7 @@ fn a_dead_end_ends_the_answer_as_cut_off() {
     engine
         .submit(Request {
             prompt: p,
+            images: Vec::new(),
             max_tokens: 8,
             sampling: Sampling::greedy(),
             constraint: Some(Box::new(DeadEnd)),
@@ -854,6 +905,7 @@ fn penalties_are_the_same_batched_and_alone() {
                 let (tx, rx) = mpsc::channel();
                 let request = Request {
                     prompt: prompt.to_vec(),
+                    images: Vec::new(),
                     max_tokens: 12,
                     sampling: sampling.clone(),
                     constraint: None,
@@ -961,6 +1013,7 @@ fn oom_between(n: u32, constrained: bool) {
             engine
                 .submit(Request {
                     prompt: p.to_vec(),
+                    images: Vec::new(),
                     max_tokens: max,
                     sampling: Sampling::greedy(),
                     constraint: constrained

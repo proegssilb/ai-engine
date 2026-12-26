@@ -996,3 +996,61 @@ async fn thinking_is_capped() {
     asked.thinking_budget_requested = false;
     parts(&mut client, asked).await;
 }
+
+/// A request with a picture of 10 MiB gets through to the worker, which says
+/// why it can't take it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pictures_are_refused_with_the_reason() {
+    let _serial = serial();
+    let Some(model) = model_file(Kind::Qwen3) else {
+        return;
+    };
+    let chat = serde_json::json!({ "messages": [{ "role": "user", "content": [
+        { "type": "image", "data": "A".repeat(14 << 20) } ] }] });
+    let cases = [
+        (
+            Backend::Candle,
+            4096,
+            None,
+            "run `ai-engine pull hf.co/o/r:Q8_0` again",
+        ),
+        (Backend::Candle, 0, None, "turned off"),
+        (Backend::Llama, 4096, None, "need the candle backend"),
+        // a vision file that doesn't load leaves the model serving text
+        (
+            Backend::Candle,
+            4096,
+            Some(model.0.clone()),
+            "the text model can't take images",
+        ),
+    ];
+    for (i, (backend, tokens, vision, why)) in cases.into_iter().enumerate() {
+        let mut cfg = batched(model.0.clone(), 512, 2);
+        let mut intent = candle_intent(512);
+        intent.backend = backend;
+        cfg.placement = Placement::Intent { intent };
+        cfg.candle.vision = vision;
+        cfg.candle.max_image_tokens = tokens;
+        cfg.candle.model_name = "hf.co/o/r:Q8_0".into();
+        let (mut c, _socket) = start(cfg, &format!("vision-{i}")).await;
+        let status = c.status(StatusRequest {}).await.unwrap().into_inner();
+        assert!(!status.vision);
+        assert!(status.vision_unavailable.contains(why), "{status:?}");
+        let input = Input::ChatJson(chat.to_string());
+        let e = c
+            .generate(request(input, 1, vec![], None))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::InvalidArgument, "{e}");
+        assert!(e.message().contains(why), "{e}");
+        let e = c
+            .tokenize(aie_proto::worker::TokenizeRequest {
+                text: String::new(),
+                chat_json: Some(chat.to_string()),
+            })
+            .await
+            .unwrap_err();
+        assert!(e.message().contains(why), "{e}");
+        collect(&mut c, prompt(TEXT, 2)).await;
+    }
+}

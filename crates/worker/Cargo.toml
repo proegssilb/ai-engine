@@ -16,10 +16,12 @@ aie-backend = { path = "../backend" }
 aie-constrain = { path = "../constrain" }
 aie-candle = { path = "../candle" }
 aie-gguf = { path = "../gguf" }
+aie-image = { path = "../image" }
 aie-llama = { path = "../llama" }
 aie-plan = { path = "../plan" }
 aie-proto = { path = "../proto" }
 aie-tokenizer = { path = "../tokenizer" }
+base64 = "0.22"
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 aie-sys = { path = "../sys" }

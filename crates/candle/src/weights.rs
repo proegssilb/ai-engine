@@ -33,8 +33,9 @@ use candle_core::{DType, Device, Error, Result, Tensor, bail};
 use candle_nn::Linear;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, Ordering::SeqCst};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "cuda")]
 #[path = "owned.rs"]
@@ -943,6 +944,7 @@ fn load_qwen4_layer(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Layer> 
             head_dim: c.head_dim,
             compress_ratio: q.compress_ratios[il],
             rope_dim: q.rope_dim,
+            rope_sections: q.rope_sections,
             rope_base: c.rope_base,
             rope_scale: c.rope_scale,
             rms_eps: c.rms_eps,
@@ -1148,7 +1150,96 @@ fn moe_block(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Box<dyn Block>
 /// this shared, and an owned step holds it exclusive: nothing else of ours
 /// runs on a GPU while one is captured or replayed. Lock order: this gate,
 /// then the owned state's mutex.
-pub(crate) static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+pub(crate) static GATE: RwLock<()> = RwLock::new(());
+
+/// How many owned steps wait for [`GATE`]. The lock isn't fair: a thread that
+/// gives it up and asks again at once mostly gets it before one that was
+/// waiting. Long work that shares the gate (encoding a picture) looks here
+/// and lets waiting steps go first, see [`let_steps_go`].
+static STEPS_WAITING: AtomicUsize = AtomicUsize::new(0);
+/// How many pieces of long work have let steps go and want the gate back.
+/// New steps wait for them, or steps that follow each other closely would
+/// keep them out for as long as replies are written.
+static SHARERS_DUE: AtomicUsize = AtomicUsize::new(0);
+/// How often a waiting thread looks at the counts above.
+const GATE_POLL: Duration = Duration::from_micros(50);
+
+/// Take [`GATE`] for an owned step.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn gate_for_step() -> RwLockWriteGuard<'static, ()> {
+    STEPS_WAITING.fetch_add(1, SeqCst);
+    while SHARERS_DUE.load(SeqCst) > 0 {
+        std::thread::sleep(GATE_POLL);
+    }
+    let gate = GATE.write().unwrap_or_else(|e| e.into_inner());
+    STEPS_WAITING.fetch_sub(1, SeqCst);
+    gate
+}
+
+/// Does an owned step wait for [`GATE`]?
+pub(crate) fn step_waits() -> bool {
+    STEPS_WAITING.load(SeqCst) > 0
+}
+
+/// Give up a shared hold on [`GATE`] so that waiting steps can run, for at
+/// most about `limit` and the step that is running then, and take it again.
+pub(crate) fn let_steps_go(
+    gate: RwLockReadGuard<'static, ()>,
+    limit: Duration,
+) -> RwLockReadGuard<'static, ()> {
+    drop(gate);
+    let start = Instant::now();
+    // the count falls once a step has the gate; taking it back then waits for
+    // the end of that step
+    while step_waits() && start.elapsed() < limit {
+        std::thread::sleep(GATE_POLL);
+    }
+    SHARERS_DUE.fetch_add(1, SeqCst);
+    let gate = GATE.read().unwrap_or_else(|e| e.into_inner());
+    SHARERS_DUE.fetch_sub(1, SeqCst);
+    gate
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// Two threads that take steps back to back neither keep the long work
+    /// out nor are kept out by it.
+    #[test]
+    fn steps_and_long_work_take_turns() {
+        let stop = AtomicBool::new(false);
+        let steps = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        let limit = Duration::from_millis(5);
+        let took = std::thread::scope(|s| {
+            for count in &steps {
+                let stop = &stop;
+                s.spawn(move || {
+                    while !stop.load(SeqCst) {
+                        let _gate = gate_for_step();
+                        std::thread::sleep(Duration::from_millis(1));
+                        count.fetch_add(1, SeqCst);
+                    }
+                });
+            }
+            let mut gate = GATE.read().unwrap();
+            let start = Instant::now();
+            for _ in 0..50 {
+                std::thread::sleep(Duration::from_millis(1));
+                gate = let_steps_go(gate, limit);
+            }
+            let took = start.elapsed();
+            stop.store(true, SeqCst);
+            drop(gate);
+            took
+        });
+        // about 0.4 s
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        let total: usize = steps.iter().map(|c| c.load(SeqCst)).sum();
+        assert!(total >= 10, "{total} steps");
+    }
+}
 
 impl Weights {
     #[allow(clippy::too_many_arguments)]
@@ -1488,6 +1579,15 @@ impl Weights {
     pub(crate) fn device(&self, place: Place) -> &Device {
         // every place of the model was put in the table when loading
         &self.devices[&place]
+    }
+
+    /// The GPU of the first layer (in layer order) that runs on one: its
+    /// number and device.
+    pub(crate) fn first_gpu(&self) -> Option<(usize, &Device)> {
+        self.homes.iter().find_map(|&p| match p {
+            Place::Cuda(n) => Some((n, self.device(p))),
+            Place::Cpu => None,
+        })
     }
 
     /// `t`, which is on `from`, on `to`. A no-op when they are the same place.
@@ -1866,6 +1966,10 @@ impl Weights {
                 return Err(e.into());
             }
         }
+        // the positions below depend on the images the new tokens start
+        for (w, span) in work.iter_mut().zip(&spans) {
+            w.kv.images.advance(span.start + span.n);
+        }
         // from here a step can fail with the sequences half changed (their
         // lengths, the pool's blocks, the recurrent state some layers have
         // already stored): put them back, see `roll_back_failed_step`
@@ -1999,6 +2103,23 @@ impl Weights {
         if let Some(s) = c.embed_scale {
             h = (h * f64::from(s))?;
         }
+        // an image's rows take its embeddings (PLE still reads their token
+        // ids, the placeholder's, as transformers and llama.cpp do)
+        for (w, span) in work.iter().zip(spans) {
+            let rows = h.narrow(0, span.row, span.n)?;
+            if let Some(rows) = w.kv.images.splice(span.start, &rows)? {
+                let mut parts = Vec::new();
+                if span.row > 0 {
+                    parts.push(h.narrow(0, 0, span.row)?);
+                }
+                parts.push(rows);
+                let end = span.row + span.n;
+                if end < row {
+                    parts.push(h.narrow(0, end, row - end)?);
+                }
+                h = Tensor::cat(&parts, 0)?;
+            }
+        }
         h = self.residual.start(h)?;
         // where `h` is now
         let mut at = self.embd_place;
@@ -2109,6 +2230,7 @@ impl Weights {
         }
         let start = seq.len();
         pool.reserve(seq, start + n)?;
+        seq.images.advance(start + n);
         pool.ensure_state(seq)?;
         let _gate = GATE.read().unwrap_or_else(|e| e.into_inner());
         let home = self.homes[layer];

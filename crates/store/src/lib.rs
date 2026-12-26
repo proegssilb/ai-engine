@@ -203,11 +203,21 @@ pub struct Manifest {
     /// layer), such as `temperature` and `top_k`. Empty when it has none.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub params: std::collections::BTreeMap<String, serde_json::Value>,
+    /// The vision file (`mmproj` GGUF) of a model that takes pictures. Not
+    /// part of the model's weights files; absent in older manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<FileEntry>,
 }
 
 impl Manifest {
     pub fn size(&self) -> u64 {
-        self.files.iter().map(|f| f.size).sum()
+        self.blobs().map(|f| f.size).sum()
+    }
+
+    /// Every file the model keeps in the store: the weights, and the vision
+    /// file.
+    fn blobs(&self) -> impl Iterator<Item = &FileEntry> {
+        self.files.iter().chain(&self.vision)
     }
 }
 
@@ -217,6 +227,8 @@ pub struct Model {
     pub manifest: Manifest,
     /// The file to hand llama.cpp (the first split part).
     pub path: PathBuf,
+    /// The vision file, if the model has one and it is there.
+    pub vision: Option<PathBuf>,
 }
 
 /// Download progress for one file.
@@ -289,6 +301,27 @@ impl Store {
             });
         }
 
+        // Optional: one that can't be verified doesn't stop the pull. One
+        // that fails to download does, and the next pull resumes it.
+        let vision = hf::select_vision(&files).unwrap_or_else(|e| {
+            eprintln!("{r}: ignoring the vision file: {e}");
+            None
+        });
+        let vision = match vision {
+            Some(f) => {
+                let sha = f.sha256.clone().expect("select_vision() requires hashes");
+                let url = hub.file_url(&r.repo, &revision, &f.path);
+                self.fetch(&|u| hub.get(u), &url, &f.path, &sha, f.size, progress)
+                    .await?;
+                Some(FileEntry {
+                    path: f.path.clone(),
+                    sha256: sha,
+                    size: f.size,
+                })
+            }
+            None => None,
+        };
+
         let manifest = Manifest {
             schema: 1,
             name: HfRef {
@@ -303,6 +336,7 @@ impl Store {
             },
             files: entries,
             params: Default::default(),
+            vision,
             pulled_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -318,7 +352,12 @@ impl Store {
         progress: &mut (dyn FnMut(Progress) + Send),
     ) -> Result<Model, Error> {
         let client = oci::Client::for_registry(&r.registry)?;
-        let (digest, layers, params) = client.resolve_with_params(r).await?;
+        let oci::Resolved {
+            digest,
+            layers,
+            params,
+            projector,
+        } = client.resolve_all(r).await?;
         // Small and optional: a bad params layer doesn't stop the pull.
         let params = match params {
             Some(Ok(l)) => client.params(r, &l).await,
@@ -347,6 +386,31 @@ impl Store {
                 size: l.size,
             });
         }
+        // as `params`: an unverifiable one is left out
+        let projector = projector.transpose().unwrap_or_else(|e| {
+            eprintln!("{r}: ignoring the vision file: {e}");
+            None
+        });
+        let vision = match projector {
+            Some(l) => {
+                let url = client.blob_url(r, &format!("sha256:{}", l.sha256));
+                self.fetch(
+                    &|u| client.get(u),
+                    &url,
+                    &l.file_name,
+                    &l.sha256,
+                    l.size,
+                    progress,
+                )
+                .await?;
+                Some(FileEntry {
+                    path: l.file_name,
+                    sha256: l.sha256,
+                    size: l.size,
+                })
+            }
+            None => None,
+        };
         let manifest = Manifest {
             schema: 1,
             name: r.to_string(),
@@ -358,6 +422,7 @@ impl Store {
             },
             files: entries,
             params,
+            vision,
             pulled_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -479,6 +544,19 @@ impl Store {
         mode: AddMode,
         progress: &mut (dyn FnMut(Progress) + Send),
     ) -> Result<Model, Error> {
+        self.add_with_vision(first, None, r, mode, progress).await
+    }
+
+    /// [`Store::add`] with the model's vision file. Without one named, a
+    /// single `mmproj*.gguf` beside the model is taken, if it is one.
+    pub async fn add_with_vision(
+        &self,
+        first: &Path,
+        vision: Option<&Path>,
+        r: &LocalRef,
+        mode: AddMode,
+        progress: &mut (dyn FnMut(Progress) + Send),
+    ) -> Result<Model, Error> {
         // the fields are public: don't let an unchecked name reach a path
         let r = LocalRef::new(&r.name, Some(&r.tag)).map_err(|e| Error::Invalid(e.to_string()))?;
         // Split parts are found beside the path as given (a symlink's
@@ -508,12 +586,28 @@ impl Store {
                 t.name
             )));
         }
+        // checked before anything is placed
+        let vision = match vision {
+            Some(v) => Some((v.to_path_buf(), check_vision(v)?)),
+            None => match vision_beside(&first).map(|v| (check_vision(&v), v)) {
+                Some((Ok(header), v)) => Some((v, header)),
+                Some((Err(e), _)) => {
+                    eprintln!("adding {}: no vision file: {e}", first.display());
+                    None
+                }
+                None => None,
+            },
+        };
         let replacing = self.get(&ModelRef::Added(r.clone()))?.is_some();
         let mut created = Vec::new();
         let mut files = Vec::new();
-        for s in &shards {
-            let name = s
-                .path
+        // the model's parts, then the vision file
+        let parts = shards
+            .iter()
+            .map(|s| (&s.path, &s.gguf))
+            .chain(vision.iter().map(|(p, g)| (p, g)));
+        for (path, header) in parts {
+            let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
@@ -525,12 +619,12 @@ impl Store {
             } else {
                 format!("{name}.gguf")
             };
-            let placed = match std::fs::canonicalize(&s.path) {
+            let placed = match std::fs::canonicalize(path) {
                 Ok(real) => {
                     self.place(&real, &link_name, mode, &mut created, progress)
                         .await
                 }
-                Err(e) => Err(Error::NotFound(format!("{}: {e}", s.path.display()))),
+                Err(e) => Err(Error::NotFound(format!("{}: {e}", path.display()))),
             };
             // what was placed must be the file that was validated: a source
             // changed in between could hash cleanly and still not be it
@@ -538,10 +632,10 @@ impl Store {
                 Ok((sha, size)) => {
                     let blob = self.blob_path(&sha);
                     match tokio::task::spawn_blocking(move || aie_gguf::Gguf::open(&blob)).await {
-                        Ok(Ok(g)) if same_gguf(&g, &s.gguf) => Ok((sha, size)),
+                        Ok(Ok(g)) if same_gguf(&g, header) => Ok((sha, size)),
                         _ => Err(Error::Invalid(format!(
                             "{}: changed while it was being added; try again",
-                            s.path.display()
+                            path.display()
                         ))),
                     }
                 }
@@ -563,6 +657,8 @@ impl Store {
                 size,
             });
         }
+        // the last one placed
+        let vision = vision.and_then(|_| files.pop());
         let m = Manifest {
             schema: 1,
             name: r.to_string(),
@@ -578,6 +674,7 @@ impl Store {
                 .unwrap_or(0),
             // a local file has no generation_config.json to read
             params: Default::default(),
+            vision,
         };
         let model = match self.commit(&m) {
             Ok(model) => model,
@@ -711,6 +808,12 @@ impl Store {
                     new_dir.join(base),
                 )?;
             }
+            if let Some(v) = &m.vision {
+                std::os::unix::fs::symlink(
+                    up.join("blobs/sha256").join(&v.sha256),
+                    new_dir.join(vision_name(m, v)),
+                )?;
+            }
             let mp = self.manifest_path(&ns, &tag);
             std::fs::create_dir_all(mp.parent().unwrap())?;
             let tmp = mp.with_extension("json.tmp");
@@ -766,10 +869,23 @@ impl Store {
             .files
             .first()
             .ok_or_else(|| Error::Manifest(format!("{} has no files", manifest.name)))?;
-        let path = self
-            .model_dir(&ns, &tag)
-            .join(first.path.rsplit('/').next().unwrap());
-        Ok(Model { manifest, path })
+        let dir = self.model_dir(&ns, &tag);
+        let path = dir.join(first.path.rsplit('/').next().unwrap());
+        // a model without its vision file still answers text
+        let vision = manifest
+            .vision
+            .as_ref()
+            .filter(|v| self.has_blob(v))
+            .map(|v| dir.join(vision_name(&manifest, v)));
+        Ok(Model {
+            manifest,
+            path,
+            vision,
+        })
+    }
+
+    fn has_blob(&self, f: &FileEntry) -> bool {
+        std::fs::metadata(self.blob_path(&f.sha256)).is_ok_and(|md| md.len() == f.size)
     }
 
     /// A pulled model, if present and complete.
@@ -783,9 +899,7 @@ impl Store {
         }
         let m: Manifest = serde_json::from_slice(&std::fs::read(&p)?)
             .map_err(|e| Error::Manifest(format!("{}: {e}", p.display())))?;
-        let complete = m.files.iter().all(|f| {
-            std::fs::metadata(self.blob_path(&f.sha256)).is_ok_and(|md| md.len() == f.size)
-        });
+        let complete = m.files.iter().all(|f| self.has_blob(f));
         Ok(if complete {
             Some(self.model_of(m)?)
         } else {
@@ -856,7 +970,10 @@ impl Store {
         let used: std::collections::HashSet<String> = self
             .scan(true)?
             .into_iter()
-            .flat_map(|m| m.manifest.files.into_iter().map(|f| f.sha256))
+            .flat_map(|m| {
+                let blobs: Vec<String> = m.manifest.blobs().map(|f| f.sha256.clone()).collect();
+                blobs
+            })
             .collect();
         let mut freed = 0;
         for e in std::fs::read_dir(self.root.join("blobs/sha256"))? {
@@ -879,6 +996,52 @@ impl Store {
             }
         }
         Ok(freed)
+    }
+}
+
+/// The vision file's name in the model's folder: its own, unless a weights
+/// file has it.
+fn vision_name(m: &Manifest, v: &FileEntry) -> String {
+    let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    let name = base(&v.path);
+    if m.files.iter().any(|f| base(&f.path) == name) {
+        format!("vision-{name}")
+    } else {
+        name
+    }
+}
+
+/// The one `mmproj*.gguf` in the folder of `model`; `None` if there is none,
+/// or several to choose between.
+pub fn vision_beside(model: &Path) -> Option<PathBuf> {
+    let mut found = std::fs::read_dir(model.parent()?)
+        .ok()?
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p != model && p.is_file())
+        .filter(|p| {
+            p.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy().to_ascii_lowercase();
+                n.starts_with("mmproj") && n.ends_with(".gguf")
+            })
+        });
+    let one = found.next()?;
+    found.next().is_none().then_some(one)
+}
+
+/// The header of a vision file, or why `path` isn't one.
+fn check_vision(path: &Path) -> Result<aie_gguf::Gguf, Error> {
+    let bad = |e: String| Error::Invalid(format!("{}: not a vision file: {e}", path.display()));
+    // the header only is read, and a FIFO would block
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return Err(bad("not a file".into()));
+    }
+    let g = aie_gguf::Gguf::open(path).map_err(|e| bad(e.to_string()))?;
+    match g.architecture() {
+        Some("clip") => Ok(g),
+        a => Err(bad(format!(
+            "its architecture is {}, not clip",
+            a.unwrap_or("unnamed")
+        ))),
     }
 }
 

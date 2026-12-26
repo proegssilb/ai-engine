@@ -45,6 +45,7 @@ fn ask(engine: &Batcher, p: Vec<Token>, key: u64) -> Generation {
     engine
         .submit(Request {
             prompt: p,
+            images: Vec::new(),
             max_tokens: 4,
             sampling: Sampling::greedy(),
             constraint: None,
@@ -257,6 +258,7 @@ fn request(
     let mut n = 0;
     let r = Request {
         prompt: p.to_vec(),
+        images: Vec::new(),
         max_tokens: 6,
         sampling: Sampling::greedy(),
         constraint: None,
