@@ -99,6 +99,7 @@ fn management_routes() -> Router<Arc<Daemon>> {
         .route("/api/aie/placement/check", post(aie::check_edits))
         .route("/api/aie/placement/apply", post(aie::apply_edits))
         .route("/api/aie/add", post(ollama::add))
+        .route("/api/aie/verify", post(ollama::verify))
         .route("/api/aie/machine", get(aie::machine))
         .route("/api/aie/stats", get(aie::stats))
         // web UI
@@ -258,6 +259,7 @@ mod tests {
             (M::POST, "/api/aie/placement/apply"),
             (M::PUT, "/api/aie/placement"),
             (M::POST, "/api/aie/add"),
+            (M::POST, "/api/aie/verify"),
             (M::POST, "/api/pull"),
             (M::DELETE, "/api/delete"),
         ] {

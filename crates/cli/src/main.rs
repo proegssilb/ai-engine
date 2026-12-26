@@ -23,7 +23,7 @@ struct Cli {
     )]
     host: String,
     /// The daemon's management address, when it has one: `pull`, `add`,
-    /// `rm` and `place` go there instead of --host. For `serve`, where to
+    /// `verify`, `rm` and `place` go there instead of --host. For `serve`, where to
     /// put the web UI and model management (see README).
     #[arg(long, global = true, env = "AIE_MANAGEMENT_HOST")]
     management_host: Option<String>,
@@ -65,6 +65,18 @@ enum Cmd {
         /// Which store (disk) to put it in, by root path; default the first.
         #[arg(long)]
         store: Option<String>,
+    },
+    /// Check an installed model's files. A hf.co model is compared with
+    /// its repo at the commit it was pulled at. Only reports, unless
+    /// --repair is given.
+    Verify {
+        model: String,
+        /// Download missing and damaged files again, from the same commit.
+        #[arg(long)]
+        repair: bool,
+        /// Check file sizes only, not their content (SHA-256).
+        #[arg(long)]
+        quick: bool,
     },
     /// List downloaded models.
     #[command(alias = "ls")]
@@ -174,7 +186,7 @@ fn main() {
             }
             Cmd::Pull { model, store } => {
                 let body = json!({ "model": model, "stream": true, "store": store });
-                progress_call(&mgmt, "/api/pull", body).await
+                progress_call(&mgmt, "/api/pull", body).await.map(drop)
             }
             Cmd::Add {
                 path,
@@ -183,6 +195,11 @@ fn main() {
                 copy,
                 store,
             } => add(&mgmt, &path, vision.as_deref(), name, copy, store).await,
+            Cmd::Verify {
+                model,
+                repair,
+                quick,
+            } => verify(&mgmt, &model, repair, quick).await,
             Cmd::List => list(&cli.host).await,
             Cmd::Rm { model } => {
                 call(
@@ -349,12 +366,109 @@ async fn add(
     let name = name.unwrap_or_else(|| default_add_name(&abs));
     let body = json!({ "path": abs, "vision": vision, "name": name, "copy": copy,
         "store": store, "stream": true });
-    progress_call(host, "/api/aie/add", body).await
+    progress_call(host, "/api/aie/add", body).await.map(drop)
+}
+
+async fn verify(host: &str, model: &str, repair: bool, quick: bool) -> Result<(), String> {
+    let body = json!({ "model": model, "repair": repair, "quick": quick, "stream": true });
+    let last = progress_call(host, "/api/aie/verify", body).await?;
+    let (text, ok) = verify_text(&last["reports"]);
+    print!("{text}");
+    if ok {
+        Ok(())
+    } else if repair {
+        Err("problems remain".into())
+    } else {
+        Err("problems found".into())
+    }
+}
+
+/// The reports of `/api/aie/verify` as text, and whether all is well. Ends
+/// with the command that repairs, for models where it would do something.
+fn verify_text(reports: &Value) -> (String, bool) {
+    let mut out = String::new();
+    let mut all_ok = reports.as_array().is_some_and(|r| !r.is_empty());
+    // models to repair, with the bytes that takes
+    let mut repairable: Vec<(String, u64)> = Vec::new();
+    for r in reports.as_array().into_iter().flatten() {
+        let s = |v: &Value| v.as_str().unwrap_or("").to_string();
+        let model = s(&r["model"]);
+        out += &format!("{model} in {}\n", s(&r["store"]));
+        for n in r["notes"].as_array().into_iter().flatten() {
+            out += &format!("  note: {}\n", s(n));
+        }
+        let mut ok = r["complete"] == true;
+        let mut fixable = false;
+        let mut download = 0u64;
+        // why files can't be downloaded, with the files
+        let mut unavailable: Vec<(String, Vec<String>)> = Vec::new();
+        for f in r["findings"].as_array().into_iter().flatten() {
+            let repaired = f["repaired"] == true;
+            let wrong = !repaired && f["problem"] != "extra";
+            ok &= !wrong;
+            let file = s(&f["file"]);
+            let size = match f["size"].as_u64() {
+                Some(n) if n > 0 => format!(", {}", human(n)),
+                _ => String::new(),
+            };
+            out += &format!(
+                "  {}: {file}{size} ({}){}\n",
+                s(&f["problem"]),
+                s(&f["detail"]),
+                match f["error"].as_str() {
+                    Some(e) => format!(", not repaired: {e}"),
+                    None if repaired => ", repaired".into(),
+                    None => String::new(),
+                }
+            );
+            if !wrong {
+                continue;
+            }
+            match f["unavailable"].as_str() {
+                Some(why) => match unavailable.iter_mut().find(|u| u.0 == why) {
+                    Some(u) => u.1.push(file),
+                    None => unavailable.push((why.into(), vec![file])),
+                },
+                None => {
+                    fixable = true;
+                    download += f["download"].as_u64().unwrap_or(0);
+                }
+            }
+        }
+        for (why, files) in unavailable {
+            out += &format!("  can't download {}: {why}\n", files.join(", "));
+        }
+        if download > 0 {
+            out += &format!("  total to download: {}\n", human(download));
+        }
+        if fixable {
+            match repairable.iter_mut().find(|m| m.0 == model) {
+                Some(m) => m.1 += download,
+                None => repairable.push((model, download)),
+            }
+        }
+        if ok {
+            out += if r["quick"] == true {
+                "  ok (sizes only)\n"
+            } else {
+                "  ok\n"
+            };
+        }
+        all_ok &= ok;
+    }
+    for (model, download) in repairable {
+        let what = match download {
+            0 => "nothing to download".into(),
+            n => format!("downloads {}", human(n)),
+        };
+        out += &format!("To repair ({what}), run:\n  ai-engine verify {model} --repair\n");
+    }
+    (out, all_ok)
 }
 
 /// POST `body` to an endpoint that streams `/api/pull`-style progress, and
 /// show the progress on stderr.
-async fn progress_call(host: &str, path: &str, body: Value) -> Result<(), String> {
+async fn progress_call(host: &str, path: &str, body: Value) -> Result<Value, String> {
     let mut resp = client()
         .post(url(host, path))
         .json(&body)
@@ -371,6 +485,7 @@ async fn progress_call(host: &str, path: &str, body: Value) -> Result<(), String
     }
     let mut buf = Vec::new();
     let mut progress = PullProgress::new(std::io::stderr().is_terminal());
+    let mut last = Value::Null;
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
         buf.extend_from_slice(&chunk);
         while let Some(i) = buf.iter().position(|&b| b == b'\n') {
@@ -382,16 +497,12 @@ async fn progress_call(host: &str, path: &str, body: Value) -> Result<(), String
                 eprint!("{}", progress.finish());
                 return Err(e.as_str().unwrap_or("pull failed").to_string());
             }
-            let status = v["status"].as_str().unwrap_or("");
-            let counts = v
-                .get("total")
-                .and_then(|x| x.as_u64())
-                .zip(v.get("completed").and_then(|x| x.as_u64()));
-            eprint!("{}", progress.update(status, counts));
+            eprint!("{}", progress.event(&v));
+            last = v;
         }
     }
     eprint!("{}", progress.finish());
-    Ok(())
+    Ok(last)
 }
 
 /// Renders `/api/pull`'s progress for stderr. On a terminal, one line redrawn
@@ -441,6 +552,21 @@ impl PullProgress {
             percent(completed, total),
             human(total)
         )
+    }
+
+    /// What to print for one line of the stream. The line with verify's
+    /// reports only ends the file being shown: its "success" would read as a
+    /// result, and the report and exit code are that.
+    fn event(&mut self, v: &Value) -> String {
+        if v.get("reports").is_some() {
+            return self.end_file(true);
+        }
+        let status = v["status"].as_str().unwrap_or("");
+        let counts = v
+            .get("total")
+            .and_then(|x| x.as_u64())
+            .zip(v.get("completed").and_then(|x| x.as_u64()));
+        self.update(status, counts)
     }
 
     /// What to print for one update; `counts` is `(total, completed)` bytes.
@@ -841,6 +967,85 @@ fn urlencode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_verify_report_lists_what_is_wrong_and_how_to_repair_it() {
+        let report = |findings: Value, notes: Value| {
+            json!([{ "model": "hf.co/o/r:Q4_K_M", "store": "/s", "quick": false,
+                "complete": true, "findings": findings, "notes": notes }])
+        };
+        let missing = |file: &str, size: u64| {
+            json!({ "problem": "missing", "file": file, "detail": "not in the store",
+                "repaired": false, "size": size, "download": size })
+        };
+        let (text, ok) = verify_text(&report(
+            json!([
+                missing("M.gguf", 2 << 30),
+                missing("mmproj-F16.gguf", 899283200)
+            ]),
+            json!([]),
+        ));
+        assert!(!ok);
+        assert_eq!(
+            text,
+            "hf.co/o/r:Q4_K_M in /s\n  \
+             missing: M.gguf, 2.0 GiB (not in the store)\n  \
+             missing: mmproj-F16.gguf, 858 MiB (not in the store)\n  \
+             total to download: 2.8 GiB\n\
+             To repair (downloads 2.8 GiB), run:\n  \
+             ai-engine verify hf.co/o/r:Q4_K_M --repair\n"
+        );
+
+        let mut gone = missing("M.gguf", 2 << 30);
+        gone["download"] = json!(0);
+        gone["unavailable"] = json!("commit abc is no longer on the Hub");
+        let (text, ok) = verify_text(&report(json!([gone]), json!([])));
+        assert!(!ok);
+        assert!(!text.contains("--repair"), "{text}");
+        assert!(
+            text.contains("can't download M.gguf: commit abc is no longer on the Hub"),
+            "{text}"
+        );
+
+        // a lost link is repaired without downloading
+        let link = json!({ "problem": "missing", "file": "M.gguf", "detail": "its link",
+            "repaired": false, "size": 0, "download": 0 });
+        let (text, _) = verify_text(&report(json!([link]), json!([])));
+        assert!(text.contains("To repair (nothing to download)"), "{text}");
+    }
+
+    #[test]
+    fn verify_progress_finishes_every_file_and_prints_no_status() {
+        let at = |status: &str, completed: u64| json!({ "status": status, "total": 100, "completed": completed });
+        // the last update of each file is left out, as when the daemon drops it
+        let events = [
+            at("checking M.gguf", 0),
+            at("downloading mmproj.gguf", 0),
+            json!({ "status": "success", "reports": [] }),
+        ];
+        let render = |tty| {
+            let mut p = PullProgress::new(tty);
+            let mut out: String = events.iter().map(|e| p.event(e)).collect();
+            out += &p.finish();
+            out
+        };
+        assert_eq!(
+            render(false),
+            "checking M.gguf:   0.0% of 0 MiB\n\
+             checking M.gguf: 100.0% of 0 MiB\n\
+             downloading mmproj.gguf:   0.0% of 0 MiB\n\
+             downloading mmproj.gguf: 100.0% of 0 MiB\n"
+        );
+        let tty = render(true);
+        assert!(!tty.contains("success"), "{tty:?}");
+        assert!(
+            tty.ends_with("mmproj.gguf: 100.0% of 0 MiB   \n"),
+            "{tty:?}"
+        );
+        // other streams still show their status
+        let mut p = PullProgress::new(false);
+        assert_eq!(p.event(&json!({ "status": "success" })), "success\n");
+    }
 
     #[test]
     fn host_forms() {

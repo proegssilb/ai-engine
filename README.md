@@ -244,6 +244,39 @@ on the candle backend only: its placement says `"backend": "candle"`, and
 - `/api/show` lists the `vision` capability for a model that takes images.
   A vision file that fails to load is only known once the model is loaded.
 
+### Verifying a model
+
+```sh
+ai-engine verify hf.co/OWNER/REPO:TAG            # report only
+ai-engine verify --repair hf.co/OWNER/REPO:TAG   # download what is wrong
+```
+
+`verify` compares an installed Hugging Face model with its repo **at the
+commit it was pulled at** (the manifest records it): every weight part, and
+the repo's vision file. Each installed file is checked for presence, size
+and SHA-256. It reports what is missing, damaged, or extra.
+
+- It only reports, unless `--repair` is given. Repair downloads missing and
+  damaged files from that same commit, checks their hashes, and updates the
+  manifest and the model's folder. Extra files are never removed.
+- If the commit is no longer on the Hub, it says so, checks only what is
+  installed, and downloads nothing.
+- `local/` and registry models have only their installed files checked, and
+  nothing is downloaded for them. `--repair` does restore their missing or
+  wrong links in the model's folder.
+- Weight parts enter the manifest only all together. If one fails to
+  download, parts downloaded for a new set are removed again, and the report
+  says so.
+- Hashing reads every byte: for 24 GB, about 15 s from a fast NVMe disk on a
+  CPU with SHA extensions, about a minute from a SATA SSD, and several from a
+  hard disk. `--quick` checks sizes only, which misses changed content.
+- Pulls, adds and removals wait or are refused while it runs. A loaded copy
+  keeps the files it has until it is unloaded (an idle one is, after a repair).
+
+The API is `POST /api/aie/verify` with `{"model": ..., "repair": false,
+"quick": false}`; progress streams as for `/api/pull`, and the last line has
+the reports (`"stream": false` for just that).
+
 ### A separate management address
 
 By default everything, the web UI included, is on one address (`listen`).
@@ -258,12 +291,12 @@ the management port separately:
 | `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions` | yes | yes |
 | `POST /v1/messages`, `POST /v1/messages/count_tokens` | yes | yes |
 | `POST /api/pull`, `DELETE /api/delete` | no | yes |
-| everything under `/api/aie/` (add, placement, machine, stats) | no | yes |
+| everything under `/api/aie/` (add, verify, placement, machine, stats) | no | yes |
 | the web UI, `/ui/` | no | yes |
 
 The management address serves every route, because the web UI loads and
 unloads models through `/api/chat` and lists them with `/api/tags` and
-`/api/ps`. The CLI sends `pull`, `add`, `rm` and `place` to
+`/api/ps`. The CLI sends `pull`, `add`, `verify`, `rm` and `place` to
 `--management-host` / `AIE_MANAGEMENT_HOST` when that is set, and
 everything else to `--host` / `AIE_HOST`, so the same two variables work
 for `serve` and for the client commands. On the inference address the
@@ -423,6 +456,7 @@ localhost by default. Once at least one key is set (`api_keys = ["..."]` in
 config.toml, and/or `AIE_API_KEY`), the endpoints that change what the
 server holds need `Authorization: Bearer <key>` (or `x-api-key: <key>`) and answer 401 without it:
 `POST /api/pull`, `DELETE /api/delete`, `POST /api/aie/add`,
+`POST /api/aie/verify`,
 `PUT /api/aie/placement` and `POST /api/aie/placement/apply`. Reading and
 inference stay open, but without a key ollama's `keep_alive` is ignored and
 an explicit load or unload (an empty chat with `keep_alive`) is refused, so
@@ -446,7 +480,7 @@ busy). Against the MVP list in [features.md](docs/features.md):
 | Area | Done | Not yet |
 |---|---|---|
 | Install | one binary (daemon, worker, CLI); config file; CUDA build (links; GPU run pending); systemd unit (`contrib/systemd`); portable CPU builds (x86-64 v2/v3/v4, `AIE_CPU_TARGET`); `tools/release.sh` and `install.sh` (see below for what is verified) | CUDA release builds not yet run on a GPU; v4 build compiled but not run (no AVX-512 here) |
-| Models | pull by Hugging Face shorthand and from OCI registries (verified, resumable, split models); local GGUF files; list, remove; several stores, one per disk, chosen at pull (`--store`) | registry credentials (v1) |
+| Models | pull by Hugging Face shorthand and from OCI registries (verified, resumable, split models); local GGUF files; list, verify and repair, remove; several stores, one per disk, chosen at pull (`--store`) | registry credentials (v1) |
 | Serving | ollama and OpenAI APIs with streaming; several models at once; keep-alive; one request at a time per model copy, with optional copies per model (#17); image input for models with a vision file, candle backend (#62) | image input on llama.cpp; audio and video |
 | Placement | anatomy; auto-place (llama.cpp's fit); intents by share per tier; fit check by our estimate, then llama.cpp's dry run before loading; apply on reload; every load verified weight by weight; web UI with machine view and placement editor (`/ui/`) | KV cache placement (v1) |
 | Monitoring | per model: requests, tokens, prompt and generation speed, disk-tier residency (`/api/aie/stats`, UI); per device: free memory and what each model holds (`/api/aie/machine`); the machine view's RAM bar shows the last minute of host memory (ours, free, other, disk cache; blurred by how much each border moved), per NUMA node on multi-socket machines (verified on a one-node machine only); placement panel shows per-device weights/KV/scratch, expert cache split and disk-tier residency | Prometheus (v1) |
