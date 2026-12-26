@@ -2,13 +2,13 @@
 //! timestamps the model produced, temperature fallback, and the text of
 //! earlier windows as the prompt of the next.
 
-use crate::Segment;
 use crate::decode::compression_ratio;
 use crate::error::Result;
 use crate::mel::{HOP, SAMPLE_RATE};
 use crate::model::check;
 use crate::timing::{self, Timing};
 use crate::tokenizer::Tokenizer;
+use crate::{DroppedWindow, RejectedAttempt, Segment};
 
 const COMPRESSION_RATIO_THRESHOLD: f32 = 2.4;
 const LOGPROB_THRESHOLD: f32 = -1.0;
@@ -38,6 +38,10 @@ pub(crate) struct Decoded {
 
 /// The model, as the window loop sees it.
 pub(crate) trait Engine {
+    /// Whether the whole window is digital silence, or near it.
+    fn silent(&self, _window: Window) -> bool {
+        false
+    }
     fn decode(&mut self, window: Window, temperature: f32, prompt: &[u32]) -> Result<Decoded>;
     fn align(&mut self, window: Window, text_tokens: &[u32]) -> Result<Vec<Timing>>;
 }
@@ -51,11 +55,14 @@ pub(crate) struct Plan<'a> {
     pub temperatures: &'a [f32],
     pub initial_prompt: Vec<u32>,
     pub word_times: bool,
+    /// Seconds of audio: no time is later.
+    pub duration: f64,
 }
 
 pub(crate) struct Output {
     pub text: String,
     pub segments: Vec<Segment>,
+    pub dropped_windows: Vec<DroppedWindow>,
 }
 
 struct Attempt {
@@ -65,30 +72,41 @@ struct Attempt {
 }
 
 /// Decodes a window, moving to a higher temperature while the result is
-/// repetitive or unlikely (and not simply silence).
+/// repetitive or unlikely (and not simply silence). `Err` holds the attempts
+/// when a ladder of temperatures ran out: none of them is usable speech. (One
+/// that is not repetitive was rejected for its average log probability, so
+/// there is no better one to fall back on.) A single temperature is no
+/// ladder, and its result is kept.
 fn with_fallback(
     plan: &Plan,
     engine: &mut dyn Engine,
     window: Window,
     prompt: &[u32],
-) -> Result<Attempt> {
-    let mut temperatures = plan.temperatures.iter().copied().peekable();
-    loop {
-        let temperature = temperatures.next().unwrap_or(0.0);
+) -> Result<std::result::Result<Attempt, Vec<RejectedAttempt>>> {
+    let mut rejected = Vec::new();
+    for &temperature in plan.temperatures {
         let decoded = engine.decode(window, temperature, prompt)?;
         let text = plan.tokenizer.decode(&decoded.tokens);
         let ratio = compression_ratio(timing::strip(&text));
         let unlikely = decoded.avg_logprob < LOGPROB_THRESHOLD;
         let silence = decoded.no_speech_prob > NO_SPEECH_THRESHOLD && unlikely;
         let again = (ratio > COMPRESSION_RATIO_THRESHOLD || unlikely) && !silence;
-        if !again || temperatures.peek().is_none() {
-            return Ok(Attempt {
+        if !again || plan.temperatures.len() == 1 {
+            return Ok(Ok(Attempt {
                 decoded,
                 temperature,
                 compression_ratio: ratio,
-            });
+            }));
         }
+        rejected.push(RejectedAttempt {
+            temperature,
+            avg_logprob: decoded.avg_logprob,
+            compression_ratio: ratio,
+            no_speech_prob: decoded.no_speech_prob,
+            text,
+        });
     }
+    Ok(Err(rejected))
 }
 
 fn last_end(segments: &[Segment]) -> Option<f64> {
@@ -110,6 +128,7 @@ pub(crate) fn run(
     let precision = (INPUT_STRIDE * HOP) as f64 / SAMPLE_RATE as f64;
     let mut all_tokens = plan.initial_prompt.clone();
     let mut segments: Vec<Segment> = Vec::new();
+    let mut dropped_windows = Vec::new();
     let mut prompt_from = 0;
     let mut last_speech = 0.0;
     let mut seek = 0;
@@ -119,7 +138,23 @@ pub(crate) fn run(
         let time_offset = (seek * HOP) as f64 / SAMPLE_RATE as f64;
         let size = plan.window_frames.min(plan.content_frames - seek);
         let window = Window { seek, size };
-        let attempt = with_fallback(plan, engine, window, &all_tokens[prompt_from..])?;
+        if engine.silent(window) {
+            seek += size;
+            continue;
+        }
+        let attempt = match with_fallback(plan, engine, window, &all_tokens[prompt_from..])? {
+            Ok(attempt) => attempt,
+            Err(attempts) => {
+                dropped_windows.push(DroppedWindow {
+                    start: time_offset.min(plan.duration),
+                    end: (((seek + size) * HOP) as f64 / SAMPLE_RATE as f64).min(plan.duration),
+                    attempts,
+                });
+                prompt_from = all_tokens.len();
+                seek += size;
+                continue;
+            }
+        };
         let decoded = &attempt.decoded;
 
         // no voice activity
@@ -227,10 +262,14 @@ pub(crate) fn run(
         }
 
         for mut s in current {
+            // no length or no text: nothing was said
             if s.start == s.end || timing::strip(&s.text).is_empty() {
-                s.text.clear();
-                s.tokens.clear();
-                s.words.clear();
+                continue;
+            }
+            // the model's timestamps may run past the audio
+            (s.start, s.end) = within(s.start, s.end, plan.duration);
+            for w in &mut s.words {
+                (w.start, w.end) = within(w.start, w.end, plan.duration);
             }
             s.id = segments.len();
             all_tokens.extend_from_slice(&s.tokens);
@@ -244,5 +283,12 @@ pub(crate) fn run(
     Ok(Output {
         text: tokenizer.decode(&all_tokens[plan.initial_prompt.len()..]),
         segments,
+        dropped_windows,
     })
+}
+
+/// `start` and `end` inside the audio, in order.
+fn within(start: f64, end: f64, duration: f64) -> (f64, f64) {
+    let start = start.min(duration);
+    (start, end.min(duration).max(start))
 }

@@ -3,6 +3,17 @@
 //! on candle. The behaviour follows openai-whisper's `transcribe`: 30-second
 //! windows, language detection, timestamp rules, temperature fallback and
 //! word times. Decoding at temperature 0 is greedy; there is no beam search.
+//!
+//! Where it differs from openai-whisper on purpose:
+//! - A window that no temperature of the fallback gives an acceptable result
+//!   for is dropped (see [`Transcript::dropped_windows`]) and the previous
+//!   text is no longer the prompt; openai-whisper keeps the last attempt,
+//!   which is often made-up text. A temperature asked for alone is kept.
+//! - A window that is digital silence or near it (RMS below -70 dBFS) is
+//!   skipped without running the model. The language is detected from the
+//!   first window that is not, and is `en` if there is none.
+//! - No time is later than the audio's end.
+//! - Segments without text (or without length) are left out.
 
 #![forbid(unsafe_code)]
 
@@ -21,9 +32,12 @@ mod weights;
 #[cfg(test)]
 mod tests;
 
+/// Where a model runs, as [`Transcriber::load`] takes it.
+pub use candle_core::Device;
 pub use engine::{Memory, Transcriber};
 pub use error::{Error, Result};
 pub use languages::{LANGUAGES, language_code, language_name};
+pub use weights::{Info, info};
 
 /// What to do with the speech.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -95,4 +109,26 @@ pub struct Transcript {
     pub text: String,
     pub segments: Vec<Segment>,
     pub timings: Timings,
+    /// Windows left out as having no usable speech.
+    pub dropped_windows: Vec<DroppedWindow>,
+}
+
+/// A window every temperature was rejected for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DroppedWindow {
+    /// Seconds.
+    pub start: f64,
+    pub end: f64,
+    pub attempts: Vec<RejectedAttempt>,
+}
+
+/// One rejected decoding, and why: an `avg_logprob` below -1 or a
+/// `compression_ratio` above 2.4.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RejectedAttempt {
+    pub temperature: f32,
+    pub avg_logprob: f32,
+    pub compression_ratio: f32,
+    pub no_speech_prob: f32,
+    pub text: String,
 }

@@ -2,16 +2,18 @@
 //!
 //! ```text
 //! cargo run --release -p aie-speech [--features cuda] --example transcribe -- \
-//!     <model dir> <audio.wav> [--device cpu|cuda:N] [--language CODE] [--words]
+//!     <model dir> <audio.wav> [--device cpu|cuda:N] [--language CODE] [--words] [--verbose]
 //! ```
+//!
+//! `--verbose` shows the rejected attempts of every dropped window, to check
+//! that no speech was lost.
 
 use aie_speech::{Options, Transcriber};
 use candle_core::Device;
 use std::path::PathBuf;
 use std::time::Instant;
 
-const USAGE: &str =
-    "usage: transcribe <model dir> <16 kHz wav> [--device cpu|cuda:N] [--language CODE] [--words]";
+const USAGE: &str = "usage: transcribe <model dir> <16 kHz wav> [--device cpu|cuda:N] [--language CODE] [--words] [--verbose]";
 
 /// 16-bit PCM or 32-bit float WAV, channels averaged.
 fn read_wav(bytes: &[u8]) -> Result<Vec<f32>, String> {
@@ -70,12 +72,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut paths = Vec::new();
     let mut device = "cpu".to_string();
     let mut options = Options::default();
+    let mut verbose = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--device" => device = args.next().ok_or(USAGE)?,
             "--language" => options.language = Some(args.next().ok_or(USAGE)?),
             "--words" => options.word_times = true,
+            "--verbose" => verbose = true,
             _ if arg.starts_with("--") => return Err(USAGE.into()),
             _ => paths.push(PathBuf::from(arg)),
         }
@@ -111,6 +115,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let total = started.elapsed();
 
     println!("\nlanguage: {}\ntext: {}", out.language, out.text);
+    println!("dropped windows: {}", out.dropped_windows.len());
+    if verbose {
+        for d in &out.dropped_windows {
+            println!("[{:8.2} -> {:8.2}]", d.start, d.end);
+            for a in &d.attempts {
+                println!(
+                    "    t={} logprob {:.2}, compression {:.2}, no speech {:.2}: {:?}",
+                    a.temperature, a.avg_logprob, a.compression_ratio, a.no_speech_prob, a.text
+                );
+            }
+        }
+    }
     println!(
         "\naudio {:.1} s; weights {} MiB, working {} MiB (estimates)",
         out.duration,

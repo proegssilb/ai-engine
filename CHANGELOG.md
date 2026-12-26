@@ -10,6 +10,13 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
+- Speech to text: Whisper models from their safetensors repos, behind
+  OpenAI's `/v1/audio/transcriptions` and `/v1/audio/translations` (`json`,
+  `text`, `srt`, `vtt`, `verbose_json` with word and segment times,
+  `stream`). `pull hf.co/openai/whisper-large-v3-turbo` installs one, and
+  `add DIR` takes a model folder already on disk. They run in RAM, or whole
+  on one GPU. No speaker labels, `include`, `keywords` or `server_vad`.
+  `/api/show` lists the `audio` capability. See the README.
 - Embeddings (#54): Ollama `/api/embed` and `/api/embeddings`, and OpenAI
   `/v1/embeddings` (`float` or `base64`, `dimensions`), for causal embedding
   models with last-token pooling, such as Qwen3-Embedding, on the candle

@@ -37,6 +37,36 @@ fn plain_name(name: &str) -> bool {
         && !name.contains(['/', '\\', '\0', ':'])
 }
 
+/// What a model directory's weights are, from the safetensors headers alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Info {
+    /// Values over every tensor.
+    pub parameters: u64,
+    /// The type most of them are stored as (`F32`, `F16`, `BF16`).
+    pub dtype: String,
+}
+
+/// [`Info`] of the model in `dir`.
+pub fn info(dir: &Path) -> Result<Info> {
+    let weights = Weights::open(dir)?;
+    let mut parameters = 0u64;
+    let mut by_dtype: HashMap<&str, u64> = HashMap::new();
+    for e in weights.tensors.values() {
+        let n = e
+            .shape
+            .iter()
+            .fold(1u64, |n, &d| n.saturating_mul(d as u64));
+        parameters = parameters.saturating_add(n);
+        *by_dtype.entry(&e.dtype).or_default() += n;
+    }
+    let dtype = by_dtype
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+        .map(|(t, _)| t.to_string())
+        .unwrap_or_default();
+    Ok(Info { parameters, dtype })
+}
+
 impl Weights {
     pub fn open(dir: &Path) -> Result<Weights> {
         // tensor name -> shard, for a sharded model

@@ -812,26 +812,29 @@ async fn place(
     )
     .await?;
     let a = &v["anatomy"];
+    // a speech-to-text model is one piece, with no layers to show
+    let speech = a["speech"] == true;
     println!(
-        "{}  ({}, {} layers{})",
+        "{}  ({}, {})",
         v["model"].as_str().unwrap_or(""),
         a["architecture"].as_str().unwrap_or(""),
-        a["layers"],
-        if a["moe"].is_null() {
-            String::new()
+        if speech {
+            "speech to text".to_string()
+        } else if a["moe"].is_null() {
+            format!("{} layers", a["layers"])
         } else {
             format!(
-                ", {} experts, {} active",
-                a["moe"]["experts"], a["moe"]["experts_used"]
+                "{} layers, {} experts, {} active",
+                a["layers"], a["moe"]["experts"], a["moe"]["experts_used"]
             )
         }
     );
     println!(
         "placement: {}",
-        if v["intent"].is_null() {
-            "automatic (llama.cpp's fit)".to_string()
-        } else {
-            "saved intent".to_string()
+        match (v["intent"].is_null(), speech) {
+            (true, false) => "automatic (llama.cpp's fit)",
+            (true, true) => "automatic (in RAM)",
+            (false, _) => "saved intent",
         }
     );
     let loaded = &v["loaded"];
@@ -843,9 +846,12 @@ async fn place(
         return Ok(());
     }
     println!(
-        "loaded: {}, context {}, {}\n",
+        "loaded: {}{}, {}\n",
         loaded["description"].as_str().unwrap_or(""),
-        loaded["n_ctx"],
+        match speech {
+            true => String::new(),
+            false => format!(", context {}", loaded["n_ctx"]),
+        },
         match loaded["misplaced"].as_u64() {
             // automatic placement records where the load put things (the
             // loaded worker's mode, not the saved intent, which may be newer)

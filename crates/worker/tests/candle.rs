@@ -35,6 +35,7 @@ fn candle_intent(n_ctx: u64) -> Intent {
 
 fn config(model: std::path::PathBuf, intent: Intent) -> Config {
     Config {
+        bundle: None,
         reclaim: Default::default(),
         candle: Default::default(),
         model,

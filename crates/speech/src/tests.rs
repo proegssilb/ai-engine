@@ -1,10 +1,13 @@
 //! Against `fixtures/goldens/whisper` (tools/goldens/whisper_goldens.py):
 //! tensors from transformers, behaviour from openai-whisper.
 
+use crate::config::Config;
 use crate::decode::{Rng, Rules, apply_rules, pick};
+use crate::engine::working_bytes;
 use crate::mel::{Mel, filters};
-use crate::model::SelfCache;
+use crate::model::{ENCODES, SelfCache};
 use crate::timing::{self, Timing};
+use crate::tokenizer::Tokenizer;
 use crate::transcribe::{self, Decoded, Engine, FALLBACK, Plan, Window};
 use crate::*;
 use candle_core::{DType, Device, Tensor};
@@ -95,6 +98,29 @@ fn same_words(got: &[Word], want: &Value, probability: f32) {
             "{g:?} {w}"
         );
     }
+}
+
+/// openai-whisper's segments as we report them: those without text left out,
+/// the ids consecutive and no time past the audio's end.
+fn ours(want: &Value, samples: usize) -> Value {
+    let duration = samples as f64 / 16000.0;
+    let clamp = |v: &mut Value| {
+        for key in ["start", "end"] {
+            v[key] = number(&v[key]).min(duration).into();
+        }
+    };
+    let mut kept: Vec<Value> = want.as_array().unwrap().clone();
+    kept.retain(|s| !s["text"].as_str().unwrap().trim().is_empty());
+    for (id, s) in kept.iter_mut().enumerate() {
+        s["id"] = id.into();
+        clamp(s);
+        s["words"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .for_each(clamp);
+    }
+    kept.into()
 }
 
 /// `tolerance` covers the model's own numbers (average log probability, word
@@ -222,7 +248,8 @@ fn transcriptions_match_openai() {
             })
             .unwrap();
         assert_eq!(got.language, case["detected"].as_str().unwrap());
-        same_segments(&got.segments, &case["segments"], 1e-4);
+        let want = ours(&case["segments"], audio.len());
+        same_segments(&got.segments, &want, 1e-4);
         assert_eq!(got.text, case["text"].as_str().unwrap());
         assert_eq!(seen, got.segments);
     }
@@ -566,16 +593,19 @@ fn window_loop_matches_openai() {
             alignments: alignments.iter(),
         };
         let prompt = case["prompt"].as_str();
+        let samples = case["samples"].as_u64().unwrap() as usize;
         let plan = Plan {
             tokenizer: tok,
-            content_frames: case["samples"].as_u64().unwrap() as usize / 160,
+            duration: samples as f64 / 16000.0,
+            content_frames: samples / 160,
             window_frames: 200,
             temperatures: &FALLBACK,
             initial_prompt: prompt.map_or_else(Vec::new, |p| tok.encode(&format!(" {p}")).unwrap()),
             word_times: case["word_times"].as_bool().unwrap(),
         };
         let got = transcribe::run(&plan, &mut script, &|| false, &mut |_| {}).unwrap();
-        same_segments(&got.segments, &case["segments"], 1e-6);
+        same_segments(&got.segments, &ours(&case["segments"], samples), 1e-6);
+        assert!(got.dropped_windows.is_empty());
         assert_eq!(got.text, case["text"].as_str().unwrap());
         assert!(script.calls.next().is_none(), "a decoding is missing");
     }
@@ -786,5 +816,201 @@ fn memory_is_read_from_headers() {
         .sum();
     assert_eq!(m.weights_bytes, stored as u64);
     let half = Transcriber::memory(&fixtures(), true).unwrap();
-    assert!(half.weights_bytes < m.weights_bytes && m.working_bytes > half.working_bytes);
+    assert!(half.weights_bytes < m.weights_bytes);
+}
+
+/// Peaks seen with nvidia-smi, which also counts the CUDA context (about
+/// 300 MiB on a V100): the estimate covers the rest.
+#[test]
+fn memory_covers_measured_peaks() {
+    const MIB: u64 = 1 << 20;
+    // d_model, layers, heads; vocabulary, mel bins; weights as F16 and the
+    // measured peak, both in MiB
+    for (name, d, enc, dec, heads, vocab, bins, weights, measured) in [
+        ("turbo", 1280, 32, 4, 20, 51866, 128, 1542, 2460),
+        ("small", 768, 12, 12, 12, 51865, 80, 460, 1148),
+        ("base.en", 512, 6, 6, 8, 51864, 80, 137, 700),
+    ] {
+        let config = Config {
+            d_model: d,
+            encoder_layers: enc,
+            decoder_layers: dec,
+            encoder_heads: heads,
+            decoder_heads: heads,
+            encoder_ffn: 4 * d,
+            decoder_ffn: 4 * d,
+            mel_bins: bins,
+            audio_ctx: 1500,
+            text_ctx: 448,
+            vocab,
+        };
+        let need = weights * MIB + working_bytes(&config, DType::F16) + 300 * MIB;
+        assert!(need >= measured * MIB, "{name}: {} MiB", need / MIB);
+    }
+}
+
+// ---- where we differ from openai-whisper ----------------------------------
+
+/// Answers each decoding with the next of `answers`: its average log
+/// probability and tokens. Records the temperatures and prompts asked for.
+#[derive(Default)]
+struct Answers {
+    answers: std::collections::VecDeque<(f32, Vec<u32>)>,
+    asked: Vec<(usize, f32, Vec<u32>)>,
+}
+
+impl Engine for Answers {
+    fn decode(&mut self, window: Window, temperature: f32, prompt: &[u32]) -> Result<Decoded> {
+        self.asked.push((window.seek, temperature, prompt.to_vec()));
+        let (avg_logprob, tokens) = self.answers.pop_front().expect("one decoding too many");
+        Ok(Decoded {
+            tokens,
+            avg_logprob,
+            no_speech_prob: 0.1,
+        })
+    }
+
+    fn align(&mut self, _: Window, _: &[u32]) -> Result<Vec<Timing>> {
+        Ok(Vec::new())
+    }
+}
+
+/// `text` said from `from` to `to`, in steps of 0.02 s.
+fn said(tok: &Tokenizer, from: u32, text: &str, to: u32) -> Vec<u32> {
+    let mut out = vec![tok.timestamp_begin + from];
+    out.extend(tok.encode(text).unwrap());
+    out.push(tok.timestamp_begin + to);
+    out
+}
+
+/// Runs the window loop over windows of 2 s.
+fn scripted(
+    engine: &mut Answers,
+    tok: &Tokenizer,
+    samples: usize,
+    temperatures: &[f32],
+    prompt: &str,
+) -> transcribe::Output {
+    let plan = Plan {
+        tokenizer: tok,
+        content_frames: samples / 160,
+        window_frames: 200,
+        temperatures,
+        initial_prompt: tok.encode(prompt).unwrap(),
+        word_times: false,
+        duration: samples as f64 / 16000.0,
+    };
+    let out = transcribe::run(&plan, engine, &|| false, &mut |_| {}).unwrap();
+    assert!(engine.answers.is_empty(), "a decoding is missing");
+    out
+}
+
+#[test]
+fn an_exhausted_ladder_drops_the_window() {
+    let t = tiny();
+    let (_, tok) = t.parts();
+    let bad = said(tok, 0, " on", 50);
+    // likely enough, but repetitive
+    let looping = said(tok, 0, &" on".repeat(20), 50);
+    let good = said(tok, 0, " the word", 50);
+    for (logprob, tokens) in [(-4.0, &bad), (-0.2, &looping)] {
+        let mut engine = Answers::default();
+        for _ in FALLBACK {
+            engine.answers.push_back((logprob, tokens.clone()));
+        }
+        engine.answers.push_back((-0.2, good.clone()));
+        let out = scripted(&mut engine, tok, 64000, &FALLBACK, " the word");
+        assert_eq!(out.text, " the word");
+        assert_eq!(out.segments.len(), 1);
+        assert_eq!((out.segments[0].id, out.segments[0].seek), (0, 200));
+        let [dropped] = &out.dropped_windows[..] else {
+            panic!("{:?}", out.dropped_windows);
+        };
+        assert_eq!((dropped.start, dropped.end), (0.0, 2.0));
+        let temperatures: Vec<f32> = dropped.attempts.iter().map(|a| a.temperature).collect();
+        assert_eq!(temperatures, FALLBACK);
+        assert!(dropped.attempts.iter().all(|a| a.avg_logprob == logprob));
+        // the next window gets no prompt
+        assert!(!engine.asked[0].2.is_empty());
+        assert_eq!(engine.asked[6], (200, 0.0, Vec::new()));
+    }
+    // a temperature asked for alone is no ladder
+    let mut engine = Answers::default();
+    engine.answers.push_back((-4.0, bad));
+    let out = scripted(&mut engine, tok, 32000, &[0.7], "");
+    assert_eq!(out.text, " on");
+    assert!(out.dropped_windows.is_empty());
+}
+
+#[test]
+fn times_stay_inside_the_audio_and_empty_segments_are_left_out() {
+    let t = tiny();
+    let (_, tok) = t.parts();
+    let mut tokens = said(tok, 0, " on", 10);
+    tokens.extend(said(tok, 10, " ", 20));
+    tokens.extend(said(tok, 20, " the word", 90));
+    tokens.extend(said(tok, 95, " on", 99));
+    let mut engine = Answers::default();
+    engine.answers.push_back((-0.2, tokens));
+    // 1 s of audio
+    let out = scripted(&mut engine, tok, 16000, &FALLBACK, "");
+    let got: Vec<(usize, f64, f64, &str)> = out
+        .segments
+        .iter()
+        .map(|s| (s.id, s.start, s.end, s.text.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (0, 0.0, 0.2, " on"),
+            (1, 0.4, 1.0, " the word"),
+            (2, 1.0, 1.0, " on"),
+        ]
+    );
+    assert_eq!(out.text, " on the word on");
+}
+
+/// The result, and the windows encoded for it.
+fn counted(samples: &[f32], language: Option<&str>) -> (Transcript, usize) {
+    let t = tiny();
+    let options = Options {
+        language: language.map(str::to_string),
+        ..Options::default()
+    };
+    ENCODES.with(|n| n.set(0));
+    let out = t
+        .transcribe_at(samples, &options, &[0.0], &|| false, &mut |_| {})
+        .unwrap();
+    (out, ENCODES.with(std::cell::Cell::get))
+}
+
+#[test]
+fn silence_is_not_given_to_the_model() {
+    // -80 dBFS
+    for quiet in [0.0, 1e-4] {
+        let (out, encodes) = counted(&[quiet; 80000], None);
+        assert_eq!(encodes, 0);
+        assert_eq!(out.language, "en");
+        assert!(out.segments.is_empty() && out.dropped_windows.is_empty());
+    }
+    // a silent window, then sound: the language is heard in the second
+    let mut audio = vec![0.0; 32000];
+    audio.extend(signal(32000));
+    let (auto, encodes) = counted(&audio, None);
+    let (given, with_language) = counted(&audio, Some(auto.language));
+    assert_eq!(encodes, with_language);
+    assert_eq!(auto.segments, given.segments);
+    assert!(auto.segments.iter().all(|s| s.seek >= 200));
+}
+
+#[test]
+fn detection_shares_the_first_windows_encoding() {
+    // a full window, and a shorter one, which is padded differently
+    for (samples, extra) in [(32000, 0), (16000, 1)] {
+        let audio = signal(samples);
+        let (auto, encodes) = counted(&audio, None);
+        let (given, with_language) = counted(&audio, Some(auto.language));
+        assert_eq!(encodes, with_language + extra, "{samples} samples");
+        assert_eq!(auto.segments, given.segments);
+    }
 }

@@ -9,12 +9,14 @@ publish.workspace = true
 [dependencies]
 aie-constrain = { path = "../constrain" }
 aie-anatomy = { path = "../anatomy" }
+aie-audio = { path = "../audio" }
 aie-gguf = { path = "../gguf" }
 aie-plan = { path = "../plan" }
 aie-proto = { path = "../proto" }
+aie-speech = { path = "../speech" }
 aie-store = { path = "../store" }
 aie-worker = { path = "../worker" }
-axum = "0.8"
+axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
 futures-util = "0.3"
 aie-sys = { path = "../sys" }

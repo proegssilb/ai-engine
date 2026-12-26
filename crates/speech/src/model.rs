@@ -11,6 +11,12 @@ use rayon::prelude::*;
 
 const LN_EPS: f64 = 1e-5;
 
+#[cfg(test)]
+thread_local! {
+    /// Windows encoded on this thread.
+    pub(crate) static ENCODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Where a tensor comes from: the file, or (for planning) only its shape.
 trait Source {
     /// A weight in the model's compute type.
@@ -322,6 +328,8 @@ impl Model {
     /// `[1, audio_ctx, d_model]`.
     pub fn encode(&self, mel: Vec<f32>, cancelled: &dyn Fn() -> bool) -> Result<Tensor> {
         check(cancelled)?;
+        #[cfg(test)]
+        ENCODES.with(|n| n.set(n.get() + 1));
         let frames = 2 * self.cfg.audio_ctx;
         let x = Tensor::from_vec(mel, (1, self.cfg.mel_bins, frames), &self.device)?
             .to_dtype(self.dtype)?;

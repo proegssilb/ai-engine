@@ -19,6 +19,20 @@ use std::time::Instant;
 const MAX_INITIAL_TIMESTAMP: f64 = 1.0;
 /// Seconds between two timestamp tokens.
 const TIMESTAMP_STEP: f64 = 0.02;
+/// The mean square of a window at -70 dBFS RMS: below it there is nothing to
+/// hear, and the model is not run.
+const SILENCE_MEAN_SQUARE: f64 = 1e-7;
+
+/// Whether `window` of `samples` is digital silence or near it.
+fn is_silent(samples: &[f32], window: Window) -> bool {
+    let from = (window.seek * HOP).min(samples.len());
+    let to = ((window.seek + window.size) * HOP).min(samples.len());
+    let energy: f64 = samples[from..to]
+        .iter()
+        .map(|&s| f64::from(s).powi(2))
+        .sum();
+    energy <= SILENCE_MEAN_SQUARE * (to - from) as f64
+}
 
 /// What a model needs, for placement. Read from the configs and safetensors
 /// headers alone.
@@ -27,7 +41,8 @@ pub struct Memory {
     /// The loaded weights.
     pub weights_bytes: u64,
     /// The most one transcription adds while it runs, not counting the
-    /// spectrogram (400 bytes a second of audio for each mel bin).
+    /// spectrogram (400 bytes a second of audio for each mel bin) or a GPU's
+    /// driver context.
     pub working_bytes: u64,
 }
 
@@ -56,24 +71,45 @@ fn configs(dir: &Path) -> Result<(Config, Generation)> {
     Ok((cfg, generation))
 }
 
-fn working_bytes(c: &Config, dtype: DType) -> u64 {
+/// The temperatures to decode at, in turn.
+fn temperatures(asked: Option<f32>) -> Result<Vec<f32>> {
+    match asked {
+        Some(t) if t > 0.0 && t.is_finite() => Ok(vec![t]),
+        Some(t) if t != 0.0 => Err(Error::Request("temperature must be 0 or more".into())),
+        _ => Ok(FALLBACK.to_vec()),
+    }
+}
+
+/// An upper bound on the temporary and cached memory of one transcription,
+/// from the sizes of the buffers that are live together.
+pub(crate) fn working_bytes(c: &Config, dtype: DType) -> u64 {
     let size = dtype.size_in_bytes() as u64;
     let [d, audio, text, vocab] = [c.d_model, c.audio_ctx, c.text_ctx, c.vocab].map(|v| v as u64);
-    // the encoder's widest step: a layer's attention scores (F32, and again
-    // as weights) beside its queries, keys, values and feed-forward
-    let scores = 2 * 4 * c.encoder_heads as u64 * audio * audio;
+    // per attention score: the F32 scores and their softmax, and in a
+    // narrower type the weights cast from it while both are still held
+    let score = if size < 4 { 2 * 4 + size } else { 2 * 4 };
+    // the encoder's widest step: a layer's attention beside its queries,
+    // keys, values and feed-forward
+    let scores = c.encoder_heads as u64 * audio * audio;
     let states = size * audio * (8 * d + 2 * c.encoder_ffn as u64);
     let convolutions = size * 3 * d * 2 * audio * 2;
-    let encoder = (scores + states).max(convolutions);
+    let encoder = (score * scores + states).max(convolutions);
     // what stays while decoding: features and each layer's caches
     let caches = size * (audio * d + 2 * c.decoder_layers as u64 * d * (audio + text));
     // the prompt's pass, and a full forward with every layer's scores for
     // word times
-    let prompt = 2 * 4 * c.decoder_heads as u64 * text * text.max(audio)
+    let prompt = score * c.decoder_heads as u64 * text * text.max(audio)
         + size * text * (8 * d + 2 * c.decoder_ffn as u64);
     let alignment = 4 * c.decoder_layers as u64 * c.decoder_heads as u64 * text * audio;
-    let logits = (size + 4) * vocab * text;
-    encoder.max(prompt + alignment + logits) + caches
+    // on a GPU the product and its transposed copy, then F32; on the CPU the
+    // copy is F32 already
+    let logits = 8 * vocab * text;
+    // A GPU's pooled allocator (every type narrower than F32 is on one) keeps
+    // freed blocks, and the next buffer may not fit the holes: allow one more
+    // of the largest buffer, the encoder's F32 scores. The CUDA context is
+    // not part of this; whoever places the model accounts for it.
+    let slack = if size < 4 { 4 * scores } else { 0 };
+    encoder.max(prompt + alignment + logits) + caches + slack
 }
 
 impl Transcriber {
@@ -196,6 +232,31 @@ impl Transcriber {
         Ok(wanted)
     }
 
+    /// Whether this model can do what `options` ask, without any audio: the
+    /// [`Error::Request`]s of [`Transcriber::transcribe`] that don't depend
+    /// on the recording.
+    pub fn check(&self, options: &Options) -> Result<()> {
+        temperatures(options.temperature)?;
+        self.language(options)?;
+        self.prompt(options)?;
+        Ok(())
+    }
+
+    /// The prompt's tokens.
+    fn prompt(&self, options: &Options) -> Result<Vec<u32>> {
+        let Some(p) = &options.prompt else {
+            return Ok(Vec::new());
+        };
+        if self.tokenizer.sot_prev.is_none() {
+            return Err(Error::Request("this model takes no prompt".into()));
+        }
+        let ids = self.tokenizer.encode(&format!(" {}", timing::strip(p)))?;
+        if ids.iter().any(|&id| id >= self.tokenizer.eot) {
+            return Err(Error::Request("the prompt holds a special token".into()));
+        }
+        Ok(ids)
+    }
+
     /// The most likely language of the audio features.
     fn detect(&self, audio: &Tensor, cancelled: &dyn Fn() -> bool) -> Result<&'static str> {
         let model = &self.model;
@@ -229,13 +290,7 @@ impl Transcriber {
         cancelled: &dyn Fn() -> bool,
         on_segment: &mut dyn FnMut(&Segment),
     ) -> Result<Transcript> {
-        let temperatures: Vec<f32> = match opts.temperature {
-            Some(t) if t > 0.0 && t.is_finite() => vec![t],
-            Some(t) if t != 0.0 => {
-                return Err(Error::Request("temperature must be 0 or more".into()));
-            }
-            _ => FALLBACK.to_vec(),
-        };
+        let temperatures = temperatures(opts.temperature)?;
         self.transcribe_at(samples_16k, opts, &temperatures, cancelled, on_segment)
     }
 
@@ -254,19 +309,7 @@ impl Transcriber {
             ));
         }
         let requested = self.language(opts)?;
-        let initial_prompt = match &opts.prompt {
-            Some(p) => {
-                if self.tokenizer.sot_prev.is_none() {
-                    return Err(Error::Request("this model takes no prompt".into()));
-                }
-                let ids = self.tokenizer.encode(&format!(" {}", timing::strip(p)))?;
-                if ids.iter().any(|&id| id >= self.tokenizer.eot) {
-                    return Err(Error::Request("the prompt holds a special token".into()));
-                }
-                ids
-            }
-            None => Vec::new(),
-        };
+        let initial_prompt = self.prompt(opts)?;
         let cfg = &self.model.cfg;
         let window_frames = 2 * cfg.audio_ctx;
         // a window of silence after the audio, to slice from
@@ -280,6 +323,7 @@ impl Transcriber {
 
         let mut run = Run {
             transcriber: self,
+            samples,
             mel,
             window_frames,
             language: "en",
@@ -291,24 +335,10 @@ impl Transcriber {
         };
         run.language = match requested {
             Some(code) => code,
-            None => {
-                // the first window's frames as they are, silence after the
-                // end included (openai-whisper's `pad_or_trim` of the whole)
-                let whole = Window {
-                    seek: 0,
-                    size: window_frames,
-                };
-                let audio = run.encode(whole, run.mel.frames)?;
-                let started = Instant::now();
-                let language = self.detect(&audio, cancelled)?;
-                run.timings.decode += started.elapsed();
-                if content_frames >= window_frames {
-                    run.encoded = Some((whole, audio));
-                }
-                language
-            }
+            None => run.detect_language(content_frames)?,
         };
         let language = run.language;
+        let duration = samples.len() as f64 / SAMPLE_RATE as f64;
         let plan = Plan {
             tokenizer: &self.tokenizer,
             content_frames,
@@ -316,14 +346,16 @@ impl Transcriber {
             temperatures,
             initial_prompt,
             word_times: opts.word_times,
+            duration,
         };
         let out = transcribe::run(&plan, &mut run, cancelled, on_segment)?;
         Ok(Transcript {
             language,
-            duration: samples.len() as f64 / SAMPLE_RATE as f64,
+            duration,
             text: out.text,
             segments: out.segments,
             timings: run.timings,
+            dropped_windows: out.dropped_windows,
         })
     }
 
@@ -351,6 +383,7 @@ impl Transcriber {
 /// One transcription.
 struct Run<'a> {
     transcriber: &'a Transcriber,
+    samples: &'a [f32],
     mel: Mel,
     window_frames: usize,
     language: &'static str,
@@ -372,6 +405,31 @@ impl Run<'_> {
         Ok(audio)
     }
 
+    /// The language of the first window that is not silent; `"en"`, without
+    /// running the model, when there is none.
+    fn detect_language(&mut self, content_frames: usize) -> Result<&'static str> {
+        let size = self.window_frames;
+        let Some(seek) = (0..content_frames).step_by(size).find(|&seek| {
+            let size = size.min(content_frames - seek);
+            !is_silent(self.samples, Window { seek, size })
+        }) else {
+            return Ok("en");
+        };
+        // the window's frames as they are, silence after the end included
+        // (openai-whisper's `pad_or_trim` of the whole)
+        let whole = Window { seek, size };
+        let audio = self.encode(whole, self.mel.frames)?;
+        let started = Instant::now();
+        let language = self.transcriber.detect(&audio, self.cancelled)?;
+        self.timings.decode += started.elapsed();
+        // a full window is decoded from the same frames; a shorter one is
+        // decoded zero-padded, and so encoded again
+        if content_frames - seek >= size {
+            self.encoded = Some((whole, audio));
+        }
+        Ok(language)
+    }
+
     fn audio(&mut self, window: Window) -> Result<Tensor> {
         if let Some((w, audio)) = &self.encoded
             && *w == window
@@ -386,6 +444,10 @@ impl Run<'_> {
 }
 
 impl transcribe::Engine for Run<'_> {
+    fn silent(&self, window: Window) -> bool {
+        is_silent(self.samples, window)
+    }
+
     fn decode(&mut self, window: Window, temperature: f32, prompt: &[u32]) -> Result<Decoded> {
         let audio = self.audio(window)?;
         let started = Instant::now();

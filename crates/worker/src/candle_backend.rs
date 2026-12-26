@@ -21,7 +21,7 @@
 //! than being quietly ignored. Serving (`generate`, `tokenize`, `status`) is
 //! shared with llama.cpp: it only sees the [`aie_backend`] traits.
 
-use crate::{ChatMeta, Config, DryRun, Loaded, Placement, Serving, numa};
+use crate::{ChatMeta, Config, DryRun, Kind, Llm, Loaded, Placement, Serving, numa};
 use aie_anatomy::Subsystem;
 use aie_candle::Place;
 use aie_plan::Tier;
@@ -47,7 +47,7 @@ struct Prepared {
 }
 
 /// The NUMA node of each GPU (by index), where the machine says.
-fn gpu_nodes() -> Vec<u32> {
+pub(crate) fn gpu_nodes() -> Vec<u32> {
     let root = Path::new("/");
     aie_llama::devices()
         .iter()
@@ -182,7 +182,7 @@ fn read_hints(
 
 /// Refuse a placement that names GPUs (`named` is the highest GPU number + 1,
 /// 0 for none) in a build that cannot use them.
-fn gpu_support(named: u32, built_with_cuda: bool) -> Result<(), String> {
+pub(crate) fn gpu_support(named: u32, built_with_cuda: bool) -> Result<(), String> {
     if named > 0 && !built_with_cuda {
         return Err(format!(
             "this ai-engine was built without CUDA support, but the placement uses GPU {}: \
@@ -838,10 +838,18 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
         ..Default::default()
     };
     Ok(Loaded {
-        serving,
+        kind: Kind::Llm(std::sync::Arc::new(Llm {
+            serving,
+            candle: Some(model.clone()),
+            model,
+            chat,
+            vocab: Default::default(),
+            penalties_warned: std::sync::Once::new(),
+            think_close: Default::default(),
+            budget_warned: std::sync::Once::new(),
+            images,
+        })),
         in_flight: Default::default(),
-        candle: Some(model.clone()),
-        model,
         status,
         disk_ranges: Vec::new(),
         model_files: p.shards.iter().map(|s| s.path.clone()).collect(),
@@ -855,12 +863,6 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
             // as the dry run counts them
             compute: disk_scratch,
         },
-        chat,
-        vocab: Default::default(),
-        penalties_warned: std::sync::Once::new(),
-        think_close: Default::default(),
-        budget_warned: std::sync::Once::new(),
-        images,
     })
 }
 
@@ -1237,6 +1239,7 @@ mod tests {
             pin: Default::default(),
             candle: Default::default(),
             reclaim: Default::default(),
+            bundle: None,
         }
     }
 
@@ -1252,6 +1255,7 @@ mod tests {
             context: Default::default(),
             reclaim: Default::default(),
             candle: Default::default(),
+            bundle: None,
         };
         cfg.candle.model_name = "hf.co/o/r:Q4_K_M".into();
         let why = |cfg: &Config| no_vision(cfg, true).unwrap_or_default();
@@ -1312,18 +1316,22 @@ mod tests {
         let goldens = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/goldens");
         let mut loaded = load_candle(&tiny_config(goldens.join("tiny-qwen3.gguf"))).unwrap();
         // any special token stands for a picture's place
-        let pad = loaded.model.tokenize("<|im_start|>", true).unwrap()[0];
+        let crate::Kind::Llm(llm) = &mut loaded.kind else {
+            panic!("a language model");
+        };
+        let llm = std::sync::Arc::get_mut(llm).unwrap();
+        let pad = llm.model.tokenize("<|im_start|>", true).unwrap()[0];
         let source = "{% for m in messages %}{% for p in m.content %}\
             <|im_start|>{% endfor %}{% endfor %}";
-        loaded.chat.template = Ok(crate::chat::Template::new(source, "", "").unwrap().into());
-        loaded.chat.bos = None;
+        llm.chat.template = Ok(crate::chat::Template::new(source, "", "").unwrap().into());
+        llm.chat.bos = None;
         let (started, starts) = std::sync::mpsc::channel();
         let (fail, failing) = std::sync::mpsc::channel();
         let tower = Slow {
             started,
             fail: std::sync::Mutex::new(failing),
         };
-        loaded.images = crate::images::Images::new(std::sync::Arc::new(tower), pad);
+        llm.images = crate::images::Images::new(std::sync::Arc::new(tower), pad);
         let service = crate::Service(std::sync::Arc::new(loaded));
         // two pictures, files of one byte: 1 and 2
         let request = || {
