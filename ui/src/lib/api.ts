@@ -269,6 +269,33 @@ export interface ApplyResult {
   results: { model: string; ok: boolean; error?: string; misplaced?: number; warnings?: string[]; restored?: boolean }[]
 }
 
+/** One thing `/api/aie/verify` found about a file (aie_store::Finding). */
+export interface Finding {
+  problem: 'missing' | 'damaged' | 'extra'
+  file: string
+  detail: string
+  repaired: boolean
+  /** of a missing or damaged file; 0 for other findings */
+  size: number
+  /** bytes a repair has to download for it */
+  download: number
+  /** why it can't be downloaded, when it would have to be */
+  unavailable?: string
+  /** why a repair didn't work */
+  error?: string
+}
+
+/** What checking one installed model in one store found. */
+export interface VerifyReport {
+  model: string
+  store: string
+  quick: boolean
+  /** false when it couldn't be compared with its repo, so files may be missing that aren't listed */
+  complete: boolean
+  findings: Finding[]
+  notes: string[]
+}
+
 export class ApiError extends Error {}
 
 const KEY = 'aie-api-key'
@@ -331,27 +358,58 @@ export const api = {
   remove: (model: string) => call<unknown>('DELETE', '/api/delete', { model }),
 
   /** Pull with progress; resolves when done, rejects on error. */
-  async pull(model: string, progress: (status: string, done?: number, total?: number) => void) {
-    const r = await send('/api/pull', { method: 'POST', body: JSON.stringify({ model, stream: true }) })
-    if (!r.ok || !r.body) throw new ApiError(`HTTP ${r.status}`)
-    const reader = r.body.getReader()
-    const dec = new TextDecoder()
-    let buf = ''
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      buf += dec.decode(value, { stream: true })
-      let i
-      while ((i = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, i)
-        buf = buf.slice(i + 1)
-        if (!line.trim()) continue
-        const v = JSON.parse(line)
-        if (v.error) throw new ApiError(v.error)
-        progress(v.status, v.completed, v.total)
-      }
-    }
+  async pull(model: string, progress: Progress) {
+    await stream('/api/pull', { model, stream: true }, progress)
   },
+
+  /**
+   * Check an installed model's files, and with `repair` download what is
+   * missing or damaged. Resolves with one report per store that has it.
+   */
+  async verify(model: string, repair: boolean, progress: Progress): Promise<VerifyReport[]> {
+    const last = await stream('/api/aie/verify', { model, repair }, progress)
+    if (last?.status !== 'success' || !last.reports) throw new ApiError('the connection ended before the report')
+    return last.reports
+  },
+}
+
+type Progress = (status: string, done?: number, total?: number) => void
+
+interface StreamLine {
+  status: string
+  completed?: number
+  total?: number
+  error?: string
+  reports?: VerifyReport[]
+}
+
+/** POST to an endpoint that streams NDJSON progress; resolves with the last line. */
+async function stream(path: string, body: unknown, progress: Progress): Promise<StreamLine | undefined> {
+  const r = await send(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  if (!r.ok || !r.body) {
+    const v = await r.json().catch(() => null)
+    throw new ApiError(String(v?.error?.message ?? v?.error ?? `HTTP ${r.status}`))
+  }
+  const reader = r.body.getReader()
+  const dec = new TextDecoder()
+  let buf = ''
+  let last: StreamLine | undefined
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buf += dec.decode(value, { stream: true })
+    let i
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i)
+      buf = buf.slice(i + 1)
+      if (!line.trim()) continue
+      const v: StreamLine = JSON.parse(line)
+      if (v.error) throw new ApiError(v.error)
+      last = v
+      progress(v.status, v.completed, v.total)
+    }
+  }
+  return last
 }
 
 /** Nodes that can host a model (those with CPUs); several means the socket choice matters. */

@@ -10,6 +10,9 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
+- The web UI has "Verify files" on each installed model: progress, a report of
+  what is missing, damaged or extra with sizes, and a button to re-download
+  when there is something to download.
 - `ai-engine verify MODEL` (`POST /api/aie/verify`, needs an API key like
   other changes) checks an installed model: its files' sizes and hashes, and
   for a Hugging Face model the files of the commit it was pulled at, the

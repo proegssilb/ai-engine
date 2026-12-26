@@ -277,6 +277,9 @@ The API is `POST /api/aie/verify` with `{"model": ..., "repair": false,
 "quick": false}`; progress streams as for `/api/pull`, and the last line has
 the reports (`"stream": false` for just that).
 
+In the web UI, "Verify files" on a model's card does the same: it reports
+first, and offers a re-download button when there is something to download.
+
 ### A separate management address
 
 By default everything, the web UI included, is on one address (`listen`).
