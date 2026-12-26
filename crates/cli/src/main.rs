@@ -497,12 +497,7 @@ async fn progress_call(host: &str, path: &str, body: Value) -> Result<Value, Str
                 eprint!("{}", progress.finish());
                 return Err(e.as_str().unwrap_or("pull failed").to_string());
             }
-            let status = v["status"].as_str().unwrap_or("");
-            let counts = v
-                .get("total")
-                .and_then(|x| x.as_u64())
-                .zip(v.get("completed").and_then(|x| x.as_u64()));
-            eprint!("{}", progress.update(status, counts));
+            eprint!("{}", progress.event(&v));
             last = v;
         }
     }
@@ -557,6 +552,21 @@ impl PullProgress {
             percent(completed, total),
             human(total)
         )
+    }
+
+    /// What to print for one line of the stream. The line with verify's
+    /// reports only ends the file being shown: its "success" would read as a
+    /// result, and the report and exit code are that.
+    fn event(&mut self, v: &Value) -> String {
+        if v.get("reports").is_some() {
+            return self.end_file(true);
+        }
+        let status = v["status"].as_str().unwrap_or("");
+        let counts = v
+            .get("total")
+            .and_then(|x| x.as_u64())
+            .zip(v.get("completed").and_then(|x| x.as_u64()));
+        self.update(status, counts)
     }
 
     /// What to print for one update; `counts` is `(total, completed)` bytes.
@@ -1002,6 +1012,39 @@ mod tests {
             "repaired": false, "size": 0, "download": 0 });
         let (text, _) = verify_text(&report(json!([link]), json!([])));
         assert!(text.contains("To repair (nothing to download)"), "{text}");
+    }
+
+    #[test]
+    fn verify_progress_finishes_every_file_and_prints_no_status() {
+        let at = |status: &str, completed: u64| json!({ "status": status, "total": 100, "completed": completed });
+        // the last update of each file is left out, as when the daemon drops it
+        let events = [
+            at("checking M.gguf", 0),
+            at("downloading mmproj.gguf", 0),
+            json!({ "status": "success", "reports": [] }),
+        ];
+        let render = |tty| {
+            let mut p = PullProgress::new(tty);
+            let mut out: String = events.iter().map(|e| p.event(e)).collect();
+            out += &p.finish();
+            out
+        };
+        assert_eq!(
+            render(false),
+            "checking M.gguf:   0.0% of 0 MiB\n\
+             checking M.gguf: 100.0% of 0 MiB\n\
+             downloading mmproj.gguf:   0.0% of 0 MiB\n\
+             downloading mmproj.gguf: 100.0% of 0 MiB\n"
+        );
+        let tty = render(true);
+        assert!(!tty.contains("success"), "{tty:?}");
+        assert!(
+            tty.ends_with("mmproj.gguf: 100.0% of 0 MiB   \n"),
+            "{tty:?}"
+        );
+        // other streams still show their status
+        let mut p = PullProgress::new(false);
+        assert_eq!(p.event(&json!({ "status": "success" })), "success\n");
     }
 
     #[test]
