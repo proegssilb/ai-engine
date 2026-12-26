@@ -23,7 +23,7 @@ struct Cli {
     )]
     host: String,
     /// The daemon's management address, when it has one: `pull`, `add`,
-    /// `rm` and `place` go there instead of --host. For `serve`, where to
+    /// `verify`, `rm` and `place` go there instead of --host. For `serve`, where to
     /// put the web UI and model management (see README).
     #[arg(long, global = true, env = "AIE_MANAGEMENT_HOST")]
     management_host: Option<String>,
@@ -65,6 +65,18 @@ enum Cmd {
         /// Which store (disk) to put it in, by root path; default the first.
         #[arg(long)]
         store: Option<String>,
+    },
+    /// Check an installed model's files. A hf.co model is compared with
+    /// its repo at the commit it was pulled at. Only reports, unless
+    /// --repair is given.
+    Verify {
+        model: String,
+        /// Download missing and damaged files again, from the same commit.
+        #[arg(long)]
+        repair: bool,
+        /// Check file sizes only, not their content (SHA-256).
+        #[arg(long)]
+        quick: bool,
     },
     /// List downloaded models.
     #[command(alias = "ls")]
@@ -174,7 +186,7 @@ fn main() {
             }
             Cmd::Pull { model, store } => {
                 let body = json!({ "model": model, "stream": true, "store": store });
-                progress_call(&mgmt, "/api/pull", body).await
+                progress_call(&mgmt, "/api/pull", body).await.map(drop)
             }
             Cmd::Add {
                 path,
@@ -183,6 +195,11 @@ fn main() {
                 copy,
                 store,
             } => add(&mgmt, &path, vision.as_deref(), name, copy, store).await,
+            Cmd::Verify {
+                model,
+                repair,
+                quick,
+            } => verify(&mgmt, &model, repair, quick).await,
             Cmd::List => list(&cli.host).await,
             Cmd::Rm { model } => {
                 call(
@@ -349,12 +366,64 @@ async fn add(
     let name = name.unwrap_or_else(|| default_add_name(&abs));
     let body = json!({ "path": abs, "vision": vision, "name": name, "copy": copy,
         "store": store, "stream": true });
-    progress_call(host, "/api/aie/add", body).await
+    progress_call(host, "/api/aie/add", body).await.map(drop)
+}
+
+async fn verify(host: &str, model: &str, repair: bool, quick: bool) -> Result<(), String> {
+    let body = json!({ "model": model, "repair": repair, "quick": quick, "stream": true });
+    let last = progress_call(host, "/api/aie/verify", body).await?;
+    let (text, ok) = verify_text(&last["reports"]);
+    print!("{text}");
+    if ok {
+        Ok(())
+    } else if repair {
+        Err("problems remain".into())
+    } else {
+        Err("problems found (--repair downloads missing and damaged files)".into())
+    }
+}
+
+/// The reports of `/api/aie/verify` as text, and whether all is well.
+fn verify_text(reports: &Value) -> (String, bool) {
+    let mut out = String::new();
+    let mut all_ok = reports.as_array().is_some_and(|r| !r.is_empty());
+    for r in reports.as_array().into_iter().flatten() {
+        let s = |v: &Value| v.as_str().unwrap_or("").to_string();
+        out += &format!("{} in {}\n", s(&r["model"]), s(&r["store"]));
+        for n in r["notes"].as_array().into_iter().flatten() {
+            out += &format!("  note: {}\n", s(n));
+        }
+        let mut ok = r["complete"] == true;
+        for f in r["findings"].as_array().into_iter().flatten() {
+            let repaired = f["repaired"] == true;
+            ok &= repaired || f["problem"] == "extra";
+            out += &format!(
+                "  {}: {} ({}){}\n",
+                s(&f["problem"]),
+                s(&f["file"]),
+                s(&f["detail"]),
+                match f["error"].as_str() {
+                    Some(e) => format!(", not repaired: {e}"),
+                    None if repaired => ", repaired".into(),
+                    None => String::new(),
+                }
+            );
+        }
+        if ok {
+            out += if r["quick"] == true {
+                "  ok (sizes only)\n"
+            } else {
+                "  ok\n"
+            };
+        }
+        all_ok &= ok;
+    }
+    (out, all_ok)
 }
 
 /// POST `body` to an endpoint that streams `/api/pull`-style progress, and
 /// show the progress on stderr.
-async fn progress_call(host: &str, path: &str, body: Value) -> Result<(), String> {
+async fn progress_call(host: &str, path: &str, body: Value) -> Result<Value, String> {
     let mut resp = client()
         .post(url(host, path))
         .json(&body)
@@ -371,6 +440,7 @@ async fn progress_call(host: &str, path: &str, body: Value) -> Result<(), String
     }
     let mut buf = Vec::new();
     let mut progress = PullProgress::new(std::io::stderr().is_terminal());
+    let mut last = Value::Null;
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
         buf.extend_from_slice(&chunk);
         while let Some(i) = buf.iter().position(|&b| b == b'\n') {
@@ -388,10 +458,11 @@ async fn progress_call(host: &str, path: &str, body: Value) -> Result<(), String
                 .and_then(|x| x.as_u64())
                 .zip(v.get("completed").and_then(|x| x.as_u64()));
             eprint!("{}", progress.update(status, counts));
+            last = v;
         }
     }
     eprint!("{}", progress.finish());
-    Ok(())
+    Ok(last)
 }
 
 /// Renders `/api/pull`'s progress for stderr. On a terminal, one line redrawn

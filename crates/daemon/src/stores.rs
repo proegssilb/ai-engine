@@ -22,6 +22,10 @@ impl Stores {
         self.0.iter().map(|s| s.root())
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = &Store> {
+        self.0.iter()
+    }
+
     /// The store to pull into: by root path, or the first (default).
     pub fn pick(&self, root: Option<&str>) -> Result<&Store, String> {
         match root {

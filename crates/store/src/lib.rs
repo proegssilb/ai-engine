@@ -21,9 +21,11 @@
 pub mod hf;
 pub mod oci;
 mod reference;
+mod verify;
 
 pub use oci::OciRef;
 pub use reference::{HfRef, LocalRef, ModelRef, ParseError};
+pub use verify::{Finding, Problem, Report, VerifyOptions};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
