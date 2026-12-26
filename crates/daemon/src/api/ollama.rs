@@ -614,8 +614,13 @@ pub struct ModelReq {
     #[serde(alias = "name")]
     model: String,
     stream: Option<bool>,
-    /// Pull only: which store (disk) to put it in, by root path; default the first.
+    /// Pull only: which store (disk) to put it in, by root path; default the
+    /// one that has the model, else the first.
     store: Option<String>,
+    /// Pull only: replace an installed hf.co model's weights with the repo's
+    /// current ones.
+    #[serde(default)]
+    update: bool,
 }
 
 pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, ApiError> {
@@ -675,7 +680,8 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
     st.0.stores
         .pick(r.store.as_deref())
         .map_err(ApiError::bad_request)?;
-    let store = r.store.clone();
+    let mut store = r.store.clone();
+    let update = r.update;
     let (tx, rx) = tokio::sync::mpsc::channel::<Value>(256);
     let d = st.0.clone();
     tokio::spawn(async move {
@@ -689,6 +695,17 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
                 let _ = tx2.try_send(json!({ "status": format!("pulling {}", p.file), "digest": p.file, "total": p.total, "completed": p.done }));
             }
         };
+        // a model installed in another store than the first stays there
+        if store.is_none()
+            && let Ok(Some(root)) = d.stores.holder(&target)
+        {
+            store = Some(root.display().to_string());
+        }
+        let tx3 = tx.clone();
+        let mut note = |n: String| {
+            eprintln!("{n}");
+            let _ = tx3.try_send(json!({ "status": n }));
+        };
         // to see afterwards what the pull changed
         let before = d.stores.list().unwrap_or_default();
         let result = match &target {
@@ -696,7 +713,7 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
                 d.stores
                     .pick(store.as_deref())
                     .expect("store checked before the pull started")
-                    .pull(&d.hub, h, &mut progress)
+                    .pull_hf(&d.hub, h, update, &mut progress, &mut note)
                     .await
             }
             ModelRef::Oci(o) => {

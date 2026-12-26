@@ -273,19 +273,62 @@ impl Store {
         self.root.join("models").join(ns).join(tag)
     }
 
-    /// Resolve a reference against the Hub and download what's missing.
+    /// [`Store::pull_hf`] without `update`, its notes logged.
     pub async fn pull(
         &self,
         hub: &hf::Hub,
         r: &HfRef,
         progress: &mut (dyn FnMut(Progress) + Send),
     ) -> Result<Model, Error> {
-        let revision = hub.revision(&r.repo, "main").await?;
-        let files = hub.files(&r.repo, &revision).await?;
+        self.pull_hf(hub, r, false, progress, &mut |n| eprintln!("{n}"))
+            .await
+    }
+
+    /// Resolve a reference against the Hub and download what's missing.
+    ///
+    /// A model already in the store keeps its weights: what it lacks is
+    /// fetched at the commit it was pulled at, and `note` is told if the
+    /// repo has other weights now. With `update`, or for a model not yet
+    /// here, the repo's current revision is pulled.
+    pub async fn pull_hf(
+        &self,
+        hub: &hf::Hub,
+        r: &HfRef,
+        update: bool,
+        progress: &mut (dyn FnMut(Progress) + Send),
+        note: &mut (dyn FnMut(String) + Send),
+    ) -> Result<Model, Error> {
+        // without a tag, the current files say which one is meant
+        let latest = match r.tag {
+            Some(_) if !update => None,
+            _ => Some(latest(hub, &r.repo).await?),
+        };
         // the tag the files are chosen by is the one they're stored under,
         // so it is never empty (an empty one would name the repo's folder,
         // which holds every other tag)
-        let tag = hf::pick_tag(&files, r.tag.as_deref())?;
+        let tag = match &latest {
+            Some((_, files)) => hf::pick_tag(files, r.tag.as_deref())?,
+            None => r.tag.clone().expect("listed above when there is no tag"),
+        };
+        if !update {
+            let ns = PathBuf::from("hf.co").join(&r.repo);
+            let mp = self.manifest_path(&ns, &tag.to_ascii_uppercase());
+            if mp.exists() {
+                // an unreadable one is an error: pulling over it could swap
+                // the weights
+                let m = serde_json::from_slice(&std::fs::read(&mp)?).map_err(|e| {
+                    Error::Manifest(format!(
+                        "{}: {e} (pull with --update to replace it)",
+                        mp.display()
+                    ))
+                })?;
+                return self.complete(hub, &r.repo, m, latest, progress, note).await;
+            }
+        }
+        let (revision, files) = match latest {
+            Some(l) => l,
+            None => self::latest(hub, &r.repo).await?,
+        };
         let chosen = hf::select(&files, Some(&tag))?;
 
         let mut entries = Vec::new();
@@ -303,24 +346,10 @@ impl Store {
 
         // Optional: one that can't be verified doesn't stop the pull. One
         // that fails to download does, and the next pull resumes it.
-        let vision = hf::select_vision(&files).unwrap_or_else(|e| {
-            eprintln!("{r}: ignoring the vision file: {e}");
-            None
-        });
-        let vision = match vision {
-            Some(f) => {
-                let sha = f.sha256.clone().expect("select_vision() requires hashes");
-                let url = hub.file_url(&r.repo, &revision, &f.path);
-                self.fetch(&|u| hub.get(u), &url, &f.path, &sha, f.size, progress)
-                    .await?;
-                Some(FileEntry {
-                    path: f.path.clone(),
-                    sha256: sha,
-                    size: f.size,
-                })
-            }
-            None => None,
-        };
+        let vision = vision_in(&files, &r.to_string(), note);
+        if let Some(v) = &vision {
+            self.fetch_hf(hub, &r.repo, &revision, v, progress).await?;
+        }
 
         let manifest = Manifest {
             schema: 1,
@@ -343,6 +372,106 @@ impl Store {
                 .unwrap_or(0),
         };
         self.commit(&manifest)
+    }
+
+    /// Fetch what an installed Hugging Face model lacks, leaving its weights
+    /// and the commit they're recorded at as they are.
+    async fn complete(
+        &self,
+        hub: &hf::Hub,
+        repo: &str,
+        mut m: Manifest,
+        latest: Option<(String, Vec<hf::RepoFile>)>,
+        progress: &mut (dyn FnMut(Progress) + Send),
+        note: &mut (dyn FnMut(String) + Send),
+    ) -> Result<Model, Error> {
+        let Source::Hf { tag, revision, .. } = m.source.clone() else {
+            return Err(Error::Manifest(format!(
+                "{}: not a Hugging Face model",
+                m.name
+            )));
+        };
+        for f in &m.files {
+            self.fetch_hf(hub, repo, &revision, f, progress).await?;
+        }
+        // Only to report a change, and to find a vision file the pinned
+        // commit lacks: not being able to look doesn't stop the pull.
+        let latest = match latest {
+            Some(l) => Some(l),
+            None => match self::latest(hub, repo).await {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    note(format!(
+                        "{}: couldn't check the repo for changes: {e}",
+                        m.name
+                    ));
+                    None
+                }
+            },
+        };
+        let newer = latest.filter(|(sha, _)| *sha != revision);
+        if let Some((sha, files)) = &newer {
+            let installed = m.files.iter().map(|f| &f.sha256);
+            let same = hf::select(files, Some(&tag))
+                .is_ok_and(|c| c.iter().filter_map(|f| f.sha256.as_ref()).eq(installed));
+            if !same {
+                note(format!(
+                    "{}: the repo's weights have changed (now at {sha}); keeping the installed ones, from {revision}. Pull with --update to replace them",
+                    m.name
+                ));
+            }
+        }
+        match &m.vision {
+            // the one it had, gone from the store
+            Some(v) => match self.fetch_hf(hub, repo, &revision, v, progress).await {
+                Err(Error::NotFound(u)) => {
+                    let Some((sha, _)) = &newer else {
+                        return Err(Error::NotFound(u));
+                    };
+                    // the hash is still checked
+                    self.fetch_hf(hub, repo, sha, v, progress).await?;
+                }
+                other => other?,
+            },
+            None => {
+                let pinned = match hub.files(repo, &revision).await {
+                    Ok(files) => vision_in(&files, &m.name, note),
+                    // the repo's history was rewritten
+                    Err(Error::NotFound(_)) => None,
+                    Err(e) => return Err(e),
+                };
+                let found = match pinned {
+                    Some(v) => Some((v, revision.clone())),
+                    None => newer.as_ref().and_then(|(sha, files)| {
+                        let v = vision_in(files, &m.name, note)?;
+                        note(format!(
+                            "{}: no vision file at {revision}; taking the one at {sha}",
+                            m.name
+                        ));
+                        Some((v, sha.clone()))
+                    }),
+                };
+                if let Some((v, sha)) = found {
+                    self.fetch_hf(hub, repo, &sha, &v, progress).await?;
+                    m.vision = Some(v);
+                }
+            }
+        }
+        self.commit(&m)
+    }
+
+    /// Download one of a repo's files at a commit, unless present.
+    async fn fetch_hf(
+        &self,
+        hub: &hf::Hub,
+        repo: &str,
+        revision: &str,
+        f: &FileEntry,
+        progress: &mut (dyn FnMut(Progress) + Send),
+    ) -> Result<(), Error> {
+        let url = hub.file_url(repo, revision, &f.path);
+        self.fetch(&|u| hub.get(u), &url, &f.path, &f.sha256, f.size, progress)
+            .await
     }
 
     /// Resolve a registry reference and download its GGUF layers.
@@ -997,6 +1126,31 @@ impl Store {
         }
         Ok(freed)
     }
+}
+
+/// The commit `main` points to, and its files.
+async fn latest(hub: &hf::Hub, repo: &str) -> Result<(String, Vec<hf::RepoFile>), Error> {
+    let revision = hub.revision(repo, "main").await?;
+    let files = hub.files(repo, &revision).await?;
+    Ok((revision, files))
+}
+
+/// The vision file to store from a repo's files. It is optional: one that
+/// can't be verified is left out.
+fn vision_in(
+    files: &[hf::RepoFile],
+    name: &str,
+    note: &mut (dyn FnMut(String) + Send),
+) -> Option<FileEntry> {
+    let f = hf::select_vision(files).unwrap_or_else(|e| {
+        note(format!("{name}: ignoring the vision file: {e}"));
+        None
+    })?;
+    Some(FileEntry {
+        path: f.path.clone(),
+        sha256: f.sha256.clone().expect("select_vision() requires hashes"),
+        size: f.size,
+    })
 }
 
 /// The vision file's name in the model's folder: its own, unless a weights

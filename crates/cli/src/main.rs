@@ -39,8 +39,13 @@ enum Cmd {
     /// address, and AIE_HOST keeps only inference.
     Serve,
     /// Download a model: hf.co/OWNER/REPO[:TAG] or REGISTRY/REPO[:TAG].
+    /// Pulling an installed hf.co model again keeps its weights and fetches
+    /// only what is missing, such as a vision file.
     Pull {
         model: String,
+        /// Replace an installed hf.co model with the repo's current files.
+        #[arg(long)]
+        update: bool,
         /// Which store (disk) to put it in, by root path; default the first.
         #[arg(long)]
         store: Option<String>,
@@ -172,8 +177,13 @@ fn main() {
                     .map_err(|e| format!("{}: {e}", config.display()))?;
                 aie_worker::run(cfg, &socket).await
             }
-            Cmd::Pull { model, store } => {
-                let body = json!({ "model": model, "stream": true, "store": store });
+            Cmd::Pull {
+                model,
+                update,
+                store,
+            } => {
+                let body =
+                    json!({ "model": model, "stream": true, "update": update, "store": store });
                 progress_call(&mgmt, "/api/pull", body).await
             }
             Cmd::Add {
