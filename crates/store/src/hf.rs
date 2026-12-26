@@ -1,4 +1,5 @@
-//! Hugging Face: resolve a repo and tag to the GGUF files to download.
+//! Hugging Face: list a repo, and resolve a tag to the GGUF files to
+//! download. (Safetensors bundles are chosen in `bundle.rs`.)
 
 use crate::Error;
 use serde::Deserialize;
@@ -10,6 +11,9 @@ pub struct RepoFile {
     pub size: u64,
     /// SHA-256 of the content, from Git LFS. `None` for small non-LFS files.
     pub sha256: Option<String>,
+    /// The git blob id: of the content itself for a file not stored with
+    /// LFS, else of its LFS pointer.
+    pub oid: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -23,6 +27,7 @@ struct TreeEntry {
     kind: String,
     path: String,
     size: u64,
+    oid: Option<String>,
     lfs: Option<Lfs>,
 }
 
@@ -95,6 +100,7 @@ impl Hub {
                         path: e.path,
                         size: e.size,
                         sha256: e.lfs.map(|l| l.oid),
+                        oid: e.oid,
                     }),
             );
             match next {
@@ -166,7 +172,7 @@ fn strip_split(stem: &str) -> Option<(&str, u32, u32)> {
     Some((name, idx.parse().ok()?, of.parse().ok()?))
 }
 
-fn is_model_gguf(path: &str) -> bool {
+pub(crate) fn is_model_gguf(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     name.ends_with(".gguf") && !name.starts_with("mmproj") && !name.contains("-mmproj")
 }
@@ -315,6 +321,7 @@ mod tests {
             path: path.into(),
             size: 1,
             sha256: Some("00".repeat(32)),
+            oid: None,
         }
     }
 

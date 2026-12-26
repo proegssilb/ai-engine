@@ -45,13 +45,15 @@ enum Cmd {
         #[arg(long)]
         store: Option<String>,
     },
-    /// Add a GGUF file that's already on this machine to the store, as
-    /// local/NAME[:TAG]. A split model is added from its first part
-    /// (NAME-00001-of-0000N.gguf), the other parts with it. The file is
-    /// hard-linked into the store when it's on the store's disk, else copied.
+    /// Add a model that's already on this machine to the store, as
+    /// local/NAME[:TAG]: a GGUF file, or a folder with a safetensors model
+    /// (config.json and weights). A split GGUF is added from its first part
+    /// (NAME-00001-of-0000N.gguf), the other parts with it. Files are
+    /// hard-linked into the store when they're on the store's disk, else
+    /// copied.
     Add {
         path: PathBuf,
-        /// NAME or NAME:TAG (default: the file name, tag latest).
+        /// NAME or NAME:TAG (default: the file or folder name, tag latest).
         #[arg(long)]
         name: Option<String>,
         /// The model's vision file (mmproj GGUF), for image input. Without
@@ -310,7 +312,7 @@ fn human(b: u64) -> String {
     }
 }
 
-/// The name `add` gives a file when none is given: its file name without
+/// The name `add` gives a file or folder when none is given: its name without
 /// `.gguf` and a split part's `-0000N-of-0000M`, with anything a model name
 /// can't hold replaced by `-`.
 fn default_add_name(path: &std::path::Path) -> String {
@@ -357,8 +359,8 @@ async fn add(
     // through symlinks, so a split model's other parts are found beside the
     // path as given.
     let abs = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !abs.is_file() {
-        return Err(format!("{}: not a file", path.display()));
+    if !abs.is_file() && !abs.is_dir() {
+        return Err(format!("{}: not a file or folder", path.display()));
     }
     let vision = vision
         .map(|v| std::path::absolute(v).map_err(|e| format!("{}: {e}", v.display())))
@@ -1071,6 +1073,7 @@ mod tests {
         assert_eq!(n("/ollama/blobs/sha256-0123abcd"), "sha256-0123abcd");
         assert_eq!(n("/m/my model (v2).gguf"), "my-model--v2-");
         assert_eq!(n("/m/.gguf"), "model");
+        assert_eq!(n("/m/whisper-small/"), "whisper-small");
     }
 
     #[test]

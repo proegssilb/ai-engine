@@ -1337,6 +1337,8 @@ mod tests {
                 files: Vec::new(),
                 pulled_at: 0,
                 params: Default::default(),
+                format: Default::default(),
+                architecture: None,
                 vision: vision.map(|sha| aie_store::FileEntry {
                     path: "mmproj.gguf".into(),
                     sha256: sha.into(),
