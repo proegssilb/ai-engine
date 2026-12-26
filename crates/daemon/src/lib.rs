@@ -43,6 +43,8 @@ pub struct Daemon {
     pub memory: memory::Sampler,
     /// One pull at a time (the store serialises per blob).
     pub pulling: tokio::sync::Mutex<()>,
+    /// A verify holds `pulling`.
+    pub verifying: std::sync::atomic::AtomicBool,
     /// Each model's own sampling defaults.
     pub defaults: sampling::Cache,
     /// Which models are embedding models.
@@ -168,6 +170,7 @@ impl Daemon {
             stores,
             hub,
             pulling: tokio::sync::Mutex::new(()),
+            verifying: Default::default(),
             defaults: Default::default(),
             embedders: Default::default(),
         }))

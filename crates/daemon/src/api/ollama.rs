@@ -15,6 +15,7 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 /// The ollama release whose API shapes this compatibility layer follows.
@@ -862,6 +863,155 @@ pub async fn add(st: State, Body(r): Body<AddReq>) -> Result<Response, ApiError>
     }
 }
 
+#[derive(Deserialize)]
+pub struct VerifyReq {
+    #[serde(alias = "name")]
+    model: String,
+    /// Download what is missing or damaged; otherwise only report.
+    #[serde(default)]
+    repair: bool,
+    /// Check file sizes only, not their content.
+    #[serde(default)]
+    quick: bool,
+    stream: Option<bool>,
+}
+
+/// The models `target` names: itself, or for a tagless hf.co reference the
+/// only installed tag, or Q4_K_M among several (as requests resolve it).
+/// Incomplete models count.
+fn installed(stores: &crate::stores::Stores, target: ModelRef) -> Result<ModelRef, String> {
+    let ModelRef::Hf(mut h) = target else {
+        return Ok(target);
+    };
+    if h.tag.is_none() {
+        let mut tags = Vec::new();
+        for s in stores.iter() {
+            tags.extend(s.hf_tags(&h.repo).map_err(|e| e.to_string())?);
+        }
+        tags.sort();
+        tags.dedup();
+        h.tag = match tags.len() {
+            1 => tags.pop(),
+            _ if tags.iter().any(|t| t == "Q4_K_M") => Some("Q4_K_M".into()),
+            0 => None,
+            _ => {
+                return Err(format!(
+                    "{h} is ambiguous; installed tags: {}",
+                    tags.join(", ")
+                ));
+            }
+        };
+    }
+    Ok(ModelRef::Hf(h))
+}
+
+/// Marks the holder of the `pulling` lock as a verify, for those refused.
+struct Verifying<'a>(&'a AtomicBool);
+
+impl<'a> Verifying<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Verifying(flag)
+    }
+}
+
+impl Drop for Verifying<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Check the model in every store that has it.
+async fn verify_all(
+    d: &crate::Daemon,
+    target: ModelRef,
+    name: &str,
+    opts: aie_store::VerifyOptions,
+    progress: &mut (dyn FnMut(aie_store::Progress) + Send),
+) -> Result<Vec<aie_store::Report>, String> {
+    let target = installed(&d.stores, target)?;
+    let mut reports = Vec::new();
+    for s in d.stores.iter() {
+        if s.manifest(&target).map_err(|e| e.to_string())?.is_some() {
+            let r = s.verify(&d.hub, &target, opts, progress).await;
+            reports.push(r.map_err(|e| e.to_string())?);
+        }
+    }
+    if reports.is_empty() {
+        return Err(format!("{name} isn't installed"));
+    }
+    Ok(reports)
+}
+
+/// POST /api/aie/verify: check an installed model's files, and with `repair`
+/// download the missing and damaged ones, streaming progress like /api/pull.
+/// The last line carries the reports.
+pub async fn verify(st: State, Body(r): Body<VerifyReq>) -> Result<Response, ApiError> {
+    let target = ModelRef::parse(&r.model).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    if matches!(target, ModelRef::Local(_)) {
+        return Err(ApiError::bad_request(
+            "a file served by path isn't installed; there is nothing to verify it against",
+        ));
+    }
+    let opts = aie_store::VerifyOptions {
+        repair: r.repair,
+        quick: r.quick,
+    };
+    let (tx, rx) = tokio::sync::mpsc::channel::<Value>(256);
+    let d = st.0.clone();
+    tokio::spawn(async move {
+        // as a pull: no other change to the stores meanwhile
+        let _one = d.pulling.lock().await;
+        let _verifying = Verifying::new(&d.verifying);
+        let tx2 = tx.clone();
+        let mut last = std::time::Instant::now() - Duration::from_secs(1);
+        let mut shown = String::new();
+        let mut progress = |p: aie_store::Progress| {
+            let doing = if p.downloading {
+                "downloading"
+            } else {
+                "checking"
+            };
+            let status = format!("{doing} {}", p.file);
+            // a new file or step is shown at once
+            if status != shown || p.done == p.total || last.elapsed() > Duration::from_millis(250) {
+                last = std::time::Instant::now();
+                shown.clone_from(&status);
+                let _ = tx2
+                    .try_send(json!({ "status": status, "total": p.total, "completed": p.done }));
+            }
+        };
+        let _ = match verify_all(&d, target, &r.model, opts, &mut progress).await {
+            Ok(reports) => {
+                // a loaded copy still has the old files: as after a pull,
+                // only an idle one is unloaded
+                for r in &reports {
+                    if r.findings.iter().any(|f| f.repaired) {
+                        for w in d.workers.copies(&r.model).await {
+                            d.workers.unload_if_idle(&w).await;
+                        }
+                    }
+                }
+                tx.send(json!({ "status": "success", "reports": reports }))
+                    .await
+            }
+            Err(e) => tx.send(json!({ "error": e })).await,
+        };
+    });
+    let events = tokio_stream::wrappers::ReceiverStream::new(rx);
+    if r.stream.unwrap_or(true) {
+        return Ok(ndjson(events));
+    }
+    let all: Vec<Value> = events.collect().await;
+    match all.last() {
+        Some(v) if v.get("error").is_some() => Err(ApiError::bad_request(
+            v["error"].as_str().unwrap_or("").to_string(),
+        )),
+        Some(v) => Ok(Json(v.clone()).into_response()),
+        None => Err(ApiError::internal("verify ended without a result")),
+    }
+}
+
 pub async fn delete(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiError> {
     // Not while a pull or add is between placing blobs and committing its
     // manifest: removal's garbage collection would take those blobs. Taken
@@ -869,7 +1019,11 @@ pub async fn delete(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiE
     // pull can take many minutes, so say so rather than wait behind it.
     let Ok(_one) = st.0.pulling.try_lock() else {
         return Err(ApiError::conflict(
-            "a pull or add is in progress; try again when it has finished",
+            if st.0.verifying.load(Ordering::SeqCst) {
+                "a verify is in progress; try again when it has finished"
+            } else {
+                "a pull or add is in progress; try again when it has finished"
+            },
         ));
     };
     let res = st.0.resolve(&r.model)?;
@@ -1047,6 +1201,125 @@ mod tests {
             (Some(1.0), Some(0.5), Some(1.3))
         );
         assert_eq!((s.repeat_last_n, s.windowed), (Some(128), true));
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test]
+    async fn a_delete_is_locked_out_while_a_model_is_verified() {
+        use axum::routing::get;
+        let asked = std::sync::Arc::new(tokio::sync::Notify::new());
+        let answer = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (a, b) = (asked.clone(), answer.clone());
+        // a Hub that holds the listing until told to answer
+        let app = axum::Router::new().route(
+            "/api/models/o/r/tree/abc",
+            get(move || async move {
+                a.notify_one();
+                b.notified().await;
+                axum::http::StatusCode::NOT_FOUND
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+        let home = std::env::temp_dir().join(format!("aie-ollama-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let mut d = crate::Daemon::new(crate::Config::new(home.clone())).unwrap();
+        std::sync::Arc::get_mut(&mut d).unwrap().hub = aie_store::hf::Hub::new(base, None).unwrap();
+        let root = d.stores.roots().next().unwrap().to_path_buf();
+        let manifests = root.join("manifests/hf.co/o/r");
+        std::fs::create_dir_all(&manifests).unwrap();
+        let manifest = json!({
+            "schema": 1, "name": "hf.co/o/r:Q8_0", "pulled_at": 0,
+            "source": { "kind": "hf", "repo": "o/r", "tag": "Q8_0", "revision": "abc" },
+            "files": [{ "path": "M-Q8_0.gguf", "sha256": "0".repeat(64), "size": 1 }],
+        });
+        std::fs::write(manifests.join("Q8_0.json"), manifest.to_string()).unwrap();
+
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", l.local_addr().unwrap());
+        let router = crate::api::router(d.clone());
+        tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        // an incomplete model, named without its tag
+        let verify = c
+            .post(format!("{api}/api/aie/verify"))
+            .body(r#"{"model":"hf.co/o/r","stream":false}"#)
+            .send();
+        let verify = tokio::spawn(verify);
+        asked.notified().await;
+        let rm = c
+            .delete(format!("{api}/api/delete"))
+            .body(r#"{"model":"hf.co/o/r:Q8_0"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rm.status().as_u16(), 409);
+        let why = rm.text().await.unwrap();
+        assert!(why.contains("a verify is in progress"), "{why}");
+        assert!(manifests.join("Q8_0.json").exists());
+        answer.notify_one();
+        let done: Value = verify.await.unwrap().unwrap().json().await.unwrap();
+        assert_eq!(done["reports"][0]["complete"], false, "{done}");
+        assert_eq!(done["reports"][0]["findings"][0]["problem"], "missing");
+        assert!(d.pulling.try_lock().is_ok());
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test]
+    async fn a_repair_says_when_it_is_downloading() {
+        use axum::routing::get;
+        // the SHA-256 of "x"
+        const X: &str = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
+        let app = axum::Router::new()
+            .route(
+                "/api/models/o/r/tree/abc",
+                get(|| async {
+                    Json(json!([{ "type": "file", "path": "M-Q8_0.gguf", "size": 1,
+                        "lfs": { "oid": X } }]))
+                }),
+            )
+            .route("/o/r/resolve/abc/M-Q8_0.gguf", get(|| async { "x" }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+        let home = std::env::temp_dir().join(format!("aie-ollama-repair-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let mut d = crate::Daemon::new(crate::Config::new(home.clone())).unwrap();
+        std::sync::Arc::get_mut(&mut d).unwrap().hub = aie_store::hf::Hub::new(base, None).unwrap();
+        let root = d.stores.roots().next().unwrap().to_path_buf();
+        let manifests = root.join("manifests/hf.co/o/r");
+        std::fs::create_dir_all(&manifests).unwrap();
+        let manifest = json!({
+            "schema": 1, "name": "hf.co/o/r:Q8_0", "pulled_at": 0,
+            "source": { "kind": "hf", "repo": "o/r", "tag": "Q8_0", "revision": "abc" },
+            "files": [{ "path": "M-Q8_0.gguf", "sha256": X, "size": 1 }],
+        });
+        std::fs::write(manifests.join("Q8_0.json"), manifest.to_string()).unwrap();
+
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", l.local_addr().unwrap());
+        let router = crate::api::router(d.clone());
+        tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let out = c
+            .post(format!("{api}/api/aie/verify"))
+            .body(r#"{"model":"hf.co/o/r:Q8_0","repair":true}"#)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(out.contains("downloading M-Q8_0.gguf"), "{out}");
+        assert!(
+            !out.contains("checking"),
+            "nothing was there to check: {out}"
+        );
+        assert!(out.contains(r#""repaired":true"#), "{out}");
+        assert!(!d.verifying.load(Ordering::SeqCst));
         std::fs::remove_dir_all(&home).ok();
     }
 

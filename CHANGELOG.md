@@ -16,6 +16,11 @@ stage of [docs/vision.md](docs/vision.md)).
   backend. `/api/show` lists the `embedding` capability. Text only:
   BERT-family models, EmbeddingGemma, rerankers, and image and audio
   embeddings are not supported. See the README.
+- `ai-engine verify MODEL` (`POST /api/aie/verify`, needs an API key like
+  other changes) checks an installed model: its files' sizes and hashes, and
+  for a Hugging Face model the files of the commit it was pulled at, the
+  vision file included. It only reports; `--repair` downloads missing and
+  damaged files from that commit. `--quick` skips the hashes. See the README.
 - Image input (#62) for models with a vision file, on the candle backend:
   Ollama `images`, OpenAI `image_url` data URLs and Anthropic `image` blocks
   (also in `tool_result`s). `pull` fetches the repo's `mmproj` file (or the

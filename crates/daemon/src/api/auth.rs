@@ -1,5 +1,5 @@
 //! API keys for the endpoints that change what the server holds: pulling,
-//! adding and deleting models, and saving or applying placements. With no
+//! adding, verifying and deleting models, and saving or applying placements. With no
 //! key configured they are open, as in ollama; once at least one key is set
 //! (`api_keys` in config.toml, or `AIE_API_KEY`), each of them needs
 //! `Authorization: Bearer <key>` or `x-api-key: <key>`. Reading and inference endpoints stay open,
@@ -22,6 +22,7 @@ pub fn protected(method: &Method, path: &str) -> bool {
         ("POST", "/api/pull")
             | ("DELETE", "/api/delete")
             | ("POST", "/api/aie/add")
+            | ("POST", "/api/aie/verify")
             | ("PUT", "/api/aie/placement")
             | ("POST", "/api/aie/placement/apply")
     )
@@ -102,6 +103,7 @@ mod tests {
         assert!(protected(&Method::POST, "/api/pull"));
         assert!(protected(&Method::DELETE, "/api/delete"));
         assert!(protected(&Method::POST, "/api/aie/add"));
+        assert!(protected(&Method::POST, "/api/aie/verify"));
         assert!(protected(&Method::PUT, "/api/aie/placement"));
         assert!(protected(&Method::POST, "/api/aie/placement/apply"));
         assert!(!protected(&Method::GET, "/api/aie/placement"));
