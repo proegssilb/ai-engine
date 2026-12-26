@@ -273,6 +273,11 @@ impl Store {
         self.root.join("models").join(ns).join(tag)
     }
 
+    /// The tag a pull of an untagged reference to `repo` gets now.
+    pub async fn untagged(hub: &hf::Hub, repo: &str) -> Result<String, Error> {
+        hf::pick_tag(&latest(hub, repo).await?.1, None)
+    }
+
     /// [`Store::pull_hf`] without `update`, its notes logged.
     pub async fn pull(
         &self,
@@ -421,11 +426,38 @@ impl Store {
                 ));
             }
         }
+        // the weights are all here: the model is usable whatever happens
+        // to its vision file
+        if let Err(e) = self
+            .complete_vision(hub, repo, &mut m, &revision, newer.as_ref(), progress, note)
+            .await
+        {
+            note(format!(
+                "{}: warning: couldn't get the vision file: {e}; keeping the model as it was",
+                m.name
+            ));
+        }
+        self.commit(&m)
+    }
+
+    /// The vision file of an installed model: the one it had, or one it
+    /// never got. `m` changes only on success.
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_vision(
+        &self,
+        hub: &hf::Hub,
+        repo: &str,
+        m: &mut Manifest,
+        revision: &str,
+        newer: Option<&(String, Vec<hf::RepoFile>)>,
+        progress: &mut (dyn FnMut(Progress) + Send),
+        note: &mut (dyn FnMut(String) + Send),
+    ) -> Result<(), Error> {
         match &m.vision {
             // the one it had, gone from the store
-            Some(v) => match self.fetch_hf(hub, repo, &revision, v, progress).await {
+            Some(v) => match self.fetch_hf(hub, repo, revision, v, progress).await {
                 Err(Error::NotFound(u)) => {
-                    let Some((sha, _)) = &newer else {
+                    let Some((sha, _)) = newer else {
                         return Err(Error::NotFound(u));
                     };
                     // the hash is still checked
@@ -434,15 +466,15 @@ impl Store {
                 other => other?,
             },
             None => {
-                let pinned = match hub.files(repo, &revision).await {
+                let pinned = match hub.files(repo, revision).await {
                     Ok(files) => vision_in(&files, &m.name, note),
                     // the repo's history was rewritten
                     Err(Error::NotFound(_)) => None,
                     Err(e) => return Err(e),
                 };
                 let found = match pinned {
-                    Some(v) => Some((v, revision.clone())),
-                    None => newer.as_ref().and_then(|(sha, files)| {
+                    Some(v) => Some((v, revision.to_string())),
+                    None => newer.and_then(|(sha, files)| {
                         let v = vision_in(files, &m.name, note)?;
                         note(format!(
                             "{}: no vision file at {revision}; taking the one at {sha}",
@@ -457,7 +489,7 @@ impl Store {
                 }
             }
         }
-        self.commit(&m)
+        Ok(())
     }
 
     /// Download one of a repo's files at a commit, unless present.
@@ -571,6 +603,12 @@ impl Store {
         size: u64,
         progress: &mut (dyn FnMut(Progress) + Send),
     ) -> Result<(), Error> {
+        // it names a file under blobs/, and comes from a remote service
+        if !hf::is_sha256(sha256) {
+            return Err(Error::Manifest(format!(
+                "{name}: {sha256:?} isn't a SHA-256"
+            )));
+        }
         let dest = self.blob_path(sha256);
         if tokio::fs::metadata(&dest)
             .await
@@ -1015,6 +1053,14 @@ impl Store {
 
     fn has_blob(&self, f: &FileEntry) -> bool {
         std::fs::metadata(self.blob_path(&f.sha256)).is_ok_and(|md| md.len() == f.size)
+    }
+
+    /// Whether the store has a model's manifest, complete or not.
+    pub fn has_manifest(&self, r: &ModelRef) -> Result<bool, Error> {
+        match ref_key(r) {
+            Some((ns, tag)) => Ok(self.manifest_path(&ns, &tag).try_exists()?),
+            None => Ok(false),
+        }
     }
 
     /// A pulled model, if present and complete.

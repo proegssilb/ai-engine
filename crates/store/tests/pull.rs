@@ -557,7 +557,7 @@ async fn pulls_the_vision_file_beside_the_model() {
 }
 
 /// A manifest from before vision files loads, and a pull completes it; a
-/// vision file that doesn't download fails the pull and changes nothing.
+/// vision file that doesn't download is reported and changes nothing.
 #[tokio::test]
 async fn a_model_pulled_without_its_vision_file_gets_it_later() {
     let files = [("M-Q4_K_M.gguf", vec![1u8; 100])];
@@ -575,10 +575,17 @@ async fn a_model_pulled_without_its_vision_file_gets_it_later() {
     mock.hashes.insert("mmproj-F16.gguf".into(), "0".repeat(64));
     let (base, _) = serve(mock).await;
     let hub = Hub::new(base, None).unwrap();
-    assert!(matches!(
-        store.pull(&hub, &r, &mut noop()).await,
-        Err(Error::Digest { .. })
-    ));
+    let mut notes = Vec::new();
+    store
+        .pull_hf(&hub, &r, false, &mut noop(), &mut |n| notes.push(n))
+        .await
+        .unwrap();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("warning") && n.contains("SHA-256")),
+        "{notes:?}"
+    );
     let still = store.get(&ModelRef::Hf(r)).unwrap().unwrap();
     assert_eq!((still.manifest.vision, still.vision), (None, None));
 }
@@ -813,4 +820,69 @@ async fn pulling_again_when_the_recorded_commit_is_gone() {
     assert_eq!(std::fs::read(&m.path).unwrap(), vec![1u8; 100]);
     assert!(m.vision.is_some());
     assert_eq!(repo.take(), [got("new", "mmproj-F16.gguf")]);
+}
+
+/// Neither looking for a vision file nor refetching a lost one can fail the
+/// pull of a model whose weights are all here.
+#[tokio::test]
+async fn a_vision_file_that_cannot_be_had_does_not_fail_a_repull() {
+    let (hub, repo) = history::serve().await;
+    repo.push(
+        "old",
+        &[
+            ("M-Q4_K_M.gguf", vec![1u8; 100]),
+            ("mmproj-F16.gguf", vec![9u8; 30]),
+        ],
+    );
+    let store = tmp_store("vision-gone");
+    let (installed, _) = pull_noting(&store, &hub, "hf.co/o/r:Q4_K_M", false).await;
+    std::fs::remove_file(store.blob_path(&sha256(&[9u8; 30]))).unwrap();
+    // nothing listening: the Hub can't be reached
+    let down = Hub::new("http://127.0.0.1:1", None).unwrap();
+    for had_vision in [true, false] {
+        let mut m = installed.manifest.clone();
+        if !had_vision {
+            m.vision = None;
+            std::fs::write(
+                store.root().join("manifests/hf.co/o/r/Q4_K_M.json"),
+                serde_json::to_vec(&m).unwrap(),
+            )
+            .unwrap();
+        }
+        let (pulled, notes) = pull_noting(&store, &down, "hf.co/o/r:Q4_K_M", false).await;
+        assert_eq!(pulled.manifest, m);
+        assert_eq!(pulled.vision, None);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("warning: couldn't get the vision file")),
+            "{notes:?}"
+        );
+    }
+}
+
+/// A hash names a blob file, so anything but 64 lowercase hex digits from the
+/// Hub is refused before it gets near a path.
+#[tokio::test]
+async fn a_malformed_hash_is_refused() {
+    for bad in [
+        "../../escaped".to_string(),
+        "AB".repeat(32),
+        "ab".repeat(31),
+    ] {
+        let mut m = mock_with(&[("M-Q4_K_M.gguf", vec![1u8; 10])]);
+        m.hashes.insert("M-Q4_K_M.gguf".into(), bad.clone());
+        let (base, mock) = serve(m).await;
+        let store = tmp_store("bad-hash");
+        let err = store
+            .pull(
+                &Hub::new(base, None).unwrap(),
+                &hf("hf.co/o/r"),
+                &mut noop(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("isn't a SHA-256"), "{bad}: {err}");
+        assert!(mock.log.lock().unwrap().is_empty());
+    }
 }
