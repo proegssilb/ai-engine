@@ -31,6 +31,10 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Changed
 
+- On a machine with several CPU sockets, a model with no layers on a GPU now
+  runs on the socket with the most free memory instead of the one next to
+  GPU 0. So does one whose GPU's socket the kernel doesn't know, which used to
+  go to socket 0.
 - Penalties are applied on the candle backend instead of being refused. This
   includes ollama's `repeat_penalty` 1.1, which used to be accepted and have
   no effect, and penalties in a model's registry params or GGUF keys, which
@@ -38,12 +42,8 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Fixed
 
-- A model placed entirely in RAM on the candle backend no longer opens a CUDA
-  context on every GPU (about 280 MiB of GPU memory seen on a V100). On a
-  machine with several CPU sockets, such a model now runs on the socket with
-  the most free memory instead of the one next to GPU 0.
-- The automatic choice of CPU socket skips sockets the process may not use
-  (`taskset`, a cpuset). Choosing one made the load fail.
+- The candle backend no longer opens a CUDA context on GPUs a model doesn't
+  use (280 MiB each on a V100). A model in RAM takes no GPU memory.
 - A reply almost stopped (one token per 1024 prompt tokens, under one a second
   with Qwen 4) while another request's prompt was read on the candle backend.
   The prompt is now read in pieces of at most 512 tokens while another request
