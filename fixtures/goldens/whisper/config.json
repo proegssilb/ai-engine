@@ -1,0 +1,16 @@
+{
+ "vocab_size": 1883,
+ "num_mel_bins": 80,
+ "encoder_layers": 2,
+ "encoder_attention_heads": 4,
+ "decoder_layers": 2,
+ "decoder_attention_heads": 4,
+ "decoder_ffn_dim": 64,
+ "encoder_ffn_dim": 64,
+ "activation_function": "gelu",
+ "d_model": 16,
+ "scale_embedding": false,
+ "max_source_positions": 100,
+ "max_target_positions": 64,
+ "model_type": "whisper"
+}

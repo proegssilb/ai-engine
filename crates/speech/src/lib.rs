@@ -1,0 +1,98 @@
+//! Speech to text: Whisper from a Hugging Face model directory
+//! (`config.json`, `generation_config.json`, `tokenizer.json`, safetensors),
+//! on candle. The behaviour follows openai-whisper's `transcribe`: 30-second
+//! windows, language detection, timestamp rules, temperature fallback and
+//! word times. Decoding at temperature 0 is greedy; there is no beam search.
+
+#![forbid(unsafe_code)]
+
+mod config;
+mod decode;
+mod engine;
+mod error;
+mod languages;
+mod mel;
+mod model;
+mod timing;
+mod tokenizer;
+mod transcribe;
+mod weights;
+
+#[cfg(test)]
+mod tests;
+
+pub use engine::{Memory, Transcriber};
+pub use error::{Error, Result};
+pub use languages::{LANGUAGES, language_code, language_name};
+
+/// What to do with the speech.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Task {
+    #[default]
+    Transcribe,
+    /// Into English.
+    Translate,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    pub task: Task,
+    /// A code or English name; detected from the first window when `None`.
+    pub language: Option<String>,
+    /// Text that precedes the audio (spelling, vocabulary).
+    pub prompt: Option<String>,
+    /// Above 0, this temperature alone; `None` or 0 starts greedy and raises
+    /// it while a window's result is poor.
+    pub temperature: Option<f32>,
+    pub word_times: bool,
+    /// Seeds sampling; the same request and seed give the same result.
+    pub seed: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Word {
+    /// With its leading space, where the language has them.
+    pub word: String,
+    pub start: f64,
+    pub end: f64,
+    pub probability: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Segment {
+    pub id: usize,
+    /// The window's first mel frame (100 a second).
+    pub seek: usize,
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    pub tokens: Vec<u32>,
+    pub temperature: f32,
+    pub avg_logprob: f32,
+    pub compression_ratio: f32,
+    pub no_speech_prob: f32,
+    pub words: Vec<Word>,
+}
+
+/// Where a transcription's time went.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Timings {
+    pub mel: std::time::Duration,
+    /// The encoder, over every window.
+    pub encode: std::time::Duration,
+    /// Language detection and every decoding, fallbacks included.
+    pub decode: std::time::Duration,
+    /// Word times.
+    pub align: std::time::Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct Transcript {
+    /// The language code, given or detected.
+    pub language: &'static str,
+    /// Seconds of audio.
+    pub duration: f64,
+    pub text: String,
+    pub segments: Vec<Segment>,
+    pub timings: Timings,
+}

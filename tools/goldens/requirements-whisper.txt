@@ -1,0 +1,12 @@
+# Dev-only: regenerates fixtures/goldens/whisper/ (see regenerate_whisper.sh,
+# which also installs openai-whisper==20250625 without its dependencies).
+# download.pytorch.org's CPU wheel of torch works too and is much smaller.
+torch==2.16.0
+transformers==5.27.1
+safetensors==0.8.0
+tokenizers==0.23.3
+numpy==2.5.5
+tiktoken
+numba
+tqdm
+more-itertools
