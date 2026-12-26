@@ -46,17 +46,17 @@ const TOL_UPSTREAM: Tol = Tol::new(1e-5, 1e-4);
 /// further from an f32 reference.
 const TOL_OWN: Tol = Tol::new(5e-4, 5e-3);
 
-fn qwen3_end_to_end(code: Option<ModelCode>, tol: Tol) {
-    let _serial = serial();
+/// The caller holds [`serial`].
+fn end_to_end(name: &str, code: Option<ModelCode>, tol: Tol) {
     let dir = goldens::dir();
-    let g = Goldens::load(&dir.join("tiny-qwen3.goldens.safetensors"));
-    let path = dir.join("tiny-qwen3.gguf");
+    let g = Goldens::load(&dir.join(format!("{name}.goldens.safetensors")));
+    let path = dir.join(format!("{name}.gguf"));
     let opts = LoadOptions {
         model_code: code,
         ..LoadOptions::with_threads(2)
     };
-    let model: Arc<Model> = Model::load(&path, &opts).expect("candle loads tiny-qwen3");
-    let label = format!("tiny-qwen3 {:?}", model.model_code());
+    let model: Arc<Model> = Model::load(&path, &opts).expect("candle loads the tiny model");
+    let label = format!("{name} {:?}", model.model_code());
     let vocab = g.config("vocab");
     let prefill = tokens(&g, "input_ids.prefill");
     let decode = tokens(&g, "input_ids.decode");
@@ -194,12 +194,105 @@ fn tiny_qwen4_every_block_runs() {
 
 #[test]
 fn tiny_qwen3_upstream_code_matches_transformers() {
-    qwen3_end_to_end(Some(ModelCode::Upstream), TOL_UPSTREAM);
+    let _serial = serial();
+    end_to_end("tiny-qwen3", Some(ModelCode::Upstream), TOL_UPSTREAM);
 }
 
 #[test]
 fn tiny_qwen3_own_code_matches_transformers() {
-    qwen3_end_to_end(Some(ModelCode::Own), TOL_OWN);
+    let _serial = serial();
+    end_to_end("tiny-qwen3", Some(ModelCode::Own), TOL_OWN);
+}
+
+/// Turns llama.cpp's f16 rounding of queries, keys and values off while it
+/// lives. tiny-muse-glimmer's QK norm scales the queries by 3.87, which makes
+/// its attention so steep that the rounding alone moves the logits by about
+/// 1e-2 from the f32 reference (llama.cpp with its f16 cache and flash
+/// attention is as far from it, and with neither it agrees to 2e-5), so the
+/// math is compared without it. The rounded path is compared with llama.cpp
+/// in `tiny_parity.rs`.
+struct F32Reference;
+
+impl F32Reference {
+    fn on() -> F32Reference {
+        aie_candle::set_f32_reference(true);
+        F32Reference
+    }
+}
+
+impl Drop for F32Reference {
+    fn drop(&mut self) {
+        aie_candle::set_f32_reference(false);
+    }
+}
+
+#[test]
+fn tiny_muse_glimmer_matches_transformers() {
+    let _serial = serial();
+    let _f32 = F32Reference::on();
+    end_to_end("tiny-muse-glimmer", None, TOL_OWN);
+}
+
+/// The GGUF says what the Hugging Face config said, the fixture has both
+/// kinds of layer with a window shorter than the prompt, and each layer's
+/// attention, alone, gives what transformers' gave: the sliding ones (RoPE)
+/// and the global ones (none), with the gate and `wo`.
+#[test]
+fn tiny_muse_glimmer_attention_blocks_match_transformers() {
+    let _serial = serial();
+    let _f32 = F32Reference::on();
+    let dir = goldens::dir();
+    let g = Goldens::load(&dir.join("tiny-muse-glimmer.goldens.safetensors"));
+    let gg = Gguf::open_header(dir.join("tiny-muse-glimmer.gguf")).unwrap();
+    assert_eq!(gg.architecture(), Some("muse-glimmer"));
+    let int = |key: &str| {
+        gg.metadata[&format!("muse-glimmer.{key}")]
+            .as_u64()
+            .unwrap() as usize
+    };
+    assert_eq!(int("block_count"), g.config("n_layer"));
+    assert_eq!(int("attention.head_count"), g.config("n_head"));
+    assert_eq!(int("attention.head_count_kv"), g.config("n_head_kv"));
+    assert!(g.config("n_head_kv") < g.config("n_head"));
+    assert_eq!(int("attention.sliding_window"), g.config("sliding_window"));
+    let pattern: Vec<i64> = gg.metadata["muse-glimmer.attention.sliding_window_pattern"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| i64::from(*v == Value::Bool(true)))
+        .collect();
+    assert_eq!(pattern, g.config_list("sliding_layers"));
+    assert_eq!(pattern, g.config_list("rope_layers"));
+    assert!(pattern.contains(&0) && pattern.contains(&1));
+    let prefill = tokens(&g, "input_ids.prefill");
+    let decode = tokens(&g, "input_ids.decode");
+    assert!(prefill.len() > 2 * g.config("sliding_window"));
+
+    let model = Model::load(
+        &dir.join("tiny-muse-glimmer.gguf"),
+        &LoadOptions::with_threads(2),
+    )
+    .unwrap();
+    assert!(model.owned_decode_launches().is_err());
+    for layer in 0..g.config("n_layer") {
+        let mut session = model.block_session(64).unwrap();
+        let mut run = |prefix: &str, toks: &[Token]| {
+            let h = g.rows(&format!("{prefix}layer.{layer}.in"), 0, toks.len());
+            let x = model.sublayer_pre_norm(layer, 0, &h).unwrap();
+            let y = session.run(layer, 0, &x, toks).unwrap();
+            let ours: Vec<f32> = y.flatten_all().unwrap().to_vec1().unwrap();
+            compare(
+                &format!("tiny-muse-glimmer {prefix}layer {layer} attention block"),
+                &ours,
+                &g.f32(&format!("{prefix}layer.{layer}.mixer.out")),
+                TOL_OWN,
+            );
+        };
+        run("prefill.", &prefill);
+        for (s, &t) in decode.iter().enumerate() {
+            run(&format!("decode.{s}."), &[t]);
+        }
+    }
 }
 
 /// The helpers themselves: a golden compared with itself, and with a

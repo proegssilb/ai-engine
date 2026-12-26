@@ -193,15 +193,19 @@ pub(crate) fn role(cfg: &Config, name: &str) -> Option<Role> {
     if layer.parse::<usize>().ok()? >= cfg.n_layer {
         return None;
     }
-    let qk_norms = matches!(cfg.arch, Arch::Qwen3 | Arch::Qwen3Moe | Arch::Gemma3);
-    let gemma = cfg.arch == Arch::Gemma3;
+    let qk_norms = matches!(
+        cfg.arch,
+        Arch::Qwen3 | Arch::Qwen3Moe | Arch::Gemma3 | Arch::MuseGlimmer
+    );
+    let post_norms = matches!(cfg.arch, Arch::Gemma3 | Arch::MuseGlimmer);
     match base {
         "attn_q.weight" | "attn_k.weight" | "attn_v.weight" | "attn_output.weight" => {
             Some(Role::Matrix)
         }
         "attn_norm.weight" | "ffn_norm.weight" => Some(Role::Norm),
         "attn_q_norm.weight" | "attn_k_norm.weight" => qk_norms.then_some(Role::Norm),
-        "post_attention_norm.weight" | "post_ffw_norm.weight" => gemma.then_some(Role::Norm),
+        "post_attention_norm.weight" | "post_ffw_norm.weight" => post_norms.then_some(Role::Norm),
+        "attn_gate.weight" => (cfg.arch == Arch::MuseGlimmer).then_some(Role::Matrix),
         "ffn_gate_inp.weight" => (cfg.arch == Arch::Qwen3Moe).then_some(Role::Router),
         "ffn_gate_exps.weight" | "ffn_up_exps.weight" | "ffn_down_exps.weight" => {
             (cfg.arch == Arch::Qwen3Moe).then_some(Role::Matrix)
@@ -675,6 +679,10 @@ mod tests {
             attn_scale: 1.0,
             embed_scale: None,
             logit_softcap: None,
+            logit_scale: None,
+            embed_norm: None,
+            post_norm_eps: 1e-6,
+            rope_layers: Vec::new(),
             n_expert: 0,
             n_expert_used: 0,
             n_ff_exp: 0,

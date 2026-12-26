@@ -3,8 +3,8 @@
 
     python make_tiny.py [--out DIR]
 
-Writes DIR/tiny-qwen3 and DIR/tiny-qwen4 (config.json, model.safetensors,
-tokenizer.json, tokenizer_config.json, generation_config.json). Everything is
+Writes DIR/tiny-qwen3, DIR/tiny-qwen4 and DIR/tiny-muse-glimmer (config.json,
+model.safetensors, tokenizer.json, tokenizer_config.json, generation_config.json). Everything is
 seeded: the same transformers and torch give the same bytes.
 """
 import argparse
@@ -222,11 +222,77 @@ def make_qwen4(out: Path, vocab: int, eos: int) -> None:
     write_generation_config(out, eos)
 
 
+def make_muse_glimmer(out: Path, vocab: int, eos: int) -> None:
+    from transformers import MuseGlimmerConfig, MuseGlimmerForConditionalGeneration
+
+    # Five layers, so there are both kinds: by transformers' default every
+    # fourth, counted back from the last, is global and has no RoPE (layers 0
+    # and 4 here) and the others slide, over a window far shorter than the
+    # prompt. 2 KV heads for 4 query heads.
+    text = dict(
+        vocab_size=vocab,
+        hidden_size=64,
+        intermediate_size=96,
+        num_hidden_layers=5,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        sliding_window=8,
+        max_position_embeddings=512,
+        rms_norm_eps=1e-5,
+        post_norm_eps=1e-8,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+        qk_scale_factor=3.87,
+        # large enough, against the cap, that the softcap bends the logits
+        output_multiplier=0.7,
+        final_logit_softcapping=5.0,
+        eos_token_id=eos,
+        pad_token_id=eos,
+        bos_token_id=None,
+        tie_word_embeddings=False,
+    )
+    # the config class builds a full-size vision tower otherwise; the text
+    # conversion drops it
+    vision = dict(
+        num_hidden_layers=1,
+        hidden_size=16,
+        intermediate_size=32,
+        num_attention_heads=2,
+        patch_size=14,
+        pos_emb_height=4,
+        pos_emb_width=4,
+    )
+    cfg = MuseGlimmerConfig(
+        text_config=text,
+        vision_config=vision,
+        out_hidden_size=32,
+        projector_hidden_size=32,
+        tie_word_embeddings=False,
+        image_token_id=vocab - 3,
+        video_token_id=vocab - 2,
+    )
+    torch.manual_seed(SEED)
+    model = MuseGlimmerForConditionalGeneration(cfg)
+    randomize(model, SEED)
+    # the final norm's weight is used as it is (the layers' are `1 + weight`)
+    with torch.no_grad():
+        norm = model.model.language_model.norm.weight
+        norm.add_(1.0)
+    model.eval()
+    model.save_pretrained(out, safe_serialization=True)
+    write_generation_config(out, eos)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, default=Path(__file__).parent / "work")
     args = ap.parse_args()
-    for name, make in (("tiny-qwen3", make_qwen3), ("tiny-qwen4", make_qwen4)):
+    models = (
+        ("tiny-qwen3", make_qwen3),
+        ("tiny-qwen4", make_qwen4),
+        ("tiny-muse-glimmer", make_muse_glimmer),
+    )
+    for name, make in models:
         d = args.out / name
         d.mkdir(parents=True, exist_ok=True)
         vocab = build_tokenizer(d)

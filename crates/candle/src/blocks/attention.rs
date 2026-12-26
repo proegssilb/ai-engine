@@ -70,6 +70,12 @@ pub(crate) struct Attention {
     pub(crate) n_kv_head: usize,
     pub(crate) head_dim: usize,
     pub(crate) rms_eps: f32,
+    /// The output gate (Muse Glimmer): the attention's output is multiplied
+    /// by `sigmoid(gate * x)`, `x` the block's input, before `wo`.
+    pub(crate) gate: Option<QMatMul>,
+    /// Whether the queries and keys are rotated; `false`: the layer has no
+    /// position encoding.
+    pub(crate) rope: bool,
     /// `Some(n)`: the layer attends only to the last `n` tokens and reads
     /// the local rope tables. `None`: full attention, the global tables.
     pub(crate) window: Option<usize>,
@@ -141,8 +147,14 @@ impl Block for Attention {
         } else {
             &tables.rope_full
         };
-        let q = ops::rope(&q, cos, sin, self.interleaved)?;
-        let k = ops::rope(&k, cos, sin, self.interleaved)?;
+        let (q, k) = if self.rope {
+            (
+                ops::rope(&q, cos, sin, self.interleaved)?,
+                ops::rope(&k, cos, sin, self.interleaved)?,
+            )
+        } else {
+            (q, k)
+        };
         // Gemma 3 scales the queries; the others scale the scores
         let (q, score_scale) = if self.scale_queries {
             ((q * f64::from(self.attn_scale))?, 1.0)
@@ -247,6 +259,10 @@ impl Block for Attention {
         };
         if let Some(u) = tables.decode.as_ref().and_then(|d| d.unpermute.as_ref()) {
             out = out.index_select(u, 0)?;
+        }
+        // the rows are back in the order of `x`
+        if let Some(gate) = &self.gate {
+            out = (out * candle_nn::ops::sigmoid(&ops::matvec(gate, x, kernels)?)?)?;
         }
         ops::matvec(&self.wo, &out, kernels)
     }

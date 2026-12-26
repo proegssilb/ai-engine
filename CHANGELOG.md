@@ -10,6 +10,10 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
+- The candle backend loads and runs `muse-glimmer` GGUF files (Meta's Muse
+  Glimmer): text only, without the vision tower. This is the model math; the
+  owned GPU decode path (`AIE_OWNED_DECODE=1`) leaves such a model on candle's
+  path.
 - Embeddings (#54): Ollama `/api/embed` and `/api/embeddings`, and OpenAI
   `/v1/embeddings` (`float` or `base64`, `dimensions`), for causal embedding
   models with last-token pooling, such as Qwen3-Embedding, on the candle

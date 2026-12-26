@@ -279,10 +279,25 @@ pub fn attention(
         .reshape((b * n, n_head * head_dim))
 }
 
+/// Set by [`set_f32_reference`].
+static F32_REFERENCE: AtomicBool = AtomicBool::new(false);
+
+/// Test hook: with `true`, [`round_f16`] leaves its input in f32, so that
+/// our math can be compared with a reference computed in f32 throughout
+/// (Hugging Face) without llama.cpp's rounding in the way. Off by default,
+/// and for the whole process.
+#[doc(hidden)]
+pub fn set_f32_reference(on: bool) {
+    F32_REFERENCE.store(on, Ordering::Relaxed);
+}
+
 /// `t` (f32) rounded to f16 precision and back: the value llama.cpp reads
 /// from its f16 cache, and what our GPU pool stores. The CPU pool keeps f32,
 /// so a block that must see the same numbers rounds them itself.
 pub(crate) fn round_f16(t: &Tensor) -> Result<Tensor> {
+    if F32_REFERENCE.load(Ordering::Relaxed) {
+        return Ok(t.clone());
+    }
     t.to_dtype(DType::F16)?.to_dtype(DType::F32)
 }
 

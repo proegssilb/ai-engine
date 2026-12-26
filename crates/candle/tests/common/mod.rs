@@ -22,15 +22,19 @@ pub enum Kind {
     Gemma3,
     /// Gemma 3 with the linear RoPE scaling its larger sizes use.
     Gemma3Scaled,
+    /// Sliding and global layers (the latter without RoPE), an attention
+    /// gate, post norms, scaled and softcapped logits.
+    MuseGlimmer,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [
+    pub const ALL: [Kind; 6] = [
         Kind::Qwen3,
         Kind::Qwen3Moe,
         Kind::Llama,
         Kind::Gemma3,
         Kind::Gemma3Scaled,
+        Kind::MuseGlimmer,
     ];
 
     fn arch(self) -> &'static str {
@@ -39,13 +43,14 @@ impl Kind {
             Kind::Qwen3Moe => "qwen3moe",
             Kind::Llama => "llama",
             Kind::Gemma3 | Kind::Gemma3Scaled => "gemma3",
+            Kind::MuseGlimmer => "muse-glimmer",
         }
     }
 
     /// The llama.cpp test vocabulary this kind is built around.
     pub fn default_vocab(self) -> &'static str {
         match self {
-            Kind::Qwen3 | Kind::Qwen3Moe => "qwen2",
+            Kind::Qwen3 | Kind::Qwen3Moe | Kind::MuseGlimmer => "qwen2",
             Kind::Llama | Kind::Gemma3 | Kind::Gemma3Scaled => "llama-spm",
         }
     }
@@ -137,6 +142,8 @@ pub fn tiny_with(kind: Kind, vocab: &str, tweak: &Tweak) -> Option<PathBuf> {
         Kind::Llama => (64, 96, 4, 2, 16, 3),
         // six layers: five sliding ones and one global
         Kind::Gemma3 | Kind::Gemma3Scaled => (32, 64, 2, 1, 16, 6),
+        // the default pattern: three sliding layers, a global one, a sliding one
+        Kind::MuseGlimmer => (32, 64, 4, 2, 16, 5),
     };
     let (experts, used) = (8u64, 2u64);
     let (q, kv) = (heads * head_dim, kv_heads * head_dim);
@@ -178,6 +185,13 @@ pub fn tiny_with(kind: Kind, vocab: &str, tweak: &Tweak) -> Option<PathBuf> {
                 w
             }
         }
+        // no `sliding_window_pattern` and no `rope.freq_base_swa`: the
+        // defaults are under test
+        Kind::MuseGlimmer => w
+            .kv(k("rope.freq_base"), Value::F32(10_000.0))
+            .u32(k("attention.sliding_window"), 8)
+            .kv(k("logit_scale"), Value::F32(2.0))
+            .kv(k("final_logit_softcapping"), Value::F32(5.0)),
     };
     if let Some((key, val)) = &tweak.extra_kv {
         w = w.kv(k(key), val.clone());
@@ -210,7 +224,7 @@ pub fn tiny_with(kind: Kind, vocab: &str, tweak: &Tweak) -> Option<PathBuf> {
     );
     add("output_norm.weight".into(), vec![embd], rnd.norm(embd));
     // Qwen 3 has its own output matrix; the others share the embeddings
-    if matches!(kind, Kind::Qwen3) {
+    if matches!(kind, Kind::Qwen3 | Kind::MuseGlimmer) {
         let (n, d, v) = matrix(&mut rnd, "output.weight".into(), embd, n_rows);
         add(n, d, v);
     }
@@ -231,7 +245,11 @@ pub fn tiny_with(kind: Kind, vocab: &str, tweak: &Tweak) -> Option<PathBuf> {
             add(p("attn_k_norm.weight"), vec![head_dim], rnd.norm(head_dim));
         }
         add(p("ffn_norm.weight"), vec![embd], rnd.norm(embd));
-        if matches!(kind, Kind::Gemma3 | Kind::Gemma3Scaled) {
+        if matches!(kind, Kind::MuseGlimmer) {
+            let (n, d, v) = matrix(&mut rnd, p("attn_gate.weight"), embd, q);
+            add(n, d, v);
+        }
+        if matches!(kind, Kind::Gemma3 | Kind::Gemma3Scaled | Kind::MuseGlimmer) {
             add(p("post_attention_norm.weight"), vec![embd], rnd.norm(embd));
             add(p("post_ffw_norm.weight"), vec![embd], rnd.norm(embd));
         }

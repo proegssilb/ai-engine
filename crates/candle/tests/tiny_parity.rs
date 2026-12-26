@@ -8,10 +8,13 @@
 //! directory; nothing is downloaded.
 
 mod common;
+// Not in common/mod.rs: aie-worker's tests include that file.
+#[path = "common/llama_logits.rs"]
+mod llama_logits;
 
 use aie_backend::Model as _;
 use aie_candle::{LoadOptions, ModelCode};
-use common::{Kind, LlamaCpp, Remove, candle_greedy, serial, tiny};
+use common::{Kind, LlamaCpp, Remove, argmax, candle_greedy, serial, tiny};
 
 const PROMPTS: &[&str] = &[
     "The capital of France is",
@@ -140,6 +143,44 @@ fn gemma3_matches_llama_cpp() {
 #[test]
 fn gemma3_with_rope_scaling_matches_llama_cpp() {
     check(Kind::Gemma3Scaled, "llama-spm");
+}
+
+#[test]
+fn muse_glimmer_matches_llama_cpp() {
+    check(Kind::MuseGlimmer, "qwen2");
+}
+
+/// Greedy tokens don't show the logit scale or the softcap (both keep the
+/// order), so here the values are compared: llama.cpp's logits and ours for
+/// the same tokens, a prompt and 24 steps after it. Both round to f16, but
+/// not quite alike: llama.cpp's tiled CPU flash attention (long prompts)
+/// keeps the queries in f32. Hence [`TOLERANCE`].
+#[test]
+fn muse_glimmer_logits_match_llama_cpp() {
+    let _serial = serial();
+    let Some(path) = tiny(Kind::MuseGlimmer, "qwen2") else {
+        return;
+    };
+    let _remove = Remove(path.clone());
+    let llama = llama_logits::Llama::load(&path, false);
+    let model =
+        aie_candle::Model::load(&path, &LoadOptions::with_threads(2)).expect("candle loads");
+    for text in PROMPTS {
+        let prompt = model.tokenize(text, true).unwrap();
+        let (tokens, want) = llama.run(Default::default(), &prompt, None, 24);
+        let mut session = model.new_session(1024);
+        let mut got = vec![model.forward_logits(&mut session, &prompt).unwrap()];
+        for &t in tokens.iter().take(want.len().saturating_sub(1)) {
+            got.push(model.forward_logits(&mut session, &[t]).unwrap());
+        }
+        got.truncate(want.len());
+        let diff = common::compare(&got, &want);
+        eprintln!("muse-glimmer {text:?} ({} tokens): {diff}", prompt.len());
+        assert!(
+            diff.agree == diff.steps && diff.max < TOLERANCE,
+            "muse-glimmer {text:?}: {diff}"
+        );
+    }
 }
 
 /// The other pairings of architecture and vocabulary, for variety in token

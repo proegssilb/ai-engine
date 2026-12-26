@@ -26,6 +26,8 @@ mkdir -p "$out" "$work"
 "$py" "$here/convert_tiny.py" "$work/tiny-qwen3" "$out/tiny-qwen3.gguf"
 # the toy checkpoint has no multi-token-prediction head
 "$py" "$here/convert_tiny.py" "$work/tiny-qwen4" "$out/tiny-qwen4.gguf" --no-mtp
+"$py" "$here/convert_tiny.py" "$work/tiny-muse-glimmer" "$out/tiny-muse-glimmer.gguf"
+"$py" "$here/dump_goldens.py" muse-glimmer "$work/tiny-muse-glimmer" "$out/tiny-muse-glimmer.goldens.safetensors"
 "$py" "$here/dump_goldens.py" qwen3 "$work/tiny-qwen3" "$out/tiny-qwen3.goldens.safetensors"
 "$py" "$here/dump_goldens.py" qwen4 "$work/tiny-qwen4" "$out/tiny-qwen4.goldens.safetensors"
 "$py" "$here/dump_image_goldens.py" "$work/tiny-qwen4" "$out/tiny-qwen4-image.goldens.safetensors"

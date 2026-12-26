@@ -247,6 +247,8 @@ impl Plan {
             || c.sliding_window.is_some()
             || c.logit_softcap.is_some()
             || c.embed_scale.is_some()
+            || c.logit_scale.is_some()
+            || c.embed_norm.is_some()
         {
             return Err("the model uses a feature the owned path lacks".into());
         }

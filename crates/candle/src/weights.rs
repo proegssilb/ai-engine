@@ -733,10 +733,13 @@ struct LayerEnv<'a> {
 struct LayerPlan {
     /// Per-head norms on the queries and keys.
     qk_norms: bool,
-    /// Gemma 3 normalizes each sublayer's output again before adding it back.
+    /// Gemma 3 and Muse Glimmer normalize each sublayer's output again before
+    /// adding it back.
     post_norms: bool,
     /// Gemma 3 scales the queries, the others the scores.
     scale_queries: bool,
+    /// Muse Glimmer gates the attention's output.
+    attn_gate: bool,
     /// The feed-forward block is routed experts, run where the placement
     /// puts the layer's experts.
     moe_ffn: bool,
@@ -745,8 +748,12 @@ struct LayerPlan {
 impl LayerPlan {
     fn of(c: &Config) -> LayerPlan {
         LayerPlan {
-            qk_norms: matches!(c.arch, Arch::Qwen3 | Arch::Qwen3Moe | Arch::Gemma3),
-            post_norms: c.arch == Arch::Gemma3,
+            qk_norms: matches!(
+                c.arch,
+                Arch::Qwen3 | Arch::Qwen3Moe | Arch::Gemma3 | Arch::MuseGlimmer
+            ),
+            post_norms: matches!(c.arch, Arch::Gemma3 | Arch::MuseGlimmer),
+            attn_gate: c.arch == Arch::MuseGlimmer,
             scale_queries: c.arch == Arch::Gemma3,
             moe_ffn: c.arch == Arch::Qwen3Moe,
         }
@@ -787,6 +794,12 @@ fn load_layer(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Layer> {
         n_kv_head: c.n_head_kv,
         head_dim: c.head_dim,
         rms_eps: c.rms_eps,
+        gate: if plan.attn_gate {
+            Some(l.matmul(&name("attn_gate.weight"), q_dim, c.n_embd)?)
+        } else {
+            None
+        },
+        rope: c.has_rope(il),
         window: if c.is_sliding(il) {
             c.sliding_window
         } else {
@@ -1376,6 +1389,9 @@ impl Weights {
                 (None, Some(Box::new(head)))
             }
         };
+        if c.arch == Arch::MuseGlimmer && !l.has("output.weight") {
+            bail!("no tensor \"output.weight\": muse-glimmer's output head is not tied");
+        }
         let output = if l.has("output.weight") {
             l.matmul("output.weight", n_vocab, c.n_embd)?
         } else {
@@ -2141,6 +2157,10 @@ impl Weights {
                 h = Tensor::cat(&parts, 0)?;
             }
         }
+        if let Some(eps) = c.embed_norm {
+            let ones = Tensor::ones(c.n_embd, DType::F32, h.device())?;
+            h = ops::rms_norm(&h, &ones, eps)?;
+        }
         h = self.residual.start(h)?;
         // where `h` is now
         let mut at = self.embd_place;
@@ -2225,6 +2245,11 @@ impl Weights {
                 y = ops::matvec(&self.output, &y, kernels)?;
             }
             y = y.to_dtype(DType::F32)?;
+            if want == Want::Logits
+                && let Some(scale) = c.logit_scale
+            {
+                y = (y * f64::from(scale))?;
+            }
             if want == Want::Logits
                 && let Some(cap) = c.logit_softcap
             {

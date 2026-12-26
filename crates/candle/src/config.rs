@@ -15,6 +15,10 @@ pub enum Arch {
     /// Qwen 4 (Qwen4-35B-A3B): DeltaNet and sparse attention layers,
     /// hyper-connections, routed plus shared experts, PLE. See [`Qwen4Config`].
     Qwen4Exp,
+    /// Meta's Muse Glimmer, text only: dense layers, attention with a sigmoid
+    /// output gate, no position encoding on its global layers, norms after
+    /// each block, scaled and softcapped logits.
+    MuseGlimmer,
 }
 
 /// The activation between the two halves of the feed-forward block.
@@ -47,6 +51,10 @@ pub struct Config {
     /// The same for sliding-window layers.
     pub rope_base_swa: f32,
     pub rope_scale_swa: f32,
+    /// Per layer: whether attention rotates its queries and keys. A layer
+    /// without has no position encoding at all (Muse Glimmer's global
+    /// layers).
+    pub rope_layers: Vec<bool>,
 
     /// Sliding window size in tokens, if the model has sliding-window layers.
     pub sliding_window: Option<usize>,
@@ -61,6 +69,15 @@ pub struct Config {
     pub embed_scale: Option<f32>,
     /// `logit_softcapping`: `cap * tanh(x / cap)`.
     pub logit_softcap: Option<f32>,
+    /// Multiplies the logits, before the softcap (`logit_scale`, Muse
+    /// Glimmer).
+    pub logit_scale: Option<f32>,
+    /// The epsilon of an RMS norm without weights that the embeddings go
+    /// through before the first layer; `None` for no such norm.
+    pub embed_norm: Option<f32>,
+    /// The epsilon of the norms applied to a block's output (Gemma 3, Muse
+    /// Glimmer), which need not be `rms_eps`.
+    pub post_norm_eps: f32,
 
     pub n_expert: usize,
     pub n_expert_used: usize,
@@ -263,6 +280,90 @@ fn check_embedding(g: &Gguf, name: &str, c: &Config) -> Result<(), String> {
             "embedding models with recurrent state ({name}) aren't supported"
         ));
     }
+    Ok(())
+}
+
+/// Which layers are sliding-window ones, as llama.cpp's `load_swa_pattern`
+/// reads `attention.sliding_window_pattern`: an array holds one flag per
+/// layer; otherwise a number (`default` when absent) gives the pattern of
+/// [`Config::swa_pattern_layers`].
+fn swa_pattern(g: &Gguf, name: &str, n_layer: usize, default: usize) -> Result<Vec<bool>, String> {
+    let pat = format!("{name}.attention.sliding_window_pattern");
+    Ok(match g.get(&pat) {
+        Some(v) if v.as_array().is_some() => {
+            let a = v.as_array().unwrap_or_default();
+            if a.len() != n_layer {
+                return Err(format!(
+                    "{pat} has {} entries for {n_layer} layers",
+                    a.len()
+                ));
+            }
+            a.iter()
+                .map(|e| match e {
+                    Value::Bool(b) => Ok(*b),
+                    e => e
+                        .as_u64()
+                        .map(|n| n != 0)
+                        .ok_or_else(|| format!("{pat} holds something other than flags")),
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| format!("{pat} isn't a non-negative integer"))?;
+            Config::swa_pattern_layers(n_layer, n as usize)
+        }
+        None => Config::swa_pattern_layers(n_layer, default),
+    })
+}
+
+/// The `muse-glimmer` part of the configuration, as llama.cpp's
+/// `muse-glimmer.cpp` reads it: `attention.sliding_window` and `logit_scale`
+/// are required; `attention.sliding_window_pattern` (every fourth layer
+/// global when absent), `rope.freq_base_swa` (`rope.freq_base`) and
+/// `final_logit_softcapping` (none; 0 is none too) may be left out. Only the
+/// sliding layers have a position encoding.
+fn muse_glimmer_config(g: &Gguf, name: &str, c: &mut Config) -> Result<(), String> {
+    // `None` when the key is absent, an error when it isn't a finite number
+    let float = |suffix: &str| -> Result<Option<f32>, String> {
+        let key = format!("{name}.{suffix}");
+        match g.get(&key) {
+            None => Ok(None),
+            Some(v) => v
+                .as_f64()
+                .map(|v| v as f32)
+                .filter(|v| v.is_finite())
+                .map(Some)
+                .ok_or_else(|| format!("{key} is not a finite number")),
+        }
+    };
+    let window = positive(g, &format!("{name}.attention.sliding_window"))?;
+    c.sliding_window = Some(window);
+    c.swa_layers = swa_pattern(g, name, c.n_layer, 4)?;
+    c.rope_layers = c.swa_layers.clone();
+    if let Some(base) = float("rope.freq_base_swa")? {
+        if base <= 0.0 {
+            return Err(format!(
+                "{name}.rope.freq_base_swa {base} is not above zero"
+            ));
+        }
+        c.rope_base_swa = base;
+    }
+    // llama.cpp never scales the sliding layers' frequencies
+    c.rope_scale_swa = 1.0;
+    c.logit_scale =
+        Some(float("logit_scale")?.ok_or_else(|| format!("the file has no {name}.logit_scale"))?);
+    c.logit_softcap = match float("final_logit_softcapping")? {
+        Some(cap) if cap < 0.0 => {
+            return Err(format!("{name}.final_logit_softcapping {cap} is negative"));
+        }
+        cap => cap.filter(|&v| v != 0.0),
+    };
+    c.embed_norm = Some(c.rms_eps);
+    // fixed in llama.cpp's graph (and in transformers' config default); the
+    // file has no key for it
+    c.post_norm_eps = 1e-8;
     Ok(())
 }
 
@@ -494,6 +595,11 @@ fn qwen4_config(
 }
 
 impl Config {
+    /// Whether layer `il`'s attention rotates its queries and keys.
+    pub fn has_rope(&self, il: usize) -> bool {
+        self.rope_layers.get(il).copied().unwrap_or(true)
+    }
+
     /// Whether layer `il` attends only to the last `sliding_window` tokens.
     pub fn is_sliding(&self, il: usize) -> bool {
         self.sliding_window.is_some() && self.swa_layers.get(il).copied().unwrap_or(false)
@@ -517,10 +623,11 @@ impl Config {
             "llama" => Arch::Llama,
             "gemma3" => Arch::Gemma3,
             "qwen4exp" => Arch::Qwen4Exp,
+            "muse-glimmer" => Arch::MuseGlimmer,
             other => {
                 return Err(format!(
                     "architecture {other:?} isn't supported by the candle backend \
-                     (only qwen3, qwen3moe, qwen4exp, llama and gemma3)"
+                     (only muse-glimmer, qwen3, qwen3moe, qwen4exp, llama and gemma3)"
                 ));
             }
         };
@@ -609,16 +716,20 @@ impl Config {
             head_dim,
             rms_eps,
             act: Activation::Silu,
-            rope_interleaved: arch == Arch::Llama,
+            rope_interleaved: matches!(arch, Arch::Llama | Arch::MuseGlimmer),
             rope_base,
             rope_scale,
             rope_base_swa: rope_base,
             rope_scale_swa: rope_scale,
+            rope_layers: vec![true; n_layer],
             sliding_window: None,
             swa_layers: Vec::new(),
             attn_scale: 1.0 / (head_dim as f32).sqrt(),
             embed_scale: None,
             logit_softcap: None,
+            logit_scale: None,
+            embed_norm: None,
+            post_norm_eps: rms_eps,
             n_expert: 0,
             n_expert_used: 0,
             n_ff_exp: 0,
@@ -678,41 +789,16 @@ impl Config {
                 && w > 0
             {
                 c.sliding_window = Some(w as usize);
-                // llama.cpp: an array holds one flag per layer; otherwise a
-                // number (6 when absent) gives the pattern
-                let pat = key("attention.sliding_window_pattern");
-                c.swa_layers = match g.get(&pat) {
-                    Some(v) if v.as_array().is_some() => {
-                        let a = v.as_array().unwrap_or_default();
-                        if a.len() != n_layer {
-                            return Err(format!(
-                                "{pat} has {} entries for {n_layer} layers",
-                                a.len()
-                            ));
-                        }
-                        a.iter()
-                            .map(|e| match e {
-                                Value::Bool(b) => Ok(*b),
-                                e => e.as_u64().map(|n| n != 0).ok_or_else(|| {
-                                    format!("{pat} holds something other than flags")
-                                }),
-                            })
-                            .collect::<Result<Vec<_>, _>>()?
-                    }
-                    Some(v) => {
-                        let n = v
-                            .as_u64()
-                            .ok_or_else(|| format!("{pat} isn't a non-negative integer"))?;
-                        Config::swa_pattern_layers(n_layer, n as usize)
-                    }
-                    None => Config::swa_pattern_layers(n_layer, 6),
-                };
+                c.swa_layers = swa_pattern(g, name, n_layer, 6)?;
                 // the sliding layers' own base (10000 by default) and no scaling
                 c.rope_base_swa = float("rope.freq_base_swa")
                     .or_else(|| float("rope.local_freq_base"))
                     .map_or(10000.0, |v| v as f32);
                 c.rope_scale_swa = 1.0;
             }
+        }
+        if arch == Arch::MuseGlimmer {
+            muse_glimmer_config(g, name, &mut c)?;
         }
         if aie_gguf::embeds(g) {
             check_embedding(g, name, &c)?;
@@ -984,6 +1070,101 @@ mod tests {
         let g = production_with(&[], vec![("ple.layers", ints(&[3]))]);
         let e = Config::from_gguf(&g).unwrap_err();
         assert!(e.contains("not a DeltaNet layer"), "{e}");
+    }
+
+    /// A minimal `muse-glimmer` file: the required keys, without those of
+    /// `without`, with those of `extra`.
+    fn muse(without: &[&str], extra: Vec<(&str, Value)>) -> Result<Config, String> {
+        let mut kv: Vec<(&str, Value)> = vec![
+            ("block_count", Value::U32(6)),
+            ("embedding_length", Value::U32(32)),
+            ("attention.head_count", Value::U32(4)),
+            ("attention.head_count_kv", Value::U32(2)),
+            ("attention.key_length", Value::U32(16)),
+            ("attention.layer_norm_rms_epsilon", Value::F32(1e-5)),
+            ("attention.sliding_window", Value::U32(8)),
+            ("rope.freq_base", Value::F32(5e5)),
+            ("logit_scale", Value::F32(0.25)),
+        ];
+        kv.retain(|(k, _)| !without.contains(k) && !extra.iter().any(|(e, _)| e == k));
+        kv.extend(extra);
+        let mut w = Writer::new().str("general.architecture", "muse-glimmer");
+        for (k, v) in kv {
+            w = w.kv(format!("muse-glimmer.{k}"), v);
+        }
+        let mut bytes = Vec::new();
+        w.write(&mut bytes).unwrap();
+        Config::from_gguf(&Gguf::from_reader(bytes.as_slice()).unwrap())
+    }
+
+    #[test]
+    fn muse_glimmer_defaults_for_absent_keys() {
+        let c = muse(&[], Vec::new()).unwrap();
+        assert_eq!(c.arch, Arch::MuseGlimmer);
+        assert!(c.rope_interleaved);
+        assert_eq!(c.sliding_window, Some(8));
+        // every fourth layer is global, and only the sliding ones rotate
+        let pattern = [true, true, true, false, true, true];
+        assert_eq!(c.swa_layers, pattern);
+        assert_eq!(c.rope_layers, pattern);
+        assert!(c.has_rope(0) && !c.has_rope(3));
+        // the sliding layers' base is the model's when the file has no other
+        assert_eq!((c.rope_base_swa, c.rope_scale_swa), (5e5, 1.0));
+        assert_eq!((c.logit_scale, c.logit_softcap), (Some(0.25), None));
+        assert_eq!((c.embed_norm, c.post_norm_eps), (Some(1e-5), 1e-8));
+        assert_eq!(c.embed_scale, None);
+    }
+
+    #[test]
+    fn muse_glimmer_reads_the_optional_keys() {
+        let flag = [true, false, true, false, true, false];
+        let c = muse(
+            &[],
+            vec![
+                ("attention.sliding_window_pattern", flags(&flag)),
+                ("rope.freq_base_swa", Value::F32(1e4)),
+                ("final_logit_softcapping", Value::F32(20.0)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(c.rope_layers, flag);
+        assert_eq!(c.swa_layers, flag);
+        assert_eq!((c.rope_base, c.rope_base_swa), (5e5, 1e4));
+        assert_eq!(c.logit_softcap, Some(20.0));
+        let c = muse(
+            &[],
+            vec![
+                ("attention.sliding_window_pattern", Value::U32(2)),
+                ("final_logit_softcapping", Value::F32(0.0)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(c.rope_layers, [true, false, true, false, true, false]);
+        assert_eq!(c.logit_softcap, None);
+    }
+
+    #[test]
+    fn muse_glimmer_refuses_missing_and_bad_keys() {
+        for key in ["logit_scale", "attention.sliding_window"] {
+            let e = muse(&[key], Vec::new()).unwrap_err();
+            assert!(e.contains(key), "{e}");
+        }
+        let text = || Value::String("x".into());
+        for (key, value) in [
+            ("logit_scale", text()),
+            ("logit_scale", Value::F32(f32::NAN)),
+            ("attention.sliding_window", Value::U32(0)),
+            ("attention.sliding_window", text()),
+            ("attention.sliding_window_pattern", text()),
+            ("attention.sliding_window_pattern", flags(&[true; 5])),
+            ("rope.freq_base_swa", text()),
+            ("rope.freq_base_swa", Value::F32(0.0)),
+            ("final_logit_softcapping", text()),
+            ("final_logit_softcapping", Value::F32(-1.0)),
+        ] {
+            let e = muse(&[], vec![(key, value.clone())]).unwrap_err();
+            assert!(e.contains(key), "{key} = {value:?}: {e}");
+        }
     }
 
     #[test]

@@ -57,6 +57,9 @@ impl Upstream {
             Arch::Qwen4Exp => {
                 bail!("candle-transformers has no Qwen 4: use ModelCode::Own")
             }
+            Arch::MuseGlimmer => {
+                bail!("candle-transformers has no Muse Glimmer: use ModelCode::Own")
+            }
             Arch::Qwen3Moe => {
                 if device.is_cpu() {
                     bail!(

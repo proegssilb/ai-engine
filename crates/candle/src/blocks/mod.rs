@@ -193,7 +193,7 @@ impl Residual {
                 // ... and bring the result back to the layer's home
                 let mut y = w.move_to(y, sub.place, home)?;
                 if let Some(n) = &sub.post_norm {
-                    y = n.forward(&y, eps)?;
+                    y = n.forward(&y, w.cfg.post_norm_eps)?;
                 }
                 h + y
             }

@@ -201,7 +201,7 @@ fn batched_sequences_give_what_each_gives_alone() {
 #[test]
 fn a_sequence_can_prefill_while_the_others_decode() {
     let _serial = serial();
-    for kind in [Kind::Qwen3, Kind::Gemma3, Kind::Qwen3Moe] {
+    for kind in [Kind::Qwen3, Kind::Gemma3, Kind::Qwen3Moe, Kind::MuseGlimmer] {
         let Some(file) = make(kind, None) else { return };
         let model = load(&file.0, None);
         check(&model, &format!("{kind:?}"), &[0, 3, 7]);
@@ -215,7 +215,7 @@ fn a_sequence_can_prefill_while_the_others_decode() {
 #[test]
 fn decoding_rows_of_different_lengths_are_attended_together() {
     let _serial = serial();
-    for kind in [Kind::Qwen3, Kind::Gemma3, Kind::Qwen3Moe] {
+    for kind in [Kind::Qwen3, Kind::Gemma3, Kind::Qwen3Moe, Kind::MuseGlimmer] {
         let Some(file) = make(kind, None) else { return };
         let model = load(&file.0, None);
         let what = format!("{kind:?}");
@@ -276,7 +276,7 @@ fn prompts_cut_in_pieces_and_mixed_with_decoding_give_the_same() {
 #[test]
 fn batches_work_over_places_and_split_files() {
     let _serial = serial();
-    for kind in [Kind::Qwen3, Kind::Gemma3, Kind::Qwen3Moe] {
+    for kind in [Kind::Qwen3, Kind::Gemma3, Kind::Qwen3Moe, Kind::MuseGlimmer] {
         let Some(file) = make(kind, None) else { return };
         let base = load(&file.0, None);
         let cfg = base.config().clone();
@@ -380,7 +380,7 @@ fn only_the_sequences_that_ask_get_logits_and_empty_ones_are_refused() {
 #[test]
 fn one_long_sequence_beside_short_ones_gives_the_same() {
     let _serial = serial();
-    for kind in [Kind::Qwen3, Kind::Gemma3] {
+    for kind in [Kind::Qwen3, Kind::Gemma3, Kind::MuseGlimmer] {
         let Some(file) = make(kind, None) else { return };
         let model = load(&file.0, None);
         let what = format!("{kind:?}");
@@ -393,7 +393,7 @@ fn one_long_sequence_beside_short_ones_gives_the_same() {
 #[test]
 fn a_rolled_back_sequence_decodes_in_a_batch_as_it_does_alone() {
     let _serial = serial();
-    for kind in [Kind::Qwen3, Kind::Gemma3] {
+    for kind in [Kind::Qwen3, Kind::Gemma3, Kind::MuseGlimmer] {
         let Some(file) = make(kind, None) else { return };
         let model = load(&file.0, None);
         let prompts = [

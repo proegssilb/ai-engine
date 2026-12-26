@@ -4,7 +4,8 @@
 //! whole model on one GPU, or layers split across several.
 //!
 //! It implements [`aie_backend::Model`] and [`aie_backend::Session`] for
-//! four architectures: `qwen3`, `qwen3moe`, `llama` and `gemma3`.
+//! six architectures: `qwen3`, `qwen3moe`, `llama`, `gemma3`, `qwen4exp` and
+//! `muse-glimmer` (text only).
 //!
 //! # Whose model code runs
 //!
@@ -26,6 +27,7 @@
 //! | `llama` | our own | block KV cache with rollback; `quantized_llama` stays selectable, but it ignores `rope_freqs.weight` (Llama 3.1 and later) |
 //! | `gemma3` | our own | upstream's `quantized_gemma3` uses SiLU in the feed-forward block where Gemma 3 uses GELU; still unfixed on candle main as of 2026-12-13 |
 //! | `qwen3moe` | our own on the CPU (one-job expert chunks, `moe.rs`), upstream (`quantized_qwen3_moe`) on one CUDA device | upstream's fused expert kernel exists on CUDA only; forcing upstream on the CPU is an error. Our own code on a CUDA layer runs the same fused expert kernel (`moe_gemm_gguf`, via `fused.rs`, with `aie-kernels` routing) |
+//! | `qwen4exp`, `muse-glimmer` | our own | upstream has neither |
 //!
 //! Upstream models can only use **one device and one file**. A model in
 //! several GGUF files, or with its layers placed on several devices, always
@@ -69,7 +71,7 @@ mod ops;
 #[doc(hidden)]
 pub use blocks::qsa::set_qsa_prefill_test;
 #[doc(hidden)]
-pub use ops::set_decode_reference;
+pub use ops::{set_decode_reference, set_f32_reference};
 mod owned_steps;
 mod owned_util;
 mod placement;
@@ -197,6 +199,8 @@ pub fn default_model_code(arch: Arch, single: bool) -> ModelCode {
         Arch::Qwen3Moe => ModelCode::Own,
         // upstream candle has no Qwen 4
         Arch::Qwen4Exp => ModelCode::Own,
+        // nor Muse Glimmer
+        Arch::MuseGlimmer => ModelCode::Own,
     }
 }
 
@@ -593,6 +597,7 @@ impl Model {
             Arch::Llama => "llama",
             Arch::Gemma3 => "gemma3",
             Arch::Qwen4Exp => "qwen4exp",
+            Arch::MuseGlimmer => "muse-glimmer",
         };
         format!("{arch}, {} layers, candle", self.cfg.n_layer)
     }

@@ -37,7 +37,13 @@ fn greedy(s: &mut aie_candle::Session, prompt: &[Token], n: usize) -> aie_backen
 fn own_code_prefix_reuse_gives_the_same_tokens_as_a_fresh_session() {
     let _serial = serial();
     // Gemma has sliding-window layers: the cut must work for them too
-    for kind in [Kind::Qwen3, Kind::Llama, Kind::Gemma3, Kind::Qwen3Moe] {
+    for kind in [
+        Kind::Qwen3,
+        Kind::Llama,
+        Kind::Gemma3,
+        Kind::Qwen3Moe,
+        Kind::MuseGlimmer,
+    ] {
         let model = load_code(kind, Some(ModelCode::Own));
         assert_eq!(model.model_code(), ModelCode::Own);
         let a = model
@@ -183,6 +189,7 @@ fn model_code_defaults_and_overrides() {
         (Kind::Gemma3, ModelCode::Own),
         (Kind::Gemma3Scaled, ModelCode::Own),
         (Kind::Qwen3Moe, ModelCode::Own),
+        (Kind::MuseGlimmer, ModelCode::Own),
     ] {
         assert_eq!(load(kind).model_code(), want, "{kind:?}");
     }

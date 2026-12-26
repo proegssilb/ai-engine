@@ -119,7 +119,13 @@ fn split_files_take_our_own_model_code_and_upstream_cannot_have_them() {
 #[test]
 fn layers_on_different_places_give_the_same_logits_as_one_place() {
     let _serial = serial();
-    for kind in [Kind::Qwen3, Kind::Llama, Kind::Gemma3, Kind::Gemma3Scaled] {
+    for kind in [
+        Kind::Qwen3,
+        Kind::Llama,
+        Kind::Gemma3,
+        Kind::Gemma3Scaled,
+        Kind::MuseGlimmer,
+    ] {
         let file = make(kind, None);
         let one = load(&file.0, None, Some(ModelCode::Own));
         let want = logits(&one);

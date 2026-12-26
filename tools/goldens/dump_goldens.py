@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run a tiny checkpoint through Hugging Face transformers and save goldens.
 
-    python dump_goldens.py {qwen3|qwen4} <hf-dir> <out.safetensors>
+    python dump_goldens.py {qwen3|qwen4|muse-glimmer} <hf-dir> <out.safetensors>
 
 A prefill of N_PREFILL tokens, then N_DECODE single-token steps on the
 model's own cache, all float32 on CPU, eager attention. Per-layer
@@ -130,6 +130,22 @@ def hook_qwen4(model, rec: Recorder):
     return text
 
 
+def hook_muse_glimmer(model, rec: Recorder):
+    text = model.model.language_model
+    # the weightless norm is part of the embedding module's output
+    text.embed_tokens.register_forward_hook(rec.hook("embed.out"))
+    for i, layer in enumerate(text.layers):
+        layer.register_forward_pre_hook(
+            lambda m, a, kw, i=i: rec.put(f"layer.{i}.in", kw["hidden_states"] if "hidden_states" in kw else a[0]),
+            with_kwargs=True,
+        )
+        layer.register_forward_hook(rec.hook(f"layer.{i}.out", first))
+        layer.self_attn.register_forward_hook(rec.hook(f"layer.{i}.mixer.out", first))
+        layer.mlp.register_forward_hook(rec.hook(f"layer.{i}.mlp.out"))
+    text.norm.register_forward_hook(rec.hook("final.norm"))
+    return text
+
+
 def config_tensors(kind: str, model) -> dict[str, torch.Tensor]:
     """The Hugging Face config facts the GGUF has to agree with, as int64
     tensors named `config.*` (layer indices 0-based, as in the GGUF)."""
@@ -146,6 +162,20 @@ def config_tensors(kind: str, model) -> dict[str, torch.Tensor]:
             "config.head_dim": i(c.head_dim),
             "config.ffn": i(c.intermediate_size),
             "config.vocab": i(c.vocab_size),
+        }
+    if kind == "muse-glimmer":
+        c = model.config.text_config
+        return {
+            "config.n_layer": i(c.num_hidden_layers),
+            "config.hidden": i(c.hidden_size),
+            "config.n_head": i(c.num_attention_heads),
+            "config.n_head_kv": i(c.num_key_value_heads),
+            "config.head_dim": i(c.head_dim),
+            "config.ffn": i(c.intermediate_size),
+            "config.vocab": i(c.vocab_size),
+            "config.sliding_window": i(c.sliding_window),
+            "config.sliding_layers": i(*[int(t == "sliding_attention") for t in c.layer_types]),
+            "config.rope_layers": i(*[int(bool(t)) for t in c.layer_rope_theta]),
         }
     c = model.config.text_config
     return {
@@ -234,13 +264,22 @@ def main() -> None:
         eos = model.config.eos_token_id
         vocab = model.config.vocab_size
         excluded = special_ids(model.config)
-    else:
+    elif kind == "muse-glimmer":
+        model = transformers.MuseGlimmerForConditionalGeneration.from_pretrained(
+            src, dtype=torch.float32, attn_implementation="eager"
+        )
+        eos = model.config.text_config.eos_token_id
+        vocab = model.config.text_config.vocab_size
+        excluded = special_ids(model.config)
+    elif kind == "qwen4":
         model = transformers.Qwen4MoeForConditionalGeneration.from_pretrained(
             src, dtype=torch.float32, attn_implementation="eager"
         )
         eos = model.config.text_config.eos_token_id
         vocab = model.config.text_config.vocab_size
         excluded = special_ids(model.config)
+    else:
+        sys.exit(f"unknown model kind {kind!r}")
     model.eval()
 
     rec = Recorder()
@@ -249,7 +288,8 @@ def main() -> None:
         from transformers.models.qwen4_moe import modeling_qwen4_moe as m4
 
         seen = guard_indexer_ties(m4)
-    text = (hook_qwen3 if kind == "qwen3" else hook_qwen4)(model, rec)
+    hooks = {"qwen3": hook_qwen3, "qwen4": hook_qwen4, "muse-glimmer": hook_muse_glimmer}
+    text = hooks[kind](model, rec)
     ids = token_ids(vocab, eos, excluded)
     bad = sorted(set(ids.tolist()) & (excluded - {eos}))
     assert not bad, f"special/vision ids in the input ids: {bad}"

@@ -51,6 +51,12 @@ impl StepKind {
     fn of(block: &dyn Block) -> Result<StepKind, String> {
         let any = block.as_any();
         if let Some(a) = any.downcast_ref::<Attention>() {
+            if a.gate.is_some() || !a.rope {
+                return Err(
+                    "owned decode unsupported: attention with an output gate or without rope"
+                        .into(),
+                );
+            }
             let qkv_parts = match a.qkv {
                 Qkv::Fused { .. } => 1,
                 Qkv::Split { .. } => 3,

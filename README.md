@@ -75,7 +75,8 @@ if they don't fit.
 To run a model on the candle backend (one GGUF file; CPU, or NVIDIA GPUs when
 built with the `cuda` feature, tested on a V100; llama.cpp stays the default), save an intent with `"backend": "candle"`. `AIE_OWNED_DECODE=1` opts a
 Qwen 3 MoE model on one GPU into a faster decode path (CUDA graphs; off by
-default):
+default). The candle backend runs the `qwen3`, `qwen3moe`, `llama`, `gemma3`,
+`qwen4exp` and `muse-glimmer` (text only) architectures:
 
 ```sh
 cat > intent.json <<'EOF'
