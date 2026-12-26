@@ -134,7 +134,8 @@ pub async fn embed(
     let r: EmbedReq = request(&body)?;
     let inputs: Vec<EmbedInput> = ollama_inputs(&r.input)?.into_iter().map(text).collect();
     let empty = inputs.is_empty();
-    let n_ctx = r.options.and_then(|o| o.num_ctx);
+    // 0 is unset
+    let n_ctx = r.options.and_then(|o| o.num_ctx).filter(|n| *n > 0);
     let o = match options(&st.0, &headers, r.keep_alive, n_ctx, empty)? {
         Ok(o) => o,
         Err(refused) => return Ok(refused),
@@ -184,7 +185,8 @@ pub async fn legacy(
     super::unsupported::embeddings(&body, true)?;
     let r: LegacyReq = request(&body)?;
     let empty = r.prompt.is_empty();
-    let n_ctx = r.options.and_then(|o| o.num_ctx);
+    // 0 is unset
+    let n_ctx = r.options.and_then(|o| o.num_ctx).filter(|n| *n > 0);
     let o = match options(&st.0, &headers, r.keep_alive, n_ctx, empty)? {
         Ok(o) => o,
         Err(refused) => return Ok(refused),

@@ -608,7 +608,16 @@ mod tests {
     fn model(dir: &std::path::Path, name: &str, pooling: Option<u32>) -> String {
         let mut w = aie_gguf::write::Writer::new()
             .str("general.architecture", "qwen3")
-            .str("tokenizer.chat_template", "{{ tools }}<think>");
+            .str("tokenizer.chat_template", "{{ tools }}<think>")
+            .u32("qwen3.block_count", 2)
+            .u32("qwen3.embedding_length", 64)
+            .u32("qwen3.feed_forward_length", 128)
+            .u32("qwen3.context_length", 512)
+            .u32("qwen3.attention.head_count", 4)
+            .kv(
+                "qwen3.attention.layer_norm_rms_epsilon",
+                aie_gguf::Value::F32(1e-6),
+            );
         if let Some(p) = pooling {
             w = w.u32("qwen3.pooling_type", p);
         }
@@ -629,6 +638,7 @@ mod tests {
         let d = Daemon::new(cfg).unwrap();
         let embedder = model(&home, "embed.gguf", Some(3));
         let chat = model(&home, "chat.gguf", Some(0));
+        let mean = model(&home, "mean.gguf", Some(1));
         let c = reqwest::Client::builder().no_proxy().build().unwrap();
         let base = spawn(inference_router(d.clone())).await;
         let post = async |path: &str, body: Value| {
@@ -672,6 +682,22 @@ mod tests {
             assert_eq!(code, 400, "{path}: {v}");
             assert!(v.to_string().contains("can't generate text"), "{v}");
         }
+        // one this server can't run: refused before a worker is asked for
+        // (there is none to start: that would be a 500)
+        for (path, body) in [
+            ("/api/embed", json!({ "model": mean, "input": "a" })),
+            ("/api/embed", json!({ "model": mean })),
+            ("/api/embeddings", json!({ "model": mean, "prompt": "a" })),
+            ("/v1/embeddings", json!({ "model": mean, "input": "a" })),
+        ] {
+            let (code, v) = post(path, body).await;
+            assert_eq!(code, 400, "{path}: {v}");
+            let v = v.to_string();
+            assert!(v.contains("mean.gguf") && v.contains("mean pooling"), "{v}");
+        }
+        let (code, v) = post("/api/show", json!({ "model": mean })).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["capabilities"], json!(["embedding"]), "{v}");
         // OpenAI's error shape
         let (code, v) = post("/v1/embeddings", json!({ "model": embedder, "input": [] })).await;
         assert_eq!(code, 400, "{v}");
@@ -706,6 +732,36 @@ mod tests {
         assert_eq!(intent.n_ctx, 100);
         assert_eq!(intent.embeddings, Some(Tier::Ram));
         assert_eq!(intent.output, Some(Tier::Ram));
+        // no more context than it was trained for, as its worker reports, or
+        // every request would reload it
+        let spec = d.load_spec(&r, Some(100_000)).unwrap();
+        let Placement::Intent { intent } = &spec.placement else {
+            panic!("not an intent")
+        };
+        assert_eq!((spec.n_ctx, intent.n_ctx), (512, 512));
+        // what candle refuses and llama.cpp doesn't is moved
+        use aie_anatomy::Subsystem;
+        let share = |tier| {
+            vec![aie_plan::Share {
+                tier,
+                amount: aie_plan::Amount::Rest,
+            }]
+        };
+        for (at, expected) in [(Tier::Gpu(0), Some(Tier::Gpu(0))), (Tier::Disk, None)] {
+            let mut put = Intent::all_on(Tier::Gpu(0), 100_000);
+            put.embeddings = Some(at);
+            put.output = Some(at);
+            put.subsystems.insert(Subsystem::DenseFfn, share(at));
+            put.subsystems.insert(Subsystem::RoutedExperts, share(at));
+            let got = d.effective_intent(&r.path, put);
+            assert_eq!((got.embeddings, got.output), (Some(Tier::Ram), expected));
+            assert_eq!(got.n_ctx, 512);
+            assert_eq!(
+                got.subsystems.contains_key(&Subsystem::DenseFfn),
+                at != Tier::Disk
+            );
+            assert!(got.subsystems.contains_key(&Subsystem::RoutedExperts));
+        }
         // a saved placement keeps everything but its backend
         let saved = Intent::all_on(Tier::Disk, 200);
         d.save_intent(&r.name, Some(&saved)).unwrap();

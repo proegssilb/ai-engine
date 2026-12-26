@@ -612,6 +612,16 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
             Some(i) => u32::try_from(i.n_ctx).unwrap_or(u32::MAX),
             None => w.map_or(st.0.cfg.n_ctx, |w| w.n_ctx),
         };
+        let n_ctx = match st.0.embedders.get(&r.path) {
+            Some(m) => {
+                if let Some(why) = &m.unsupported {
+                    p.need = Err(format!("{}: {why}", r.name));
+                    return p;
+                }
+                m.cap(n_ctx)
+            }
+            None => n_ctx,
+        };
         let placement = st.0.placement_for(&r.path, intent, n_ctx);
         let spec = crate::workers::LoadSpec {
             name: r.name.clone(),

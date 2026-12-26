@@ -11,66 +11,88 @@ use std::sync::Mutex;
 /// Files remembered at once; past this the cache starts over.
 const CACHE_FILES: usize = 256;
 
-/// Which files are embedding models ([`aie_gguf::embeds`]). Reading even a
-/// header takes a while with a large vocabulary, so the answer is kept until
-/// the file changes.
+/// What an embedding model's header says about loading it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EmbeddingModel {
+    /// The longest context it was trained for, if the file says.
+    pub n_ctx_train: Option<u32>,
+    /// Why this server can't run it, if it can't.
+    pub unsupported: Option<String>,
+}
+
+impl EmbeddingModel {
+    /// A context of `n_ctx` as the model gets it: no longer than it was
+    /// trained for, which is what its worker does and reports.
+    pub fn cap(&self, n_ctx: u32) -> u32 {
+        self.n_ctx_train.map_or(n_ctx, |t| n_ctx.min(t))
+    }
+}
+
+/// Which files are embedding models ([`aie_gguf::embeds`]), and what they
+/// need. Reading even a header takes a while with a large vocabulary, so the
+/// answer is kept until the file changes.
 #[derive(Default)]
-pub struct Cache(Mutex<HashMap<PathBuf, (Stamp, bool)>>);
+pub struct Cache(Mutex<HashMap<PathBuf, (Stamp, Option<EmbeddingModel>)>>);
 
 impl Cache {
-    fn cached(&self, path: &Path, now: &Stamp) -> Option<bool> {
+    fn cached(&self, path: &Path, now: &Stamp) -> Option<Option<EmbeddingModel>> {
         let cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
         cache
             .get(path)
             .filter(|(seen, _)| seen == now)
-            .map(|(_, embeds)| *embeds)
+            .map(|(_, model)| model.clone())
     }
 
-    fn remember(&self, path: &Path, seen: Stamp, embeds: bool) {
+    fn remember(&self, path: &Path, seen: Stamp, model: Option<EmbeddingModel>) {
         let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() >= CACHE_FILES && !cache.contains_key(path) {
             cache.clear();
         }
-        cache.insert(path.to_path_buf(), (seen, embeds));
+        cache.insert(path.to_path_buf(), (seen, model));
     }
 
-    /// Whether the file at `path` is an embedding model. A header that can't
-    /// be read says no, and isn't remembered: the load will report it.
-    pub fn get(&self, path: &Path) -> bool {
+    /// The embedding model at `path`, `None` if the file isn't one. A header
+    /// that can't be read says `None`, and isn't remembered: the load will
+    /// report it.
+    pub fn get(&self, path: &Path) -> Option<EmbeddingModel> {
         let now = stamp(path);
-        if let Some(embeds) = self.cached(path, &now) {
-            return embeds;
+        if let Some(model) = self.cached(path, &now) {
+            return model;
         }
         // the lock isn't held while the header is read
-        let Some(embeds) = read(path) else {
-            return false;
-        };
-        self.remember(path, now, embeds);
-        embeds
+        let model = read(path)?;
+        self.remember(path, now, model.clone());
+        model
     }
 
     /// [`Cache::get`] with a header not yet seen read off the async threads.
     /// Call it first where a request starts: later [`Cache::get`]s then find
     /// the answer.
-    pub async fn load(&self, path: &Path) -> bool {
+    pub async fn load(&self, path: &Path) -> Option<EmbeddingModel> {
         let now = stamp(path);
-        if let Some(embeds) = self.cached(path, &now) {
-            return embeds;
+        if let Some(model) = self.cached(path, &now) {
+            return model;
         }
         let file = path.to_path_buf();
         let read = tokio::task::spawn_blocking(move || read(&file)).await;
-        let Ok(Some(embeds)) = read else {
-            return false;
-        };
-        self.remember(path, now, embeds);
-        embeds
+        let model = read.ok()??;
+        self.remember(path, now, model.clone());
+        model
     }
 }
 
 /// What the file's header says; `None` if it can't be read.
-fn read(path: &Path) -> Option<bool> {
+fn read(path: &Path) -> Option<Option<EmbeddingModel>> {
     let g = aie_gguf::Gguf::open_header(path).ok()?;
-    Some(aie_gguf::embeds(&g))
+    Some(aie_gguf::embeds(&g).then(|| {
+        EmbeddingModel {
+            n_ctx_train: g
+                .arch_u64("context_length")
+                .filter(|&n| n > 0)
+                .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+            unsupported: aie_worker::embedding_support(&g).err(),
+        }
+    }))
 }
 
 /// Scale a vector to length 1. A zero vector stays zeros.

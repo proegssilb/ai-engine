@@ -16,6 +16,7 @@ pub mod workers;
 
 pub use aie_sys::rfc3339;
 pub use config::Config;
+use embeddings::EmbeddingModel;
 
 use aie_plan::Intent;
 use aie_proto::worker::{
@@ -336,11 +337,30 @@ impl Daemon {
     }
 
     /// A placement intent as this model would be loaded with it: an
-    /// embedding model always runs on the candle backend.
+    /// embedding model always runs on the candle backend, with no more
+    /// context than it was trained for. What llama.cpp would accept there and
+    /// candle refuses is moved: the embeddings off a GPU or the disk into
+    /// RAM, and anything else on disk back with its layers (only routed
+    /// experts are streamed from there).
     pub fn effective_intent(&self, path: &std::path::Path, mut intent: Intent) -> Intent {
-        if self.embedders.get(path) {
-            intent.backend = aie_plan::Backend::Candle;
+        use aie_plan::Tier;
+        let Some(model) = self.embedders.get(path) else {
+            return intent;
+        };
+        intent.backend = aie_plan::Backend::Candle;
+        if let Some(t) = model.n_ctx_train {
+            intent.n_ctx = intent.n_ctx.min(t.into());
         }
+        if matches!(intent.embeddings, Some(Tier::Gpu(_) | Tier::Disk)) {
+            intent.embeddings = Some(Tier::Ram);
+        }
+        if intent.output == Some(Tier::Disk) {
+            intent.output = None;
+        }
+        intent.subsystems.retain(|s, shares| {
+            *s == aie_anatomy::Subsystem::RoutedExperts
+                || shares.iter().all(|x| x.tier != Tier::Disk)
+        });
         intent
     }
 
@@ -354,7 +374,7 @@ impl Daemon {
     ) -> Placement {
         let intent = intent.or_else(|| {
             let ram = aie_plan::Tier::Ram;
-            self.embedders.get(path).then(|| Intent {
+            self.embedders.get(path).map(|_| Intent {
                 embeddings: Some(ram),
                 output: Some(ram),
                 ..Intent::all_on(ram, u64::from(n_ctx))
@@ -385,6 +405,17 @@ impl Daemon {
                     .filter(|n| *n > 0)
             })
             .unwrap_or(self.cfg.n_ctx);
+        let n_ctx = match self.embedders.get(&r.path) {
+            // refused before a worker is asked for: a load that fails makes
+            // room first, by unloading idle models
+            Some(EmbeddingModel {
+                unsupported: Some(why),
+                ..
+            }) => return Err(ApiError::bad_request(format!("{}: {why}", r.name))),
+            // or the worker's smaller context would look too small every time
+            Some(m) => m.cap(n_ctx),
+            None => n_ctx,
+        };
         let saved = saved.map(|mut intent| {
             intent.n_ctx = u64::from(n_ctx);
             intent
@@ -402,7 +433,7 @@ impl Daemon {
 
     /// An embedding model has no text to generate: said before it's loaded.
     async fn refuse_embedder(&self, r: &Resolved) -> Result<(), ApiError> {
-        if self.embedders.load(&r.path).await {
+        if self.embedders.load(&r.path).await.is_some() {
             return Err(ApiError::bad_request(format!(
                 "{} is an embedding model: it can't generate text",
                 r.name
@@ -546,7 +577,7 @@ impl Daemon {
     ) -> Result<Embedded, ApiError> {
         let t0 = std::time::Instant::now();
         let r = self.resolve(model)?;
-        if !self.embedders.load(&r.path).await {
+        if self.embedders.load(&r.path).await.is_none() {
             return Err(ApiError::bad_request(format!(
                 "{} isn't an embedding model: use one whose GGUF names a pooling type",
                 r.name

@@ -5,10 +5,11 @@
 //! over all requests, which take turns: a huge request holds up no other
 //! for longer than one group. A client that hangs up stops its request.
 
-use crate::{InFlight, Loaded, Serving, exit_soon};
+use crate::{InFlight, Loaded, RESTARTS, Serving, exit_soon};
 use aie_backend::Token;
 use aie_proto::worker::{self as pb, embed_input::Input};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
@@ -26,6 +27,19 @@ pub(crate) struct Embedder {
     eos: Option<Token>,
     /// Whose group is computed now; the others wait in order.
     pub(crate) turn: Arc<Semaphore>,
+    /// A kernel panicked: nothing more can be computed in this process.
+    failed: AtomicBool,
+}
+
+/// Sets the flag if it is dropped by a panic.
+struct FailOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for FailOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 impl Embedder {
@@ -49,7 +63,19 @@ impl Embedder {
             n_ctx,
             eos,
             turn: Arc::new(Semaphore::new(1)),
+            failed: AtomicBool::new(false),
         }
+    }
+
+    /// After a panic, the error for every other request, which the daemon
+    /// takes to a fresh worker (as `serve_batched` does for a dead engine).
+    fn check_alive(&self) -> Result<(), Status> {
+        if self.failed.load(Ordering::SeqCst) {
+            return Err(Status::internal(format!(
+                "an earlier embedding panicked{RESTARTS}"
+            )));
+        }
+        Ok(())
     }
 
     /// Why nothing can be generated with this model.
@@ -127,6 +153,7 @@ pub(crate) async fn embed(
         ));
     };
     let embedder = embedder.clone();
+    embedder.check_alive()?;
     // counted from now, so that an exit waits for it
     let counted = InFlight::new(loaded);
     // a lot of text takes a while to tokenize
@@ -160,14 +187,20 @@ async fn run(
             _ = tx.closed() => break,
         };
         let Ok(permit) = permit else { break };
-        let (model, all, client) = (embedder.model.clone(), inputs.clone(), tx.clone());
+        if let Err(status) = embedder.check_alive() {
+            let _ = tx.send(Err(status)).await;
+            break;
+        }
+        let (this, all, client) = (embedder.clone(), inputs.clone(), tx.clone());
         let range = group.clone();
         let result = tokio::task::spawn_blocking(move || {
             // given back when this ends, however it ends
             let _permit = permit;
+            // dropped before the permit: the next in line sees it
+            let _fail = FailOnPanic(&this.failed);
             let t0 = Instant::now();
             let slices: Vec<&[Token]> = all[range].iter().map(Vec::as_slice).collect();
-            let out = model.embed(&slices, &|| client.is_closed());
+            let out = this.model.embed(&slices, &|| client.is_closed());
             (out, t0.elapsed())
         })
         .await;
@@ -214,5 +247,32 @@ async fn run(
     s.requests += 1;
     if ns > 0 {
         s.last_prefill_tps = (tokens as f64 * 1e9 / ns as f64) as f32;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn after_a_panic_requests_are_sent_to_a_fresh_worker() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/goldens/tiny-qwen3.gguf");
+        let options = aie_candle::LoadOptions::with_threads(1);
+        let model = aie_candle::Model::load(&path, &options).unwrap();
+        let header = aie_gguf::Gguf::open_header(&path).unwrap();
+        let e = Embedder::new(model, "m".into(), 8, &header);
+        drop(FailOnPanic(&e.failed));
+        assert!(e.check_alive().is_ok());
+        let panicked = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _fail = FailOnPanic(&e.failed);
+                panic!("a kernel");
+            })
+            .join()
+        });
+        assert!(panicked.is_err());
+        let status = e.check_alive().unwrap_err();
+        assert!(status.message().ends_with(RESTARTS), "{status}");
     }
 }

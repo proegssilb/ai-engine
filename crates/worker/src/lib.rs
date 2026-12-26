@@ -18,6 +18,13 @@ pub use aie_llama::fit::Measured;
 pub mod ram_tier;
 pub mod stop;
 
+/// Whether an embedding model with this header can be run, and if not, why.
+/// The candle engine's own checks, for the daemon to make before it asks for
+/// a worker.
+pub fn embedding_support(header: &aie_gguf::Gguf) -> Result<(), String> {
+    aie_candle::Config::from_gguf(header).map(drop)
+}
+
 use aie_backend::{PenaltyScope, Sampling};
 pub use aie_backend::{Stop, Utf8Stream};
 pub use aie_llama::ContextParams;

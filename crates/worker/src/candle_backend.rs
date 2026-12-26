@@ -293,9 +293,13 @@ fn kv_and_scratch(
     )
 }
 
-/// The context of an embedding model: what was asked for, but no longer than
-/// the model was trained for.
+/// The context of an embedding model: what was asked for (0: the default),
+/// but no longer than the model was trained for. Never 0.
 fn embed_n_ctx(asked: u32, header: &aie_gguf::Gguf) -> u32 {
+    let asked = match asked {
+        0 => crate::ContextParams::default().n_ctx,
+        n => n,
+    };
     header
         .arch_u64("context_length")
         .filter(|&n| n > 0)
@@ -872,6 +876,25 @@ fn tier_of(p: &Prepared, name: &str) -> Tier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_embedding_context_is_never_0_nor_past_the_training_length() {
+        let header = |trained: Option<u32>| {
+            let mut w = aie_gguf::write::Writer::new().str("general.architecture", "qwen3");
+            if let Some(n) = trained {
+                w = w.u32("qwen3.context_length", n);
+            }
+            let mut bytes = Vec::new();
+            w.write(&mut bytes).unwrap();
+            aie_gguf::Gguf::from_reader(&bytes[..]).unwrap()
+        };
+        let default = crate::ContextParams::default().n_ctx;
+        assert_eq!(embed_n_ctx(0, &header(None)), default);
+        assert_eq!(embed_n_ctx(0, &header(Some(64))), 64);
+        assert_eq!(embed_n_ctx(32, &header(Some(64))), 32);
+        assert_eq!(embed_n_ctx(100, &header(Some(64))), 64);
+        assert_eq!(embed_n_ctx(100, &header(None)), 100);
+    }
 
     /// A tiny MoE model's anatomy, header only.
     fn moe_anatomy() -> aie_anatomy::Anatomy {

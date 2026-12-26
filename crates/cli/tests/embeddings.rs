@@ -123,8 +123,10 @@ async fn serve_embeddings() {
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["capabilities"], json!(["embedding"]), "{v}");
 
-    // no input only loads it
-    let (code, v) = post(&c, &base, "/api/embed", json!({ "model": model })).await;
+    // no input only loads it; a num_ctx of 0 is unset (the long text below
+    // is cut to the configured context, not to nothing)
+    let unset = json!({ "model": model, "options": { "num_ctx": 0 } });
+    let (code, v) = post(&c, &base, "/api/embed", unset).await;
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["embeddings"], json!([]), "{v}");
     assert_eq!(loaded(&c, &base).await, 1);
