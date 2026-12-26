@@ -68,7 +68,10 @@ A GPU's node comes from `/sys/bus/pci/devices/<pci id>/numa_node`; `-1` or a
 missing file means it isn't known. Asking for a GPU's PCI id opens a CUDA
 context on it, so on the candle backend the worker asks only about the GPU in
 step 1, and not at all on a machine with one socket. (llama.cpp's device list
-opens one on every GPU it sees.) Memory-only nodes (no CPUs, e.g. CXL) can't host a model; they are
+opens one on every GPU it sees.)
+
+Sockets none of whose CPUs the process may use (`taskset`, a cpuset) are
+skipped; choosing one with `host_node` makes the load fail. Memory-only nodes (no CPUs, e.g. CXL) can't host a model; they are
 never picked, and choosing one is refused. A node that doesn't exist is
 refused, by the API when saving and by the worker when loading, with a message
 like "socket 1 doesn't exist: this machine has one socket (socket 0)".
