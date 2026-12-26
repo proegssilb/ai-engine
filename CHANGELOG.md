@@ -10,6 +10,12 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
+- Embeddings (#54): Ollama `/api/embed` and `/api/embeddings`, and OpenAI
+  `/v1/embeddings` (`float` or `base64`, `dimensions`), for causal embedding
+  models with last-token pooling, such as Qwen3-Embedding, on the candle
+  backend. `/api/show` lists the `embedding` capability. Text only:
+  BERT-family models, EmbeddingGemma, rerankers, and image and audio
+  embeddings are not supported. See the README.
 - `ai-engine verify MODEL` (`POST /api/aie/verify`, needs an API key like
   other changes) checks an installed model: its files' sizes and hashes, and
   for a Hugging Face model the files of the commit it was pulled at, the

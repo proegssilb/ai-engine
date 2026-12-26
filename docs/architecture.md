@@ -189,6 +189,10 @@ Where the first implementation refined the design above:
   refuses the plan if a device would overflow. The measured per-device
   breakdown is in the worker's status. llama.cpp's fit and dry run swap the
   global logger, so the shim's two calls are serialised per process.
+- **Embedding models** (a pooling type in the GGUF header) always load on
+  candle: the daemon, which reads the header and caches the answer, sets the
+  placement's backend. The worker then serves `Embed` (one raw vector per
+  input, streamed in order) instead of `Generate`; the daemon normalizes.
 - **The shim has two functions:** the fit and the dry run, both from
   llama.cpp's `common` library.
 

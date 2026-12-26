@@ -231,6 +231,41 @@ fn uint_array(g: &Gguf, key: &str) -> Result<Option<Vec<u64>>, String> {
         .map(Some)
 }
 
+/// Refuse an embedding model this engine would pool wrongly: it takes the
+/// last token's hidden state of a causal model and nothing else.
+fn check_embedding(g: &Gguf, name: &str, c: &Config) -> Result<(), String> {
+    let key = format!("{name}.pooling_type");
+    let pooling = match g.get_u64(&key) {
+        Some(3) => None,
+        Some(1) => Some("mean pooling (1)".to_string()),
+        Some(2) => Some("CLS pooling (2)".to_string()),
+        Some(4) => Some("rank pooling (4), for rerankers".to_string()),
+        Some(n) => Some(format!("pooling type {n}")),
+        None => Some(format!("a {key} that isn't a number")),
+    };
+    if let Some(what) = pooling {
+        return Err(format!(
+            "this embedding model uses {what}; only last-token pooling (3) is supported"
+        ));
+    }
+    let causal = g.get(&format!("{name}.attention.causal"));
+    if causal.is_some_and(|v| *v == Value::Bool(false) || v.as_u64() == Some(0)) {
+        return Err(format!(
+            "this embedding model isn't causal ({name}.attention.causal is false), \
+             which isn't supported"
+        ));
+    }
+    if c.qwen4
+        .as_ref()
+        .is_some_and(|q| q.ple.is_some() || q.recurrent.contains(&true))
+    {
+        return Err(format!(
+            "embedding models with recurrent state ({name}) aren't supported"
+        ));
+    }
+    Ok(())
+}
+
 /// `key` as a positive integer.
 fn positive(g: &Gguf, key: &str) -> Result<usize, String> {
     match g.get_u64(key) {
@@ -678,6 +713,9 @@ impl Config {
                     .map_or(10000.0, |v| v as f32);
                 c.rope_scale_swa = 1.0;
             }
+        }
+        if aie_gguf::embeds(g) {
+            check_embedding(g, name, &c)?;
         }
         Ok(c)
     }

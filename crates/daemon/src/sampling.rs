@@ -373,7 +373,7 @@ fn warn_unusable(name: &str, registry: &BTreeMap<String, Value>) {
 /// really is (a store path is a symlink to a blob named by its digest), its
 /// inode, length, and change and modification times (ctime can't be set
 /// back by hand, unlike mtime).
-type Stamp = (Option<PathBuf>, u64, u64, i64, i64, Option<SystemTime>);
+pub(crate) type Stamp = (Option<PathBuf>, u64, u64, i64, i64, Option<SystemTime>);
 /// Defaults read from a GGUF, and the file as it was when read.
 type Entry = (Stamp, BTreeMap<String, Value>);
 
@@ -382,6 +382,21 @@ type Entry = (Stamp, BTreeMap<String, Value>);
 const CACHE_FILES: usize = 256;
 
 /// Reads each model's GGUF header once, until the file changes.
+/// What tells a file's header apart from the one read before, so that a
+/// re-pulled file isn't answered for by the old one.
+pub(crate) fn stamp(path: &std::path::Path) -> Stamp {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok();
+    (
+        std::fs::canonicalize(path).ok(),
+        meta.as_ref().map_or(0, |m| m.ino()),
+        meta.as_ref().map_or(0, |m| m.len()),
+        meta.as_ref().map_or(0, |m| m.ctime()),
+        meta.as_ref().map_or(0, |m| m.ctime_nsec()),
+        meta.as_ref().and_then(|m| m.modified().ok()),
+    )
+}
+
 #[derive(Default)]
 pub struct Cache(Mutex<HashMap<PathBuf, Entry>>);
 
@@ -404,16 +419,7 @@ impl Cache {
     /// threads, so a cold model doesn't hold up other requests.
     pub async fn get(&self, r: &Resolved) -> ModelDefaults {
         let registry = registry(r);
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(&r.path).ok();
-        let stamp: Stamp = (
-            std::fs::canonicalize(&r.path).ok(),
-            meta.as_ref().map_or(0, |m| m.ino()),
-            meta.as_ref().map_or(0, |m| m.len()),
-            meta.as_ref().map_or(0, |m| m.ctime()),
-            meta.as_ref().map_or(0, |m| m.ctime_nsec()),
-            meta.as_ref().and_then(|m| m.modified().ok()),
-        );
+        let stamp = stamp(&r.path);
         // keyed by the file it really is, so aliases of one file share an entry
         let key = stamp.0.clone().unwrap_or_else(|| r.path.clone());
         {

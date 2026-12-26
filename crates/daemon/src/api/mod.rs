@@ -4,6 +4,7 @@ pub mod aie;
 pub mod anthropic;
 pub mod auth;
 pub mod chat;
+pub mod embeddings;
 pub mod images;
 pub mod ollama;
 pub mod openai;
@@ -78,6 +79,9 @@ fn inference_routes() -> Router<Arc<Daemon>> {
                 .route("/api/generate", post(ollama::generate))
                 .route("/v1/chat/completions", post(openai::chat))
                 .route("/v1/completions", post(openai::completions))
+                .route("/api/embed", post(embeddings::embed))
+                .route("/api/embeddings", post(embeddings::legacy))
+                .route("/v1/embeddings", post(embeddings::openai))
                 // Anthropic-compatible
                 .route("/v1/messages", post(anthropic::messages))
                 .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
@@ -600,5 +604,178 @@ mod tests {
         ] {
             assert!(!management_path(p), "{p}");
         }
+    }
+
+    /// A header-only model in `dir`: an embedding model with a pooling type.
+    fn model(dir: &std::path::Path, name: &str, pooling: Option<u32>) -> String {
+        let mut w = aie_gguf::write::Writer::new()
+            .str("general.architecture", "qwen3")
+            .str("tokenizer.chat_template", "{{ tools }}<think>")
+            .u32("qwen3.block_count", 2)
+            .u32("qwen3.embedding_length", 64)
+            .u32("qwen3.feed_forward_length", 128)
+            .u32("qwen3.context_length", 512)
+            .u32("qwen3.attention.head_count", 4)
+            .kv(
+                "qwen3.attention.layer_norm_rms_epsilon",
+                aie_gguf::Value::F32(1e-6),
+            );
+        if let Some(p) = pooling {
+            w = w.u32("qwen3.pooling_type", p);
+        }
+        let path = dir.join(name);
+        w.write_header_file(&path).unwrap();
+        path.display().to_string()
+    }
+
+    #[tokio::test]
+    async fn embedding_and_chat_models_are_told_apart_before_loading() {
+        use serde_json::{Value, json};
+        let home = std::env::temp_dir().join(format!("aie-embed-{}", std::process::id()));
+        std::fs::remove_dir_all(&home).ok();
+        let mut cfg = Config::new(home.clone());
+        cfg.api_keys = vec!["k".into()];
+        // nothing here gets as far as a worker
+        cfg.worker_exe = home.join("no-such-worker");
+        let d = Daemon::new(cfg).unwrap();
+        let embedder = model(&home, "embed.gguf", Some(3));
+        let chat = model(&home, "chat.gguf", Some(0));
+        let mean = model(&home, "mean.gguf", Some(1));
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = spawn(inference_router(d.clone())).await;
+        let post = async |path: &str, body: Value| {
+            let r = c.post(format!("{base}{path}")).json(&body).send();
+            let r = r.await.unwrap();
+            let code = r.status().as_u16();
+            (code, r.json::<Value>().await.unwrap_or_default())
+        };
+
+        for (path, body) in [
+            ("/api/embed", json!({ "model": chat, "input": "a" })),
+            ("/api/embed", json!({ "model": chat })),
+            ("/api/embeddings", json!({ "model": chat, "prompt": "a" })),
+            ("/v1/embeddings", json!({ "model": chat, "input": "a" })),
+        ] {
+            let (code, v) = post(path, body).await;
+            assert_eq!(code, 400, "{path}: {v}");
+            assert!(v.to_string().contains("isn't an embedding model"), "{v}");
+        }
+        let messages = json!([{ "role": "user", "content": "a" }]);
+        for (path, body) in [
+            (
+                "/api/chat",
+                json!({ "model": embedder, "messages": messages }),
+            ),
+            ("/api/generate", json!({ "model": embedder, "prompt": "a" })),
+            (
+                "/v1/chat/completions",
+                json!({ "model": embedder, "messages": messages }),
+            ),
+            (
+                "/v1/completions",
+                json!({ "model": embedder, "prompt": "a" }),
+            ),
+            (
+                "/v1/messages",
+                json!({ "model": embedder, "max_tokens": 1, "messages": messages }),
+            ),
+        ] {
+            let (code, v) = post(path, body).await;
+            assert_eq!(code, 400, "{path}: {v}");
+            assert!(v.to_string().contains("can't generate text"), "{v}");
+        }
+        // one this server can't run: refused before a worker is asked for
+        // (there is none to start: that would be a 500)
+        for (path, body) in [
+            ("/api/embed", json!({ "model": mean, "input": "a" })),
+            ("/api/embed", json!({ "model": mean })),
+            ("/api/embeddings", json!({ "model": mean, "prompt": "a" })),
+            ("/v1/embeddings", json!({ "model": mean, "input": "a" })),
+        ] {
+            let (code, v) = post(path, body).await;
+            assert_eq!(code, 400, "{path}: {v}");
+            let v = v.to_string();
+            assert!(v.contains("mean.gguf") && v.contains("mean pooling"), "{v}");
+        }
+        let (code, v) = post("/api/show", json!({ "model": mean })).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["capabilities"], json!(["embedding"]), "{v}");
+        // OpenAI's error shape
+        let (code, v) = post("/v1/embeddings", json!({ "model": embedder, "input": [] })).await;
+        assert_eq!(code, 400, "{v}");
+        assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+        // as on the chat routes, loading or unloading by keep_alive needs a key
+        for path in ["/api/embed", "/api/embeddings"] {
+            let (code, v) = post(path, json!({ "model": embedder, "keep_alive": 0 })).await;
+            assert_eq!(code, 401, "{path}: {v}");
+        }
+        let (code, v) = post("/api/show", json!({ "model": embedder })).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["capabilities"], json!(["embedding"]), "{v}");
+        let (_, v) = post("/api/show", json!({ "model": chat })).await;
+        assert_eq!(v["capabilities"][0], "completion", "{v}");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn an_embedding_model_always_loads_on_candle() {
+        use aie_plan::{Backend, Intent, Tier};
+        use aie_worker::Placement;
+        let home = std::env::temp_dir().join(format!("aie-embedspec-{}", std::process::id()));
+        std::fs::remove_dir_all(&home).ok();
+        let d = daemon(&home, &[]);
+        let path = model(&home, "m.gguf", Some(3));
+        let r = d.resolve(&path).unwrap();
+        let spec = d.load_spec(&r, Some(100)).unwrap();
+        assert_eq!(spec.backend(), Backend::Candle);
+        let Placement::Intent { intent } = spec.placement else {
+            panic!("not an intent")
+        };
+        assert_eq!(intent.n_ctx, 100);
+        assert_eq!(intent.embeddings, Some(Tier::Ram));
+        assert_eq!(intent.output, Some(Tier::Ram));
+        // no more context than it was trained for, as its worker reports, or
+        // every request would reload it
+        let spec = d.load_spec(&r, Some(100_000)).unwrap();
+        let Placement::Intent { intent } = &spec.placement else {
+            panic!("not an intent")
+        };
+        assert_eq!((spec.n_ctx, intent.n_ctx), (512, 512));
+        // what candle refuses and llama.cpp doesn't is moved
+        use aie_anatomy::Subsystem;
+        let share = |tier| {
+            vec![aie_plan::Share {
+                tier,
+                amount: aie_plan::Amount::Rest,
+            }]
+        };
+        for (at, expected) in [(Tier::Gpu(0), Some(Tier::Gpu(0))), (Tier::Disk, None)] {
+            let mut put = Intent::all_on(Tier::Gpu(0), 100_000);
+            put.embeddings = Some(at);
+            put.output = Some(at);
+            put.subsystems.insert(Subsystem::DenseFfn, share(at));
+            put.subsystems.insert(Subsystem::RoutedExperts, share(at));
+            let got = d.effective_intent(&r.path, put);
+            assert_eq!((got.embeddings, got.output), (Some(Tier::Ram), expected));
+            assert_eq!(got.n_ctx, 512);
+            assert_eq!(
+                got.subsystems.contains_key(&Subsystem::DenseFfn),
+                at != Tier::Disk
+            );
+            assert!(got.subsystems.contains_key(&Subsystem::RoutedExperts));
+        }
+        // a saved placement keeps everything but its backend
+        let saved = Intent::all_on(Tier::Disk, 200);
+        d.save_intent(&r.name, Some(&saved)).unwrap();
+        let spec = d.load_spec(&r, None).unwrap();
+        assert_eq!((spec.backend(), spec.n_ctx), (Backend::Candle, 200));
+        // the file replaced by a chat model (a re-pull): as any chat model
+        std::fs::remove_file(&path).unwrap();
+        model(&home, "m.gguf", None);
+        assert_eq!(d.load_spec(&r, None).unwrap().backend(), Backend::Llama);
+        d.save_intent(&r.name, None).unwrap();
+        let spec = d.load_spec(&r, None).unwrap();
+        assert!(matches!(spec.placement, Placement::Auto { .. }));
+        std::fs::remove_dir_all(&home).ok();
     }
 }

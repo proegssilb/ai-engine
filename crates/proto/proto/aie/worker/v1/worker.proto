@@ -12,6 +12,9 @@ service Worker {
   // the last event is Done. Dropping the stream cancels generation.
   rpc Generate(GenerateRequest) returns (stream GenerateEvent);
   rpc Tokenize(TokenizeRequest) returns (TokenizeReply);
+  // One embedding per input, in the inputs' order. Every input is checked
+  // before the first is answered. Dropping the stream cancels the rest.
+  rpc Embed(EmbedRequest) returns (stream Embedding);
   // The candle engine's routing profile so far (which experts the router
   // picked, decayed counts), for the daemon to keep per model. Empty on
   // llama.cpp and on models without routed experts.
@@ -103,6 +106,9 @@ message StatusReply {
   // Whether pictures can be sent to this worker, and if not, why.
   bool vision = 38;
   string vision_unavailable = 39;
+  // This is an embedding model: it serves Embed and refuses Generate (every
+  // other model is the reverse).
+  bool embeds = 40;
 }
 
 message ChatMessage {
@@ -228,4 +234,31 @@ message TokenizeRequest {
 
 message TokenizeReply {
   repeated int32 tokens = 1;
+}
+
+message EmbedInput {
+  oneof input {
+    // Tokenized as the model wants it, its BOS and EOS included.
+    string text = 1;
+    // Used as they are; nothing is added.
+    TokenList tokens = 2;
+  }
+}
+
+message TokenList {
+  repeated int32 tokens = 1;
+}
+
+message EmbedRequest {
+  repeated EmbedInput inputs = 1;
+  // Cut an input that is longer than the context to fit it (keeping the EOS
+  // the model wants at the end). False: refuse the request instead.
+  bool truncate = 2;
+}
+
+message Embedding {
+  // The model's pooled output: not normalized.
+  repeated float values = 1;
+  // How many tokens were read.
+  uint32 prompt_tokens = 2;
 }

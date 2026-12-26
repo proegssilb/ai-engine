@@ -425,3 +425,39 @@ pub fn argmax(v: &[f32]) -> usize {
         .map(|(i, _)| i)
         .unwrap()
 }
+
+/// The goldens' tiny-qwen3 as an embedding model: the same weights, with
+/// `extra` added to (or in place of) its metadata, written to the temp
+/// directory as `name`.
+pub fn embedding_model(name: &str, extra: &[(&str, Value)]) -> Remove {
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/goldens/tiny-qwen3.gguf");
+    let bytes = std::fs::read(&source).expect("the tiny-qwen3 fixture");
+    let g = aie_gguf::Gguf::open(&source).expect("the tiny-qwen3 fixture");
+    let mut w = Writer::new();
+    for (key, value) in &g.metadata {
+        if !extra.iter().any(|(k, _)| k == key) {
+            w = w.kv(key.clone(), value.clone());
+        }
+    }
+    for (key, value) in extra {
+        w = w.kv(*key, value.clone());
+    }
+    for t in &g.tensors {
+        let from = g.file_offset(t) as usize;
+        let data = bytes[from..from + t.size as usize].to_vec();
+        w = w.tensor_data(t.name.clone(), t.ty, &t.dims, data);
+    }
+    let path = std::env::temp_dir().join(format!("aie-embed-{name}-{}.gguf", std::process::id()));
+    w.write_file(&path).expect("writing the embedding model");
+    Remove(path)
+}
+
+/// What makes [`embedding_model`] one like Qwen3-Embedding: last-token
+/// pooling, and an EOS at the end of every text.
+pub fn last_pooling() -> Vec<(&'static str, Value)> {
+    vec![
+        ("qwen3.pooling_type", Value::U32(3)),
+        ("tokenizer.ggml.add_eos_token", Value::Bool(true)),
+    ]
+}

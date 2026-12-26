@@ -180,6 +180,15 @@ impl Gguf {
     }
 }
 
+/// Whether the file is an embedding model: its header names a pooling type,
+/// `{arch}.pooling_type`, other than 0 (none). Ollama tells them apart by
+/// the same key.
+pub fn embeds(g: &Gguf) -> bool {
+    g.architecture()
+        .and_then(|arch| g.get(&format!("{arch}.pooling_type")))
+        .is_some_and(|v| v.as_u64() != Some(0))
+}
+
 pub(crate) fn pad(x: u64, align: u64) -> u64 {
     x.div_ceil(align) * align
 }
