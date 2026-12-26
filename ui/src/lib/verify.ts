@@ -53,3 +53,26 @@ export function verdict(reports: VerifyReport[]): Verdict {
 
   return { ok, download, repair, summary, unavailable }
 }
+
+/**
+ * The two lines of a running verify: what is happening, and to which file
+ * (its name without folders). The daemon's status is "checking PATH" or
+ * "downloading PATH"; anything else is shown as it is. A repair checks
+ * everything before it downloads, so `before` says what that check leads to,
+ * until the first download.
+ */
+export function progressLabel(status: string, before: 'download' | 'repair' | null): { phase: string; file: string; path: string } {
+  const m = /^(checking|downloading) (.+)$/.exec(status)
+  if (!m) return { phase: `${status}…`, file: '', path: '' }
+  const [, doing, path] = m
+  const phase = doing === 'downloading' ? 'Downloading…' : before === 'download' ? 'Checking files before downloading…' : before === 'repair' ? 'Checking files before repairing…' : 'Checking files…'
+  return { phase, file: path.slice(path.lastIndexOf('/') + 1), path }
+}
+
+/** The line under a finding. Once repaired, the reason it was wrong no longer holds. */
+export function findingDetail(f: Finding): string {
+  if (!f.repaired) return f.detail
+  // nothing to download: a link or the manifest was put right from what is on disk
+  if (!f.download) return 'fixed, nothing to download'
+  return f.problem === 'damaged' ? 're-downloaded' : 'downloaded'
+}

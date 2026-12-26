@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { api, type Finding, type VerifyReport } from './api.ts'
-import { verdict } from './verify.ts'
+import { findingDetail, progressLabel, verdict } from './verify.ts'
 
 const MiB = 1 << 20
 
@@ -50,6 +50,23 @@ test('after a repair the report is OK', () => {
   const v = verdict([report([finding({ repaired: true })])])
   assert.equal(v.repair, null)
   assert.equal(v.summary, 'Repaired. All files are OK.')
+})
+
+test('progress names the phase, and the file without its folders', () => {
+  const path = 'UD-Q4_K_XL/M-00001-of-00002.gguf'
+  assert.deepEqual(progressLabel(`checking ${path}`, 'download'), { phase: 'Checking files before downloading…', file: 'M-00001-of-00002.gguf', path })
+  assert.equal(progressLabel(`checking ${path}`, 'repair').phase, 'Checking files before repairing…')
+  assert.equal(progressLabel(`checking ${path}`, null).phase, 'Checking files…')
+  assert.deepEqual(progressLabel('downloading mmproj-F16.gguf', null), { phase: 'Downloading…', file: 'mmproj-F16.gguf', path: 'mmproj-F16.gguf' })
+  assert.deepEqual(progressLabel('waiting to start', 'download'), { phase: 'waiting to start…', file: '', path: '' })
+})
+
+test('a repaired finding says what was done, not the old reason', () => {
+  const detail = "the model should have it, and its manifest doesn't list it"
+  assert.equal(findingDetail(finding({ detail })), detail)
+  assert.equal(findingDetail(finding({ detail, repaired: true })), 'downloaded')
+  assert.equal(findingDetail(finding({ problem: 'damaged', detail, repaired: true })), 're-downloaded')
+  assert.equal(findingDetail(finding({ detail, repaired: true, download: 0 })), 'fixed, nothing to download')
 })
 
 /** Stand in for the daemon and the browser; returns the requests made. */

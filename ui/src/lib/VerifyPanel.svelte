@@ -2,11 +2,11 @@
   // "Verify files" for one installed model: a report-only check with progress,
   // then what is wrong, and a button to download it only when that would help.
   import { api, bytes, type VerifyReport } from './api'
-  import { verdict } from './verify'
+  import { findingDetail, progressLabel, verdict } from './verify'
 
   let { model, loaded, onrepaired }: { model: string; loaded: boolean; onrepaired: () => void } = $props()
 
-  let running = $state<null | { repair: boolean; status: string; done?: number; total?: number }>(null)
+  let running = $state<null | { status: string; before: 'download' | 'repair' | null; done?: number; total?: number }>(null)
   let reports = $state<VerifyReport[] | null>(null)
   let error = $state('')
 
@@ -14,12 +14,15 @@
   const repaired = $derived(!!reports?.some((r) => r.findings.some((f) => f.repaired)))
 
   async function run(repair: boolean) {
-    running = { repair, status: 'waiting to start' }
+    // what a repair's first pass, a check, leads to; read before the report is cleared
+    let before: 'download' | 'repair' | null = repair ? (result?.download ? 'download' : 'repair') : null
+    running = { status: 'waiting to start', before }
     reports = null
     error = ''
     try {
       reports = await api.verify(model, repair, (status, done, total) => {
-        if (status !== 'success') running = { repair, status, done, total }
+        if (status.startsWith('downloading ')) before = null
+        if (status !== 'success') running = { status, before, done, total }
       })
       if (repair) onrepaired()
     } catch (e) {
@@ -37,7 +40,14 @@
 
 <div class="verify" aria-live="polite">
   {#if running}
-    <div class="muted">{running.status}…{#if running.total} {((100 * (running.done ?? 0)) / running.total).toFixed(1)}% of {bytes(running.total)}{/if}</div>
+    {@const label = progressLabel(running.status, running.before)}
+    <div>{label.phase}</div>
+    {#if label.file}
+      <div class="progress muted">
+        <span class="name" title={label.path}>{label.file}</span>
+        {#if running.total}<span class="amount">{((100 * (running.done ?? 0)) / running.total).toFixed(1)}% of {bytes(running.total)}</span>{/if}
+      </div>
+    {/if}
     {#if running.total}
       <div class="bar"><span style="width: {(100 * (running.done ?? 0)) / running.total}%"></span></div>
     {/if}
@@ -57,7 +67,7 @@
                 <code>{f.file}</code>
                 {#if f.size}<span class="mono size">{bytes(f.size)}</span>{/if}
               </div>
-              <div class="muted">{f.detail}</div>
+              <div class="muted">{findingDetail(f)}</div>
               {#if f.error}<div class="error">Not repaired: {f.error}</div>{/if}
             </li>
           {/each}
@@ -105,6 +115,20 @@
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
+  }
+  .progress {
+    display: flex;
+    gap: 8px;
+  }
+  .name {
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .amount {
+    margin-left: auto;
+    white-space: nowrap;
   }
   .bar > span {
     background: var(--accent);
