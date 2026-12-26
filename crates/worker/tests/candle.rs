@@ -15,7 +15,8 @@ use aie_proto::worker::generate_event::Event;
 use aie_proto::worker::generate_request::Input;
 use aie_proto::worker::worker_client::WorkerClient;
 use aie_proto::worker::{
-    Chat, ChatMessage, GenerateRequest, Sampling, StatusRequest, done::Reason,
+    Chat, ChatMessage, EmbedInput, EmbedRequest, Embedding, GenerateRequest, Sampling,
+    StatusRequest, TokenList, TokenizeRequest, done::Reason, embed_input,
 };
 use aie_worker::{Config, Placement, connect, run};
 use common::{Kind, Remove, Tweak, serial, tiny_with};
@@ -1053,4 +1054,257 @@ async fn pictures_are_refused_with_the_reason() {
         assert!(e.message().contains(why), "{e}");
         collect(&mut c, prompt(TEXT, 2)).await;
     }
+}
+
+// ---- embedding models ----
+
+/// The goldens' tiny-qwen3 made an embedding model. Its values against
+/// transformers are `aie-candle`'s tests'; here, against that engine.
+fn embedder_file(name: &str) -> Remove {
+    common::embedding_model(name, &common::last_pooling())
+}
+
+fn text(t: &str) -> EmbedInput {
+    EmbedInput {
+        input: Some(embed_input::Input::Text(t.into())),
+    }
+}
+
+fn token_list(t: &[i32]) -> EmbedInput {
+    EmbedInput {
+        input: Some(embed_input::Input::Tokens(TokenList { tokens: t.to_vec() })),
+    }
+}
+
+async fn embeddings(
+    client: &mut Client,
+    inputs: Vec<EmbedInput>,
+    truncate: bool,
+) -> Result<Vec<Embedding>, tonic::Status> {
+    let mut stream = client
+        .embed(EmbedRequest { inputs, truncate })
+        .await?
+        .into_inner();
+    let mut out = Vec::new();
+    while let Some(e) = stream.message().await? {
+        out.push(e);
+    }
+    Ok(out)
+}
+
+async fn tokenize(client: &mut Client, t: &str) -> Vec<i32> {
+    let req = TokenizeRequest {
+        text: t.into(),
+        chat_json: None,
+    };
+    client.tokenize(req).await.unwrap().into_inner().tokens
+}
+
+/// What the engine itself says these tokens embed to.
+fn engine_embeds(model: &std::path::Path, inputs: &[&[i32]]) -> Vec<Vec<f32>> {
+    let opts = aie_candle::LoadOptions::with_threads(2);
+    let m = aie_candle::Model::load(model, &opts).unwrap();
+    m.embed(inputs, &|| false).unwrap().unwrap()
+}
+
+#[track_caller]
+fn same(got: &Embedding, expected: &[f32]) {
+    assert_eq!(got.values.len(), expected.len());
+    // one input beside others or alone: see `TOL_BATCH` in aie-candle
+    for (a, b) in got.values.iter().zip(expected) {
+        assert!((a - b).abs() <= 2e-7 + 5e-7 * b.abs(), "{a} {b}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_embedding_model_embeds_texts_and_token_lists_in_order() {
+    let _serial = serial();
+    let file = embedder_file("order");
+    let mut cfg = config(file.0.clone(), candle_intent(4096));
+    cfg.candle.model_name = "tiny-embed".into();
+    let (mut client, _socket) = start(cfg, "embed-order").await;
+
+    let st = client.status(StatusRequest {}).await.unwrap().into_inner();
+    assert!(st.embeds && !st.vision);
+    // no longer than the model was trained for
+    assert_eq!(st.n_ctx, 512);
+    assert_eq!((st.max_batch, st.active_requests), (1, 0));
+    // one KV pool of max(prefill chunk, n_ctx) positions, not n_ctx each
+    // for several requests
+    let memory: Vec<aie_worker::Measured> = serde_json::from_str(&st.memory_json).unwrap();
+    // 2 layers, 2 heads of 16, keys and values, f32
+    assert_eq!(memory[0].context, 1024 * 2 * 2 * 16 * 2 * 4);
+
+    // a text gets the EOS the file asks for
+    let a = tokenize(&mut client, "Hello").await;
+    assert_eq!(a.last(), Some(&0));
+    let b = tokenize(&mut client, TEXT).await;
+    let list = [7, 8, 9];
+    let got = embeddings(
+        &mut client,
+        vec![text(TEXT), token_list(&list), text("Hello")],
+        false,
+    )
+    .await
+    .unwrap();
+    let expected = engine_embeds(&file.0, &[&b, &list, &a]);
+    assert_eq!(got.len(), 3);
+    for ((g, e), tokens) in got.iter().zip(&expected).zip([b.len(), 3, a.len()]) {
+        assert_eq!(g.prompt_tokens as usize, tokens);
+        same(g, e);
+    }
+    assert!(
+        embeddings(&mut client, vec![], false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let st = client.status(StatusRequest {}).await.unwrap().into_inner();
+    assert_eq!(st.requests, 2);
+    assert_eq!(st.prompt_tokens as usize, a.len() + b.len() + 3);
+    assert!(st.prefill_ns > 0 && st.last_prefill_tps > 0.0);
+
+    // nothing generates with it
+    let e = client.generate(prompt(TEXT, 4)).await.unwrap_err();
+    assert_eq!(e.code(), tonic::Code::InvalidArgument);
+    assert_eq!(
+        e.message(),
+        "tiny-embed is an embedding model: it can't generate text"
+    );
+
+    // every input is checked before the first is answered
+    for bad in [
+        token_list(&[]),
+        token_list(&[1, 512]),
+        token_list(&[-1]),
+        EmbedInput { input: None },
+    ] {
+        let req = EmbedRequest {
+            inputs: vec![text("Hello"), bad],
+            truncate: true,
+        };
+        let e = client.embed(req).await.unwrap_err();
+        assert_eq!(e.code(), tonic::Code::InvalidArgument, "{e}");
+        assert!(e.message().contains("input 1"), "{e}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_input_is_cut_keeping_its_eos_or_refused() {
+    let _serial = serial();
+    let file = embedder_file("truncate");
+    let (mut client, _socket) =
+        start(config(file.0.clone(), candle_intent(16)), "embed-truncate").await;
+    let long = "hello ".repeat(100);
+    let all = tokenize(&mut client, &long).await;
+    assert!(all.len() > 16);
+    let list: Vec<i32> = (1..=40).collect();
+
+    for input in [text(&long), token_list(&list)] {
+        let e = client
+            .embed(EmbedRequest {
+                inputs: vec![text("Hi"), input],
+                truncate: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::OutOfRange, "{e}");
+        assert!(e.message().contains("context is 16"), "{e}");
+    }
+
+    let got = embeddings(&mut client, vec![text(&long), token_list(&list)], true)
+        .await
+        .unwrap();
+    // the text keeps its EOS, the list is just cut
+    let mut cut = all[..15].to_vec();
+    cut.push(0);
+    let expected = engine_embeds(&file.0, &[&cut, &list[..16]]);
+    for (g, e) in got.iter().zip(&expected) {
+        assert_eq!(g.prompt_tokens, 16);
+        same(g, e);
+    }
+    // exactly the context is not too long
+    let full = embeddings(&mut client, vec![token_list(&list[..16])], false)
+        .await
+        .unwrap();
+    same(&full[0], &expected[1]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn embed_requests_take_turns_and_a_dropped_one_stops() {
+    let _serial = serial();
+    let file = embedder_file("turns");
+    let (mut client, _socket) =
+        start(config(file.0.clone(), candle_intent(512)), "embed-turns").await;
+    let list: Vec<i32> = (1..=400).collect();
+    // a few hundred groups of two inputs
+    let huge = vec![token_list(&list); 600];
+    let mut other = client.clone();
+    let mut stream = other
+        .embed(EmbedRequest {
+            inputs: huge.clone(),
+            truncate: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let first = stream.message().await.unwrap().unwrap();
+    // a second request gets its turn long before the first is done
+    let small = embeddings(&mut client, vec![token_list(&[5, 6])], false)
+        .await
+        .unwrap();
+    same(&small[0], &engine_embeds(&file.0, &[&[5, 6]])[0]);
+    let st = client.status(StatusRequest {}).await.unwrap().into_inner();
+    assert_eq!(st.active_requests + st.queued_requests, 1, "still at it");
+    same(&stream.message().await.unwrap().unwrap(), &first.values);
+
+    // the client hangs up: the rest isn't computed
+    drop(stream);
+    let mut st = st;
+    for _ in 0..600 {
+        st = client.status(StatusRequest {}).await.unwrap().into_inner();
+        if st.active_requests + st.queued_requests == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(st.active_requests + st.queued_requests, 0);
+    assert!(st.prompt_tokens < 400 * 600, "{}", st.prompt_tokens);
+    assert_eq!(st.requests, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_embedding_models_on_candle_embed() {
+    let _serial = serial();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/goldens");
+    let chat = dir.join("tiny-qwen3.gguf");
+    let (mut client, _socket) = start(config(chat, candle_intent(256)), "embed-chat").await;
+    let st = client.status(StatusRequest {}).await.unwrap().into_inner();
+    assert!(!st.embeds);
+    let req = EmbedRequest {
+        inputs: vec![text("Hi")],
+        truncate: true,
+    };
+    let e = client.embed(req).await.unwrap_err();
+    assert_eq!(e.code(), tonic::Code::InvalidArgument);
+    assert!(e.message().contains("no pooling type"), "{e}");
+
+    // llama.cpp is not given one
+    let file = embedder_file("llama");
+    let mut intent = Intent::all_on(Tier::Ram, 256);
+    intent.backend = Backend::Llama;
+    let cfg = config(file.0.clone(), intent);
+    let socket = std::env::temp_dir().join(format!("aie-embed-llama-{}.sock", std::process::id()));
+    let e = run(cfg.clone(), &socket).await.unwrap_err();
+    assert!(e.contains("run on the candle engine"), "{e}");
+    let Err(e) = aie_worker::dry_run(&cfg) else {
+        panic!("not refused");
+    };
+    assert!(e.contains("run on the candle engine"), "{e}");
+
+    // the dry run counts what the load does
+    let cfg = config(file.0.clone(), candle_intent(4096));
+    let d = aie_worker::dry_run(&cfg).unwrap();
+    assert_eq!(d.measured[0].context, 1024 * 2 * 2 * 16 * 2 * 4);
 }

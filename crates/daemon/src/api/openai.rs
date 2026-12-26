@@ -28,7 +28,7 @@ fn error_body(e: &ApiError) -> Value {
     json!({ "error": { "message": e.1, "type": kind, "code": e.2 } })
 }
 
-fn err(e: ApiError) -> Response {
+pub(super) fn err(e: ApiError) -> Response {
     let code = StatusCode::from_u16(e.0).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (code, Json(error_body(&e))).into_response()
 }

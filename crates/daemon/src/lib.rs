@@ -8,6 +8,7 @@
 pub mod api;
 pub mod apply;
 pub mod config;
+pub mod embeddings;
 pub mod memory;
 pub mod sampling;
 pub mod stores;
@@ -18,7 +19,8 @@ pub use config::Config;
 
 use aie_plan::Intent;
 use aie_proto::worker::{
-    GenerateEvent, GenerateRequest, TokenizeRequest, generate_event::Event, generate_request::Input,
+    EmbedInput, EmbedRequest, GenerateEvent, GenerateRequest, TokenizeRequest,
+    generate_event::Event, generate_request::Input,
 };
 use aie_store::ModelRef;
 use aie_worker::Placement;
@@ -42,6 +44,8 @@ pub struct Daemon {
     pub pulling: tokio::sync::Mutex<()>,
     /// Each model's own sampling defaults.
     pub defaults: sampling::Cache,
+    /// Which models are embedding models.
+    pub embedders: embeddings::Cache,
 }
 
 /// An API error: HTTP status, message, and a machine-readable code for the
@@ -100,6 +104,26 @@ pub struct Resolved {
     pub vision: Option<PathBuf>,
 }
 
+/// How a request wants its inputs embedded.
+pub struct EmbedOptions {
+    pub n_ctx: Option<u32>,
+    /// As [`GenOptions::keep_alive`].
+    pub keep_alive: Option<Duration>,
+}
+
+/// The embeddings of a request's inputs.
+pub struct Embedded {
+    /// The model's canonical name.
+    pub name: String,
+    /// One per input, in the inputs' order, as the model pooled them: not
+    /// normalized.
+    pub vectors: Vec<Vec<f32>>,
+    /// Tokens read, over all inputs.
+    pub prompt_tokens: u64,
+    /// How long it took to have the model loaded.
+    pub load: Duration,
+}
+
 /// A generation that has begun.
 pub struct Started {
     /// The model's canonical name.
@@ -144,6 +168,7 @@ impl Daemon {
             hub,
             pulling: tokio::sync::Mutex::new(()),
             defaults: Default::default(),
+            embedders: Default::default(),
         }))
     }
 
@@ -310,7 +335,44 @@ impl Daemon {
         }
     }
 
-    /// The load spec for a model: saved intent, else llama.cpp's own fit.
+    /// A placement intent as this model would be loaded with it: an
+    /// embedding model always runs on the candle backend.
+    pub fn effective_intent(&self, path: &std::path::Path, mut intent: Intent) -> Intent {
+        if self.embedders.get(path) {
+            intent.backend = aie_plan::Backend::Candle;
+        }
+        intent
+    }
+
+    /// Where a model loads with `intent`, or with none saved: llama.cpp's
+    /// own fit, and for an embedding model, everything in RAM on candle.
+    pub fn placement_for(
+        &self,
+        path: &std::path::Path,
+        intent: Option<Intent>,
+        n_ctx: u32,
+    ) -> Placement {
+        let intent = intent.or_else(|| {
+            let ram = aie_plan::Tier::Ram;
+            self.embedders.get(path).then(|| Intent {
+                embeddings: Some(ram),
+                output: Some(ram),
+                ..Intent::all_on(ram, u64::from(n_ctx))
+            })
+        });
+        match intent {
+            Some(intent) => Placement::Intent {
+                intent: self.effective_intent(path, intent),
+            },
+            None => Placement::Auto {
+                n_ctx_min: 512.min(n_ctx),
+                margin: 512 << 20,
+            },
+        }
+    }
+
+    /// The load spec for a model: saved intent, else llama.cpp's own fit (an
+    /// embedding model: see [`Daemon::placement_for`]).
     pub fn load_spec(&self, r: &Resolved, n_ctx: Option<u32>) -> Result<LoadSpec, ApiError> {
         // The request's context wins; else the one saved with the placement
         // (set in the UI); else the config's default.
@@ -323,16 +385,11 @@ impl Daemon {
                     .filter(|n| *n > 0)
             })
             .unwrap_or(self.cfg.n_ctx);
-        let placement = match saved {
-            Some(mut intent) => {
-                intent.n_ctx = u64::from(n_ctx);
-                Placement::Intent { intent }
-            }
-            None => Placement::Auto {
-                n_ctx_min: 512.min(n_ctx),
-                margin: 512 << 20,
-            },
-        };
+        let saved = saved.map(|mut intent| {
+            intent.n_ctx = u64::from(n_ctx);
+            intent
+        });
+        let placement = self.placement_for(&r.path, saved, n_ctx);
         Ok(LoadSpec {
             name: r.name.clone(),
             path: r.path.clone(),
@@ -341,6 +398,17 @@ impl Daemon {
             n_ctx,
             sharing: self.sharing(r),
         })
+    }
+
+    /// An embedding model has no text to generate: said before it's loaded.
+    async fn refuse_embedder(&self, r: &Resolved) -> Result<(), ApiError> {
+        if self.embedders.load(&r.path).await {
+            return Err(ApiError::bad_request(format!(
+                "{} is an embedding model: it can't generate text",
+                r.name
+            )));
+        }
+        Ok(())
     }
 
     /// Load (if needed) and count the tokens of the prompt a chat request
@@ -352,6 +420,7 @@ impl Daemon {
         session: Option<&str>,
     ) -> Result<usize, ApiError> {
         let r = self.resolve(model)?;
+        self.refuse_embedder(&r).await?;
         let spec = self.load_spec(&r, None)?;
         let lease = self
             .workers
@@ -384,6 +453,7 @@ impl Daemon {
         ApiError,
     > {
         let r = self.resolve(model)?;
+        self.refuse_embedder(&r).await?;
         let mut defaults = self.defaults.get(&r).await;
         defaults.config = self.configured(&r);
         let sampling = defaults.apply(&o.sampling);
@@ -443,22 +513,17 @@ impl Daemon {
                 // Refused before streaming (e.g. the prompt doesn't fit):
                 // release the worker as the stream's end would have,
                 // unloading it if the request asked for keep_alive 0.
-                let w = lease.0.clone();
-                drop(lease);
-                if unload_after {
-                    self.workers.unload_if_idle(&w).await;
-                }
+                Held::new(lease, &self.workers, unload_after)
+                    .release_and_wait()
+                    .await;
                 return Err(ApiError::from_worker(&s));
             }
         };
-        let workers = self.workers.clone();
-        let copy = lease.0.clone();
         let guarded = LeasedStream {
             inner: stream,
             answered: false,
             failed: false,
-            _lease: Some(lease),
-            on_end: unload_after.then_some((workers, copy)),
+            held: Held::new(lease, &self.workers, unload_after),
         };
         Ok((
             Started {
@@ -467,6 +532,146 @@ impl Daemon {
             },
             guarded.map(|item| item.map_err(|s| ApiError::from_worker(&s))),
         ))
+    }
+
+    /// Load (if needed) an embedding model and embed `inputs`; with none,
+    /// only load it (or with keep_alive 0, unload it). Dropping the future
+    /// cancels what is left and releases the worker.
+    pub async fn embed(
+        &self,
+        model: &str,
+        inputs: Vec<EmbedInput>,
+        truncate: bool,
+        o: EmbedOptions,
+    ) -> Result<Embedded, ApiError> {
+        let t0 = std::time::Instant::now();
+        let r = self.resolve(model)?;
+        if !self.embedders.load(&r.path).await {
+            return Err(ApiError::bad_request(format!(
+                "{} isn't an embedding model: use one whose GGUF names a pooling type",
+                r.name
+            )));
+        }
+        let unload_after = o.keep_alive == Some(Duration::ZERO);
+        let mut out = Embedded {
+            name: r.name.clone(),
+            vectors: Vec::with_capacity(inputs.len()),
+            prompt_tokens: 0,
+            load: Duration::ZERO,
+        };
+        if inputs.is_empty() && unload_after {
+            self.workers.unload(&r.name).await;
+            return Ok(out);
+        }
+        let spec = self.load_spec(&r, o.n_ctx)?;
+        let lease_one = async || {
+            self.workers
+                .lease_for(&spec, o.keep_alive, None)
+                .await
+                .map_err(ApiError::internal)
+        };
+        let mut lease = lease_one().await?;
+        out.load = t0.elapsed();
+        if inputs.is_empty() {
+            return Ok(out);
+        }
+        let wanted = inputs.len();
+        let req = EmbedRequest { inputs, truncate };
+        let mut retried = false;
+        loop {
+            // released when the future is dropped, too
+            let held = Held::new(lease, &self.workers, unload_after);
+            let answer = collect_embeddings(held.client(), req.clone(), &mut out).await;
+            if let Err(s) = &answer
+                && !retried
+                && held.is_ending(s).await
+            {
+                // as in `generate`: nothing has been answered yet
+                retried = true;
+                drop(held);
+                out.vectors.clear();
+                out.prompt_tokens = 0;
+                lease = lease_one().await?;
+                continue;
+            }
+            held.release_and_wait().await;
+            return match answer {
+                Ok(()) if out.vectors.len() == wanted => Ok(out),
+                Ok(()) => Err(ApiError::internal(EMBED_CUT_OFF)),
+                // the connection broke (see `LeasedStream`)
+                Err(s) if std::error::Error::source(&s).is_some() => {
+                    Err(ApiError::internal(EMBED_CUT_OFF))
+                }
+                Err(s) => Err(ApiError::from_worker(&s)),
+            };
+        }
+    }
+}
+
+/// One Embed call, its vectors and token counts gathered into `out`.
+async fn collect_embeddings(
+    mut client: aie_proto::worker::worker_client::WorkerClient<tonic::transport::Channel>,
+    req: EmbedRequest,
+    out: &mut Embedded,
+) -> Result<(), tonic::Status> {
+    let mut stream = client.embed(req).await?.into_inner();
+    while let Some(e) = stream.message().await? {
+        out.prompt_tokens += u64::from(e.prompt_tokens);
+        out.vectors.push(e.values);
+    }
+    Ok(())
+}
+
+/// A request's hold on a worker: released when dropped.
+#[derive(Default)]
+struct Held {
+    lease: Option<Lease>,
+    /// keep_alive 0: unload this copy once it's idle. Only this copy: the
+    /// model's others may be serving requests of their own.
+    on_end: Option<(Arc<Manager>, Arc<Worker>)>,
+}
+
+impl Held {
+    fn new(lease: Lease, workers: &Arc<Manager>, unload_after: bool) -> Held {
+        Held {
+            on_end: unload_after.then(|| (workers.clone(), lease.0.clone())),
+            lease: Some(lease),
+        }
+    }
+
+    fn client(&self) -> aie_proto::worker::worker_client::WorkerClient<tonic::transport::Channel> {
+        self.lease.as_ref().expect("still held").0.client()
+    }
+
+    /// See [`workers::is_ending`].
+    async fn is_ending(&self, s: &tonic::Status) -> bool {
+        match &self.lease {
+            Some(l) => workers::is_ending(&l.0, s).await,
+            None => false,
+        }
+    }
+
+    /// Release the worker, and unload it if the request asked (keep_alive 0).
+    /// The unload runs on its own task, so it finishes whoever stops waiting.
+    fn release(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.lease = None;
+        let (m, w) = self.on_end.take()?;
+        let rt = tokio::runtime::Handle::try_current().ok()?;
+        Some(rt.spawn(async move {
+            m.unload_if_idle(&w).await;
+        }))
+    }
+
+    async fn release_and_wait(mut self) {
+        if let Some(unload) = self.release() {
+            let _ = unload.await;
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -488,9 +693,15 @@ fn thinking_budget(
 /// The error for a reply whose worker went away.
 const CUT_OFF: &str = "the model process stopped before the reply was finished; try again";
 
+/// The error for embeddings whose worker went away.
+const EMBED_CUT_OFF: &str = "the model process stopped before every input was embedded; try again";
+
 /// A worker's event stream that keeps the worker leased until it ends. One
 /// that ends with neither `Done` nor an error gets an error, so that no API
 /// passes a cut-off reply for a whole one. Nothing follows an error.
+///
+/// Non-streaming handlers stop reading at the final event and drop the stream
+/// rather than draining it; [`Held`] releases the worker then too.
 struct LeasedStream<S> {
     inner: S,
     /// `Done` or an error has been passed on.
@@ -498,24 +709,7 @@ struct LeasedStream<S> {
     /// An error has been: the stream is over (tonic can give a lost
     /// connection's error twice).
     failed: bool,
-    _lease: Option<Lease>,
-    /// keep_alive 0: unload this copy once it's idle. Only this copy: the
-    /// model's others may be serving requests of their own.
-    on_end: Option<(Arc<Manager>, Arc<Worker>)>,
-}
-
-impl<S> LeasedStream<S> {
-    /// Release the worker, and unload it if the request asked (keep_alive 0).
-    fn finish(&mut self) {
-        self._lease = None;
-        if let Some((m, w)) = self.on_end.take()
-            && let Ok(rt) = tokio::runtime::Handle::try_current()
-        {
-            rt.spawn(async move {
-                m.unload_if_idle(&w).await;
-            });
-        }
-    }
+    held: Held,
 }
 
 impl<S> Stream for LeasedStream<S>
@@ -528,7 +722,7 @@ where
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
         if self.failed {
-            self.finish();
+            self.held.release();
             return std::task::Poll::Ready(None);
         }
         let mut r = std::pin::Pin::new(&mut self.inner).poll_next(cx);
@@ -548,7 +742,7 @@ where
                 self.failed = true;
             }
             std::task::Poll::Ready(None) => {
-                self.finish();
+                self.held.release();
                 if !std::mem::replace(&mut self.answered, true) {
                     return std::task::Poll::Ready(Some(Err(tonic::Status::internal(CUT_OFF))));
                 }
@@ -556,14 +750,6 @@ where
             std::task::Poll::Pending => {}
         }
         r
-    }
-}
-
-/// Non-streaming handlers stop reading at the final event and drop the
-/// stream rather than draining it; finish then too.
-impl<S> Drop for LeasedStream<S> {
-    fn drop(&mut self) {
-        self.finish();
     }
 }
 
@@ -705,8 +891,7 @@ mod tests {
             inner: futures_util::stream::iter(items),
             answered: false,
             failed: false,
-            _lease: None,
-            on_end: None,
+            held: Held::default(),
         }
         .collect()
         .await

@@ -10,6 +10,12 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
+- Embeddings (#54): Ollama `/api/embed` and `/api/embeddings`, and OpenAI
+  `/v1/embeddings` (`float` or `base64`, `dimensions`), for causal embedding
+  models with last-token pooling, such as Qwen3-Embedding, on the candle
+  backend. `/api/show` lists the `embedding` capability. Text only:
+  BERT-family models, EmbeddingGemma, rerankers, and image and audio
+  embeddings are not supported. See the README.
 - Image input (#62) for models with a vision file, on the candle backend:
   Ollama `images`, OpenAI `image_url` data URLs and Anthropic `image` blocks
   (also in `tool_result`s). `pull` fetches the repo's `mmproj` file (or the

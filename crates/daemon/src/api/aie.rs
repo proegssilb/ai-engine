@@ -434,6 +434,7 @@ pub async fn get_placement(
     // A saved placement that isn't loaded: where it would put each subsystem.
     if let Some(i) = st.0.saved_intent(&r.name)?
         && st.0.workers.get(&r.name).await.is_none()
+        && let i = st.0.effective_intent(&r.path, i)
         && let Ok(plan) = aie_plan::plan(&a, &i, intent_gpus(&i))
     {
         out["intended"] = json!(planned_by_subsystem(&a, &plan));
@@ -511,6 +512,7 @@ pub async fn put_placement(st: State, Body(r): Body<PutReq>) -> Result<Json<Valu
         // allow as many GPUs as the intent mentions.
         let a = anatomy(&res.path)?;
         let gpus = intent_gpus(i);
+        let i = &st.0.effective_intent(&res.path, i.clone());
         aie_plan::plan(&a, i, gpus).map_err(|e| ApiError::bad_request(e.to_string()))?;
         i.copies.check(gpus).map_err(ApiError::bad_request)?;
         // The socket must exist here (the daemon reads the same sysfs the workers do).
@@ -588,7 +590,10 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
             }
         }
         let w = running.first();
-        if let Some(i) = &e.intent {
+        st.0.embedders.load(&r.path).await;
+        // checked and dry-run as it would load; saved as it was sent
+        let intent = e.intent.clone().map(|i| st.0.effective_intent(&r.path, i));
+        if let Some(i) = &intent {
             if let Err(err) = aie_plan::plan(&a, i, intent_gpus(i)) {
                 p.need = Err(err.to_string());
                 return p;
@@ -603,17 +608,11 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
                 return p;
             }
         }
-        let n_ctx = match &e.intent {
+        let n_ctx = match &intent {
             Some(i) => u32::try_from(i.n_ctx).unwrap_or(u32::MAX),
             None => w.map_or(st.0.cfg.n_ctx, |w| w.n_ctx),
         };
-        let placement = match &e.intent {
-            Some(i) => aie_worker::Placement::Intent { intent: i.clone() },
-            None => aie_worker::Placement::Auto {
-                n_ctx_min: 512.min(n_ctx),
-                margin: 512 << 20,
-            },
-        };
+        let placement = st.0.placement_for(&r.path, intent, n_ctx);
         let spec = crate::workers::LoadSpec {
             name: r.name.clone(),
             path: r.path.clone(),

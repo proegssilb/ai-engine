@@ -9,6 +9,7 @@
 
 mod candle_backend;
 pub mod chat;
+mod embed;
 mod images;
 pub mod numa;
 pub mod profile;
@@ -366,6 +367,8 @@ enum Serving {
     /// Up to `max_batch` requests at once in one engine (continuous
     /// batching, candle).
     Batch(Arc<dyn aie_backend::Engine>),
+    /// An embedding model (candle): `Embed` only, see [`embed`].
+    Embed(Arc<embed::Embedder>),
 }
 
 impl Serving {
@@ -795,6 +798,9 @@ pub fn dry_run(cfg: &Config) -> Result<DryRun, String> {
 
 fn dry_run_llama(cfg: &Config) -> Result<DryRun, String> {
     let shards = aie_gguf::open_shards(&cfg.model, true).map_err(|e| e.to_string())?;
+    if let Some(first) = shards.first() {
+        refuse_embedder(&first.gguf)?;
+    }
     let anatomy = aie_anatomy::Anatomy::from_shards(&shards).map_err(|e| e.to_string())?;
     let topo = numa::Topology::read(Path::new("/"));
     let requested = match &cfg.placement {
@@ -829,11 +835,27 @@ fn load(cfg: &Config) -> Result<Loaded, String> {
     }
 }
 
+/// Embedding models are the candle engine's: llama.cpp would be asked to
+/// generate with one.
+fn refuse_embedder(model: &aie_gguf::Gguf) -> Result<(), String> {
+    match aie_gguf::embeds(model) {
+        true => Err(
+            "embedding models run on the candle engine: set \"backend\": \"candle\" in \
+                     this model's placement"
+                .into(),
+        ),
+        false => Ok(()),
+    }
+}
+
 /// Load the model with llama.cpp and check its placement.
 fn load_llama(cfg: &Config) -> Result<Loaded, String> {
     // Every file of a split model: tensors in later files are placed and
     // checked like the rest (issue #8).
     let shards = aie_gguf::open_shards(&cfg.model, true).map_err(|e| e.to_string())?;
+    if let Some(first) = shards.first() {
+        refuse_embedder(&first.gguf)?;
+    }
     let anatomy = aie_anatomy::Anatomy::from_shards(&shards).map_err(|e| e.to_string())?;
     // Refuse a socket that doesn't exist before doing anything expensive.
     let root = Path::new("/");
@@ -1195,6 +1217,13 @@ impl Worker for Service {
             st.last_decode_tps = s.last_decode_tps;
         }
         match &self.0.serving {
+            Serving::Embed(e) => {
+                // one group is computed at a time
+                let n = self.0.in_flight.load(Ordering::SeqCst) as u32;
+                st.max_batch = 1;
+                st.active_requests = u32::from(e.turn.available_permits() == 0);
+                st.queued_requests = n.saturating_sub(st.active_requests);
+            }
             Serving::Queue { .. } => {
                 // one at a time: the first in flight runs, the rest wait
                 let n = self.0.in_flight.load(Ordering::SeqCst) as u32;
@@ -1280,6 +1309,15 @@ impl Worker for Service {
         Ok(Response::new(pb::TokenizeReply { tokens }))
     }
 
+    type EmbedStream = ReceiverStream<Result<pb::Embedding, Status>>;
+
+    async fn embed(
+        &self,
+        r: Request<pb::EmbedRequest>,
+    ) -> Result<Response<Self::EmbedStream>, Status> {
+        embed::embed(&self.0, r.into_inner()).await
+    }
+
     type GenerateStream = ReceiverStream<Result<pb::GenerateEvent, Status>>;
 
     async fn generate(
@@ -1287,6 +1325,9 @@ impl Worker for Service {
         r: Request<pb::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
         let req = r.into_inner();
+        if let Serving::Embed(e) = &self.0.serving {
+            return Err(e.cannot_generate());
+        }
         let mut chat: Option<ChatStream> = None;
         // a raw prompt's answer starts at once
         let mut shape = Shape {
@@ -1444,6 +1485,7 @@ impl Service {
         match &self.0.serving {
             Serving::Queue { ctx, cache_owner } => Ok(self.serve_queued(ctx, cache_owner, job)),
             Serving::Batch(engine) => self.serve_batched(engine, job),
+            Serving::Embed(e) => Err(e.cannot_generate()),
         }
     }
 

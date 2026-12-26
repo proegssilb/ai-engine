@@ -244,6 +244,46 @@ on the candle backend only: its placement says `"backend": "candle"`, and
 - `/api/show` lists the `vision` capability for a model that takes images.
   A vision file that fails to load is only known once the model is loaded.
 
+### Embeddings
+
+An embedding model is one whose GGUF names a pooling type. It runs on the
+candle backend whatever its placement says about one (with none saved,
+everything in RAM), and it only embeds: chat and completion requests for it
+are refused, as are embedding requests for any other model.
+
+```sh
+ai-engine pull hf.co/Qwen/Qwen3-Embedding-0.6B-GGUF:Q8_0
+curl http://127.0.0.1:11435/v1/embeddings -d '{
+  "model": "hf.co/Qwen/Qwen3-Embedding-0.6B-GGUF:Q8_0",
+  "input": ["The capital of France is Paris.", "Ferns have no seeds."]
+}'
+```
+
+- **Endpoints.** OpenAI `/v1/embeddings` (`input` as text, texts or token
+  ids, up to 2048 items; `encoding_format` `float` or `base64`, which
+  OpenAI's Python SDK asks for by itself; `dimensions`), Ollama `/api/embed`
+  (`input`, `truncate`, `dimensions`, `options.num_ctx`, `keep_alive`) and
+  the older `/api/embeddings` (one `prompt`). No `input` to `/api/embed`, or
+  no `prompt` to `/api/embeddings`, just loads the model.
+- **Vectors** are normalized to length 1. `dimensions` keeps the first that
+  many values and normalizes again, which is only meaningful for a model
+  trained for it (Matryoshka, as Qwen3-Embedding is).
+- **Instructions.** The text is embedded as sent: a model that wants an
+  instruction before a query (Qwen3-Embedding does) needs it in the input.
+- **Long inputs.** The context is the model's `n_ctx` as for any model
+  (4096 by default). `/api/embed` cuts a longer input to fit unless
+  `truncate` is `false`; `/v1/embeddings` and `/api/embeddings` refuse it.
+  Unlike Ollama, whose `/v1` route cuts it, `/v1/embeddings` follows OpenAI
+  and answers `context_length_exceeded`.
+- **Refused fields.** Those of other servers that would change the vector
+  (`normalize: false`, `add_special_tokens: false`,
+  `truncate_prompt_tokens`, `input_type`, `prompt_name`, `messages`, ...).
+- **Not supported:** image and audio embeddings (text only); BERT-family
+  models (nomic-embed, BGE, MiniLM, mxbai), EmbeddingGemma and rerankers.
+  What works is a causal model with last-token pooling, as Qwen3-Embedding,
+  of an architecture the candle engine runs (qwen3, llama, gemma3, ...).
+  Others are refused when loaded.
+
 ### A separate management address
 
 By default everything, the web UI included, is on one address (`listen`).
@@ -257,6 +297,7 @@ the management port separately:
 | `POST /api/chat`, `POST /api/generate` | yes | yes |
 | `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions` | yes | yes |
 | `POST /v1/messages`, `POST /v1/messages/count_tokens` | yes | yes |
+| `POST /api/embed`, `POST /api/embeddings`, `POST /v1/embeddings` | yes | yes |
 | `POST /api/pull`, `DELETE /api/delete` | no | yes |
 | everything under `/api/aie/` (add, placement, machine, stats) | no | yes |
 | the web UI, `/ui/` | no | yes |
@@ -425,7 +466,8 @@ server holds need `Authorization: Bearer <key>` (or `x-api-key: <key>`) and answ
 `POST /api/pull`, `DELETE /api/delete`, `POST /api/aie/add`,
 `PUT /api/aie/placement` and `POST /api/aie/placement/apply`. Reading and
 inference stay open, but without a key ollama's `keep_alive` is ignored and
-an explicit load or unload (an empty chat with `keep_alive`) is refused, so
+an explicit load or unload (an empty chat or embedding request with
+`keep_alive`) is refused, so
 nobody can unload or pin models. The CLI sends `AIE_API_KEY` if it is set
 in its environment. The web UI asks for the key the first time it needs
 it and keeps it in the browser. Anything listening beyond localhost should
@@ -447,7 +489,7 @@ busy). Against the MVP list in [features.md](docs/features.md):
 |---|---|---|
 | Install | one binary (daemon, worker, CLI); config file; CUDA build (links; GPU run pending); systemd unit (`contrib/systemd`); portable CPU builds (x86-64 v2/v3/v4, `AIE_CPU_TARGET`); `tools/release.sh` and `install.sh` (see below for what is verified) | CUDA release builds not yet run on a GPU; v4 build compiled but not run (no AVX-512 here) |
 | Models | pull by Hugging Face shorthand and from OCI registries (verified, resumable, split models); local GGUF files; list, remove; several stores, one per disk, chosen at pull (`--store`) | registry credentials (v1) |
-| Serving | ollama and OpenAI APIs with streaming; several models at once; keep-alive; one request at a time per model copy, with optional copies per model (#17); image input for models with a vision file, candle backend (#62) | image input on llama.cpp; audio and video |
+| Serving | ollama and OpenAI APIs with streaming; several models at once; keep-alive; one request at a time per model copy, with optional copies per model (#17); image input for models with a vision file, candle backend (#62); text embeddings, candle backend (#54) | image input on llama.cpp; audio and video |
 | Placement | anatomy; auto-place (llama.cpp's fit); intents by share per tier; fit check by our estimate, then llama.cpp's dry run before loading; apply on reload; every load verified weight by weight; web UI with machine view and placement editor (`/ui/`) | KV cache placement (v1) |
 | Monitoring | per model: requests, tokens, prompt and generation speed, disk-tier residency (`/api/aie/stats`, UI); per device: free memory and what each model holds (`/api/aie/machine`); the machine view's RAM bar shows the last minute of host memory (ours, free, other, disk cache; blurred by how much each border moved), per NUMA node on multi-socket machines (verified on a one-node machine only); placement panel shows per-device weights/KV/scratch, expert cache split and disk-tier residency | Prometheus (v1) |
 

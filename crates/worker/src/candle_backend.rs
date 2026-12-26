@@ -259,16 +259,26 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
 /// A batcher's pool holds `kv_tokens` positions (0 = `n_ctx` for each of
 /// `max_batch` requests) and each step also holds one row of logits per
 /// request: `vocab` floats each.
+///
+/// An embedding model (`embeds`) has one group of inputs at a time, with a
+/// pool of its own: at most the longer of a prefill chunk and `n_ctx`, and
+/// no logits.
 fn kv_and_scratch(
     ctx: &aie_llama::ContextParams,
     batched: bool,
+    embeds: bool,
     model: &aie_candle::Config,
     vocab: u64,
     chunk: usize,
 ) -> (u64, u64) {
     let n_ctx = u64::from(ctx.n_ctx);
+    let n_ctx = if embeds {
+        n_ctx.max(chunk as u64)
+    } else {
+        n_ctx
+    };
     let scratch = aie_candle::scratch_bytes(model, n_ctx, chunk);
-    if !batched {
+    if embeds || !batched {
         return (n_ctx, scratch);
     }
     let slots = ctx.max_batch.max(1) as u64;
@@ -281,6 +291,15 @@ fn kv_and_scratch(
         tokens,
         scratch.saturating_add(slots.saturating_mul(vocab).saturating_mul(4)),
     )
+}
+
+/// The context of an embedding model: what was asked for, but no longer than
+/// the model was trained for.
+fn embed_n_ctx(asked: u32, header: &aie_gguf::Gguf) -> u32 {
+    header
+        .arch_u64("context_length")
+        .filter(|&n| n > 0)
+        .map_or(asked, |n| asked.min(u32::try_from(n).unwrap_or(u32::MAX)))
 }
 
 /// The vocabulary size, from the shape of the embedding matrix (0 if the
@@ -599,25 +618,28 @@ pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
     let single = p.shards.len() == 1 && p.placement.single_place().is_some();
     let own =
         aie_candle::default_model_code(p.model_cfg.arch, single) == aie_candle::ModelCode::Own;
+    let header = &p.shards.first().ok_or("the model has no files")?.gguf;
+    let embeds = aie_gguf::embeds(header);
+    let mut context = cfg.context.clone();
+    if embeds {
+        context.n_ctx = embed_n_ctx(context.n_ctx, header);
+    }
+    let batched = context.max_batch >= 1 && own && !embeds;
+    let chunk = cfg.candle.prefill_chunk_tokens;
     let (kv, scratch) = kv_and_scratch(
-        &cfg.context,
-        cfg.context.max_batch >= 1 && own,
+        &context,
+        batched,
+        embeds,
         &p.model_cfg,
         vocab_size(&p.shards),
-        cfg.candle.prefill_chunk_tokens,
+        chunk,
     );
-    let batched = cfg.context.max_batch >= 1 && own;
     let mut measured = memory_rows(
         &predicted,
         kv,
-        state_seqs(&cfg.context, batched),
+        state_seqs(&context, batched),
         scratch,
-        host_scratch(
-            &p,
-            &predicted,
-            cfg.context.n_ctx.into(),
-            cfg.candle.prefill_chunk_tokens,
-        ),
+        host_scratch(&p, &predicted, context.n_ctx.into(), chunk),
         aie_candle::gpu::mem_info,
     );
     // Counted only where it fits, in host memory and on the GPU, after the
@@ -627,7 +649,7 @@ pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
         .candle
         .vision
         .as_ref()
-        .filter(|_| no_vision(cfg, batched).is_none());
+        .filter(|_| !embeds && no_vision(cfg, batched).is_none());
     if let Some(bytes) = file
         .and_then(|f| std::fs::metadata(f).ok())
         .map(|m| m.len())
@@ -685,19 +707,38 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
     .map_err(|e| e.to_string())?;
     let load_ms = t0.elapsed().as_millis() as u64;
 
-    let n_ctx = cfg.context.n_ctx;
+    let header = &p.shards.first().ok_or("the model has no files")?.gguf;
+    let embeds = model.embeds();
+    let mut context = cfg.context.clone();
+    if embeds {
+        context.n_ctx = embed_n_ctx(context.n_ctx, header);
+    }
+    let n_ctx = context.n_ctx;
     // Batching needs the engine's own model code; upstream's models, and a
     // `max_batch` of 0, are served one request at a time.
-    let batched = cfg.context.max_batch >= 1 && model.model_code() == aie_candle::ModelCode::Own;
+    let batched =
+        !embeds && context.max_batch >= 1 && model.model_code() == aie_candle::ModelCode::Own;
     let chunk = cfg.candle.prefill_chunk_tokens;
     let (kv_tokens, scratch) = kv_and_scratch(
-        &cfg.context,
+        &context,
         batched,
+        embeds,
         &p.model_cfg,
         vocab_size(&p.shards),
         chunk,
     );
-    let serving = if batched {
+    let serving = if embeds {
+        let name = match cfg.candle.model_name.as_str() {
+            "" => cfg.model.display().to_string(),
+            name => name.to_string(),
+        };
+        Serving::Embed(std::sync::Arc::new(crate::embed::Embedder::new(
+            model.clone(),
+            name,
+            n_ctx,
+            header,
+        )))
+    } else if batched {
         let engine = model
             .batcher(aie_candle::BatchOptions {
                 max_batch: cfg.context.max_batch,
@@ -733,22 +774,26 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
     let mut rows = memory_rows(
         model.allocated(),
         kv_tokens,
-        state_seqs(&cfg.context, batched),
+        state_seqs(&context, batched),
         scratch,
         disk_scratch,
         aie_candle::gpu::mem_info,
     );
-    let chat = ChatMeta::read(&p.shards.first().ok_or("the model has no files")?.gguf);
+    let chat = ChatMeta::read(header);
     let mut warnings = p.warnings.clone();
-    let images = load_vision(
-        cfg,
-        &model,
-        chat.image_pad,
-        batched,
-        vision_gpu(&p.placement, p.model_cfg.n_layer),
-        &mut rows,
-        &mut warnings,
-    );
+    let images = if embeds {
+        crate::images::Images::unavailable("embedding models don't take pictures")
+    } else {
+        load_vision(
+            cfg,
+            &model,
+            chat.image_pad,
+            batched,
+            vision_gpu(&p.placement, p.model_cfg.n_layer),
+            &mut rows,
+            &mut warnings,
+        )
+    };
     let kv_on_host = rows
         .iter()
         .find(|r| r.kind == "host")
@@ -785,6 +830,7 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
         memory_json,
         // the engine placed each tensor as the plan says, by construction
         plan_measured: true,
+        embeds,
         ..Default::default()
     };
     Ok(Loaded {
