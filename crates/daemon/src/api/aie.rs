@@ -517,7 +517,7 @@ pub async fn put_placement(st: State, Body(r): Body<PutReq>) -> Result<Json<Valu
         i.copies.check(gpus).map_err(ApiError::bad_request)?;
         // The socket must exist here (the daemon reads the same sysfs the workers do).
         let topo = aie_worker::numa::Topology::read(std::path::Path::new("/"));
-        aie_worker::numa::choose(&topo, i.host_node, &[], |_| None)
+        aie_worker::numa::choose(&topo, i.host_node, None, |_| None)
             .map_err(ApiError::bad_request)?;
     }
     st.0.save_intent(&res.name, r.intent.as_ref())?;
@@ -604,7 +604,7 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
                 return p;
             }
             let topo = aie_worker::numa::Topology::read(std::path::Path::new("/"));
-            if let Err(err) = aie_worker::numa::choose(&topo, i.host_node, &[], |_| None) {
+            if let Err(err) = aie_worker::numa::choose(&topo, i.host_node, None, |_| None) {
                 p.need = Err(err);
                 return p;
             }

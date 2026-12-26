@@ -46,10 +46,10 @@ struct Prepared {
     choice: numa::Choice,
 }
 
-/// The socket for the plan: the one asked for, else next to the GPU holding
-/// the most layers, else the freest.
+/// The socket for the plan: the one asked for, else next to the GPU it uses
+/// most, else the freest.
 fn choose_node(topo: &numa::Topology, plan: &aie_plan::Plan) -> Result<numa::Choice, String> {
-    numa::choose(topo, plan.host_node, &plan.layer_home, |gpu| {
+    numa::choose(topo, plan.host_node, numa::main_gpu(plan), |gpu| {
         numa::pci_node_opt(Path::new("/"), &aie_candle::gpu::pci_address(gpu as usize)?)
     })
 }

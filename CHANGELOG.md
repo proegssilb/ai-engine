@@ -31,10 +31,11 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Changed
 
-- On a machine with several CPU sockets, a model with no layers on a GPU now
-  runs on the socket with the most free memory instead of the one next to
-  GPU 0. So does one whose GPU's socket the kernel doesn't know, which used to
-  go to socket 0.
+- On a machine with several CPU sockets, a candle model with nothing on a GPU
+  now runs on the socket with the most free memory instead of the one next to
+  GPU 0. So does any model whose GPU's socket the kernel doesn't know, which
+  used to go to socket 0. A model with no layers but other parts on a GPU runs
+  next to that GPU, not always GPU 0.
 - Penalties are applied on the candle backend instead of being refused. This
   includes ollama's `repeat_penalty` 1.1, which used to be accepted and have
   no effect, and penalties in a model's registry params or GGUF keys, which

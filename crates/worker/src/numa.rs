@@ -17,7 +17,7 @@
 //!
 //! See docs/reference/placement-guarantees.md.
 
-use aie_plan::Tier;
+use aie_plan::{Plan, Tier};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -193,19 +193,39 @@ pub struct Choice {
     pub reason: String,
 }
 
+/// The GPU a plan uses most: the one holding the most layers or, with no
+/// layer on a GPU, the most of the other tensors and experts placed one by
+/// one (e.g. all layers in RAM and the experts on a GPU). The lowest index on
+/// a tie; `None` when nothing is on a GPU.
+pub fn main_gpu(plan: &Plan) -> Option<u32> {
+    fn most<'a>(tiers: impl Iterator<Item = &'a Tier>) -> Option<u32> {
+        let mut count = BTreeMap::<u32, u32>::new();
+        for t in tiers {
+            if let Tier::Gpu(g) = t {
+                *count.entry(*g).or_default() += 1;
+            }
+        }
+        count
+            .into_iter()
+            .max_by_key(|(g, n)| (*n, std::cmp::Reverse(*g)))
+            .map(|(g, _)| g)
+    }
+    let experts = plan.expert_tiers.values().flatten();
+    most(plan.layer_home.iter()).or_else(|| most(plan.tensors.values().chain(experts)))
+}
+
 /// The socket for a model. The user's choice, if it exists; else automatic:
-/// the node of the GPU holding the most of the model's layers (the lowest
-/// index on a tie), so layers' host-side work sits next to the GPU's PCIe
-/// link. With no layers on GPUs, or a GPU whose node isn't known, the socket
-/// with the most free memory.
+/// the node of `gpu`, the GPU the model uses most (see [`main_gpu`]), so its
+/// host-side work sits next to the GPU's PCIe link. With no such GPU, or one
+/// whose node isn't known, the socket with the most free memory.
 ///
 /// `gpu_node(i)` looks up GPU i's node. It can be expensive (CUDA only
-/// answers with a context open on the GPU), so it is called at most once, for
-/// the GPU above, and not at all on a machine with one socket.
+/// answers with a context open on the GPU), so it is called only for `gpu`,
+/// and not at all on a machine with one socket.
 pub fn choose(
     topo: &Topology,
     requested: Option<u32>,
-    layer_home: &[Tier],
+    gpu: Option<u32>,
     gpu_node: impl FnOnce(u32) -> Option<u32>,
 ) -> Result<Choice, String> {
     let sockets = topo.sockets();
@@ -240,17 +260,7 @@ pub fn choose(
             reason: "the only socket".into(),
         });
     }
-    let mut layers = BTreeMap::<u32, u32>::new();
-    for t in layer_home {
-        if let Tier::Gpu(g) = t {
-            *layers.entry(*g).or_default() += 1;
-        }
-    }
-    let most = layers
-        .into_iter()
-        .max_by_key(|(g, n)| (*n, std::cmp::Reverse(*g)))
-        .map(|(g, _)| g);
-    if let Some(g) = most
+    if let Some(g) = gpu
         && let Some(node) = gpu_node(g)
         && sockets.iter().any(|s| s.id == node)
     {
@@ -909,76 +919,85 @@ mod tests {
     }
 
     #[test]
-    fn auto_follows_the_gpu_with_most_layers() {
-        let (_d, t) = two_sockets();
-        let homes = |g0: usize, g1: usize| {
-            let mut v = vec![Tier::Gpu(0); g0];
-            v.extend(vec![Tier::Gpu(1); g1]);
-            v.extend(vec![Tier::Ram; 3]);
-            v
+    fn the_main_gpu_has_the_most_layers_or_else_the_most_tensors() {
+        let plan = |homes: &[(Tier, usize)], tensors: &[Tier]| Plan {
+            layer_home: homes
+                .iter()
+                .flat_map(|(t, n)| std::iter::repeat_n(*t, *n))
+                .collect(),
+            tensors: (0..)
+                .map(|i| format!("t{i}"))
+                .zip(tensors.iter().copied())
+                .collect(),
+            n_ctx: 128,
+            expert_cache_bytes: 0,
+            expert_ram_cache_bytes: 0,
+            allow_repack: false,
+            host_node: None,
+            expert_tiers: Default::default(),
         };
-        let c = choose(&t, None, &homes(10, 30), Some).unwrap();
-        assert_eq!(
-            (c.node, c.auto, c.reason.as_str()),
-            (1, true, "next to GPU 1")
-        );
-        // a tie goes to the lower GPU
-        assert_eq!(choose(&t, None, &homes(20, 20), Some).unwrap().node, 0);
-        // a GPU whose node isn't known: the socket with the most free memory
-        let c = choose(&t, None, &homes(9, 0), |_| None).unwrap();
-        assert_eq!(c.node, 1);
-        assert_eq!(c.reason, "the socket with the most free memory");
+        let (g0, g1, ram) = (Tier::Gpu(0), Tier::Gpu(1), Tier::Ram);
+        let homes = |a, b| [(g0, a), (g1, b), (ram, 40)];
+        // layers decide, whatever else is on another GPU
+        assert_eq!(main_gpu(&plan(&homes(10, 30), &[g0; 99])), Some(1));
+        assert_eq!(main_gpu(&plan(&homes(20, 20), &[])), Some(0));
+        // no layer on a GPU, but the experts are
+        assert_eq!(main_gpu(&plan(&homes(0, 0), &[ram, g1, g1, g0])), Some(1));
+        let mut split = plan(&homes(0, 0), &[ram]);
+        split.expert_tiers.insert(3, vec![ram, g1]);
+        assert_eq!(main_gpu(&split), Some(1));
+        // nothing on a GPU
+        assert_eq!(main_gpu(&plan(&homes(0, 0), &[ram, Tier::Disk])), None);
     }
 
     /// Looking a GPU up opens a CUDA context on it, so only the GPU that
     /// decides may be asked about, and none when nothing depends on it.
     #[test]
-    fn only_the_gpu_that_decides_is_looked_up() {
+    fn auto_goes_next_to_the_gpu_and_looks_up_no_other() {
         let (_d, t) = two_sockets();
-        let asked = |topo: &Topology, requested, homes: &[Tier]| {
-            let mut asked = vec![];
-            choose(topo, requested, homes, |g| {
-                asked.push(g);
-                Some(0)
-            })
-            .unwrap();
-            asked
-        };
-        let split = [Tier::Gpu(0), Tier::Gpu(1), Tier::Gpu(1), Tier::Ram];
-        assert_eq!(asked(&t, None, &split), [1]);
-        // chosen by the user, nothing on a GPU, or one socket: not asked
-        assert!(asked(&t, Some(0), &split).is_empty());
-        assert!(asked(&t, None, &[Tier::Ram; 8]).is_empty());
         let one = Topology::read(tempdir::Dir::new().path());
-        assert!(asked(&one, None, &split).is_empty());
-        // nothing on a GPU: the socket with the most free memory
-        let c = choose(&t, None, &[Tier::Ram; 8], Some).unwrap();
-        assert_eq!(c.node, 1);
-        assert_eq!(c.reason, "the socket with the most free memory");
+        let pick = |topo: &Topology, requested, gpu, node: Option<u32>| {
+            let mut asked = vec![];
+            let c = choose(topo, requested, gpu, |g| {
+                asked.push(g);
+                node
+            });
+            (c.unwrap(), asked)
+        };
+        let (c, asked) = pick(&t, None, Some(1), Some(0));
+        assert_eq!(
+            (c.node, c.auto, c.reason.as_str()),
+            (0, true, "next to GPU 1")
+        );
+        assert_eq!(asked, [1]);
+        // chosen by the user, or one socket: not asked
+        assert!(pick(&t, Some(0), Some(1), Some(0)).1.is_empty());
+        assert!(pick(&one, None, Some(1), Some(0)).1.is_empty());
+        // no GPU used, or its node isn't known: the freest socket
+        for gpu in [None, Some(0)] {
+            let (c, _) = pick(&t, None, gpu, None);
+            assert_eq!(c.node, 1);
+            assert_eq!(c.reason, "the socket with the most free memory");
+        }
     }
 
     #[test]
     fn explicit_choice_and_refusals() {
         let (_d, t) = two_sockets();
-        let c = choose(&t, Some(1), &[Tier::Gpu(0)], |_| Some(0)).unwrap();
+        let c = choose(&t, Some(1), Some(0), |_| Some(0)).unwrap();
         assert_eq!((c.node, c.auto), (1, false));
-        let e = choose(&t, Some(2), &[], |_| None).unwrap_err();
+        let e = choose(&t, Some(2), None, |_| None).unwrap_err();
         assert_eq!(
             e,
             "socket 2 doesn't exist: this machine has 2 sockets (socket 0, 1)"
         );
         let one = Topology::read(tempdir::Dir::new().path());
-        let e = choose(&one, Some(1), &[], |_| None).unwrap_err();
+        let e = choose(&one, Some(1), None, |_| None).unwrap_err();
         assert!(
             e.contains("socket 1 doesn't exist") && e.contains("one socket"),
             "{e}"
         );
-        assert_eq!(
-            choose(&one, None, &[Tier::Gpu(0)], |_| Some(0))
-                .unwrap()
-                .node,
-            0
-        );
+        assert_eq!(choose(&one, None, Some(0), |_| Some(0)).unwrap().node, 0);
     }
 
     #[test]
@@ -992,15 +1011,12 @@ mod tests {
         let t = Topology::read(d.path());
         assert!(!t.multi());
         assert!(
-            choose(&t, Some(1), &[], |_| None)
+            choose(&t, Some(1), None, |_| None)
                 .unwrap_err()
                 .contains("memory only")
         );
         // a GPU on a CPU-less node falls back to a socket that can run threads
-        assert_eq!(
-            choose(&t, None, &[Tier::Gpu(0)], |_| Some(1)).unwrap().node,
-            0
-        );
+        assert_eq!(choose(&t, None, Some(0), |_| Some(1)).unwrap().node, 0);
     }
 
     #[test]
@@ -1173,9 +1189,9 @@ mod tests {
         let topo = fake_two_nodes(&allowed);
         assert!(topo.multi());
         // automatic: the socket with the most free memory; a request wins
-        let auto = choose(&topo, None, &[], |_| None).unwrap();
+        let auto = choose(&topo, None, None, |_| None).unwrap();
         assert_eq!(auto.node, 1);
-        let asked = choose(&topo, Some(0), &[], |_| None).unwrap();
+        let asked = choose(&topo, Some(0), None, |_| None).unwrap();
         assert_eq!((asked.node, asked.auto), (0, false));
 
         let before = snapshot();
@@ -1197,7 +1213,7 @@ mod tests {
         let _g = PIN.lock().unwrap_or_else(|e| e.into_inner());
         let allowed = affinity_of(0);
         let topo = fake_two_nodes(&allowed);
-        let choice = choose(&topo, Some(1), &[], |_| None).unwrap();
+        let choice = choose(&topo, Some(1), None, |_| None).unwrap();
         let before = snapshot();
         let a = apply_affinity(&topo, &choice).unwrap();
         let r = report(&topo, &a, 1, &[], HostAlloc::default());
@@ -1222,7 +1238,7 @@ mod tests {
             }],
         };
         assert!(!topo.multi());
-        let choice = choose(&topo, None, &[], |_| None).unwrap();
+        let choice = choose(&topo, None, None, |_| None).unwrap();
         let before = snapshot();
         let a = apply_affinity(&topo, &choice).unwrap();
         let same = affinity_of(0) == allowed;
