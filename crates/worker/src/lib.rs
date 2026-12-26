@@ -193,6 +193,12 @@ pub fn machine() -> aie_plan::fit::Machine {
             free: d.free,
         })
         .collect();
+    aie_plan::fit::Machine { gpus, ram: ram() }
+}
+
+/// Host RAM from /proc/meminfo. Asks no GPU, unlike [`machine`], which opens
+/// a CUDA context on each.
+fn ram() -> aie_plan::fit::Capacity {
     let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let kib = |key: &str| {
         meminfo
@@ -203,13 +209,10 @@ pub fn machine() -> aie_plan::fit::Machine {
             .unwrap_or(0)
             * 1024
     };
-    aie_plan::fit::Machine {
-        gpus,
-        ram: aie_plan::fit::Capacity {
-            name: "RAM".into(),
-            total: kib("MemTotal:"),
-            free: kib("MemAvailable:"),
-        },
+    aie_plan::fit::Capacity {
+        name: "RAM".into(),
+        total: kib("MemTotal:"),
+        free: kib("MemAvailable:"),
     }
 }
 

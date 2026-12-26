@@ -38,6 +38,10 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Fixed
 
+- A model placed entirely in RAM on the candle backend no longer opens a CUDA
+  context on every GPU (about 280 MiB of GPU memory seen on a V100). On a
+  machine with several CPU sockets, such a model now runs on the socket with
+  the most free memory instead of the one next to GPU 0.
 - A reply almost stopped (one token per 1024 prompt tokens, under one a second
   with Qwen 4) while another request's prompt was read on the candle backend.
   The prompt is now read in pieces of at most 512 tokens while another request

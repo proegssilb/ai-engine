@@ -46,8 +46,24 @@ struct Prepared {
     choice: numa::Choice,
 }
 
+/// Whether the plan puts anything on a GPU.
+fn uses_gpu(plan: &aie_plan::Plan) -> bool {
+    plan.layer_home
+        .iter()
+        .chain(plan.tensors.values())
+        .chain(plan.expert_tiers.values().flatten())
+        .any(|t| matches!(t, Tier::Gpu(_)))
+}
+
 /// The NUMA node of each GPU (by index), where the machine says.
-fn gpu_nodes() -> Vec<u32> {
+///
+/// Empty for a plan with nothing on a GPU, without asking: llama.cpp's
+/// device list opens a CUDA context on every GPU (a few hundred MiB each,
+/// held until the process ends), which a model in RAM has no use for.
+fn gpu_nodes(plan: &aie_plan::Plan) -> Vec<u32> {
+    if !uses_gpu(plan) {
+        return Vec::new();
+    }
     let root = Path::new("/");
     aie_llama::devices()
         .iter()
@@ -237,7 +253,7 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
     }
     // Refuse a socket that doesn't exist before doing anything expensive.
     let topo = numa::Topology::read(Path::new("/"));
-    let choice = choose_node(&topo, &plan, &gpu_nodes())?;
+    let choice = choose_node(&topo, &plan, &gpu_nodes(&plan))?;
     if intent.allow_repack {
         warnings.push("the candle backend ignores allow_repack: it never repacks weights".into());
     }
@@ -579,7 +595,7 @@ fn load_vision(
             row.map_or(0, |r| r.compute)
         };
         vision_fits_ram(
-            crate::machine().ram.free,
+            crate::ram().free,
             to_come("Host"),
             vision_host_bytes(file.len(), gpu),
         )?;
@@ -667,9 +683,11 @@ pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
                 vision_fits_gpu(Some(free), r.need(), VISION_SCRATCH_ESTIMATE).is_ok()
             })
         });
-        let ram = crate::with_reclaimed(crate::machine(), &cfg.reclaim)
-            .ram
-            .free;
+        let host = aie_plan::fit::Machine {
+            gpus: Vec::new(),
+            ram: crate::ram(),
+        };
+        let ram = crate::with_reclaimed(host, &cfg.reclaim).ram.free;
         let model = row("Host").map_or(0, aie_llama::fit::Measured::need);
         let ram_fits = vision_fits_ram(ram, model, vision_host_bytes(bytes, gpu)).is_ok();
         if gpu_fits && ram_fits {
@@ -1016,6 +1034,30 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("only stream routed experts"), "{e}");
+    }
+
+    /// A model in RAM never asks for the GPUs' sockets: asking opens a CUDA
+    /// context on every GPU.
+    #[test]
+    fn only_a_plan_with_something_on_a_gpu_uses_one() {
+        let a = moe_anatomy();
+        let plan = |intent: &aie_plan::Intent, gpus| {
+            plan_for_candle(&a, intent, gpus, &Default::default()).unwrap()
+        };
+        let mut intent = aie_plan::Intent::all_on(Tier::Ram, 128);
+        // the machine having a GPU makes no difference
+        assert!(!uses_gpu(&plan(&intent, 1)));
+        assert!(gpu_nodes(&plan(&intent, 1)).is_empty());
+        // one subsystem on the GPU, with every layer's home in RAM
+        intent.subsystems.insert(
+            Subsystem::Attention,
+            vec![aie_plan::Share::all(Tier::Gpu(0))],
+        );
+        assert!(uses_gpu(&plan(&intent, 1)));
+        assert!(uses_gpu(&plan(
+            &aie_plan::Intent::all_on(Tier::Gpu(0), 128),
+            1
+        )));
     }
 
     /// "Experts: 60% RAM, the rest on disk" splits a layer's experts: the
