@@ -630,10 +630,7 @@ impl RequestStream {
         let mut piece = model.piece(t, false);
         if self.chat.is_some() && piece.is_empty() {
             let special = model.piece(t, true);
-            if chat::TAGS
-                .iter()
-                .any(|tag| tag.as_bytes() == special.as_slice())
-            {
+            if self.chat.as_ref().is_some_and(|c| c.parser.reads(&special)) {
                 piece = special;
             }
         }
@@ -1389,6 +1386,7 @@ impl Worker for Service {
             }
             None => return Err(Status::invalid_argument("no prompt or chat given")),
         };
+        check_format(chat.as_ref(), req.json_schema.is_some())?;
         let mut prompt = self.0.tokenize_prompt(&text, &breaks)?;
         // A template that writes `{{ bos_token }}` (Llama 3, Gemma, Mistral)
         // plus the tokenizer adding the model's BOS gives two: keep one.
@@ -1593,6 +1591,18 @@ impl Shape {
     }
 }
 
+/// Refuse a JSON schema for a chat whose answer no grammar can be held to:
+/// in the recipient protocol it starts after a header of special tokens.
+fn check_format(chat: Option<&ChatStream>, json_schema: bool) -> Result<(), Status> {
+    if json_schema && chat.is_some_and(|c| c.parser.uses_recipients()) {
+        return Err(Status::invalid_argument(
+            "structured output (format / response_format) is not supported for this model's \
+             template",
+        ));
+    }
+    Ok(())
+}
+
 /// What holds a chat's tool calls.
 enum Grammar {
     Free,
@@ -1627,6 +1637,12 @@ fn call_grammar(req: &serde_json::Value, r: &chat::Rendered) -> Result<(Grammar,
         })
         .filter(|t| named.is_none_or(|n| n == t.name))
         .collect();
+    // a template whose calls are known not to be held: say so
+    if r.recipients && forced.is_none() && tools.iter().any(|t| t.strict) {
+        return Err(Status::invalid_argument(
+            "strict tools are not supported for this model's template",
+        ));
+    }
     let Some(forced) = forced else {
         // the model's own calls: held where a tool is strict, if the
         // template's way of writing them is known
@@ -2414,6 +2430,7 @@ mod tests {
             tools: false,
             tool_specs: Vec::new(),
             call_syntax: Some(aie_constrain::CallSyntax::Json),
+            recipients: false,
         };
         for choice in [
             r#""required""#,
@@ -2442,6 +2459,7 @@ mod tests {
             tools: true,
             tool_specs: vec![tool("f", text.clone()), tool("g", text)],
             call_syntax: Some(CallSyntax::Xml),
+            recipients: false,
         };
         let strict = |r: &chat::Rendered, req: &str| {
             matches!(call_grammar(&json(req), r).unwrap().0, Grammar::Strict(_))
@@ -2465,6 +2483,47 @@ mod tests {
         assert_eq!(e.code(), tonic::Code::InvalidArgument, "{e}");
     }
 
+    /// Muse Glimmer's protocol has no grammar here: what needs one is
+    /// refused, never ignored.
+    #[test]
+    fn the_recipient_protocol_refuses_what_it_cant_hold() {
+        let r = chat::Rendered {
+            prompt: String::new(),
+            breaks: Vec::new(),
+            thinking_open: false,
+            think_tags: None,
+            tools: true,
+            tool_specs: vec![json(
+                r#"{"type":"function","function":{"name":"f","parameters":{}}}"#,
+            )],
+            call_syntax: None,
+            recipients: true,
+        };
+        for (req, want) in [
+            (r#"{"strict_tools":["f"]}"#, "strict tools are not supported"),
+            (r#"{"tool_choice":"required"}"#, "tool_choice required is not supported"),
+            (
+                r#"{"tool_choice":{"type":"function","function":{"name":"f"}}}"#,
+                "tool_choice required is not supported",
+            ),
+        ] {
+            let e = call_grammar(&json(req), &r).map(|_| ()).unwrap_err();
+            assert_eq!(e.code(), tonic::Code::InvalidArgument, "{req}");
+            assert!(e.message().contains(want), "{e}");
+        }
+        for req in ["{}", r#"{"parallel_tool_calls":false}"#] {
+            assert!(matches!(call_grammar(&json(req), &r), Ok((Grammar::Free, _))));
+        }
+        let chat = ChatStream {
+            parser: chat::Parser::new(&r),
+            one_call: false,
+        };
+        let e = check_format(Some(&chat), true).unwrap_err();
+        assert_eq!(e.code(), tonic::Code::InvalidArgument);
+        assert!(check_format(Some(&chat), false).is_ok());
+        assert!(check_format(None, true).is_ok());
+    }
+
     /// Under `tool_choice` `auto` with parallel calls off, nothing holds the
     /// model to one call: the answer is ended at the end of the first.
     #[test]
@@ -2484,6 +2543,7 @@ mod tests {
                 tools: true,
                 tool_specs: Vec::new(),
                 call_syntax: Some(aie_constrain::CallSyntax::Json),
+                recipients: false,
             };
             let mut c = ChatStream {
                 parser: chat::Parser::new(&r),

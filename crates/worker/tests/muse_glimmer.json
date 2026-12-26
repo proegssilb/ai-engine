@@ -1,0 +1,180 @@
+{
+ "plain": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "hi"
+   }
+  ],
+  "tools": null,
+  "kw": {
+   "current_date": "2026-12-26"
+  },
+  "prompt": "<|begin_of_text|><|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\nCurrent date: 2026-12-26.\n\nReasoning strength: high.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>hi<|eot|><|start|>assistant"
+ },
+ "tools": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "hi"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "fs.read",
+     "description": "Read a <file>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       },
+       "limit": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "weather",
+     "description": "Weather é",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "kw": {
+   "current_date": "2026-12-26",
+   "reasoning_strength": "none"
+  },
+  "prompt": "<|begin_of_text|><|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\nCurrent date: 2026-12-26.\n\nReasoning strength: none.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"fs\", \"description\": \"\"}\n{\"name\": \"weather\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"fs.read\", \"description\": \"Read a <file>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"path\"]}}\n{\"name\": \"weather\", \"description\": \"Weather é\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}\n\nHere's an example of how to call a function in the tool set:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name` rather than `example_tool_name.example_function_name`)\n\nto=example_tool_name.example_function_name\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name.example_function_name\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\n# Valid recipients: \"self\", \"fs.*\", \"weather.*\", \"user\".<|eot|><|start|>user<|message|>hi<|eot|><|start|>assistant"
+ },
+ "history": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be brief. Reasoning Effort: low."
+   },
+   {
+    "role": "user",
+    "content": "read a.rs"
+   },
+   {
+    "role": "assistant",
+    "content": "On it.",
+    "end_turn": false
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "need the file",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "fs.read",
+       "arguments": {
+        "path": "a.rs",
+        "limit": 5,
+        "all": true,
+        "x": null,
+        "o": {
+         "k": [
+          1,
+          2.5,
+          "é<>"
+         ]
+        },
+        "f": 1.0,
+        "big": 1e+20,
+        "small": 1e-07,
+        "s": "two\nlines "
+       }
+      }
+     },
+     {
+      "id": "c2",
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "arguments": {}
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "c1",
+    "content": "fn main() {}"
+   },
+   {
+    "role": "tool",
+    "name": "weather",
+    "content": "sunny"
+   },
+   {
+    "role": "assistant",
+    "content": "Done.",
+    "reasoning_content": "easy"
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "thanks"
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "fs.read",
+     "description": "Read a <file>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       },
+       "limit": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "weather",
+     "description": "Weather é",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "kw": {
+   "reasoning_strength": "max"
+  },
+  "prompt": "<|begin_of_text|><|start|>system<|message|>Be brief. Reasoning Strength: low.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"fs\", \"description\": \"\"}\n{\"name\": \"weather\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"fs.read\", \"description\": \"Read a <file>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"path\"]}}\n{\"name\": \"weather\", \"description\": \"Weather é\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}\n\nHere's an example of how to call a function in the tool set:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name` rather than `example_tool_name.example_function_name`)\n\nto=example_tool_name.example_function_name\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name.example_function_name\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\n# Valid recipients: \"self\", \"fs.*\", \"weather.*\", \"user\".<|eot|><|start|>user<|message|>read a.rs<|eot|><|start|>assistant to=user<|message|>On it.<|eom|><|start|>assistant to=self<|message|>need the file<|eom|><|start|>assistant to=fs.read<|message|><atem:function_calls>\n<atem:invoke name=\"fs.read\">\n<atem:parameter name=\"path\">a.rs</atem:parameter>\n<atem:parameter name=\"limit\">5</atem:parameter>\n<atem:parameter name=\"all\">true</atem:parameter>\n<atem:parameter name=\"x\">null</atem:parameter>\n<atem:parameter name=\"o\">{\"k\": [1, 2.5, \"é<>\"]}</atem:parameter>\n<atem:parameter name=\"f\">1.0</atem:parameter>\n<atem:parameter name=\"big\">1e+20</atem:parameter>\n<atem:parameter name=\"small\">1e-07</atem:parameter>\n<atem:parameter name=\"s\">two\nlines </atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=weather<|message|><atem:function_calls>\n<atem:invoke name=\"weather\">\n</atem:invoke>\n</atem:function_calls><|eot|><|start|>tool fs.read<|message|><tool_output name=\"fs.read\">\nfn main() {}\n</tool_output><|eot|><|start|>tool weather<|message|><tool_output name=\"weather\">\nsunny\n</tool_output><|eot|><|start|>assistant to=self<|message|>easy<|eom|><|start|>assistant to=user<|message|>Done.<|eot|><|start|>user<|message|>thanks<|eot|><|start|>assistant"
+ }
+}

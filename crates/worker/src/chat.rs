@@ -6,12 +6,16 @@
 //! parsed back into answer, reasoning and tool calls by [`Parser`], which
 //! knows `<think>` blocks and the `<tool_call>` formats of the Qwen and
 //! Hermes families: a JSON object, or Qwen3-Coder's XML-style
-//! `<function=NAME><parameter=KEY>VALUE</parameter></function>`. Other
-//! models' tool-call formats come back as plain text.
+//! `<function=NAME><parameter=KEY>VALUE</parameter></function>`. Templates
+//! with Muse Glimmer's recipient protocol (`to=NAME<|message|>`) are read by
+//! [`recipients`] instead. Other models' tool-call formats come back as
+//! plain text.
 //!
 //! No llama.cpp here: nothing to carry over when the backend changes.
 
 #![forbid(unsafe_code)]
+
+mod recipients;
 
 use std::collections::{HashMap, HashSet};
 
@@ -254,6 +258,8 @@ pub struct Template {
     /// How the template writes a tool call, if it is a way [`Parser`]
     /// reads.
     call_syntax: Option<CallSyntax>,
+    /// The template writes the [`recipients`] protocol.
+    recipients: bool,
 }
 
 /// A rendered conversation.
@@ -276,6 +282,10 @@ pub struct Rendered {
     pub tool_specs: Vec<Json>,
     /// How the model writes a tool call, where that is known.
     pub call_syntax: Option<CallSyntax>,
+    /// The output is messages addressed to recipients (Muse Glimmer's
+    /// protocol). No grammar holds that: `call_syntax` is `None`, and strict
+    /// tools and JSON schemas are refused.
+    pub recipients: bool,
 }
 
 /// The call syntax a template's source describes. XML-style templates name
@@ -767,6 +777,7 @@ impl Template {
             reasoning_tags: inline_reasoning_tags(source),
             markup: Markup::default(),
             call_syntax: call_syntax(source),
+            recipients: recipients::detected(source),
         };
         if source.contains(THINK_CLOSE) {
             t.think_tags = Some(t.think_layout());
@@ -868,9 +879,19 @@ impl Template {
             if self.effort_off {
                 ctx.insert("reasoning_effort".into(), json!("off"));
             }
+            // Muse Glimmer calls the effort "reasoning_strength", and has no
+            // other switch for thinking (llama.cpp sets both names)
+            if self.recipients {
+                ctx.insert("reasoning_strength".into(), json!("none"));
+            }
         } else {
             if let Some(e) = effort.filter(|e| !matches!(e.as_str(), "none" | "off")) {
-                ctx.insert("reasoning_effort".into(), json!(self.nearest_effort(&e)?));
+                if self.recipients {
+                    // it writes any level as asked, "max" included
+                    ctx.insert("reasoning_strength".into(), json!(e));
+                } else {
+                    ctx.insert("reasoning_effort".into(), json!(self.nearest_effort(&e)?));
+                }
             }
             if let Some(b) = enable {
                 ctx.insert("enable_thinking".into(), json!(b));
@@ -914,6 +935,7 @@ impl Template {
             tools: !tools.is_empty(),
             tool_specs: tools,
             call_syntax: self.call_syntax,
+            recipients: self.recipients,
         })
     }
 }
@@ -956,6 +978,8 @@ pub struct Parser {
     /// ended): `<think>` opens reasoning only at the very start, so an
     /// answer that mentions the tag isn't swallowed.
     started: bool,
+    /// Reads the output instead, where it is the [`recipients`] protocol.
+    recipients: Option<recipients::Recipients>,
 }
 
 /// The length of the longest suffix of `s` that is a proper prefix of one
@@ -983,6 +1007,16 @@ fn param_value(tools: &[Json], function: &str, param: &str) -> XmlValue {
         .map(|t| t.get("function").unwrap_or(t))
         .find(|f| f["name"] == function)
         .map_or(XmlValue::Text, |f| xml_value(&f["parameters"], param))
+}
+
+/// An XML-style parameter's value, read as the tool declares it.
+fn typed_value(tools: &[Json], function: &str, param: &str, value: &str) -> Json {
+    match param_value(tools, function, param) {
+        XmlValue::Text => json!(value),
+        XmlValue::NullableText if value == "null" => Json::Null,
+        XmlValue::NullableText => json!(value),
+        XmlValue::Json => serde_json::from_str::<Json>(value).unwrap_or_else(|_| json!(value)),
+    }
 }
 
 /// One `<tool_call>` block's body: `{"name": ..., "arguments": {...}}`, or
@@ -1018,13 +1052,7 @@ fn parse_call(body: &str, tools: &[Json]) -> Option<(String, String)> {
         let value = value.strip_prefix('\n').unwrap_or(value);
         let value = value.strip_suffix('\n').unwrap_or(value);
         let key = key.trim();
-        let v = match param_value(tools, name, key) {
-            XmlValue::Text => json!(value),
-            XmlValue::NullableText if value == "null" => Json::Null,
-            XmlValue::NullableText => json!(value),
-            XmlValue::Json => serde_json::from_str::<Json>(value).unwrap_or_else(|_| json!(value)),
-        };
-        args.insert(key.to_string(), v);
+        args.insert(key.to_string(), typed_value(tools, name, key, value));
         rest = after;
     }
     // the call must be closed, with nothing but whitespace left over
@@ -1048,7 +1076,25 @@ impl Parser {
             calls: Vec::new(),
             trim: r.thinking_open,
             started: r.thinking_open,
+            recipients: r
+                .recipients
+                .then(|| recipients::Recipients::new(r.tools, r.tool_specs.clone())),
         }
+    }
+
+    /// Whether `special`, a special token's text, is one the parser reads:
+    /// others are left out of the output.
+    pub fn reads(&self, special: &[u8]) -> bool {
+        let tags = match self.recipients {
+            Some(_) => recipients::TAGS,
+            None => TAGS,
+        };
+        tags.iter().any(|tag| tag.as_bytes() == special)
+    }
+
+    /// Whether the output is read as the recipient protocol.
+    pub fn uses_recipients(&self) -> bool {
+        self.recipients.is_some()
     }
 
     fn tags(&self) -> &'static [&'static str] {
@@ -1080,6 +1126,9 @@ impl Parser {
 
     /// Feed more generated text; what can be released now.
     pub fn feed(&mut self, text: &str) -> Vec<Out> {
+        if let Some(r) = &mut self.recipients {
+            return r.feed(text);
+        }
         self.held.push_str(text);
         let mut out = Vec::new();
         loop {
@@ -1157,7 +1206,7 @@ impl Parser {
 
     /// Whether a whole tool call has been read.
     pub fn called(&self) -> bool {
-        !self.calls.is_empty()
+        !self.calls.is_empty() || self.recipients.as_ref().is_some_and(|r| r.called())
     }
 
     /// The end of the output: release what's held, and the tool calls.
@@ -1165,6 +1214,9 @@ impl Parser {
     /// stop string): then a call that was still being written is dropped,
     /// not shown as text.
     pub fn finish(&mut self, cut_off: bool) -> (Vec<Out>, Vec<ToolCall>) {
+        if let Some(r) = &mut self.recipients {
+            return r.finish(cut_off);
+        }
         let held = std::mem::take(&mut self.held);
         let mut out = Vec::new();
         match self.state {
@@ -1617,6 +1669,7 @@ mod tests {
             tools,
             tool_specs: Vec::new(),
             call_syntax: None,
+            recipients: false,
         }
     }
 

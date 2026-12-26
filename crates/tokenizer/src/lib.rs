@@ -55,6 +55,10 @@ fn pre_tokenizer(pre: &str) -> Option<PreTok> {
     match pre {
         "qwen2" | "deepseek-r1-qwen" => Some(plain(&[QWEN2_SPLIT])),
         "qwen35" => Some(plain(&[QWEN35_SPLIT])),
+        // The GPT-4o split: what llama.cpp's converter writes for Meta's
+        // Muse models (and Llama 4). Its names for
+        // `LLAMA_VOCAB_PRE_TYPE_GPT4O` with neither flag set.
+        "gpt-4o" | "llama4" | "kanana2" | "talkie" => Some(plain(&[GPT4O_SPLIT])),
         // Qwen 3.5's split, but llama.cpp also turns on `ignore_merges`
         "qwen4" => Some(PreTok {
             splits: &[QWEN35_SPLIT],
@@ -92,12 +96,17 @@ struct PreTok {
 /// Llama 3's pre-tokenizer, as llama.cpp writes it (`LLAMA_VOCAB_PRE_TYPE_LLAMA3`).
 const LLAMA3_SPLIT: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+/// GPT-4o's pre-tokenizer, as llama.cpp writes it (`LLAMA_VOCAB_PRE_TYPE_GPT4O`):
+/// a run of letters breaks where lower case turns to upper. The classes in
+/// the lookaheads are ASCII on purpose, as there.
+const GPT4O_SPLIT: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
 /// GPT-2's pre-tokenizer, as llama.cpp writes it (`LLAMA_VOCAB_PRE_TYPE_GPT2`).
 const GPT2_SPLIT: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)";
 
 /// The pre-tokenizer names [`pre_tokenizer`] knows, for error messages.
-const KNOWN_PRE: &str = "\"qwen2\", \"deepseek-r1-qwen\", \"qwen35\", \"qwen4\", \"gpt-2\", \"smollm\", \
-     \"llama-bpe\" (and its aliases)";
+const KNOWN_PRE: &str = "\"qwen2\", \"deepseek-r1-qwen\", \"qwen35\", \"qwen4\", \"gpt-4o\", \"llama4\", \
+     \"gpt-2\", \"smollm\", \"llama-bpe\" (and its aliases)";
 
 /// SentencePiece's stand-in for a space ("▁", U+2581).
 const SPM_SPACE: &str = "\u{2581}";
@@ -1188,6 +1197,42 @@ mod tests {
         }
         assert!(!pre_tokenizer("qwen35").unwrap().ignore_merges);
         assert!(pre_tokenizer("qwen4").unwrap().ignore_merges);
+    }
+
+    #[test]
+    fn gpt4o_splits_as_llama_cpp() {
+        let cases: &[(&str, &[&str])] = &[
+            // a run of letters ends where lower case turns to upper
+            ("helloWorld HTTPServer", &["hello", "World", " HTTPServer"]),
+            // digits in threes; contractions, in either case
+            ("abc12345 I'M", &["abc", "123", "45", " I'M"]),
+            // one mark leads a word; a slash ends a run of punctuation
+            ("(see) a//\nb", &["(see", ")", " a", "//\n", "b"]),
+            // CJK is letters, combining marks stay with them
+            ("你好，世界 cafe\u{301}", &["你好", "，世界", " cafe\u{301}"]),
+            (
+                "a  \n\n  b   \r\nc   ",
+                &["a", "  \n\n", " ", " b", "   \r\n", "c", "   "],
+            ),
+        ];
+        for pre in ["gpt-4o", "llama4", "kanana2", "talkie"] {
+            for (text, want) in cases {
+                assert_eq!(split(pre, text), *want, "{pre}: {text:?}");
+            }
+            let p = pre_tokenizer(pre).unwrap();
+            assert!(!p.ignore_merges && !p.add_bos, "{pre}");
+        }
+    }
+
+    /// Muse's turn ends with `<|eot|>`; `<|eom|>` only ends a message, so
+    /// generation goes on past it.
+    #[test]
+    fn eot_ends_generation_and_eom_does_not() {
+        let g = vocab(&[("a", 1), ("<|eot|>", 3), ("<|eom|>", 3)], &[]);
+        let t = Tokenizer::from_gguf(&g).unwrap();
+        assert!(t.is_eog(1));
+        assert!(!t.is_eog(2));
+        assert!(t.is_special(2));
     }
 
     #[test]
