@@ -20,11 +20,6 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Changed
 
-- Pulling a Hugging Face model you already have no longer replaces its
-  weights when the repo has changed: it fetches only what is missing, at the
-  commit the model was pulled at. `pull --update` (`"update": true` in
-  `/api/pull`) takes the repo's current files. Without `--store`, the pull
-  goes to the store that has the model.
 - Penalties are applied on the candle backend instead of being refused. This
   includes ollama's `repeat_penalty` 1.1, which used to be accepted and have
   no effect, and penalties in a model's registry params or GGUF keys, which

@@ -63,17 +63,6 @@ impl Stores {
         Ok(None)
     }
 
-    /// The root of the first store with `r`'s manifest, complete or not:
-    /// where pulling it again belongs.
-    pub fn installed_in(&self, r: &ModelRef) -> Result<Option<PathBuf>, Error> {
-        for s in &self.0 {
-            if s.has_manifest(r)? {
-                return Ok(Some(s.root().to_path_buf()));
-            }
-        }
-        Ok(None)
-    }
-
     /// Every model in every store, with its store root.
     pub fn list_with_root(&self) -> Result<Vec<(Model, PathBuf)>, Error> {
         let mut out = Vec::new();

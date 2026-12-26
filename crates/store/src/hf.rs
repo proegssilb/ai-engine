@@ -171,20 +171,6 @@ fn is_model_gguf(path: &str) -> bool {
     name.ends_with(".gguf") && !name.starts_with("mmproj") && !name.contains("-mmproj")
 }
 
-/// Whether `s` is a SHA-256 as blobs are named: 64 lowercase hex digits.
-pub(crate) fn is_sha256(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn verifiable(f: &RepoFile) -> Result<(), Error> {
-    let why = match &f.sha256 {
-        Some(s) if is_sha256(s) => return Ok(()),
-        Some(s) => format!("{s:?} isn't a SHA-256"),
-        None => "no SHA-256 (not stored with Git LFS)".into(),
-    };
-    Err(Error::Http(format!("{}: {why}, can't verify it", f.path)))
-}
-
 /// The repo's vision file (`mmproj*.gguf`), if it has one: F16, then BF16,
 /// then F32, else the only one there is. It is never a quantization of the
 /// model ([`is_model_gguf`] leaves it out).
@@ -209,8 +195,11 @@ pub fn select_vision(files: &[RepoFile]) -> Result<Option<&RepoFile>, Error> {
             [only] => Some(*only),
             _ => None,
         });
-    if let Some(f) = best {
-        verifiable(f)?;
+    if let Some(f) = best.filter(|f| f.sha256.is_none()) {
+        return Err(Error::Http(format!(
+            "{}: no SHA-256 (not stored with Git LFS), can't verify it",
+            f.path
+        )));
     }
     Ok(best)
 }
@@ -308,8 +297,11 @@ pub fn select<'a>(files: &'a [RepoFile], tag: Option<&str>) -> Result<Vec<&'a Re
             chosen.len()
         )));
     }
-    for f in &chosen {
-        verifiable(f)?;
+    if let Some(f) = chosen.iter().find(|f| f.sha256.is_none()) {
+        return Err(Error::Http(format!(
+            "{}: no SHA-256 (not stored with Git LFS), can't verify it",
+            f.path
+        )));
     }
     Ok(chosen)
 }

@@ -222,8 +222,7 @@ on the candle backend only: its placement says `"backend": "candle"`, and
 - **Getting the vision file.** `pull` fetches it with the model when the
   Hugging Face repo has one (F16, else BF16, else F32) or the registry
   manifest has a projector layer; pulling a model you already have fetches
-  it (see [Pulling again](#pulling-again)), and a loaded copy takes it at its
-  next load (an idle one
+  just that file, and a loaded copy takes it at its next load (an idle one
   is unloaded). A file that can't be verified (no SHA-256) is left out, with
   a warning. `add` takes `--vision FILE`, or a single `mmproj*.gguf` beside
   the model; a model served by path uses the one beside it too.
@@ -244,18 +243,6 @@ on the candle backend only: its placement says `"backend": "candle"`, and
   (256 MiB), so a long chat doesn't encode them at every turn.
 - `/api/show` lists the `vision` capability for a model that takes images.
   A vision file that fails to load is only known once the model is loaded.
-
-### Pulling again
-
-`pull` of a Hugging Face model you already have keeps its weights. What is
-missing, such as a vision file, is fetched at the commit the model was pulled
-at (the manifest records it). If the repo's weights have changed since, the
-pull says so. If that commit has no vision file, the current one's is taken,
-and the pull says that too.
-
-`ai-engine pull --update MODEL` (`"update": true` in `/api/pull`) replaces
-the model with the repo's current files. Registry (OCI) references are not
-pinned: pulling one again takes what its tag points to now.
 
 ### A separate management address
 

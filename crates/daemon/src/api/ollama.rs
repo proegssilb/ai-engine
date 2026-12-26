@@ -135,21 +135,6 @@ fn takes_pictures(d: &crate::Daemon, name: &str) -> Result<bool, ApiError> {
     Ok(d.cfg.max_image_tokens > 0 && d.cfg.max_batch > 0 && candle)
 }
 
-/// The store a pull of `target` is already installed in. An untagged hf.co
-/// reference is given the tag the pull would choose, to look it up by.
-async fn held_in(
-    stores: &crate::stores::Stores,
-    hub: &aie_store::hf::Hub,
-    target: &mut ModelRef,
-) -> Result<Option<std::path::PathBuf>, aie_store::Error> {
-    if let ModelRef::Hf(h) = target
-        && h.tag.is_none()
-    {
-        h.tag = Some(aie_store::Store::untagged(hub, &h.repo).await?);
-    }
-    stores.installed_in(target)
-}
-
 /// Whether a pull gave a model a vision file it didn't have (`before`, the
 /// model as stored before the pull), or another one.
 fn new_vision(before: Option<&aie_store::Model>, now: &aie_store::Manifest) -> bool {
@@ -629,13 +614,8 @@ pub struct ModelReq {
     #[serde(alias = "name")]
     model: String,
     stream: Option<bool>,
-    /// Pull only: which store (disk) to put it in, by root path; default the
-    /// one that has the model, else the first.
+    /// Pull only: which store (disk) to put it in, by root path; default the first.
     store: Option<String>,
-    /// Pull only: replace an installed hf.co model's weights with the repo's
-    /// current ones.
-    #[serde(default)]
-    update: bool,
 }
 
 pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, ApiError> {
@@ -686,7 +666,7 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
 }
 
 pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiError> {
-    let mut target = ModelRef::parse(&r.model).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let target = ModelRef::parse(&r.model).map_err(|e| ApiError::bad_request(e.to_string()))?;
     if matches!(target, ModelRef::Local(_) | ModelRef::Added(_)) {
         return Err(ApiError::bad_request(
             "local files don't need pulling; serve one by its path, or add it to the store with `ai-engine add PATH`",
@@ -695,8 +675,7 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
     st.0.stores
         .pick(r.store.as_deref())
         .map_err(ApiError::bad_request)?;
-    let mut store = r.store.clone();
-    let update = r.update;
+    let store = r.store.clone();
     let (tx, rx) = tokio::sync::mpsc::channel::<Value>(256);
     let d = st.0.clone();
     tokio::spawn(async move {
@@ -710,21 +689,6 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
                 let _ = tx2.try_send(json!({ "status": format!("pulling {}", p.file), "digest": p.file, "total": p.total, "completed": p.done }));
             }
         };
-        // a model installed in another store than the first stays there
-        if store.is_none() {
-            match held_in(&d.stores, &d.hub, &mut target).await {
-                Ok(root) => store = root.map(|r| r.display().to_string()),
-                Err(e) => {
-                    let _ = tx.send(json!({ "error": e.to_string() })).await;
-                    return;
-                }
-            }
-        }
-        let tx3 = tx.clone();
-        let mut note = |n: String| {
-            eprintln!("{n}");
-            let _ = tx3.try_send(json!({ "status": n }));
-        };
         // to see afterwards what the pull changed
         let before = d.stores.list().unwrap_or_default();
         let result = match &target {
@@ -732,7 +696,7 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
                 d.stores
                     .pick(store.as_deref())
                     .expect("store checked before the pull started")
-                    .pull_hf(&d.hub, h, update, &mut progress, &mut note)
+                    .pull(&d.hub, h, &mut progress)
                     .await
             }
             ModelRef::Oci(o) => {
@@ -1073,50 +1037,6 @@ mod tests {
             (Some(1.0), Some(0.5), Some(1.3))
         );
         assert_eq!((s.repeat_last_n, s.windowed), (Some(128), true));
-        std::fs::remove_dir_all(&home).ok();
-    }
-
-    #[tokio::test]
-    async fn a_pull_finds_the_store_that_has_the_model() {
-        use axum::routing::get;
-        let app = axum::Router::new()
-            .route(
-                "/api/models/o/r/revision/main",
-                get(|| async { axum::Json(json!({ "sha": "abc" })) }),
-            )
-            .route(
-                "/api/models/o/r/tree/abc",
-                get(|| async {
-                    // the only quantization, so not the usual default tag
-                    axum::Json(json!([{ "type": "file", "path": "M-Q8_0.gguf", "size": 1 }]))
-                }),
-            );
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", l.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        let hub = aie_store::hf::Hub::new(base, None).unwrap();
-
-        let home = std::env::temp_dir().join(format!("aie-ollama-held-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        let roots = [home.join("a"), home.join("b")];
-        let stores = crate::stores::Stores::open(&roots).unwrap();
-        let held = async |name: &str| {
-            let mut t = ModelRef::parse(name).unwrap();
-            held_in(&stores, &hub, &mut t).await
-        };
-        assert_eq!(held("hf.co/o/r").await.unwrap(), None);
-        // its blobs are not there: incomplete, and held all the same
-        let manifests = roots[1].join("manifests/hf.co/o/r");
-        std::fs::create_dir_all(&manifests).unwrap();
-        std::fs::write(manifests.join("Q8_0.json"), "{}").unwrap();
-        for name in ["hf.co/o/r", "hf.co/o/r:q8_0"] {
-            assert_eq!(held(name).await.unwrap(), Some(roots[1].clone()), "{name}");
-        }
-        // failing to look is an error, not "nowhere"
-        assert!(held("hf.co/o/missing").await.is_err());
-        std::fs::remove_dir_all(roots[0].join("manifests")).unwrap();
-        std::fs::write(roots[0].join("manifests"), "").unwrap();
-        assert!(held("hf.co/o/r:Q8_0").await.is_err());
         std::fs::remove_dir_all(&home).ok();
     }
 
