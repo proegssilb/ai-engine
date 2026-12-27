@@ -25,7 +25,7 @@ mod time;
 pub use map::{Advice, AnonMap};
 pub use mem::{mincore, move_pages_status, page_size};
 pub use process::{
-    DiskSpace, MemlockLimit, UNLIMITED, disk_space, drop_page_cache, memlock_limit,
+    DiskSpace, MemlockLimit, UNLIMITED, disk_space, drop_page_cache, memlock_limit, read_ahead,
     sigpipe_default, terminate, uid,
 };
 pub use sched::{
