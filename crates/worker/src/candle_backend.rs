@@ -33,17 +33,56 @@ use std::time::Instant;
 /// What both the load and the dry run start from: the files' headers, the
 /// plan, and where the engine will put every tensor, after refusing
 /// everything the engine can't do yet.
-struct Prepared {
-    shards: Vec<aie_gguf::Shard>,
+struct Prepared<'a> {
+    shards: &'a [aie_gguf::Shard],
     plan: aie_plan::Plan,
     placement: aie_candle::Placement,
-    model_cfg: aie_candle::Config,
+    model_cfg: &'a aie_candle::Config,
     warnings: Vec<String>,
     /// What the routing profile says about the model (empty: no profile, or
     /// one that does not fit it).
-    hints: aie_plan::candle::Hints,
+    hints: &'a aie_plan::candle::Hints,
     /// The socket the host side runs on.
     choice: numa::Choice,
+}
+
+/// What [`prepare`] reads from the files, once however many placements of a
+/// model are tried.
+struct Files<'a> {
+    shards: &'a [aie_gguf::Shard],
+    anatomy: aie_anatomy::Anatomy,
+    model_cfg: aie_candle::Config,
+    hints: aie_plan::candle::Hints,
+    warnings: Vec<String>,
+}
+
+fn open(cfg: &Config) -> Result<Vec<aie_gguf::Shard>, String> {
+    aie_gguf::open_shards(&cfg.model, true).map_err(|e| e.to_string())
+}
+
+impl<'a> Files<'a> {
+    fn read(cfg: &Config, shards: &'a [aie_gguf::Shard]) -> Result<Files<'a>, String> {
+        let anatomy = aie_anatomy::Anatomy::from_shards(shards).map_err(|e| e.to_string())?;
+        let header = &shards.first().ok_or("the model has no files")?.gguf;
+        let model_cfg = aie_candle::Config::from_gguf(header)?;
+        let mut warnings = Vec::new();
+        let hints = if anatomy.moe.is_some() {
+            read_hints(
+                cfg.candle.routing_profile.as_deref(),
+                &anatomy,
+                &mut warnings,
+            )
+        } else {
+            Default::default()
+        };
+        Ok(Files {
+            shards,
+            anatomy,
+            model_cfg,
+            hints,
+            warnings,
+        })
+    }
 }
 
 /// The socket for the plan: the one asked for, else next to the GPU it uses
@@ -180,13 +219,11 @@ pub(crate) fn gpu_support(named: u32, built_with_cuda: bool) -> Result<(), Strin
     Ok(())
 }
 
-fn prepare(cfg: &Config) -> Result<Prepared, String> {
+fn prepare<'a>(cfg: &Config, files: &'a Files) -> Result<Prepared<'a>, String> {
     let Placement::Intent { intent } = &cfg.placement else {
         return Err("the candle backend needs a placement written as an intent".into());
     };
-    let shards = aie_gguf::open_shards(&cfg.model, true).map_err(|e| e.to_string())?;
-    let anatomy = aie_anatomy::Anatomy::from_shards(&shards).map_err(|e| e.to_string())?;
-    let model_cfg = aie_candle::Config::from_gguf(&shards[0].gguf)?;
+    let anatomy = &files.anatomy;
     // The GPUs the intent names, as a count (highest number + 1).
     let named = [intent.embeddings, intent.output]
         .into_iter()
@@ -204,18 +241,9 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
     // automatic spread over GPUs see the machine. Without CUDA there are
     // none (and `named` is 0, checked above).
     let gpus = u32::try_from(aie_candle::gpu::device_count()).unwrap_or(u32::MAX);
-    let mut warnings = Vec::new();
-    let hints = if anatomy.moe.is_some() {
-        read_hints(
-            cfg.candle.routing_profile.as_deref(),
-            &anatomy,
-            &mut warnings,
-        )
-    } else {
-        Default::default()
-    };
-    let plan = plan_for_candle(&anatomy, intent, gpus, &hints)?;
-    let map = aie_plan::candle::compile(&anatomy, &plan, gpus).map_err(|e| e.to_string())?;
+    let mut warnings = files.warnings.clone();
+    let plan = plan_for_candle(anatomy, intent, gpus, &files.hints)?;
+    let map = aie_plan::candle::compile(anatomy, &plan, gpus).map_err(|e| e.to_string())?;
     if let Tier::Gpu(n) = map.embeddings {
         return Err(format!(
             "the embeddings are placed on GPU {n}: the candle backend reads a few rows per token \
@@ -230,11 +258,11 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
     }
     Ok(Prepared {
         placement: to_placement(&map),
-        shards,
+        shards: files.shards,
         plan,
-        model_cfg,
+        model_cfg: &files.model_cfg,
         warnings,
-        hints,
+        hints: &files.hints,
         choice,
     })
 }
@@ -677,7 +705,11 @@ fn predicted_rows(cfg: &Config, p: &Prepared) -> Result<Predicted, String> {
         Some(_) => "output_hc_norm.weight",
         None => "output_norm.weight",
     };
-    let shared = !embeds && one_gpu_decodes(&p.placement, p.model_cfg.n_layer, out_norm);
+    use aie_candle::Arch;
+    let shared = !embeds
+        // the architectures it runs
+        && matches!(p.model_cfg.arch, Arch::Qwen3Moe | Arch::Qwen4Exp)
+        && one_gpu_decodes(&p.placement, p.model_cfg.n_layer, out_norm);
     if shared {
         for r in rows.iter_mut().filter(|r| r.kind == "device") {
             let graphs = aie_candle::owned_graph_memory();
@@ -732,8 +764,132 @@ impl DeviceNeed {
 /// a placement candle can't run, not one that doesn't fit. Opens a CUDA
 /// context on the GPUs it uses, so call it in a worker, not in the daemon.
 pub fn candle_fit(cfg: &Config) -> Result<Vec<DeviceNeed>, String> {
-    let p = predicted_rows(cfg, &prepare(cfg)?)?;
-    Ok(needs(&p.rows, crate::ram(), &cfg.reclaim))
+    let shards = open(cfg)?;
+    fit(cfg, &prepare(cfg, &Files::read(cfg, &shards)?)?)
+}
+
+fn fit(cfg: &Config, p: &Prepared) -> Result<Vec<DeviceNeed>, String> {
+    let rows = predicted_rows(cfg, p)?.rows;
+    Ok(needs(&rows, crate::ram(), &cfg.reclaim))
+}
+
+/// Whether the placement puts the tensor `name` on a GPU, or any of its
+/// experts.
+fn on_gpu(p: &aie_candle::Placement, name: &str) -> bool {
+    let split = name.ends_with("_exps.weight")
+        && name
+            .strip_prefix("blk.")
+            .and_then(|r| r.split_once('.'))
+            .and_then(|(l, _)| l.parse::<usize>().ok())
+            .is_some_and(|l| p.gpu_experts.contains_key(&l));
+    split || matches!(p.of(name), Place::Cuda(_))
+}
+
+/// [`fit`] of `cfg` with `intent` and a KV pool of `kv_tokens`, after
+/// refusing a tensor type the GPU it lands on can't take.
+fn fit_as(
+    cfg: &Config,
+    files: &Files,
+    intent: &aie_plan::Intent,
+    kv_tokens: u64,
+) -> Result<Vec<DeviceNeed>, String> {
+    let mut cfg = cfg.clone();
+    cfg.context.kv_tokens = kv_tokens;
+    cfg.placement = Placement::Intent {
+        intent: intent.clone(),
+    };
+    let p = prepare(&cfg, files)?;
+    aie_candle::gpu_support(files.shards, |name| on_gpu(&p.placement, name))?;
+    fit(&cfg, &p)
+}
+
+/// The KV pool the user fixed, if they set `max_batch` or `kv_tokens`.
+fn fixed_pool(cfg: &Config) -> Option<u64> {
+    cfg.candle.fixed_pool.then(|| match cfg.context.kv_tokens {
+        0 => u64::from(cfg.context.n_ctx).saturating_mul(cfg.context.max_batch.max(1) as u64),
+        t => t,
+    })
+}
+
+/// Whether candle can run the saved `intent` in the memory free now, and with
+/// which KV pool: the biggest of [`aie_plan::auto::pool_sizes`] that fits.
+pub(crate) fn saved_pool(
+    cfg: &Config,
+    shards: &[aie_gguf::Shard],
+    intent: &aie_plan::Intent,
+) -> Result<u64, String> {
+    if intent.expert_cache_bytes > 0 {
+        return Err("it sets expert_cache_bytes, a cache only llama.cpp has".into());
+    }
+    let files = Files::read(cfg, shards)?;
+    let intent = intent.clone().resolved(aie_plan::Engine::Candle);
+    let mut short = String::new();
+    for pool in aie_plan::auto::pool_sizes(cfg.context.n_ctx.into(), fixed_pool(cfg)) {
+        let needs = fit_as(cfg, &files, &intent, pool)?;
+        match needs.iter().find(|n| n.shortfall() > 0) {
+            None => return Ok(pool),
+            Some(n) => {
+                short = format!(
+                    "it doesn't fit, {} is {} MiB short",
+                    n.device(),
+                    n.shortfall().div_ceil(1 << 20)
+                );
+            }
+        }
+    }
+    Err(short)
+}
+
+/// A layout for a model with no saved placement
+/// ([`aie_plan::auto::candle_layout`]) and its KV pool, leaving `margin`
+/// bytes free on each GPU.
+pub(crate) fn auto_layout(
+    cfg: &Config,
+    shards: &[aie_gguf::Shard],
+    margin: u64,
+) -> Result<(aie_plan::Intent, u64), String> {
+    let files = Files::read(cfg, shards)?;
+    let gpus = if aie_candle::gpu::BUILT_WITH_CUDA {
+        aie_candle::gpu::device_count()
+    } else {
+        0
+    };
+    // expert types a GPU lacks only keep the experts in RAM; a layer's
+    // weights that it lacks would keep the whole model there
+    if gpus > 0 {
+        aie_candle::gpu_support(shards, |name| !name.ends_with("_exps.weight"))?;
+    }
+    let want = aie_plan::auto::Want {
+        gpu_free: (0..gpus)
+            .map(|n| {
+                let (free, total) = aie_candle::gpu::mem_info(n).unwrap_or((0, 0));
+                let back = cfg.reclaim.get(&format!("CUDA{n}")).copied().unwrap_or(0);
+                free.saturating_add(back).min(total.max(free))
+            })
+            .collect(),
+        ram_free: crate::ram().free,
+        n_ctx: cfg.context.n_ctx.into(),
+        kv_tokens: fixed_pool(cfg),
+    };
+    let refused = std::cell::RefCell::new(None);
+    let fits = |intent: &aie_plan::Intent, pool| match fit_as(cfg, &files, intent, pool) {
+        Ok(needs) => needs.iter().all(|n| {
+            let margin = if n.name == "RAM" { 0 } else { margin };
+            n.free
+                .is_none_or(|free| n.firm().saturating_add(margin) <= free)
+        }),
+        Err(e) => {
+            refused.replace(Some(e));
+            false
+        }
+    };
+    aie_plan::auto::candle_layout(&files.anatomy, &want, fits)
+        .map(|c| (c.intent, c.kv_tokens))
+        .ok_or_else(|| {
+            refused
+                .take()
+                .unwrap_or_else(|| "it doesn't fit the free memory".into())
+        })
 }
 
 /// See [`DeviceNeed`]. An unbatched chat model's KV cache is firm though its
@@ -814,7 +970,9 @@ fn check_memory(needs: &[DeviceNeed]) -> Result<Vec<String>, String> {
 
 /// Plan and memory for a placement, without loading the weights.
 pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
-    let p = prepare(cfg)?;
+    let shards = open(cfg)?;
+    let files = Files::read(cfg, &shards)?;
+    let p = prepare(cfg, &files)?;
     let Predicted {
         rows: mut measured,
         batched,
@@ -855,6 +1013,8 @@ pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
     Ok(DryRun {
         measured,
         plan: p.plan,
+        backend: aie_plan::Backend::Candle,
+        backend_reason: None,
     })
 }
 
@@ -865,7 +1025,9 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
 
 /// [`load_candle`] on a host with this much memory.
 fn load_candle_into(cfg: &Config, ram: aie_plan::fit::Capacity) -> Result<Loaded, String> {
-    let p = prepare(cfg)?;
+    let shards = open(cfg)?;
+    let files = Files::read(cfg, &shards)?;
+    let p = prepare(cfg, &files)?;
     let predicted = predicted_rows(cfg, &p)?;
     let tight = check_memory(&needs(&predicted.rows, ram, &cfg.reclaim))?;
     for w in p.warnings.iter().chain(&tight) {
@@ -1035,6 +1197,8 @@ fn load_candle_into(cfg: &Config, ram: aie_plan::fit::Capacity) -> Result<Loaded
         // the engine placed each tensor as the plan says, by construction
         plan_measured: true,
         embeds,
+        // the pool the batcher made; without one, a session's context
+        kv_tokens: if embeds { 0 } else { kv_tokens },
         // the daemon reads the host parts of a copy's usage from here
         host_json: serde_json::to_string(&numa::report(
             &topo,

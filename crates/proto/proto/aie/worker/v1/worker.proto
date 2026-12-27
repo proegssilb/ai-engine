@@ -114,6 +114,13 @@ message StatusReply {
   // This is an embedding model: it serves Embed and refuses Generate (every
   // other model is the reverse).
   bool embeds = 40;
+  // The engine that runs the model: "candle" or "llama".
+  string backend = 41;
+  // Why that one, when the choice was the engine's (the placement says
+  // neither); else empty.
+  string backend_reason = 42;
+  // Token positions of the candle KV pool (0: llama.cpp, or embeddings).
+  uint64 kv_tokens = 43;
 }
 
 message ChatMessage {

@@ -60,7 +60,7 @@ impl Bundle {
 pub fn placement_tier(intent: &Intent) -> Result<Tier, String> {
     const HOW: &str = "a speech-to-text model is placed as one piece: put all of it in RAM or on \
                        one GPU";
-    if intent.backend != Backend::Candle {
+    if intent.backend == Backend::Llama {
         return Err(
             "speech-to-text models run on the candle engine: set \"backend\": \"candle\" in this \
              model's placement"
@@ -240,6 +240,8 @@ pub(crate) fn dry_run(cfg: &Config) -> Result<DryRun, String> {
     Ok(DryRun {
         plan: p.plan,
         measured: p.rows,
+        backend: Backend::Candle,
+        backend_reason: None,
     })
 }
 

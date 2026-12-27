@@ -360,7 +360,8 @@ impl Daemon {
     }
 
     /// A placement intent as this model would be loaded with it: an
-    /// embedding model always runs on the candle backend, with no more
+    /// embedding model always runs on the candle backend (one that asks for
+    /// llama.cpp is moved there), with no more
     /// context than it was trained for. What llama.cpp would accept there and
     /// candle refuses is moved: the embeddings off a GPU or the disk into
     /// RAM, and anything else on disk back with its layers (only routed
@@ -370,7 +371,9 @@ impl Daemon {
         let Some(model) = self.embedders.get(path) else {
             return intent;
         };
-        intent.backend = aie_plan::Backend::Candle;
+        if intent.backend == aie_plan::Backend::Llama {
+            intent.backend = aie_plan::Backend::Candle;
+        }
         if let Some(t) = model.n_ctx_train {
             intent.n_ctx = intent.n_ctx.min(t.into());
         }
@@ -387,8 +390,9 @@ impl Daemon {
         intent
     }
 
-    /// Where a model loads with `intent`, or with none saved: llama.cpp's
-    /// own fit, and for an embedding model, everything in RAM on candle.
+    /// Where a model loads with `intent`, or with none saved: wherever the
+    /// worker decides (candle, or llama.cpp's own fit), and for an embedding
+    /// model, everything in RAM.
     pub fn placement_for(
         &self,
         path: &std::path::Path,
@@ -414,7 +418,7 @@ impl Daemon {
         }
     }
 
-    /// The load spec for a model: saved intent, else llama.cpp's own fit (an
+    /// The load spec for a model: saved intent, else automatic placement (an
     /// embedding model: see [`Daemon::placement_for`]).
     pub fn load_spec(&self, r: &Resolved, n_ctx: Option<u32>) -> Result<LoadSpec, ApiError> {
         // The request's context wins; else the one saved with the placement
@@ -943,6 +947,19 @@ async fn run(
         .map_err(|e| e.to_string());
     stop.send_replace(true);
     r
+}
+
+/// [`aie_plan::plan`] for an intent as saved: with no engine chosen (the
+/// worker chooses, at load), it must be one that either engine could plan.
+pub(crate) fn plan_intent(
+    anatomy: &aie_anatomy::Anatomy,
+    intent: &Intent,
+    gpus: u32,
+) -> Result<aie_plan::Plan, aie_plan::PlanError> {
+    use aie_plan::Engine::{Candle, Llama};
+    let as_llama = aie_plan::plan(anatomy, &intent.clone().resolved(Llama), gpus);
+    as_llama
+        .or_else(|e| aie_plan::plan(anatomy, &intent.clone().resolved(Candle), gpus).map_err(|_| e))
 }
 
 #[cfg(test)]

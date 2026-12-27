@@ -205,10 +205,7 @@ impl Daemon {
         bundle: Bundle,
         intent: Option<Intent>,
     ) -> Result<LoadSpec, ApiError> {
-        let intent = intent.unwrap_or_else(|| Intent {
-            backend: aie_plan::Backend::Candle,
-            ..Intent::all_on(Tier::Ram, 0)
-        });
+        let intent = intent.unwrap_or_else(|| Intent::all_on(Tier::Ram, 0));
         aie_worker::speech::usable_tier(&intent)
             .map_err(|e| ApiError::bad_request(format!("{}: {e}", r.name)))?;
         Ok(LoadSpec {
