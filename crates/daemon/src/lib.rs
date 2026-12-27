@@ -77,6 +77,17 @@ impl ApiError {
     pub fn internal(m: impl Into<String>) -> Self {
         ApiError(500, m.into(), None)
     }
+    /// Why a model didn't load: 507 (Insufficient Storage) where it doesn't
+    /// fit the memory there is, else 500.
+    pub fn load(m: impl Into<String>) -> Self {
+        let m = m.into();
+        let code = if m.contains(aie_plan::fit::DOESNT_FIT) {
+            507
+        } else {
+            500
+        };
+        ApiError(code, m, None)
+    }
     pub fn context_length_exceeded(m: impl Into<String>) -> Self {
         ApiError(400, m.into(), Some(CONTEXT_LENGTH_EXCEEDED))
     }
@@ -478,7 +489,7 @@ impl Daemon {
             .workers
             .lease_for(&spec, Some(self.cfg.keep_alive), session)
             .await
-            .map_err(ApiError::internal)?;
+            .map_err(ApiError::load)?;
         let reply = lease
             .client()
             .tokenize(TokenizeRequest {
@@ -517,7 +528,7 @@ impl Daemon {
             self.workers
                 .lease_for(&spec, o.keep_alive, o.session.as_deref())
                 .await
-                .map_err(ApiError::internal)
+                .map_err(ApiError::load)
         };
         let mut lease = lease_one().await?;
         let req = GenerateRequest {
@@ -623,7 +634,7 @@ impl Daemon {
             self.workers
                 .lease_for(&spec, o.keep_alive, None)
                 .await
-                .map_err(ApiError::internal)
+                .map_err(ApiError::load)
         };
         let mut lease = lease_one().await?;
         out.load = t0.elapsed();

@@ -272,19 +272,6 @@ async fn routing_profile_state(st: &State, w: &Worker) -> Value {
     json!({ "enabled": enabled, "saved": saved, "live_steps": live })
 }
 
-/// What a running copy holds per device, with its GPUs numbered as the
-/// daemon sees them (a copy limited to GPU 1 calls it `CUDA0`).
-fn host_usage(a: &Anatomy, w: &Worker) -> Option<crate::apply::Usage> {
-    let plan = w.host_plan(serde_json::from_str::<Plan>(&w.status.plan_json).ok()?);
-    let mut m: Vec<aie_worker::Measured> = serde_json::from_str(&w.status.memory_json).ok()?;
-    for d in &mut m {
-        if d.kind == "device" {
-            d.name = w.host_device(&d.name);
-        }
-    }
-    Some(crate::apply::usage(a, &plan, &m))
-}
-
 /// How many GPUs an intent mentions (the daemon has no CUDA to ask).
 fn intent_gpus(i: &Intent) -> u32 {
     let gpu = |t: &Tier| {
@@ -534,7 +521,7 @@ struct Prepared {
     name: String,
     intent: Option<Intent>,
     spec: Option<crate::workers::LoadSpec>,
-    need: Result<crate::apply::Usage, String>,
+    need: Result<crate::apply::Need, String>,
     planned: Value,
     loaded: Option<crate::apply::Usage>,
 }
@@ -571,16 +558,13 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
                 return p;
             }
         };
-        // what unloading it frees: every copy's memory
+        // what unloading it frees: every copy's memory, as measured
         let running = st.0.workers.copies(&r.name).await;
-        for w in &running {
-            // a speech model's size differs between a GPU and RAM
-            let loaded_as = bundle.and_then(|_| worker_anatomy(w).ok());
-            if let Some(u) = host_usage(loaded_as.as_ref().unwrap_or(&a), w) {
-                let total = p.loaded.get_or_insert_with(Default::default);
-                for (dev, b) in u {
-                    *total.entry(dev).or_default() += b;
-                }
+        if !running.is_empty() {
+            let (usage, _) = crate::usage::measure(&running, &st.0.cfg.worker_exe).await;
+            let total = p.loaded.get_or_insert_with(Default::default);
+            for u in &usage {
+                crate::apply::add_held(total, u);
             }
         }
         let w = running.first();
@@ -662,16 +646,31 @@ async fn check_prepared(
     st: &State,
     prepared: &[Prepared],
 ) -> Result<crate::apply::Check, ApiError> {
-    let probe = probe(&st.0.cfg.worker_exe).await?;
+    let mut probe = probe(&st.0.cfg.worker_exe).await?;
+    let gpus = tokio::task::spawn_blocking(crate::usage::read_gpus)
+        .await
+        .ok()
+        .flatten();
+    crate::usage::overlay(&mut probe, gpus.as_deref());
+    let cuda_context = aie_plan::fit::Overheads::default().cuda_context;
     let mut devices: Vec<crate::apply::Device> = probe["devices"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|d| d["gpu"].as_bool() == Some(true))
-        .map(|d| crate::apply::Device {
-            name: d["name"].as_str().unwrap_or_default().to_string(),
-            total: d["total"].as_u64().unwrap_or(0),
-            free: d["free"].as_u64().unwrap_or(0),
+        .map(|d| {
+            let total = d["total"].as_u64().unwrap_or(0);
+            let mut free = d["free"].as_u64().unwrap_or(0);
+            // Without NVML, `free` is what the probe saw with a CUDA context
+            // of its own open: give that back, since the check counts one.
+            if d["source"] != crate::usage::MEASURED && free > 0 {
+                free = (free + cuda_context).min(total.max(free));
+            }
+            crate::apply::Device {
+                name: d["name"].as_str().unwrap_or_default().to_string(),
+                total,
+                free,
+            }
         })
         .collect();
     devices.push(crate::apply::Device {
@@ -698,13 +697,19 @@ fn check_json(prepared: &[Prepared], c: &crate::apply::Check) -> Value {
                 p.name.clone(),
                 json!({
                     "planned": p.planned,
-                    "need": p.need.as_ref().ok(),
+                    "need": p.need.as_ref().ok().map(|n| &n.all),
                     "error": p.need.as_ref().err(),
                 }),
             )
         })
         .collect();
-    json!({ "fits": c.fits, "devices": c.devices, "problems": c.problems, "models": models })
+    json!({
+        "fits": c.fits,
+        "devices": c.devices,
+        "problems": c.problems,
+        "warnings": c.warnings,
+        "models": models,
+    })
 }
 
 /// Check pending placements for several models together, without changing

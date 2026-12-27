@@ -425,6 +425,13 @@ available or doesn't list the process (as inside some containers).
 In `/api/ps`, `size` is GPU plus RAM, `size_vram` the GPU part and
 `size_weights` the size of the weights in the files.
 
+A load that can't fit is refused before anything is allocated (HTTP 507),
+with the device, the MiB needed for weights and KV cache, the MiB free and
+what to change. Only memory that will certainly be needed refuses; where the
+estimated scratch memory or the expert cache might not fit, the model loads
+with a warning. When a model is ready, the daemon logs what it was predicted
+to hold on each device and what it measurably does.
+
 ### A separate management address
 
 By default everything, the web UI included, is on one address (`listen`).

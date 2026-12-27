@@ -10,6 +10,16 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
+- A candle model that can't fit is refused before anything is allocated, with
+  the device, the MiB needed and free and what to change (HTTP 507). Estimated
+  scratch memory and the expert cache only warn (#163).
+- The placement check counts a CUDA context per GPU (`runtime` per device),
+  frees what loaded copies measurably hold, uses NVML's free memory, and
+  returns `warnings` (#163).
+- The daemon logs predicted and measured memory per device when a model is
+  ready.
+- The estimate of a CUDA context is 300 MiB, down from 400 (280 measured on a
+  V100).
 - Speech to text: Whisper models from their safetensors repos, behind
   OpenAI's `/v1/audio/transcriptions` and `/v1/audio/translations` (`json`,
   `text`, `srt`, `vtt`, `verbose_json` with word and segment times,

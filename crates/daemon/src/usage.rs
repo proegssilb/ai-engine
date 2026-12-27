@@ -470,6 +470,54 @@ struct Loaded {
     pid: Option<u32>,
 }
 
+/// A worker's memory rows, with GPUs numbered as the daemon numbers them.
+fn host_rows(w: &Worker) -> Vec<Measured> {
+    let mut rows: Vec<Measured> = serde_json::from_str(&w.status.memory_json).unwrap_or_default();
+    for r in rows.iter_mut().filter(|r| r.kind == "device") {
+        r.name = w.host_device(&r.name);
+    }
+    rows
+}
+
+/// One line comparing what a model was predicted to hold with what it was
+/// measured to, per device. `None` when nothing could be measured.
+fn ready_line(name: &str, rows: &[Measured], ram: Parts, u: &Usage) -> Option<String> {
+    let cuda_context = aie_plan::fit::Overheads::default().cuda_context;
+    let one = |device: &str, predicted: u64, measured: u64| {
+        let (p, m) = (predicted >> 20, measured >> 20);
+        format!(
+            "{device} predicted {p} MiB, measured {m} MiB ({:+} MiB)",
+            m as i64 - p as i64
+        )
+    };
+    let mut parts = Vec::new();
+    for d in u.devices.iter().filter(|d| d.source == MEASURED) {
+        let mine = rows
+            .iter()
+            .filter(|r| r.kind == "device" && r.name == d.name);
+        let predicted = mine.map(Measured::need).sum::<u64>() + cuda_context;
+        parts.push(one(&d.name, predicted, d.bytes));
+    }
+    if u.host.source == MEASURED {
+        parts.push(one("RAM", ram.sum(), u.host.bytes));
+    }
+    (!parts.is_empty()).then(|| format!("{name}: ready; memory: {}", parts.join("; ")))
+}
+
+/// Log how a model that just became ready compares with its prediction.
+pub async fn log_ready(w: Arc<Worker>, worker_exe: &Path) {
+    let rows = host_rows(&w);
+    let report = serde_json::from_str(&w.status.host_json).unwrap_or(Value::Null);
+    let ram = host_parts(&rows, &report);
+    let (usage, _) = measure(std::slice::from_ref(&w), worker_exe).await;
+    if let Some(line) = usage
+        .first()
+        .and_then(|u| ready_line(&w.name, &rows, ram, u))
+    {
+        eprintln!("{line}");
+    }
+}
+
 /// Measure every worker given: each one's usage, in order, and the GPUs as
 /// read for it.
 pub async fn measure(
@@ -478,11 +526,7 @@ pub async fn measure(
 ) -> (Vec<Usage>, Option<Vec<GpuReading>>) {
     let mut loaded = Vec::new();
     for w in workers {
-        let mut rows: Vec<Measured> =
-            serde_json::from_str(&w.status.memory_json).unwrap_or_default();
-        for r in rows.iter_mut().filter(|r| r.kind == "device") {
-            r.name = w.host_device(&r.name);
-        }
+        let rows = host_rows(w);
         let report = serde_json::from_str(&w.status.host_json).unwrap_or(Value::Null);
         loaded.push(Loaded {
             ram: host_parts(&rows, &report),
@@ -787,6 +831,26 @@ mod tests {
             "allocated": { "weights": 100, "kv_cache": 2, "compute": 3 } });
         let p = host_parts(&rows, &report);
         assert_eq!((p.weights, p.context, p.compute), (111, 2, 3));
+    }
+
+    #[test]
+    fn the_ready_line_compares_what_was_measured() {
+        const M: u64 = 1 << 20;
+        let rows = [row("CUDA0", 1000 * M, 200 * M, 100 * M)];
+        let gpus = [gpu("0000:c1:00.0", &[(5, Some(1500 * M))])];
+        let ram = Parts {
+            weights: 10 * M,
+            ..Default::default()
+        };
+        let u = build(&rows, ram, Some(&gpus), &pci(), Some(5), ram_status(8 * M));
+        assert_eq!(
+            ready_line("m", &rows, ram, &u).unwrap(),
+            "m: ready; memory: CUDA0 predicted 1600 MiB, measured 1500 MiB (-100 MiB); \
+             RAM predicted 10 MiB, measured 8 MiB (-2 MiB)"
+        );
+        // nothing measured, nothing to compare
+        let u = build(&rows, ram, None, &pci(), Some(5), None);
+        assert_eq!(ready_line("m", &rows, ram, &u), None);
     }
 
     #[test]

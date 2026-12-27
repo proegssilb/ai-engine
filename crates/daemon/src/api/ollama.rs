@@ -425,12 +425,7 @@ pub async fn chat(
         if ka == Some(Duration::ZERO) {
             d.workers.unload(&res.name).await;
         } else {
-            drop(
-                d.workers
-                    .lease(&spec, ka)
-                    .await
-                    .map_err(ApiError::internal)?,
-            );
+            drop(d.workers.lease(&spec, ka).await.map_err(ApiError::load)?);
         }
         return Ok(Json(json!({ "model": res.name, "created_at": rfc3339(SystemTime::now()), "message": { "role": "assistant", "content": "" }, "done": true, "done_reason": if ka == Some(Duration::ZERO) { "unload" } else { "load" } })).into_response());
     }

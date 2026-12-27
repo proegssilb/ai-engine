@@ -107,7 +107,14 @@ pub use placement::{Devices, Place, Placement};
 pub use sampler::Sampler;
 #[cfg(feature = "cuda")]
 #[doc(hidden)]
-pub use weights::{owned_decode_steps, owned_graph_replays, set_owned_decode, set_owned_graphs};
+pub use weights::{
+    owned_decode_steps, owned_graph_memory, owned_graph_replays, set_owned_decode, set_owned_graphs,
+};
+/// No GPU, no graphs.
+#[cfg(not(feature = "cuda"))]
+pub fn owned_graph_memory() -> u64 {
+    0
+}
 
 /// The default of [`LoadOptions::prefill_chunk_tokens`]: the longest run of
 /// prompt tokens given to our own model code in one forward pass. A longer

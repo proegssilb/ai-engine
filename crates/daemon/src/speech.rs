@@ -237,7 +237,7 @@ impl Daemon {
             self.workers
                 .lease_for(&spec, keep, None)
                 .await
-                .map_err(ApiError::internal)
+                .map_err(ApiError::load)
         };
         let options = TranscribeOptions {
             total_samples: audio.samples.len() as u64,

@@ -45,7 +45,7 @@ use crate::fused::FusedMoe;
 use crate::kv::{BlockPool, SeqKv};
 use crate::owned_steps::{self, Op, Planned, Resid, StepKind};
 use crate::owned_util::{BUCKET, CaptureBackoff, GRAPHS_CAPTURED, GRAPHS_EVICTED, GRAPHS_LIVE};
-use crate::owned_util::{Lru, Switch, check_slots, graph_cap};
+use crate::owned_util::{GRAPH_BYTES, Lru, Switch, check_slots, graph_cap};
 use aie_kernels::owned::{self, AttnPlan, AttnScratch, Graph, MoeScratch};
 use candle_core::cuda::cudarc::driver::CudaSlice;
 use candle_core::cuda::{CudaDevice, WrapErr};
@@ -102,6 +102,17 @@ pub fn set_owned_decode(on: Option<bool>) {
 /// unless [`set_owned_decode`] says otherwise.
 fn asked() -> bool {
     ASKED.get(|| std::env::var("AIE_OWNED_DECODE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// GPU memory the owned path's graphs may come to hold (0 when it isn't asked
+/// for). An estimate, and one that never fails a load: graphs are captured
+/// while generating, and dropped when memory runs short.
+pub fn owned_graph_memory() -> u64 {
+    if !asked() {
+        return 0;
+    }
+    let cap = std::env::var("AIE_OWNED_MAX_GRAPHS").ok();
+    graph_cap(usize::MAX, cap.as_deref()) as u64 * GRAPH_BYTES
 }
 
 /// Where the owned path stands for one model: not looked at yet, off (and
