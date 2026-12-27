@@ -10,6 +10,9 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
+- The web UI has "Verify files" on each installed model: progress, a report of
+  what is missing, damaged or extra with sizes, and a button to re-download
+  when there is something to download.
 - Embeddings (#54): Ollama `/api/embed` and `/api/embeddings`, and OpenAI
   `/v1/embeddings` (`float` or `base64`, `dimensions`), for causal embedding
   models with last-token pooling, such as Qwen3-Embedding, on the candle

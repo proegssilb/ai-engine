@@ -5,6 +5,7 @@
   // edited, by size or share per tier (D6).
   import ExpertStrip from './ExpertStrip.svelte'
   import SplitBar from './SplitBar.svelte'
+  import VerifyPanel from './VerifyPanel.svelte'
   import { dnd } from './dnd.svelte'
   import type { Role, Target } from './pending'
   import { tierOfBox, type ModelEdit } from './edit.svelte'
@@ -18,6 +19,8 @@
     edit,
     running,
     openEdit = false,
+    installed = false,
+    onrepaired,
     sockets,
     busy,
     onselect,
@@ -33,6 +36,9 @@
     edit: ModelEdit
     running: boolean
     openEdit?: boolean
+    /** in a store, so its files can be verified */
+    installed?: boolean
+    onrepaired: () => void
     /** NUMA nodes that can host a model; the socket choice only shows with several */
     sockets: number[]
     busy: string
@@ -99,6 +105,7 @@
     <span class="mark {mv.status.kind}" title={mv.status.kind === 'verified' ? 'Every weight verified where planned' : mv.status.kind === 'misplaced' ? 'Some weights are not where planned; the chips say which' : mv.status.kind === 'measured' ? 'Automatic placement: shown where the load check found each weight (any it could not locate are where llama.cpp predicted)' : 'Not loaded'}>{mv.status.kind === 'verified' ? '✓ ' : mv.status.kind === 'misplaced' ? '! ' : ''}{mv.status.text}</span>
     {#if mv.statsLine}<span class="muted mono">{mv.statsLine}</span>{/if}
   </div>
+  {#if installed}<VerifyPanel model={mv.name} loaded={mv.loaded} {onrepaired} />{/if}
   {#each mv.warnings as w (w)}<div class="warn bad">{w}</div>{/each}
   {#if mv.fixes.length}
     <div class="warn amber">
