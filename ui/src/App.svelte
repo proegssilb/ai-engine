@@ -432,6 +432,8 @@
             edit={edit(mv.name)}
             running={isRunning(mv.name)}
             {openEdit}
+            installed={!demo && models.some((t) => t.name === mv.name)}
+            onrepaired={refresh}
             sockets={socketIds}
             {busy}
             onselect={select}
