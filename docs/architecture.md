@@ -197,7 +197,10 @@ Where the first implementation refined the design above:
   `aie_plan::auto::candle_layout` finds one; llama.cpp is asked nothing about
   such a model. Otherwise llama.cpp loads it, and the status says why. The
   layout shrinks candle's KV pool (4, 2, 1 contexts) before moving any of the
-  model off a GPU, unless the user set `max_batch` or `kv_tokens`.
+  model off a GPU, unless the user set `max_batch` or `kv_tokens`. Choosing
+  counts the whole prediction, estimates included (`choose_layout`,
+  `choose_pool` in `candle_backend.rs`); each GPU is asked once, and its
+  context released, so an unused GPU keeps none of the worker's memory.
 - **Embedding models** (a pooling type in the GGUF header) always load on
   candle: the daemon, which reads the header and caches the answer, sets the
   placement's backend if it asks for llama.cpp. The worker then serves `Embed` (one raw vector per

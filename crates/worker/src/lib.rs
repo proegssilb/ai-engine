@@ -22,11 +22,11 @@ pub mod speech;
 pub mod stop;
 pub use speech::Bundle;
 
-/// Whether an embedding model with this header can be run, and if not, why.
-/// The candle engine's own checks, for the daemon to make before it asks for
-/// a worker.
-pub fn embedding_support(header: &aie_gguf::Gguf) -> Result<(), String> {
-    aie_candle::Config::from_gguf(header).map(drop)
+/// Whether an embedding model in these files (as [`aie_gguf::open_shards`]
+/// gives them) can be run, and if not, why. The candle loader's own checks of
+/// the headers, for the daemon to make before it asks for a worker.
+pub fn embedding_support(shards: &[aie_gguf::Shard]) -> Result<(), String> {
+    aie_candle::loadable(shards)
 }
 
 /// Whether the candle engine can run the model in these files (as
@@ -140,9 +140,9 @@ pub struct CandleSettings {
     pub shared_chunk_tokens: usize,
     /// The part of the time replies get to themselves while a prompt is read.
     pub reply_share: f32,
-    /// candle's thread count, taken over `context.threads` (llama.cpp's)
-    /// where candle runs the model; 0 = as `context.threads`.
-    pub threads: i32,
+    /// Load without the vision file: there is no memory for it beside the
+    /// layout chosen. Set by the worker when it chooses one.
+    pub no_pictures: bool,
     /// The user set `max_batch` or `kv_tokens`: the KV pool is what they
     /// make it, never shrunk to fit.
     pub fixed_pool: bool,
@@ -159,7 +159,7 @@ impl Default for CandleSettings {
             model_name: String::new(),
             shared_chunk_tokens: DEFAULT_SHARED_CHUNK,
             reply_share: DEFAULT_REPLY_SHARE,
-            threads: 0,
+            no_pictures: false,
             fixed_pool: false,
         }
     }

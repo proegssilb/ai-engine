@@ -106,7 +106,7 @@ pub use cache::CacheStats;
 pub use config::{Arch, Config, ExpertGating, IndexerConfig, PleConfig, Qwen4Config, SsmConfig};
 pub use placement::{Devices, Place, Placement};
 pub use sampler::Sampler;
-pub use support::{gpu_support, support};
+pub use support::{gpu_support, loadable, support};
 #[cfg(feature = "cuda")]
 #[doc(hidden)]
 pub use weights::{

@@ -217,7 +217,7 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
     }
     let topo = numa::Topology::read(Path::new("/"));
     let plan = plan(tier, intent.host_node);
-    let choice = candle_backend::choose_node(&topo, &plan)?;
+    let choice = candle_backend::choose_node(&topo, &plan, aie_candle::gpu::pci_address)?;
     Ok(Prepared {
         plan,
         tier,

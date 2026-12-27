@@ -213,6 +213,23 @@ pub fn candle_env(backend: aie_plan::Backend, threads: usize) -> Vec<(&'static s
     }
 }
 
+/// The CPUs of the socket a worker pins to, at most `available`. The worker
+/// chooses the socket after it has its environment, so without one asked for
+/// this is the smallest (sockets are usually alike).
+fn socket_threads(
+    topo: &aie_worker::numa::Topology,
+    requested: Option<u32>,
+    available: usize,
+) -> usize {
+    topo.sockets()
+        .into_iter()
+        .filter(|n| requested.is_none_or(|r| n.id == r))
+        .map(|n| n.cpus.len())
+        .filter(|&cpus| cpus > 0)
+        .min()
+        .map_or(available, |cpus| cpus.min(available))
+}
+
 /// Sessions remembered at once; past this the map starts over.
 const MAX_SESSIONS: usize = 4096;
 
@@ -624,14 +641,22 @@ impl Manager {
         }
     }
 
-    /// Threads for a candle worker: the configured count, else one per
-    /// available CPU. (llama.cpp's worker picks its own default per socket.)
-    fn candle_threads(&self) -> usize {
+    /// The thread count of the pools candle sizes from the environment: the
+    /// configured count, else what one socket has ([`socket_threads`]).
+    fn candle_threads(&self, placement: &Placement) -> usize {
         if self.cfg.threads > 0 {
-            self.cfg.threads as usize
-        } else {
-            std::thread::available_parallelism().map_or(1, |n| n.get())
+            return self.cfg.threads as usize;
         }
+        let requested = match placement {
+            Placement::Intent { intent } => intent.host_node,
+            Placement::Planned { plan, .. } => plan.host_node,
+            Placement::Auto { .. } => None,
+        };
+        socket_threads(
+            &aie_worker::numa::Topology::read(Path::new("/")),
+            requested,
+            std::thread::available_parallelism().map_or(1, |n| n.get()),
+        )
     }
 
     fn worker_config(&self, spec: &LoadSpec) -> aie_worker::Config {
@@ -644,8 +669,7 @@ impl Manager {
             context: aie_worker::ContextParams {
                 n_ctx: spec.n_ctx,
                 n_batch: self.cfg.n_batch,
-                // llama.cpp's count: 0 = one thread per CPU of its socket.
-                // candle's is in `candle.threads`
+                // 0 = one thread per CPU of the socket the worker pins to
                 threads: self.cfg.threads.max(0),
                 // llama.cpp ignores both: it runs one request at a time
                 max_batch: self.cfg.max_batch,
@@ -672,9 +696,7 @@ impl Manager {
                 vision: spec.vision.clone(),
                 max_image_tokens: self.cfg.max_image_tokens,
                 model_name: spec.name.clone(),
-                // The same number goes to candle's environment (see
-                // [`candle_env`]), so they can't disagree.
-                threads: self.candle_threads() as i32,
+                no_pictures: false,
                 fixed_pool: self.cfg.fixed_pool,
             },
         }
@@ -788,7 +810,8 @@ impl Manager {
                 cmd.env(var, narrow(inherited.as_deref(), gpus)?);
             }
         }
-        for (key, value) in candle_env(spec.backend(), self.candle_threads()) {
+        let threads = self.candle_threads(&spec.placement);
+        for (key, value) in candle_env(spec.backend(), threads) {
             cmd.env(key, value);
         }
         let mut child = cmd
@@ -1290,6 +1313,32 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
         assert!(!back.candle.drop_page_cache);
         assert_eq!(sharing(&back), (0.5, 256));
+    }
+
+    #[test]
+    fn candle_gets_the_threads_of_one_socket() {
+        use aie_worker::numa::{Node, Topology};
+        let topo = |sizes: &[u32]| Topology {
+            nodes: sizes
+                .iter()
+                .zip(0..)
+                .map(|(&n, id)| Node {
+                    id,
+                    cpus: (0..n).collect(),
+                    cpulist: String::new(),
+                    total: 0,
+                    free: 0,
+                })
+                .collect(),
+        };
+        assert_eq!(socket_threads(&topo(&[16, 16]), None, 32), 16);
+        assert_eq!(socket_threads(&topo(&[16, 8]), Some(0), 24), 16);
+        assert_eq!(socket_threads(&topo(&[16, 8]), None, 24), 8);
+        // fewer may be used than the socket has
+        assert_eq!(socket_threads(&topo(&[16, 16]), None, 4), 4);
+        // a memory-only node, and a kernel that names no CPUs
+        assert_eq!(socket_threads(&topo(&[8, 0]), None, 8), 8);
+        assert_eq!(socket_threads(&topo(&[0]), None, 6), 6);
     }
 
     #[test]

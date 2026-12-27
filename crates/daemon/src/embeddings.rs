@@ -90,7 +90,11 @@ fn read(path: &Path) -> Option<Option<EmbeddingModel>> {
                 .arch_u64("context_length")
                 .filter(|&n| n > 0)
                 .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
-            unsupported: aie_worker::embedding_support(&g).err(),
+            // every part of a split file: a refused tensor may be in any
+            unsupported: aie_gguf::open_shards(path, false)
+                .map_err(|e| e.to_string())
+                .and_then(|shards| aie_worker::embedding_support(&shards))
+                .err(),
         }
     }))
 }

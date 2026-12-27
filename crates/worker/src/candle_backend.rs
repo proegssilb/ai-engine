@@ -21,6 +21,7 @@
 //! than being quietly ignored. Serving (`generate`, `tokenize`, `status`) is
 //! shared with llama.cpp: it only sees the [`aie_backend`] traits.
 
+use crate::engine::Fit;
 use crate::{ChatMeta, Config, DryRun, Kind, Llm, Loaded, Placement, Serving, numa};
 use aie_anatomy::Subsystem;
 use aie_candle::Place;
@@ -90,10 +91,30 @@ impl<'a> Files<'a> {
 pub(crate) fn choose_node(
     topo: &numa::Topology,
     plan: &aie_plan::Plan,
+    pci_address: impl Fn(usize) -> Option<String>,
 ) -> Result<numa::Choice, String> {
     numa::choose(topo, plan.host_node, numa::main_gpu(plan), |gpu| {
-        numa::pci_node_opt(Path::new("/"), &aie_candle::gpu::pci_address(gpu as usize)?)
+        numa::pci_node_opt(Path::new("/"), &pci_address(gpu as usize)?)
     })
+}
+
+/// What the GPUs say, each asked once however many placements are tried
+/// ([`aie_candle::gpu::probe`]: no context is left open).
+#[derive(Default)]
+struct Gpus(std::cell::RefCell<BTreeMap<usize, Option<aie_candle::gpu::Gpu>>>);
+
+impl Gpus {
+    fn get(&self, n: usize) -> Option<aie_candle::gpu::Gpu> {
+        self.0
+            .borrow_mut()
+            .entry(n)
+            .or_insert_with(|| aie_candle::gpu::probe(n))
+            .clone()
+    }
+
+    fn mem(&self, n: usize) -> Option<(u64, u64)> {
+        self.get(n).map(|g| (g.free, g.total))
+    }
 }
 
 /// The candle engine's place for a tier: RAM is the CPU, `Gpu(n)` is CUDA
@@ -219,7 +240,7 @@ pub(crate) fn gpu_support(named: u32, built_with_cuda: bool) -> Result<(), Strin
     Ok(())
 }
 
-fn prepare<'a>(cfg: &Config, files: &'a Files) -> Result<Prepared<'a>, String> {
+fn prepare<'a>(cfg: &Config, files: &'a Files, gpu_info: &Gpus) -> Result<Prepared<'a>, String> {
     let Placement::Intent { intent } = &cfg.placement else {
         return Err("the candle backend needs a placement written as an intent".into());
     };
@@ -252,7 +273,7 @@ fn prepare<'a>(cfg: &Config, files: &'a Files) -> Result<Prepared<'a>, String> {
     }
     // Refuse a socket that doesn't exist before doing anything expensive.
     let topo = numa::Topology::read(Path::new("/"));
-    let choice = choose_node(&topo, &plan)?;
+    let choice = choose_node(&topo, &plan, |n| gpu_info.get(n)?.pci_address)?;
     if intent.allow_repack {
         warnings.push("the candle backend ignores allow_repack: it never repacks weights".into());
     }
@@ -566,6 +587,9 @@ fn vision_host_bytes(file: u64, gpu: Option<usize>) -> u64 {
 /// or isn't to use it.
 fn no_vision(cfg: &Config, batched: bool) -> Option<String> {
     let name = &cfg.candle.model_name;
+    if cfg.candle.no_pictures {
+        return Some("there is no memory for this model's vision file beside it".into());
+    }
     if cfg.candle.max_image_tokens == 0 {
         return Some("image input is turned off on this server (max_image_tokens = 0)".into());
     }
@@ -666,7 +690,7 @@ struct Predicted {
     embeds: bool,
 }
 
-fn predicted_rows(cfg: &Config, p: &Prepared) -> Result<Predicted, String> {
+fn predicted_rows(cfg: &Config, p: &Prepared, gpus: &Gpus) -> Result<Predicted, String> {
     let predicted = aie_candle::predict(p.model_cfg, p.shards, &p.placement);
     // the same choice as `load_candle` makes, from the model code the load
     // would pick (no options force one)
@@ -695,7 +719,7 @@ fn predicted_rows(cfg: &Config, p: &Prepared) -> Result<Predicted, String> {
         state_seqs(&context, batched),
         scratch,
         host_scratch(p, &predicted, context.n_ctx.into(), chunk),
-        aie_candle::gpu::mem_info,
+        |n| gpus.mem(n),
     );
     if embeds {
         soften_embedder(&mut rows);
@@ -765,11 +789,33 @@ impl DeviceNeed {
 /// context on the GPUs it uses, so call it in a worker, not in the daemon.
 pub fn candle_fit(cfg: &Config) -> Result<Vec<DeviceNeed>, String> {
     let shards = open(cfg)?;
-    fit(cfg, &prepare(cfg, &Files::read(cfg, &shards)?)?)
+    let files = Files::read(cfg, &shards)?;
+    let gpus = Gpus::default();
+    fit(cfg, &prepare(cfg, &files, &gpus)?, &gpus, false)
 }
 
-fn fit(cfg: &Config, p: &Prepared) -> Result<Vec<DeviceNeed>, String> {
-    let rows = predicted_rows(cfg, p)?.rows;
+/// The size of the vision file that would be loaded beside the model.
+fn vision_file(cfg: &Config, batched: bool, embeds: bool) -> Option<u64> {
+    cfg.candle
+        .vision
+        .as_ref()
+        .filter(|_| !embeds && no_vision(cfg, batched).is_none())
+        .and_then(|f| std::fs::metadata(f).ok())
+        .map(|m| m.len())
+}
+
+/// What the placement needs per device; with `pictures`, the vision tower
+/// too.
+fn fit(cfg: &Config, p: &Prepared, gpus: &Gpus, pictures: bool) -> Result<Vec<DeviceNeed>, String> {
+    let Predicted {
+        mut rows,
+        batched,
+        embeds,
+    } = predicted_rows(cfg, p, gpus)?;
+    if let Some(bytes) = vision_file(cfg, batched, embeds).filter(|_| pictures) {
+        let gpu = vision_gpu(&p.placement, p.model_cfg.n_layer);
+        add_vision(&mut rows, gpu, bytes, VISION_SCRATCH_ESTIMATE);
+    }
     Ok(needs(&rows, crate::ram(), &cfg.reclaim))
 }
 
@@ -790,17 +836,19 @@ fn on_gpu(p: &aie_candle::Placement, name: &str) -> bool {
 fn fit_as(
     cfg: &Config,
     files: &Files,
+    gpus: &Gpus,
     intent: &aie_plan::Intent,
     kv_tokens: u64,
+    pictures: bool,
 ) -> Result<Vec<DeviceNeed>, String> {
     let mut cfg = cfg.clone();
     cfg.context.kv_tokens = kv_tokens;
     cfg.placement = Placement::Intent {
         intent: intent.clone(),
     };
-    let p = prepare(&cfg, files)?;
+    let p = prepare(&cfg, files, gpus)?;
     aie_candle::gpu_support(files.shards, |name| on_gpu(&p.placement, name))?;
-    fit(&cfg, &p)
+    fit(&cfg, &p, gpus, pictures)
 }
 
 /// The KV pool the user fixed, if they set `max_batch` or `kv_tokens`.
@@ -811,58 +859,137 @@ fn fixed_pool(cfg: &Config) -> Option<u64> {
     })
 }
 
+/// Host memory a layout the worker chooses leaves free: what the prediction
+/// doesn't count (the worker's code and libraries, the tokenizer, thread
+/// stacks), a few hundred MiB.
+const RAM_MARGIN: u64 = 512 << 20;
+
+/// Whether everything predicted, the estimates too, fits each device with
+/// `gpu_margin` or `ram_margin` to spare.
+fn all_fits(needs: &[DeviceNeed], gpu_margin: u64, ram_margin: u64) -> bool {
+    needs.iter().all(|n| {
+        let margin = if n.name == "RAM" {
+            ram_margin
+        } else {
+            gpu_margin
+        };
+        let need = n.firm().saturating_add(n.estimated).saturating_add(margin);
+        n.free.is_none_or(|free| need <= free)
+    })
+}
+
+/// The pool for a saved placement, from `pools` (biggest first), with or
+/// without pictures. The biggest where everything fits, pictures kept if any
+/// pool has room for them; failing that the smallest, if the load would take
+/// it (its estimates may not fit: the load only warns about those).
+fn choose_pool(
+    pools: &[u64],
+    pictures: bool,
+    mut needs: impl FnMut(u64, bool) -> Result<Vec<DeviceNeed>, String>,
+) -> Result<Fit, String> {
+    let with: &[bool] = if pictures { &[true, false] } else { &[false] };
+    for &with in with {
+        for &kv_tokens in pools {
+            if all_fits(&needs(kv_tokens, with)?, 0, 0) {
+                return Ok(Fit {
+                    kv_tokens,
+                    no_pictures: pictures && !with,
+                });
+            }
+        }
+    }
+    let &kv_tokens = pools.last().ok_or("no KV pool to try")?;
+    // the load doesn't count the tower: it checks that for itself
+    match needs(kv_tokens, false)?.iter().find(|n| n.shortfall() > 0) {
+        None => Ok(Fit {
+            kv_tokens,
+            no_pictures: false,
+        }),
+        Some(n) => Err(format!(
+            "it doesn't fit, {} is {} MiB short",
+            n.device(),
+            n.shortfall().div_ceil(1 << 20)
+        )),
+    }
+}
+
 /// Whether candle can run the saved `intent` in the memory free now, and with
-/// which KV pool: the biggest of [`aie_plan::auto::pool_sizes`] that fits.
+/// what beside it ([`choose_pool`] of [`aie_plan::auto::pool_sizes`]).
 pub(crate) fn saved_pool(
     cfg: &Config,
     shards: &[aie_gguf::Shard],
     intent: &aie_plan::Intent,
-) -> Result<u64, String> {
+) -> Result<Fit, String> {
     if intent.expert_cache_bytes > 0 {
         return Err("it sets expert_cache_bytes, a cache only llama.cpp has".into());
     }
     let files = Files::read(cfg, shards)?;
     let intent = intent.clone().resolved(aie_plan::Engine::Candle);
-    let mut short = String::new();
-    for pool in aie_plan::auto::pool_sizes(cfg.context.n_ctx.into(), fixed_pool(cfg)) {
-        let needs = fit_as(cfg, &files, &intent, pool)?;
-        match needs.iter().find(|n| n.shortfall() > 0) {
-            None => return Ok(pool),
-            Some(n) => {
-                short = format!(
-                    "it doesn't fit, {} is {} MiB short",
-                    n.device(),
-                    n.shortfall().div_ceil(1 << 20)
-                );
+    let gpus = Gpus::default();
+    choose_pool(
+        &aie_plan::auto::pool_sizes(cfg.context.n_ctx.into(), fixed_pool(cfg)),
+        cfg.candle.vision.is_some() && no_vision(cfg, true).is_none(),
+        |pool, pictures| fit_as(cfg, &files, &gpus, &intent, pool, pictures),
+    )
+}
+
+/// Whether nothing the layout places is off the GPUs (the embeddings, read a
+/// few rows at a time, aside).
+fn whole_on_gpu(intent: &aie_plan::Intent) -> bool {
+    intent
+        .layers
+        .iter()
+        .chain(intent.subsystems.values().flatten())
+        .all(|s| matches!(s.tier, Tier::Gpu(_)))
+}
+
+/// [`aie_plan::auto::candle_layout`] for a model that may have `pictures`.
+/// They cost a smaller pool, or a spread over more GPUs; they are left out
+/// (`true` in the answer) where keeping them would take the model off the
+/// GPUs further than it has to be, or where nothing fits with them.
+fn choose_layout(
+    anatomy: &aie_anatomy::Anatomy,
+    want: &aie_plan::auto::Want,
+    pictures: bool,
+    fits: impl Fn(&aie_plan::Intent, u64, bool) -> bool,
+) -> Option<(aie_plan::auto::Choice, bool)> {
+    let layout = |with| aie_plan::auto::candle_layout(anatomy, want, |i, pool| fits(i, pool, with));
+    let with = if pictures { layout(true) } else { None };
+    match with {
+        Some(with) if whole_on_gpu(&with.intent) => Some((with, false)),
+        with => {
+            let without = layout(false)?;
+            match with {
+                Some(with) if with.intent == without.intent => Some((with, false)),
+                _ => Some((without, pictures)),
             }
         }
     }
-    Err(short)
 }
 
-/// A layout for a model with no saved placement
-/// ([`aie_plan::auto::candle_layout`]) and its KV pool, leaving `margin`
-/// bytes free on each GPU.
+/// A layout for a model with no saved placement ([`choose_layout`]) and what
+/// fits beside it, leaving `margin` bytes free on each GPU.
 pub(crate) fn auto_layout(
     cfg: &Config,
     shards: &[aie_gguf::Shard],
     margin: u64,
-) -> Result<(aie_plan::Intent, u64), String> {
+) -> Result<(aie_plan::Intent, Fit), String> {
     let files = Files::read(cfg, shards)?;
-    let gpus = if aie_candle::gpu::BUILT_WITH_CUDA {
+    let count = if aie_candle::gpu::BUILT_WITH_CUDA {
         aie_candle::gpu::device_count()
     } else {
         0
     };
     // expert types a GPU lacks only keep the experts in RAM; a layer's
     // weights that it lacks would keep the whole model there
-    if gpus > 0 {
+    if count > 0 {
         aie_candle::gpu_support(shards, |name| !name.ends_with("_exps.weight"))?;
     }
+    let gpus = Gpus::default();
     let want = aie_plan::auto::Want {
-        gpu_free: (0..gpus)
+        gpu_free: (0..count)
             .map(|n| {
-                let (free, total) = aie_candle::gpu::mem_info(n).unwrap_or((0, 0));
+                let (free, total) = gpus.mem(n).unwrap_or((0, 0));
                 let back = cfg.reclaim.get(&format!("CUDA{n}")).copied().unwrap_or(0);
                 free.saturating_add(back).min(total.max(free))
             })
@@ -872,19 +999,24 @@ pub(crate) fn auto_layout(
         kv_tokens: fixed_pool(cfg),
     };
     let refused = std::cell::RefCell::new(None);
-    let fits = |intent: &aie_plan::Intent, pool| match fit_as(cfg, &files, intent, pool) {
-        Ok(needs) => needs.iter().all(|n| {
-            let margin = if n.name == "RAM" { 0 } else { margin };
-            n.free
-                .is_none_or(|free| n.firm().saturating_add(margin) <= free)
-        }),
+    let fits = |intent: &aie_plan::Intent, pool, pictures| match fit_as(
+        cfg, &files, &gpus, intent, pool, pictures,
+    ) {
+        Ok(needs) => all_fits(&needs, margin, RAM_MARGIN),
         Err(e) => {
             refused.replace(Some(e));
             false
         }
     };
-    aie_plan::auto::candle_layout(&files.anatomy, &want, fits)
-        .map(|c| (c.intent, c.kv_tokens))
+    let pictures = cfg.candle.vision.is_some() && no_vision(cfg, true).is_none();
+    choose_layout(&files.anatomy, &want, pictures, fits)
+        .map(|(c, no_pictures)| {
+            let fit = Fit {
+                kv_tokens: c.kv_tokens,
+                no_pictures,
+            };
+            (c.intent, fit)
+        })
         .ok_or_else(|| {
             refused
                 .take()
@@ -972,24 +1104,17 @@ fn check_memory(needs: &[DeviceNeed]) -> Result<Vec<String>, String> {
 pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
     let shards = open(cfg)?;
     let files = Files::read(cfg, &shards)?;
-    let p = prepare(cfg, &files)?;
+    let gpus = Gpus::default();
+    let p = prepare(cfg, &files, &gpus)?;
     let Predicted {
         rows: mut measured,
         batched,
         embeds,
-    } = predicted_rows(cfg, &p)?;
+    } = predicted_rows(cfg, &p, &gpus)?;
     // Counted only where it fits, in host memory and on the GPU, after the
     // model's own need: a model that fits without pictures must not be refused
     // for them (it then loads without).
-    let file = cfg
-        .candle
-        .vision
-        .as_ref()
-        .filter(|_| !embeds && no_vision(cfg, batched).is_none());
-    if let Some(bytes) = file
-        .and_then(|f| std::fs::metadata(f).ok())
-        .map(|m| m.len())
-    {
+    if let Some(bytes) = vision_file(cfg, batched, embeds) {
         let gpu = vision_gpu(&p.placement, p.model_cfg.n_layer);
         let row = |name: &str| measured.iter().find(|r| r.name == name);
         let gpu_fits = gpu.is_none_or(|n| {
@@ -1027,8 +1152,9 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
 fn load_candle_into(cfg: &Config, ram: aie_plan::fit::Capacity) -> Result<Loaded, String> {
     let shards = open(cfg)?;
     let files = Files::read(cfg, &shards)?;
-    let p = prepare(cfg, &files)?;
-    let predicted = predicted_rows(cfg, &p)?;
+    let gpus = Gpus::default();
+    let p = prepare(cfg, &files, &gpus)?;
+    let predicted = predicted_rows(cfg, &p, &gpus)?;
     let tight = check_memory(&needs(&predicted.rows, ram, &cfg.reclaim))?;
     for w in p.warnings.iter().chain(&tight) {
         eprintln!("warning: {w}");
@@ -1264,6 +1390,86 @@ mod tests {
         assert_eq!(embed_n_ctx(32, &header(Some(64))), 32);
         assert_eq!(embed_n_ctx(100, &header(Some(64))), 64);
         assert_eq!(embed_n_ctx(100, &header(None)), 100);
+    }
+
+    /// A GPU row needing `firm` and up to `estimated` more of `free`.
+    fn need(name: &str, firm: u64, estimated: u64, free: u64) -> DeviceNeed {
+        DeviceNeed {
+            name: name.into(),
+            weights: firm,
+            kv_cache: 0,
+            estimated,
+            free: Some(free),
+            verdict: aie_plan::fit::verdict(firm, estimated, Some(free)),
+        }
+    }
+
+    #[test]
+    fn a_chosen_layout_leaves_room_for_the_estimates_and_the_margins() {
+        let gpu = [need("CUDA0", 70, 20, 100)];
+        assert!(all_fits(&gpu, 10, 50));
+        assert!(!all_fits(&gpu, 11, 0));
+        let ram = [need("RAM", 70, 20, 100)];
+        assert!(all_fits(&ram, 50, 10));
+        assert!(!all_fits(&ram, 0, 11));
+    }
+
+    #[test]
+    fn a_saved_placement_takes_the_pool_where_all_fits() {
+        const POOLS: [u64; 3] = [40, 20, 10];
+        // `tower` is what pictures take, `est` the scratch
+        let run = |free: u64, est: u64, tower: Option<u64>| {
+            choose_pool(&POOLS, tower.is_some(), |pool, pictures| {
+                let more = est + tower.filter(|_| pictures).unwrap_or(0);
+                Ok(vec![need("CUDA0", 100 + pool, more, free)])
+            })
+            .map(|f| (f.kv_tokens, f.no_pictures))
+        };
+        assert_eq!(run(200, 10, None), Ok((40, false)));
+        // the estimates shrink the pool though the load would take 40
+        assert_eq!(run(140, 10, None), Ok((20, false)));
+        // at the smallest, what the load takes
+        assert_eq!(run(115, 10, None), Ok((10, false)));
+        assert!(run(109, 10, None).unwrap_err().contains("GPU 0"));
+        // pictures cost pool before they are dropped
+        assert_eq!(run(170, 10, Some(30)), Ok((20, false)));
+        // 30 for the tower fits at no pool: without it, the biggest that does
+        assert_eq!(run(139, 10, Some(30)), Ok((20, true)));
+        assert_eq!(run(115, 10, Some(30)), Ok((10, false)));
+    }
+
+    #[test]
+    fn pictures_are_dropped_rather_than_leave_the_gpus() {
+        let anatomy = moe_anatomy();
+        let want = aie_plan::auto::Want {
+            gpu_free: vec![1000],
+            ram_free: 1000,
+            n_ctx: 64,
+            kv_tokens: None,
+        };
+        // the GPU layers a layout keeps room for, without and with pictures
+        let run = |without: f64, with: f64, pictures: bool| {
+            let on_gpu = |i: &aie_plan::Intent| {
+                if whole_on_gpu(i) {
+                    2.0
+                } else if i.layers.iter().any(|s| matches!(s.tier, Tier::Gpu(_))) {
+                    1.0
+                } else {
+                    0.0
+                }
+            };
+            choose_layout(&anatomy, &want, pictures, |i, _, p| {
+                on_gpu(i) <= if p { with } else { without }
+            })
+            .map(|(c, dropped)| (on_gpu(&c.intent), dropped))
+        };
+        assert_eq!(run(2.0, 2.0, true), Some((2.0, false)));
+        assert_eq!(run(2.0, 1.0, true), Some((2.0, true)));
+        // the same layout either way: kept
+        assert_eq!(run(1.0, 1.0, true), Some((1.0, false)));
+        assert_eq!(run(1.0, 0.0, true), Some((1.0, true)));
+        assert_eq!(run(1.0, -1.0, true), Some((1.0, true)));
+        assert_eq!(run(2.0, -1.0, false), Some((2.0, false)));
     }
 
     /// A tiny MoE model's anatomy, header only.

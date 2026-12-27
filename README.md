@@ -84,8 +84,9 @@ it, and on **llama.cpp** otherwise. The choice is made before each load:
 - With a saved placement, candle runs it if it can in the free memory, and
   the placement doesn't set `expert_cache_bytes` (a llama.cpp cache).
 - With none saved, candle lays the model out itself: GPUs first, then RAM.
-  Without an NVIDIA GPU, everything is in RAM. If nothing fits, llama.cpp's
-  own fit is used.
+  Without an NVIDIA GPU, everything is in RAM. A layout must hold everything
+  candle predicts, scratch memory included, with 512 MiB to spare on each
+  device. If none does, llama.cpp's own fit is used.
 
 `ai-engine ps`, `ai-engine place MODEL` and the web UI say which engine runs a
 model, and why. A load that fails after the choice is an error; the other
@@ -98,6 +99,10 @@ moving part of it to RAM. Requests then share the pool and wait for room: each
 reserves its prompt plus `max_tokens`, or a whole context when `max_tokens`
 isn't set, so with a pool of one context such requests run one at a time. Set
 `max_batch` or `kv_tokens` to fix the pool; it is then used as it is.
+
+A model with a vision file is given room for pictures by the same means. Where
+keeping them would move more of the model off the GPUs, it loads without them,
+and says so.
 
 **Pinning an engine.** Save a placement with `"backend": "llama"` or
 `"backend": "candle"` (without one, the engine is chosen as above). The web

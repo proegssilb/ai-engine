@@ -6,7 +6,7 @@ use crate::config::{Arch, Config};
 use crate::weights::{
     LoadType, cuda_matrix_type, gpu_expert_type, load_type, refused_tensor, tensor_index,
 };
-use aie_gguf::{Shard, TensorInfo};
+use aie_gguf::Shard;
 use aie_tokenizer::Tokenizer;
 
 /// `Ok` if the model in `shards` (all of its files, as
@@ -23,35 +23,51 @@ use aie_tokenizer::Tokenizer;
 /// **Not** checked: tensor shapes, and what depends on the placement or the
 /// devices (for the types a GPU takes, [`gpu_support`]).
 pub fn support(shards: &[Shard]) -> Result<(), String> {
+    let cfg = loadable_config(shards)?;
+    let index = tensor_index(shards)?;
+    for name in required_tensors(&cfg) {
+        if !index.contains_key(name.as_str()) {
+            return Err(format!("the file has no tensor {name:?}"));
+        }
+    }
+    for t in shards.iter().flat_map(|s| &s.gguf.tensors) {
+        if role(&cfg, &t.name).is_none() && !harmless(&cfg, &t.name) {
+            return Err(format!(
+                "the file has a tensor this engine would leave out ({:?})",
+                t.name
+            ));
+        }
+    }
+    let header = &shards.first().ok_or("the model has no files")?.gguf;
+    let tokenizer = Tokenizer::from_gguf(header).map_err(|e| e.0)?;
+    // the matrix's dimensions are listed innermost first: (width, rows)
+    let rows = index
+        .get("token_embd.weight")
+        .and_then(|&i| shards[i].gguf.tensor("token_embd.weight"))
+        .and_then(|t| t.dims.get(1).copied())
+        .ok_or("token_embd.weight isn't a matrix")?;
+    crate::check_vocab(tokenizer.n_vocab(), rows as usize)
+}
+
+/// `Ok` if the loader refuses none of the tensors there are, else why: the
+/// part of [`support`] that holds for a model with no other engine to go to,
+/// an embedding model.
+pub fn loadable(shards: &[Shard]) -> Result<(), String> {
+    loadable_config(shards).map(drop)
+}
+
+fn loadable_config(shards: &[Shard]) -> Result<Config, String> {
     let header = &shards.first().ok_or("the model has no files")?.gguf;
     let cfg = Config::from_gguf(header)?;
-    let index = tensor_index(shards)?;
     let embeds = aie_gguf::embeds(header);
     for t in shards.iter().flat_map(|s| &s.gguf.tensors) {
         if let Some(why) = refused_tensor(&cfg, embeds, &t.name) {
             return Err(why);
         }
     }
-    let find = |name: &str| -> Option<&TensorInfo> { shards[*index.get(name)?].gguf.tensor(name) };
-    // the tensors the loader reads; it never looks at the type of another
-    let mut required = Vec::new();
-    for name in required_tensors(&cfg) {
-        if find(&name).is_none() {
-            return Err(format!("the file has no tensor {name:?}"));
-        }
-        required.push(name);
-    }
+    // the loader never looks at the type of a tensor it doesn't read
     for t in shards.iter().flat_map(|s| &s.gguf.tensors) {
-        if role(&cfg, &t.name).is_none() {
-            if harmless(&cfg, &t.name) {
-                continue;
-            }
-            return Err(format!(
-                "the file has a tensor this engine would leave out ({:?})",
-                t.name
-            ));
-        }
-        if load_type(&t.name, t.ty).is_none() {
+        if role(&cfg, &t.name).is_some() && load_type(&t.name, t.ty).is_none() {
             return Err(format!(
                 "the tensor type {} isn't supported (tensor {:?})",
                 t.ty.to_string().to_uppercase(),
@@ -59,12 +75,7 @@ pub fn support(shards: &[Shard]) -> Result<(), String> {
             ));
         }
     }
-    let tokenizer = Tokenizer::from_gguf(header).map_err(|e| e.0)?;
-    // the matrix's dimensions are listed innermost first: (width, rows)
-    let rows = find("token_embd.weight")
-        .and_then(|t| t.dims.get(1).copied())
-        .ok_or("token_embd.weight isn't a matrix")?;
-    crate::check_vocab(tokenizer.n_vocab(), rows as usize)
+    Ok(cfg)
 }
 
 /// The tensors the loader doesn't read that change nothing it computes.

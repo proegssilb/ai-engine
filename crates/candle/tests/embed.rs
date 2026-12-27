@@ -169,3 +169,31 @@ fn models_that_would_be_pooled_wrongly_are_refused_at_load() {
     assert!(!model.embeds());
     assert!(model.embed(&[&[1]], &|| false).is_err());
 }
+
+/// The daemon asks [`aie_candle::loadable`] before it starts a worker: it
+/// refuses the dense layers this engine lacks, as the loader does.
+#[test]
+fn an_embedding_model_with_dense_layers_is_refused_from_its_headers() {
+    let _serial = serial();
+    let plain = embedding_model("plain", &last_pooling());
+    let open = |p| aie_gguf::open_shards(p, false).expect("the headers parse");
+    assert_eq!(aie_candle::loadable(&open(&plain.0)), Ok(()));
+    let g = aie_gguf::Gguf::open(&plain.0).unwrap();
+    let bytes = std::fs::read(&plain.0).unwrap();
+    let mut w = aie_gguf::write::Writer::new();
+    for (key, value) in &g.metadata {
+        w = w.kv(key.clone(), value.clone());
+    }
+    for t in &g.tensors {
+        let from = g.file_offset(t) as usize;
+        let data = bytes[from..from + t.size as usize].to_vec();
+        w = w.tensor_data(t.name.clone(), t.ty, &t.dims, data);
+    }
+    let dense = common::Remove(plain.0.with_extension("dense.gguf"));
+    w.tensor("dense_2.weight", aie_gguf::GgmlType::F32, &[8, 8])
+        .write_file(&dense.0)
+        .unwrap();
+    let why = aie_candle::loadable(&open(&dense.0)).unwrap_err();
+    assert!(why.contains("dense"), "{why}");
+    assert!(Model::load(&dense.0, &LoadOptions::with_threads(1)).is_err());
+}

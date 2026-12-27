@@ -72,6 +72,13 @@ stage of [docs/vision.md](docs/vision.md)).
   when `max_tokens` isn't set), so with a pool of one context such requests
   run one at a time. Setting `max_batch` or `kv_tokens` (config or
   environment) fixes the pool: it is never shrunk.
+- **What "fits" means when candle chooses:** everything it predicts, scratch
+  memory and decode graphs included. A layout of its own also leaves 512 MiB
+  free on each GPU and in RAM. A saved placement takes the biggest pool where
+  all of it fits, and at the smallest is accepted as a load would accept it
+  (only weights and KV cache must fit). A model with a vision file is given
+  room for pictures by a smaller pool or more GPUs; where keeping them would
+  move it further off the GPUs, it loads without pictures and says so.
 - The owned GPU decode path is on by default; `AIE_OWNED_DECODE=0` turns it
   off.
 - `/api/ps` `size` is now all the memory a model copy holds, GPU and RAM;
@@ -98,6 +105,12 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Fixed
 
+- On a machine with several CPU sockets, the candle backend ran a thread per
+  CPU of the whole machine on the one socket it is pinned to. Without
+  `threads` set it now runs one per CPU of that socket.
+- An embedding model with dense layers, which the candle backend refuses, is
+  now refused before a worker is started for it. Each request for it used to
+  unload idle models.
 - The automatic choice of CPU socket skips sockets the process may not use
   (`taskset`, a cpuset). Choosing one made the load fail.
 - The candle backend no longer opens a CUDA context on GPUs a model doesn't
