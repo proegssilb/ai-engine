@@ -857,7 +857,8 @@ impl Manager {
             .entry(spec.name.clone())
             .or_default()
             .push(w.clone());
-        tokio::spawn(crate::usage::log_ready(w.clone()));
+        let own_rows = spec.bundle.is_some() || spec.backend() == aie_plan::Backend::Candle;
+        tokio::spawn(crate::usage::log_ready(w.clone(), own_rows));
         Ok(w)
     }
 
