@@ -37,6 +37,10 @@ if [ -z "$version" ]; then
 fi
 # Compute-capability 70 (V100) up to 89 (Ada); 12.4 can't target newer cards.
 export CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES:-70;75;80;86;89}"
+# candle's and our own kernels are PTX for one capability, which the driver
+# compiles for the card at hand: the oldest supported, 70. Unset, their build
+# asks nvidia-smi, and a build machine may have no GPU.
+export CUDA_COMPUTE_CAP="${CUDA_COMPUTE_CAP:-70}"
 
 [ -d vendor/llama.cpp/ggml ] || { echo "vendor/llama.cpp is empty: git submodule update --init --recursive" >&2; exit 1; }
 
