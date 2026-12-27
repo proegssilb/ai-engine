@@ -62,6 +62,8 @@ dependencies = [
 name = "aie-audio"
 version = "0.1.0"
 dependencies = [
+ "chelys-mp3",
+ "opura",
  "symphonia",
  "symphonia-opus",
 ]
@@ -194,9 +196,12 @@ dependencies = [
 name = "aie-speech"
 version = "0.1.0"
 dependencies = [
+ "aie-audio",
  "candle-core",
  "candle-nn",
  "half",
+ "icu_normalizer",
+ "icu_properties",
  "miniz_oxide 0.9.1",
  "rayon",
  "realfft",
@@ -672,6 +677,21 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "chelys-core"
+version = "0.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23c3bb9797b0e0134a081f6155fbac3d36ce11ebcada9e153f65a74a2a4c0d35"
+
+[[package]]
+name = "chelys-mp3"
+version = "0.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0293eccca9ef6050af1e5d10140d9ac5152b9be0445e6c6a9c2400b7f0dd1043"
+dependencies = [
+ "chelys-core",
 ]
 
 [[package]]
@@ -2256,6 +2276,12 @@ name = "openssl-probe"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
+
+[[package]]
+name = "opura"
+version = "0.2.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06d03801685d383d92351626f5fa7349547776be1c6ac29a63741a9e60a4fe4c"
 
 [[package]]
 name = "parking_lot"

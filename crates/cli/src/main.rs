@@ -44,6 +44,11 @@ enum Cmd {
         /// Which store (disk) to put it in, by root path; default the first.
         #[arg(long)]
         store: Option<String>,
+        /// Also install the voices of a voices repo (hf.co/OWNER/REPO) into
+        /// this text-to-speech model. If the model is installed, only the
+        /// voices are added.
+        #[arg(long)]
+        voices: Option<String>,
     },
     /// Add a model that's already on this machine to the store, as
     /// local/NAME[:TAG]: a GGUF file, or a folder with a safetensors model
@@ -186,8 +191,13 @@ fn main() {
                     .map_err(|e| format!("{}: {e}", config.display()))?;
                 aie_worker::run(cfg, &socket).await
             }
-            Cmd::Pull { model, store } => {
-                let body = json!({ "model": model, "stream": true, "store": store });
+            Cmd::Pull {
+                model,
+                store,
+                voices,
+            } => {
+                let body =
+                    json!({ "model": model, "stream": true, "store": store, "voices": voices });
                 progress_call(&mgmt, "/api/pull", body).await.map(drop)
             }
             Cmd::Add {

@@ -15,7 +15,8 @@
 //! The symlink folder exists because llama.cpp finds the parts of a split
 //! model by file name (`-00001-of-00003.gguf`), and blobs are named by hash.
 //! A safetensors bundle (see [`BUNDLE_ARCHITECTURES`]) is the same: its
-//! folder holds `config.json`, the tokenizer files and the weights.
+//! folder holds `config.json`, the tokenizer files, the weights and, for a
+//! model with voices, a `voices` folder.
 //!
 //! One pull of a given blob at a time: the daemon serialises pulls.
 
@@ -26,6 +27,7 @@ pub mod hf;
 pub mod oci;
 mod reference;
 mod verify;
+mod voices;
 
 pub use bundle::{BUNDLE_ARCHITECTURES, BUNDLE_TAG};
 pub use oci::OciRef;
@@ -205,12 +207,35 @@ pub enum Format {
     Safetensors,
 }
 
-/// The newest manifest schema read: 1 is GGUF, 2 a safetensors bundle.
-const SCHEMA: u32 = 2;
+const SCHEMA_BUNDLE: u32 = 2;
+const SCHEMA_VOICES: u32 = 3;
+/// The newest manifest schema read: 1 is GGUF, 2 a safetensors bundle, 3 one
+/// with voices from a voices repo.
+const SCHEMA: u32 = SCHEMA_VOICES;
+
+/// Voices installed into a bundle from a voices repo.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Voices {
+    /// `OWNER/REPO` on the Hub.
+    pub repo: String,
+    /// The commit they were installed from.
+    pub revision: String,
+    pub files: Vec<VoiceFile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceFile {
+    /// `file.path` is where it is in the bundle: `voices/NAME.safetensors`.
+    #[serde(flatten)]
+    pub file: FileEntry,
+    /// Its path in the voices repo.
+    pub source: String,
+}
 
 /// What a reference resolved to.
 ///
-/// A GGUF model's manifest is schema 1. A bundle's is schema 2 and lists its
+/// A GGUF model's manifest is schema 1. A bundle's is schema 2 (3 with
+/// `voices`, so that an older version doesn't collect their blobs) and lists its
 /// files as `bundle_files`, not `files`: versions before bundles don't look
 /// at `schema`, and this way they refuse the manifest rather than take its
 /// files for GGUF (they also refuse to collect garbage beside it, so its
@@ -238,6 +263,8 @@ pub struct Manifest {
     /// A bundle's `model_type` from `config.json`; `None` for GGUF, whose
     /// header names its architecture.
     pub architecture: Option<String>,
+    /// Voices added from a voices repo. The model's own are in `files`.
+    pub voices: Option<Voices>,
 }
 
 /// [`Manifest`] as written; the order of the fields is the file's.
@@ -259,6 +286,8 @@ struct Stored {
     format: Format,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     architecture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    voices: Option<Voices>,
 }
 
 fn is_gguf(f: &Format) -> bool {
@@ -289,6 +318,7 @@ impl TryFrom<Stored> for Manifest {
             vision: s.vision,
             format: s.format,
             architecture: s.architecture,
+            voices: s.voices,
         })
     }
 }
@@ -310,6 +340,7 @@ impl From<Manifest> for Stored {
             vision: m.vision,
             format: m.format,
             architecture: m.architecture,
+            voices: m.voices,
         }
     }
 }
@@ -319,10 +350,27 @@ impl Manifest {
         self.blobs().map(|f| f.size).sum()
     }
 
-    /// Every file the model keeps in the store: the weights, and the vision
-    /// file.
+    /// Every file the model keeps in the store: the weights, the vision
+    /// file and the added voices.
     fn blobs(&self) -> impl Iterator<Item = &FileEntry> {
-        self.files.iter().chain(&self.vision)
+        self.files
+            .iter()
+            .chain(&self.vision)
+            .chain(self.voice_files())
+    }
+
+    fn voice_files(&self) -> impl Iterator<Item = &FileEntry> {
+        self.voices.iter().flat_map(|v| &v.files).map(|f| &f.file)
+    }
+
+    /// A file's path in the model's folder: its name, under `voices/` for a
+    /// bundle's voice.
+    fn link_name<'a>(&self, path: &'a str) -> &'a str {
+        if self.format == Format::Safetensors && bundle::voice_name(path).is_some() {
+            path
+        } else {
+            path.rsplit('/').next().unwrap_or(path)
+        }
     }
 }
 
@@ -400,19 +448,48 @@ impl Store {
 
     /// Resolve a reference against the Hub and download what's missing.
     ///
-    /// A repo with no GGUF model but with safetensors is pulled as a bundle,
-    /// if its `model_type` is one of [`BUNDLE_ARCHITECTURES`]; its one tag is
-    /// [`BUNDLE_TAG`].
+    /// A repo with safetensors is pulled as a bundle, if its `model_type`
+    /// is one of [`BUNDLE_ARCHITECTURES`]; its one tag is [`BUNDLE_TAG`].
+    /// Such a repo may hold GGUF files too: then another tag than that one
+    /// means GGUF.
     pub async fn pull(
         &self,
         hub: &hf::Hub,
         r: &HfRef,
         progress: &mut (dyn FnMut(Progress) + Send),
     ) -> Result<Model, Error> {
+        self.pull_with(hub, r, None, progress).await
+    }
+
+    /// [`Store::pull`], with the voices of the repo `voices` if one is given.
+    async fn pull_with(
+        &self,
+        hub: &hf::Hub,
+        r: &HfRef,
+        voices: Option<&HfRef>,
+        progress: &mut (dyn FnMut(Progress) + Send),
+    ) -> Result<Model, Error> {
         let revision = hub.revision(&r.repo, "main").await?;
         let files = hub.files(&r.repo, &revision).await?;
-        if !files.iter().any(|f| hf::is_model_gguf(&f.path)) && bundle::has_safetensors(&files) {
-            return self.pull_bundle(hub, r, &revision, &files, progress).await;
+        if bundle::has_safetensors(&files) {
+            if !files.iter().any(|f| hf::is_model_gguf(&f.path)) {
+                return self
+                    .pull_bundle(hub, r, &revision, &files, None, voices, progress)
+                    .await;
+            }
+            let untagged = r
+                .tag
+                .as_deref()
+                .is_none_or(|t| t.eq_ignore_ascii_case(BUNDLE_TAG));
+            if untagged && let Some(config) = self.bundle_config(hub, r, &revision, &files).await {
+                let config = Some(config);
+                return self
+                    .pull_bundle(hub, r, &revision, &files, config, voices, progress)
+                    .await;
+            }
+        }
+        if voices.is_some() {
+            return Err(voices::no_voices(&format!("hf.co/{}", r.repo), "GGUF"));
         }
         // the tag the files are chosen by is the one they're stored under,
         // so it is never empty (an empty one would name the repo's folder,
@@ -471,6 +548,7 @@ impl Store {
             vision,
             format: Format::Gguf,
             architecture: None,
+            voices: None,
             pulled_at: now(),
         };
         self.commit(&manifest)
@@ -556,6 +634,7 @@ impl Store {
             vision,
             format: Format::Gguf,
             architecture: None,
+            voices: None,
             pulled_at: now(),
         };
         self.commit(&manifest)
@@ -819,6 +898,7 @@ impl Store {
             vision,
             format: Format::Gguf,
             architecture: None,
+            voices: None,
         };
         let model = match self.commit(&m) {
             Ok(model) => model,
@@ -942,21 +1022,19 @@ impl Store {
             std::fs::remove_dir_all(&new_dir)?;
         }
         std::fs::create_dir_all(&new_dir)?;
-        let depth = dir.strip_prefix(&self.root).unwrap().components().count();
-        let up: PathBuf = std::iter::repeat_n("..", depth).collect();
         let written = (|| -> Result<PathBuf, Error> {
-            for f in &m.files {
-                let base = f.path.rsplit('/').next().unwrap();
-                std::os::unix::fs::symlink(
-                    up.join("blobs/sha256").join(&f.sha256),
-                    new_dir.join(base),
-                )?;
+            // targets are relative to where the link ends up, not to new_dir
+            let link = |name: &str, sha256: &str| -> Result<(), Error> {
+                let path = new_dir.join(name);
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                std::os::unix::fs::symlink(self.link_target(&dir, name, sha256), path)?;
+                Ok(())
+            };
+            for f in m.files.iter().chain(m.voice_files()) {
+                link(m.link_name(&f.path), &f.sha256)?;
             }
             if let Some(v) = &m.vision {
-                std::os::unix::fs::symlink(
-                    up.join("blobs/sha256").join(&v.sha256),
-                    new_dir.join(vision_name(m, v)),
-                )?;
+                link(&vision_name(m, v), &v.sha256)?;
             }
             let mp = self.manifest_path(&ns, &tag);
             std::fs::create_dir_all(mp.parent().unwrap())?;
