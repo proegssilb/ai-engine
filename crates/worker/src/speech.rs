@@ -202,11 +202,11 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
             rows.push(row);
         }
     }
-    let gpu_nodes = candle_backend::gpu_nodes();
     let topo = numa::Topology::read(Path::new("/"));
-    let choice = numa::choose(&topo, intent.host_node, &gpu_nodes, &[tier])?;
+    let plan = plan(tier, intent.host_node);
+    let choice = candle_backend::choose_node(&topo, &plan)?;
     Ok(Prepared {
-        plan: plan(tier, intent.host_node),
+        plan,
         tier,
         memory,
         rows,

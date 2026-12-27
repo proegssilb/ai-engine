@@ -17,6 +17,9 @@ stage of [docs/vision.md](docs/vision.md)).
   `add DIR` takes a model folder already on disk. They run in RAM, or whole
   on one GPU. No speaker labels, `include`, `keywords` or `server_vad`.
   `/api/show` lists the `audio` capability. See the README.
+- The web UI has "Verify files" on each installed model: progress, a report of
+  what is missing, damaged or extra with sizes, and a button to re-download
+  when there is something to download.
 - Embeddings (#54): Ollama `/api/embed` and `/api/embeddings`, and OpenAI
   `/v1/embeddings` (`float` or `base64`, `dimensions`), for causal embedding
   models with last-token pooling, such as Qwen3-Embedding, on the candle
@@ -38,6 +41,11 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Changed
 
+- On a machine with several CPU sockets, a candle model with nothing on a GPU
+  now runs on the socket with the most free memory instead of the one next to
+  GPU 0. So does any model whose GPU's socket the kernel doesn't know, which
+  used to go to socket 0. A model with no layers but other parts on a GPU runs
+  next to that GPU, not always GPU 0.
 - Penalties are applied on the candle backend instead of being refused. This
   includes ollama's `repeat_penalty` 1.1, which used to be accepted and have
   no effect, and penalties in a model's registry params or GGUF keys, which
@@ -45,6 +53,8 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Fixed
 
+- The candle backend no longer opens a CUDA context on GPUs a model doesn't
+  use (280 MiB each on a V100). A model in RAM takes no GPU memory.
 - A reply almost stopped (one token per 1024 prompt tokens, under one a second
   with Qwen 4) while another request's prompt was read on the candle backend.
   The prompt is now read in pieces of at most 512 tokens while another request

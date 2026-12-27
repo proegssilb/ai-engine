@@ -311,16 +311,18 @@ times, model loading excluded:
 
 | Model | Hardware | 11 s of speech | 210 s of speech |
 |---|---|---|---|
-| whisper-large-v3-turbo | V100 | 0.5 s | 3.4 s |
-| whisper-large-v3-turbo | Ryzen 5800X, CPU | 20 s | 115 s |
-| whisper-small | Ryzen 5800X, CPU | 5.6 s | 66 s |
+| whisper-large-v3-turbo | V100 | 0.3 s | 3.2 s |
+| whisper-large-v3-turbo | Ryzen 5800X, CPU | 20 s (*) | 115 s |
+| whisper-small | Ryzen 5800X, CPU | 2.5 s | 66 s |
 
-Turbo takes about 2.5 GB of GPU memory. On the CPU expect a long wait for long
-recordings, and consider a smaller model or a GPU. These times are of the
-Whisper code on its own; the server's GPU path has not been run on a GPU.
-A model is
-placed whole: `ai-engine place MODEL --set intent.json` or the web UI, all of
-it in RAM or all of it on one GPU. Splits, the disk tier and the llama.cpp
+(*) Measured when a short clip was still encoded twice; about half is expected
+now. Turbo takes about 2.5 GB of GPU memory. On the CPU expect a long wait for long
+recordings, and consider a smaller model or a GPU. Through the server, with
+the model loaded on the V100, the 11 s clip comes back in 0.22 s with turbo
+and 0.15 s with whisper-small.
+
+A model is placed whole: `ai-engine place MODEL --set intent.json` or the web
+UI, all of it in RAM or all of it on one GPU. Splits, the disk tier and the llama.cpp
 backend are refused. `keep_alive` and unloading work as for other models. One
 request at a time is computed per model copy; others wait their turn, and a
 request whose client hangs up is stopped.
@@ -348,7 +350,9 @@ request whose client hangs up is stopped.
 - `chunking_strategy=auto` is accepted and changes nothing.
 - `/v1/audio/translations` (speech in any language to English text) takes
   `file`, `model`, `prompt`, `response_format`, `temperature` and `language`
-  (the language spoken).
+  (the language spoken). It needs a model trained to translate, which
+  large-v3-turbo is not: it answers in the language spoken, and its files
+  don't say so, so the server can't refuse.
 
 **Not supported.** These are refused with a 400 that names the field, as is any
 field not listed above:
@@ -404,6 +408,9 @@ and SHA-256. It reports what is missing, damaged, or extra.
 The API is `POST /api/aie/verify` with `{"model": ..., "repair": false,
 "quick": false}`; progress streams as for `/api/pull`, and the last line has
 the reports (`"stream": false` for just that).
+
+In the web UI, "Verify files" on a model's card does the same: it reports
+first, and offers a re-download button when there is something to download.
 
 ### A separate management address
 
