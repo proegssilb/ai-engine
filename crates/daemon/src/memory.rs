@@ -2,8 +2,9 @@
 //!
 //! Every 2 s the daemon reads /proc/meminfo (and each NUMA node's meminfo on
 //! multi-socket machines) and asks each worker what it holds, measured
-//! exactly per node: the RAM tier's weights, the KV cache and the compute
-//! scratch. Those are "ours" and drawn sharp. The daemon's own memory is not
+//! per node: the weights in RAM, the KV cache and the compute scratch. Those
+//! and the rest of each worker's own memory (/proc/<pid>/status) are "ours"
+//! and drawn sharp. The daemon's own memory is not
 //! the models', so it stays in "other", like every other process. The
 //! window keeps 60 s of samples and reports the latest value plus the min and
 //! max for each quantity; the UI draws the borders of the segments that are
@@ -13,6 +14,7 @@
 //!
 //! The daemon never touches CUDA; this is all /proc and /sys.
 
+use crate::usage::{Parts, read_proc};
 use crate::workers::Manager;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -65,12 +67,14 @@ pub fn parse_meminfo(text: &str) -> Meminfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ModelMem {
     model: String,
-    /// The RAM tier's weights, as measured on this node.
+    /// Weights in RAM (the RAM tier's included) on this node.
     weights: u64,
     /// KV cache on this node.
     kv: u64,
     /// Compute scratch on this node.
     scratch: u64,
+    /// The rest of the worker's own memory: allocator, runtime, buffers.
+    other: u64,
     disk_tier_bytes: u64,
     disk_resident: u64,
 }
@@ -78,7 +82,7 @@ struct ModelMem {
 impl ModelMem {
     /// Everything of the model that is its own memory (not page cache).
     fn ours(&self) -> u64 {
-        self.weights + self.kv + self.scratch
+        self.weights + self.kv + self.scratch + self.other
     }
 }
 
@@ -86,6 +90,7 @@ impl ModelMem {
 #[derive(Clone, Debug, Default)]
 struct Proc {
     model: String,
+    pid: Option<u32>,
     /// Disk-tier bytes and how much of them is in RAM (mincore over the
     /// disk tier's own byte ranges).
     disk: u64,
@@ -97,6 +102,8 @@ struct Proc {
     tier_by_node: BTreeMap<u32, u64>,
     kv_by_node: BTreeMap<u32, u64>,
     compute_by_node: BTreeMap<u32, u64>,
+    weights_by_node: BTreeMap<u32, u64>,
+    other_by_node: BTreeMap<u32, u64>,
 }
 
 fn node_map(h: &Value, key: &str) -> BTreeMap<u32, u64> {
@@ -131,8 +138,10 @@ struct Segments {
 impl BoxSample {
     fn segments(&self) -> Segments {
         let m = &self.mem;
-        let ours: u64 = self.models.iter().map(|x| x.ours()).sum();
         let cache = (m.cached + m.buffers).saturating_sub(m.shmem);
+        // the readings aren't of one instant: never draw past the total
+        let ours: u64 = self.models.iter().map(|x| x.ours()).sum();
+        let ours = ours.min(m.total.saturating_sub(m.free + cache + m.sreclaimable));
         let other = m
             .total
             .saturating_sub(ours + m.free + cache + m.sreclaimable);
@@ -196,6 +205,7 @@ impl Sampler {
             .await;
             let mut p = Proc {
                 model: w.name.clone(),
+                pid: w.pid().await,
                 ..Default::default()
             };
             if let Ok(Ok(r)) = st {
@@ -207,6 +217,8 @@ impl Sampler {
                 p.tier_by_node = node_map(&h, "ram_tier_by_node");
                 p.kv_by_node = node_map(&h, "kv_cache_by_node");
                 p.compute_by_node = node_map(&h, "compute_by_node");
+                p.weights_by_node = node_map(&h, "weights_by_node");
+                p.other_by_node = node_map(&h, "other_buffers_by_node");
             }
             procs.push(p);
         }
@@ -265,6 +277,7 @@ fn box_json<'a>(node: Option<u32>, boxes: impl Iterator<Item = &'a BoxSample> + 
                 "weights": stat(mine().map(|x| x.weights)),
                 "kv": stat(mine().map(|x| x.kv)),
                 "scratch": stat(mine().map(|x| x.scratch)),
+                "other": stat(mine().map(|x| x.other)),
                 "disk_tier_bytes": m.disk_tier_bytes,
                 "disk_tier_resident": stat(mine().map(|x| x.disk_resident)),
             })
@@ -314,13 +327,30 @@ fn read_sample(root: &Path, procs: &[Proc]) -> Sample {
     let mem = parse_meminfo(&read(root.join("proc/meminfo")));
     let models = procs
         .iter()
-        .map(|p| ModelMem {
-            model: p.model.clone(),
-            weights: sum(&p.tier_by_node),
-            kv: sum(&p.kv_by_node),
-            scratch: sum(&p.compute_by_node),
-            disk_tier_bytes: p.disk,
-            disk_resident: p.resident,
+        .map(|p| {
+            let named = Parts {
+                weights: sum(&p.tier_by_node) + sum(&p.weights_by_node),
+                context: sum(&p.kv_by_node),
+                compute: sum(&p.compute_by_node),
+            };
+            // ours is the worker's own memory as the kernel counts it, the
+            // same figure as in its usage
+            let (parts, other) = match p.pid.and_then(|pid| read_proc(root, pid)) {
+                Some(s) => {
+                    let parts = named.clamp(s.own());
+                    (parts, s.own() - parts.sum())
+                }
+                None => (named, sum(&p.other_by_node)),
+            };
+            ModelMem {
+                model: p.model.clone(),
+                weights: parts.weights,
+                kv: parts.context,
+                scratch: parts.compute,
+                other,
+                disk_tier_bytes: p.disk,
+                disk_resident: p.resident,
+            }
         })
         .collect();
     let system = BoxSample { mem, models };
@@ -357,9 +387,10 @@ fn read_sample(root: &Path, procs: &[Proc]) -> Sample {
                         let at = |m: &BTreeMap<u32, u64>| m.get(&n).copied().unwrap_or(0);
                         ModelMem {
                             model: p.model.clone(),
-                            weights: at(&p.tier_by_node),
+                            weights: at(&p.tier_by_node) + at(&p.weights_by_node),
                             kv: at(&p.kv_by_node),
                             scratch: at(&p.compute_by_node),
+                            other: at(&p.other_by_node),
                             disk_tier_bytes: (p.disk as f64 * share) as u64,
                             disk_resident: (p.resident as f64 * share) as u64,
                         }
@@ -405,6 +436,7 @@ mod tests {
                 weights: 150 * 1024,
                 kv: 30 * 1024,
                 scratch: 20 * 1024,
+                other: 0,
                 disk_tier_bytes: 0,
                 disk_resident: 0,
             }],
@@ -414,6 +446,24 @@ mod tests {
         assert_eq!(s.cache, 460 * 1024);
         assert_eq!(s.ours + s.free + s.other + s.slab + s.cache, 1000 * 1024);
         assert_eq!(b.edges()[3] + s.cache, 1000 * 1024);
+    }
+
+    #[test]
+    fn ours_is_the_process_s_own_memory() {
+        let d = std::env::temp_dir().join(format!("aie-mem-own-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("proc/7")).unwrap();
+        std::fs::write(d.join("proc/meminfo"), MEMINFO).unwrap();
+        std::fs::write(d.join("proc/7/status"), "RssAnon: 200 kB\nRssFile: 9 kB\n").unwrap();
+        let p = Proc {
+            pid: Some(7),
+            weights_by_node: [(0, 150 * 1024)].into(),
+            kv_by_node: [(0, 80 * 1024)].into(),
+            ..Default::default()
+        };
+        let m = read_sample(&d, &[p]).system.models.remove(0);
+        assert_eq!((m.weights, m.kv, m.other), (150 * 1024, 50 * 1024, 0));
+        assert_eq!(m.ours(), 200 * 1024);
+        std::fs::remove_dir_all(d).ok();
     }
 
     #[test]

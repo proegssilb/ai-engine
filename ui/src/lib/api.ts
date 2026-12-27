@@ -1,6 +1,6 @@
 // Typed access to the daemon: ollama-compatible /api and placement /api/aie.
 
-import type { Intent, Tier } from './pending'
+import type { Intent, Tier, Backend } from './pending'
 export type { Amount, Intent, Share, Tier } from './pending'
 
 export interface ModelTag {
@@ -13,7 +13,11 @@ export interface ModelTag {
 export interface Running {
   name: string
   size: number
+  /** bytes held on GPUs, all processes of this copy (usage.gpu) */
   size_vram: number
+  /** bytes of weights in the model's files (what `size` was before `usage`); older daemons omit it */
+  size_weights?: number
+  usage?: Usage
   context_length: number
   expires_at: string
 }
@@ -27,6 +31,41 @@ export interface Device {
   pci_bus_id?: string | null
   /** the PCI device's NUMA node; null/absent when the kernel doesn't say */
   numa_node?: number | null
+  /** what the device reports in use (older daemons: total - free) */
+  used?: number
+  /** of `used`: held by the loaded models */
+  used_by_models?: number
+  /** of `used`: everything else (other programs, the driver) */
+  used_by_others?: number
+  /** "estimated" when the driver didn't say */
+  source?: Source
+}
+
+export type Source = 'measured' | 'estimated'
+
+/** One device's (or host RAM's) share of a model copy's memory: weights + context + compute + other == bytes. */
+export interface UsageParts {
+  bytes: number
+  source: Source
+  weights: number
+  context: number
+  compute: number
+  /** CUDA context, allocator, graphs, runtime */
+  other: number
+  /** parts the engine can only guess at, reported within `other` */
+  in_other?: ('context' | 'compute')[]
+}
+
+/** What one loaded model copy holds, measured from outside its process. */
+export interface Usage {
+  /** sum over devices */
+  gpu: number
+  /** the process's own memory (mapped files not counted) */
+  ram: number
+  source: Source
+  /** named as the daemon numbers devices: CUDA0, ... */
+  devices: (UsageParts & { name: string })[]
+  host: UsageParts & { mapped_files?: number; swapped?: number }
 }
 
 /** Latest value plus the min and max over the daemon's 60 s window (bytes). */
@@ -52,6 +91,8 @@ export interface MemBox {
     weights: Spread
     kv: Spread
     scratch: Spread
+    /** the rest of our own memory: ours = weights + kv + scratch + other */
+    other?: Spread
     disk_tier_bytes: number
     disk_tier_resident: Spread
   }[]
@@ -101,7 +142,7 @@ export interface DiskInfo {
 
 export interface Machine {
   devices: Device[]
-  ram: { total: number; available: number }
+  ram: { total: number; available: number; used_by_models?: number; source?: Source }
   numa: { node: number; total: number; free: number; cpus: string }[]
   disk: DiskInfo
   disks: DiskInfo[]
@@ -113,6 +154,10 @@ export interface Machine {
 
 export interface MachineModel {
   model: string
+  /** which copy, when several are served side by side: one entry each */
+  copy?: number
+  /** absent from older daemons */
+  usage?: Usage | null
   bytes_by_tier: Record<string, number>
   /** subsystem label -> tier key (gpu0, ram, disk) -> bytes */
   planned?: Record<string, Record<string, number>>
@@ -143,8 +188,10 @@ export interface Placement {
   anatomy: {
     architecture: string
     supported: boolean
-    /** speech to text: one piece, in RAM or on one GPU */
+    /** a speech model: one piece, in RAM or on one GPU */
     speech?: boolean
+    /** what a speech model does: "speech to text" or "text to speech" */
+    task?: string | null
     layers: number
     moe: { experts: number; experts_used: number } | null
     /** KV cache shape; `layers` counts only layers with attention K/V */
@@ -166,6 +213,10 @@ export interface Placement {
   loaded: null | {
     description: string
     n_ctx: number
+    /** the engine running it (absent from an older daemon) */
+    backend?: Backend
+    /** why that one, when the engine chose (the placement names none) */
+    backend_reason?: string | null
     misplaced: number
     /** automatic placement: the plan is what the load check measured, so there's nothing to verify it against */
     plan_measured: boolean
@@ -240,7 +291,7 @@ export interface RamTier {
   fixes: string[]
 }
 
-/** One model's pending placement: an intent, or null for automatic (llama.cpp's own fit). */
+/** One model's pending placement: an intent, or null for automatic. */
 export interface Edit {
   model: string
   intent: Intent | null
@@ -255,12 +306,16 @@ export interface DeviceCheck {
   available: number
   need: number
   by_model: Record<string, number>
+  /** the CUDA context within each model's by_model figure */
+  runtime: Record<string, number>
   fits: boolean
 }
 
 export interface CheckResult {
   fits: boolean
   problems: string[]
+  /** fits, but may run short later */
+  warnings: string[]
   devices: DeviceCheck[]
   models: Record<string, { planned: Record<string, Record<string, number>>; need: Record<string, number> | null; error: string | null }>
 }

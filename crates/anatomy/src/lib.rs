@@ -254,7 +254,7 @@ impl Anatomy {
     /// The name of the one part of [`Anatomy::whole`].
     pub const WHOLE: &str = "model";
 
-    /// A model that is placed as one piece (speech to text): `bytes` of
+    /// A model that is placed as one piece (a speech model): `bytes` of
     /// weights, and no layers or cache the planner could tell apart.
     pub fn whole(architecture: &str, ty: GgmlType, bytes: u64) -> Anatomy {
         Anatomy {

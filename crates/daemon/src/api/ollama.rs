@@ -116,24 +116,35 @@ pub fn capabilities<'a>(templates: impl IntoIterator<Item = &'a str>) -> Vec<&'s
 
 /// Whether pictures can be sent to a model, as ollama's `vision` capability
 /// says. A loaded copy knows. Otherwise: it has a vision file, pictures are
-/// on, and its placement is one that takes them (the candle backend,
-/// batched). A vision file that turns out not to load is only known then.
+/// on, and it would load on the candle backend, batched. A vision file that
+/// turns out not to load is only known then, as is a model candle supports
+/// but has no room for.
 async fn sees(d: &crate::Daemon, res: &crate::Resolved) -> Result<bool, ApiError> {
     let loaded = d.workers.list().await;
     if let Some(w) = loaded.iter().find(|w| w.name == res.name) {
         return Ok(w.status.vision);
     }
-    Ok(res.vision.is_some() && takes_pictures(d, &res.name)?)
+    Ok(res.vision.is_some() && takes_pictures(d, &res.name, &res.path)?)
 }
 
 /// Whether a model with a vision file, loaded now, would take pictures:
-/// pictures are on, and its placement is one that takes them (the candle
-/// backend, batched).
-fn takes_pictures(d: &crate::Daemon, name: &str) -> Result<bool, ApiError> {
-    let candle = d
-        .saved_intent(name)?
-        .is_some_and(|i| i.backend == aie_plan::Backend::Candle);
-    Ok(d.cfg.max_image_tokens > 0 && d.cfg.max_batch > 0 && candle)
+/// pictures are on, and it would run on the candle backend, batched.
+fn takes_pictures(d: &crate::Daemon, name: &str, path: &std::path::Path) -> Result<bool, ApiError> {
+    use aie_plan::Backend;
+    if d.cfg.max_image_tokens == 0 || d.cfg.max_batch == 0 {
+        return Ok(false);
+    }
+    let saved = d.saved_intent(name)?;
+    Ok(match saved.as_ref().map(|i| i.backend) {
+        Some(Backend::Llama) => false,
+        Some(Backend::Candle) => true,
+        // what the worker goes by, short of whether it fits
+        Some(Backend::Auto) | None => {
+            saved.is_none_or(|i| i.expert_cache_bytes == 0)
+                && aie_gguf::open_shards(path, false)
+                    .is_ok_and(|s| aie_worker::chat_support(&s).is_ok())
+        }
+    })
 }
 
 /// Whether a pull gave a model a vision file it didn't have (`before`, the
@@ -425,12 +436,7 @@ pub async fn chat(
         if ka == Some(Duration::ZERO) {
             d.workers.unload(&res.name).await;
         } else {
-            drop(
-                d.workers
-                    .lease(&spec, ka)
-                    .await
-                    .map_err(ApiError::internal)?,
-            );
+            drop(d.workers.lease(&spec, ka).await.map_err(ApiError::load)?);
         }
         return Ok(Json(json!({ "model": res.name, "created_at": rfc3339(SystemTime::now()), "message": { "role": "assistant", "content": "" }, "done": true, "done_reason": if ka == Some(Duration::ZERO) { "unload" } else { "load" } })).into_response());
     }
@@ -647,6 +653,9 @@ pub struct ModelReq {
     stream: Option<bool>,
     /// Pull only: which store (disk) to put it in, by root path; default the first.
     store: Option<String>,
+    /// Pull only: a voices repo (`hf.co/OWNER/REPO`) whose voices to install
+    /// into the model.
+    voices: Option<String>,
 }
 
 pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, ApiError> {
@@ -660,7 +669,7 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
         .unwrap_or(SystemTime::UNIX_EPOCH);
     if let Some(bundle) = crate::speech::bundle(&res)? {
         let (details, params) = bundle_details(&res.path);
-        return Ok(Json(json!({
+        let mut shown = json!({
             "modelfile": "",
             "parameters": "",
             "template": "",
@@ -673,7 +682,12 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
             // models among them; not "completion": there is no chat
             "capabilities": ["audio"],
             "modified_at": rfc3339(modified),
-        })));
+        });
+        if bundle.speaks() {
+            shown["capabilities"] = json!(["speech"]);
+            shown["voices"] = json!(crate::speech::voices(&res)?);
+        }
+        return Ok(Json(shown));
     }
     let g =
         aie_gguf::Gguf::open_header(&res.path).map_err(|e| ApiError::internal(e.to_string()))?;
@@ -719,9 +733,38 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
     })))
 }
 
+/// The `voices` of a pull: a Hugging Face repo, without a tag.
+fn voices_repo(s: &str) -> Result<aie_store::HfRef, ApiError> {
+    match ModelRef::parse(s) {
+        Ok(ModelRef::Hf(r)) if r.tag.is_none() => Ok(r),
+        _ => Err(ApiError::bad_request(format!(
+            "voices: {s:?} isn't a Hugging Face repo (hf.co/OWNER/REPO, without a tag)"
+        ))),
+    }
+}
+
+/// The root of the store that has the model a pull of `target` with voices
+/// is for.
+fn holder(d: &crate::Daemon, target: &ModelRef) -> Option<String> {
+    let mut r = target.clone();
+    if let ModelRef::Hf(h) = &mut r {
+        h.tag.get_or_insert_with(|| aie_store::BUNDLE_TAG.into());
+    }
+    let root = d.stores.holder(&r).ok().flatten()?;
+    Some(root.to_str()?.to_string())
+}
+
 pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiError> {
     let target = ModelRef::parse(&r.model).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    if matches!(target, ModelRef::Local(_) | ModelRef::Added(_)) {
+    let voices = r
+        .voices
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .map(voices_repo)
+        .transpose()?;
+    // a model added from a folder can be given voices
+    let added = matches!(target, ModelRef::Added(_)) && voices.is_none();
+    if added || matches!(target, ModelRef::Local(_)) {
         return Err(ApiError::bad_request(
             "local files don't need pulling; serve one by its path, or add it to the store with `ai-engine add PATH`",
         ));
@@ -745,22 +788,20 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
         };
         // to see afterwards what the pull changed
         let before = d.stores.list().unwrap_or_default();
-        let result = match &target {
-            ModelRef::Hf(h) => {
-                d.stores
-                    .pick(store.as_deref())
-                    .expect("store checked before the pull started")
-                    .pull(&d.hub, h, &mut progress)
-                    .await
-            }
-            ModelRef::Oci(o) => {
-                d.stores
-                    .pick(store.as_deref())
-                    .expect("store checked before the pull started")
-                    .pull_oci(o, &mut progress)
-                    .await
-            }
-            ModelRef::Local(_) | ModelRef::Added(_) => unreachable!(),
+        // voices go to the store that has the model, unless one is named
+        let holder = match (&voices, store.as_deref()) {
+            (Some(_), None | Some("")) => holder(&d, &target),
+            _ => None,
+        };
+        let into = d
+            .stores
+            .pick(holder.as_deref().or(store.as_deref()))
+            .expect("store checked before the pull started");
+        let result = match (&target, &voices) {
+            (_, Some(v)) => into.pull_voices(&d.hub, &target, v, &mut progress).await,
+            (ModelRef::Hf(h), None) => into.pull(&d.hub, h, &mut progress).await,
+            (ModelRef::Oci(o), None) => into.pull_oci(o, &mut progress).await,
+            (ModelRef::Local(_) | ModelRef::Added(_), None) => unreachable!(),
         };
         let _ = match result {
             Ok(m) => {
@@ -769,7 +810,12 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
                 // a pull never cuts off a reply.
                 let name = &m.manifest.name;
                 let old = before.iter().find(|b| &b.manifest.name == name);
-                if new_vision(old, &m.manifest) && takes_pictures(&d, name).unwrap_or(false) {
+                // likewise for voices, which are read at load
+                let new_voices = old.is_some_and(|o| o.manifest.voices != m.manifest.voices);
+                if new_voices
+                    || (new_vision(old, &m.manifest)
+                        && takes_pictures(&d, name, &m.path).unwrap_or(false))
+                {
                     for w in d.workers.copies(name).await {
                         d.workers.unload_if_idle(&w).await;
                     }
@@ -1085,8 +1131,9 @@ pub async fn delete(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiE
 
 pub async fn ps(st: State) -> Json<Value> {
     let mut list = Vec::new();
-    for w in st.0.workers.list().await {
-        let vram = super::aie::gpu_bytes(&w);
+    let workers = st.0.workers.list().await;
+    let (usage, _) = st.0.workers.measure(&workers).await;
+    for (w, usage) in workers.into_iter().zip(usage) {
         // as /api/tags gives it
         let digest =
             st.0.resolve(&w.name)
@@ -1096,12 +1143,20 @@ pub async fn ps(st: State) -> Json<Value> {
         list.push(json!({
             "name": w.name,
             "model": w.name,
-            "size": w.status.weight_bytes,
-            "size_vram": vram,
+            // all the memory it holds; size - size_vram is in RAM
+            "size": usage.gpu + usage.ram,
+            "size_vram": usage.gpu,
+            // Not Ollama's: the weights' size in the files, and the breakdown
+            "size_weights": w.status.weight_bytes,
+            "usage": usage,
             "digest": digest,
             "details": details(&w.model_path),
             "expires_at": w.expires_at().map(rfc3339).unwrap_or_else(|| "9999-12-31T23:59:59Z".into()),
             "context_length": w.n_ctx,
+            // Not Ollama's: the engine, and why where the engine chose
+            "backend": w.status.backend,
+            "backend_reason": super::aie::reason(&w.status),
+            "kv_tokens": w.status.kv_tokens,
             // which copy, when the placement serves several (#17)
             "copy": w.copy,
             // Not Ollama's: requests running on this copy, how many it runs
@@ -1116,6 +1171,20 @@ pub async fn ps(st: State) -> Json<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn voices_name_a_hugging_face_repo() {
+        let repo = super::voices_repo("hf.co/o/r").map(|r| r.repo);
+        assert_eq!(repo.ok().as_deref(), Some("o/r"));
+        for bad in [
+            "hf.co/o/r:main",
+            "local/x",
+            "/tmp/voices",
+            "registry.ollama.ai/a/b",
+        ] {
+            assert!(super::voices_repo(bad).is_err(), "{bad}");
+        }
+    }
+
     use super::*;
     use aie_gguf::{GgmlType, Value as G};
 
@@ -1213,6 +1282,10 @@ mod tests {
         cfg.max_image_tokens = 0;
         assert!(!has(&crate::Daemon::new(cfg).unwrap()).await, "turned off");
         // llama.cpp takes none
+        intent.backend = aie_plan::Backend::Llama;
+        d.save_intent(&name, Some(&intent)).unwrap();
+        assert!(!has(&d).await);
+        // nothing saved, and a model candle can't run (no config in it)
         d.save_intent(&name, None).unwrap();
         assert!(!has(&d).await);
         std::fs::remove_dir_all(&dir).ok();
@@ -1382,6 +1455,7 @@ mod tests {
                 params: Default::default(),
                 format: Default::default(),
                 architecture: None,
+                voices: None,
                 vision: vision.map(|sha| aie_store::FileEntry {
                     path: "mmproj.gguf".into(),
                     sha256: sha.into(),

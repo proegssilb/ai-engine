@@ -1,10 +1,10 @@
-//! Speech to text: a safetensors bundle (`aie-speech`) and its `Transcribe`
-//! call.
+//! Speech models: a safetensors bundle (`aie-speech`) and its `Transcribe`
+//! (speech to text) or `Speak` (text to speech) call.
 //!
 //! The model is placed as one piece, in RAM or on one GPU. One request
-//! computes at a time; the others wait their turn, in the order their audio
+//! computes at a time; the others wait their turn, in the order they
 //! arrived. A client that hangs up stops its request between two decoder
-//! steps or encoder layers.
+//! steps, encoder layers or audio frames.
 
 use crate::embed::FailOnPanic;
 use crate::{
@@ -14,13 +14,17 @@ use crate::{
 use aie_anatomy::Anatomy;
 use aie_llama::fit::Measured;
 use aie_plan::{Amount, Backend, Intent, Plan, Tier};
-use aie_proto::worker::{self as pb, transcribe_event::Event, transcribe_request::Part};
-use aie_speech::{Device, Memory, Options, Segment, Task, Transcriber, Transcript};
+use aie_proto::worker::{
+    self as pb, speak_event, transcribe_event::Event, transcribe_request::Part,
+};
+use aie_speech::{
+    Device, Memory, Options, Segment, SpeakOptions, Speaker, Task, Transcriber, Transcript,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{Response, Status, Streaming};
@@ -34,16 +38,20 @@ pub const SAMPLE_RATE: u32 = 16_000;
 /// The families of safetensors bundles a worker runs. Which one a model is
 /// comes from its `config.json` (`model_type`), never from its name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
 pub enum Bundle {
     /// Speech to text.
+    #[serde(rename = "whisper")]
     Whisper,
+    /// Text to speech.
+    #[serde(rename = "gradium_phonon_tts")]
+    Phonon,
 }
 
 impl Bundle {
     pub fn from_model_type(model_type: &str) -> Option<Bundle> {
         match model_type {
             "whisper" => Some(Bundle::Whisper),
+            "gradium_phonon_tts" => Some(Bundle::Phonon),
             _ => None,
         }
     }
@@ -51,6 +59,20 @@ impl Bundle {
     pub fn model_type(self) -> &'static str {
         match self {
             Bundle::Whisper => "whisper",
+            Bundle::Phonon => "gradium_phonon_tts",
+        }
+    }
+
+    /// Text to speech, rather than speech to text.
+    pub fn speaks(self) -> bool {
+        matches!(self, Bundle::Phonon)
+    }
+
+    /// What its models do, for people.
+    pub fn task(self) -> &'static str {
+        match self.speaks() {
+            true => "text to speech",
+            false => "speech to text",
         }
     }
 }
@@ -58,11 +80,10 @@ impl Bundle {
 /// Where a saved placement puts a speech model: all of it in RAM or on one
 /// GPU. Anything else is refused, with what to change.
 pub fn placement_tier(intent: &Intent) -> Result<Tier, String> {
-    const HOW: &str = "a speech-to-text model is placed as one piece: put all of it in RAM or on \
-                       one GPU";
-    if intent.backend != Backend::Candle {
+    const HOW: &str = "a speech model is placed as one piece: put all of it in RAM or on one GPU";
+    if intent.backend == Backend::Llama {
         return Err(
-            "speech-to-text models run on the candle engine: set \"backend\": \"candle\" in this \
+            "speech models run on the candle engine: set \"backend\": \"candle\" in this \
              model's placement"
                 .into(),
         );
@@ -124,19 +145,31 @@ pub fn plan(tier: Tier, host_node: Option<u32>) -> Plan {
 }
 
 /// What the model in `dir` takes on a GPU or in RAM.
-pub fn memory(dir: &Path, on_gpu: bool) -> Result<Memory, String> {
-    Transcriber::memory(dir, on_gpu).map_err(|e| e.to_string())
+pub fn memory(dir: &Path, bundle: Bundle, on_gpu: bool) -> Result<Memory, String> {
+    match bundle {
+        Bundle::Whisper => Transcriber::memory(dir, on_gpu),
+        Bundle::Phonon => Speaker::memory(dir, on_gpu),
+    }
+    .map_err(|e| e.to_string())
+}
+
+/// The type a model's weights have where it runs.
+fn precision(bundle: Bundle, on_gpu: bool) -> aie_gguf::GgmlType {
+    match (bundle, on_gpu) {
+        (Bundle::Whisper, true) => aie_gguf::GgmlType::F16,
+        _ => aie_gguf::GgmlType::F32,
+    }
 }
 
 /// The model as the placement views see it: one piece, of the size it has
-/// where it is (F16 on a GPU, F32 in RAM).
+/// where it is.
 pub fn anatomy(dir: &Path, bundle: Bundle, on_gpu: bool) -> Result<Anatomy, String> {
-    let ty = match on_gpu {
-        true => aie_gguf::GgmlType::F16,
-        false => aie_gguf::GgmlType::F32,
-    };
-    let bytes = memory(dir, on_gpu)?.weights_bytes;
-    Ok(Anatomy::whole(bundle.model_type(), ty, bytes))
+    let bytes = memory(dir, bundle, on_gpu)?.weights_bytes;
+    Ok(Anatomy::whole(
+        bundle.model_type(),
+        precision(bundle, on_gpu),
+        bytes,
+    ))
 }
 
 /// What a load and a dry run start from.
@@ -148,9 +181,9 @@ struct Prepared {
     choice: numa::Choice,
 }
 
-fn prepare(cfg: &Config) -> Result<Prepared, String> {
+fn prepare(cfg: &Config, bundle: Bundle) -> Result<Prepared, String> {
     let Placement::Intent { intent } = &cfg.placement else {
-        return Err("a speech-to-text model needs a placement written as an intent".into());
+        return Err("a speech model needs a placement written as an intent".into());
     };
     let tier = usable_tier(intent)?;
     if let Tier::Gpu(n) = tier {
@@ -159,7 +192,7 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
             return Err(format!("there is no GPU {n}: this machine has {count}"));
         }
     }
-    let memory = memory(&cfg.model, matches!(tier, Tier::Gpu(_)))?;
+    let memory = memory(&cfg.model, bundle, matches!(tier, Tier::Gpu(_)))?;
     // weights and working memory; the audio of a request comes on top
     let need = memory.weights_bytes + memory.working_bytes;
     // the GPUs aren't listed here: that opens CUDA on every one of them, and
@@ -178,6 +211,9 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
         model: 0,
         context: 0,
         compute: 0,
+        context_estimated: false,
+        compute_estimated: false,
+        soft: 0,
     };
     match tier {
         Tier::Gpu(n) => {
@@ -196,6 +232,11 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
                 model: memory.weights_bytes,
                 context: 0,
                 compute: memory.working_bytes,
+                context_estimated: false,
+                // working memory comes and goes with each request
+                compute_estimated: true,
+                // `prepare` refuses on it, so the daemon does too
+                soft: 0,
             });
         }
         Tier::Ram | Tier::Disk => {
@@ -209,7 +250,7 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
     }
     let topo = numa::Topology::read(Path::new("/"));
     let plan = plan(tier, intent.host_node);
-    let choice = candle_backend::choose_node(&topo, &plan)?;
+    let choice = candle_backend::choose_node(&topo, &plan, aie_candle::gpu::pci_address)?;
     Ok(Prepared {
         plan,
         tier,
@@ -227,17 +268,19 @@ fn too_big(need: u64, on: &str, free: u64) -> String {
     )
 }
 
-pub(crate) fn dry_run(cfg: &Config) -> Result<DryRun, String> {
-    let p = prepare(cfg)?;
+pub(crate) fn dry_run(cfg: &Config, bundle: Bundle) -> Result<DryRun, String> {
+    let p = prepare(cfg, bundle)?;
     Ok(DryRun {
         plan: p.plan,
         measured: p.rows,
+        backend: Backend::Candle,
+        backend_reason: None,
     })
 }
 
 /// Load the model. Blocking; run before serving.
 pub(crate) fn load(cfg: &Config, bundle: Bundle) -> Result<Loaded, String> {
-    let p = prepare(cfg)?;
+    let p = prepare(cfg, bundle)?;
     let topo = numa::Topology::read(Path::new("/"));
     let host = numa::apply_affinity(&topo, &p.choice)?;
     let threads = candle_backend::threads_for(cfg);
@@ -247,8 +290,12 @@ pub(crate) fn load(cfg: &Config, bundle: Bundle) -> Result<Loaded, String> {
     };
     let t0 = Instant::now();
     let model = match bundle {
-        Bundle::Whisper => Transcriber::load(&cfg.model, &device).map_err(|e| e.to_string())?,
-    };
+        Bundle::Whisper => {
+            Transcriber::load(&cfg.model, &device).map(|m| Model::Whisper(Box::new(m)))
+        }
+        Bundle::Phonon => Speaker::load(&cfg.model, &device).map(|m| Model::Phonon(Box::new(m))),
+    }
+    .map_err(|e| e.to_string())?;
     let load_ms = t0.elapsed().as_millis() as u64;
     let model_files: Vec<PathBuf> = std::fs::read_dir(&cfg.model)
         .map_err(|e| format!("{}: {e}", cfg.model.display()))?
@@ -256,13 +303,26 @@ pub(crate) fn load(cfg: &Config, bundle: Bundle) -> Result<Loaded, String> {
         .filter(|p| p.extension().is_some_and(|x| x == "safetensors"))
         .collect();
     let json = |v: &dyn erased::Json| v.json();
-    let precision = match p.tier {
-        Tier::Gpu(_) => "F16",
-        Tier::Ram | Tier::Disk => "F32",
+    let precision = precision(bundle, matches!(p.tier, Tier::Gpu(_))).to_string();
+    // the working memory is a guess, so it isn't named
+    let host_alloc = numa::HostAlloc {
+        weights: p
+            .rows
+            .iter()
+            .filter(|r| r.kind == "host")
+            .map(|r| r.model)
+            .sum(),
+        ..Default::default()
     };
+    let report = numa::report(&topo, &host, threads as i32, &model_files, host_alloc);
     let status = pb::StatusReply {
         model_path: cfg.model.display().to_string(),
-        description: format!("{} speech to text, {precision}", bundle.model_type()),
+        description: format!(
+            "{} {}, {}",
+            bundle.model_type(),
+            bundle.task(),
+            precision.to_uppercase()
+        ),
         weight_bytes: p.memory.weights_bytes,
         placement_json: serde_json::json!({
             "weights": { Anatomy::WHOLE: aie_llama::verify::Where::Tier(p.tier) }
@@ -271,6 +331,8 @@ pub(crate) fn load(cfg: &Config, bundle: Bundle) -> Result<Loaded, String> {
         load_ms,
         plan_json: json(&p.plan)?,
         memory_json: json(&p.rows)?,
+        // the daemon reads the host parts of a copy's usage from here
+        host_json: json(&report)?,
         // the whole model is where the plan says, or the load failed
         plan_measured: true,
         ..Default::default()
@@ -294,7 +356,7 @@ pub(crate) fn load(cfg: &Config, bundle: Bundle) -> Result<Loaded, String> {
         host,
         topo,
         threads: threads as i32,
-        host_alloc: Default::default(),
+        host_alloc,
     })
 }
 
@@ -311,12 +373,18 @@ mod erased {
     }
 }
 
-/// A loaded speech model.
+/// A loaded speech model of one [`Bundle`].
+pub(crate) enum Model {
+    Whisper(Box<Transcriber>),
+    Phonon(Box<Speaker>),
+}
+
+/// A loaded speech model, as it is served.
 pub(crate) struct Speech {
-    model: Transcriber,
+    model: Model,
     /// The model's name, for errors.
     pub(crate) name: String,
-    /// Whose audio is computed now; the others wait in order.
+    /// Whose request is computed now; the others wait in order.
     pub(crate) turn: Arc<Semaphore>,
     /// A kernel panicked: nothing more can be computed in this process.
     failed: AtomicBool,
@@ -326,10 +394,17 @@ impl Speech {
     fn check_alive(&self) -> Result<(), Status> {
         if self.failed.load(Ordering::SeqCst) {
             return Err(Status::internal(format!(
-                "an earlier transcription panicked{RESTARTS}"
+                "an earlier speech request panicked{RESTARTS}"
             )));
         }
         Ok(())
+    }
+
+    pub(crate) fn bundle(&self) -> Bundle {
+        match &self.model {
+            Model::Whisper(_) => Bundle::Whisper,
+            Model::Phonon(_) => Bundle::Phonon,
+        }
     }
 }
 
@@ -435,27 +510,49 @@ fn done(t: Transcript) -> pb::TranscriptDone {
 }
 
 /// Events are never waited for: a client that reads slowly must not keep
-/// the model from the next one.
+/// the model from the next one. A request's queue is bounded by what one
+/// request can produce (a transcript; or at most
+/// `aie_speech::MAX_AUDIO_SECONDS` of audio).
 pub(crate) type Events = UnboundedReceiverStream<Result<pb::TranscribeEvent, Status>>;
+
+/// Sends a `Speak` call's events.
+pub(crate) type SpeakEvents = UnboundedReceiverStream<Result<pb::SpeakEvent, Status>>;
+
+/// The speech model of `loaded`, ready for a request only `wanted` models
+/// take.
+fn speech_model(loaded: &Loaded, wanted: Bundle) -> Result<Arc<Speech>, Status> {
+    let Kind::Speech(speech) = &loaded.kind else {
+        return Err(Status::invalid_argument(format!(
+            "this model isn't a {} model",
+            wanted.task()
+        )));
+    };
+    speech.check_alive()?;
+    if speech.bundle() != wanted {
+        return Err(Status::invalid_argument(format!(
+            "{} is a {} model, not a {} one",
+            speech.name,
+            speech.bundle().task(),
+            wanted.task()
+        )));
+    }
+    Ok(speech.clone())
+}
 
 /// Serve one `Transcribe` request.
 pub(crate) async fn transcribe(
     loaded: &Arc<Loaded>,
     parts: Streaming<pb::TranscribeRequest>,
 ) -> Result<Response<Events>, Status> {
-    let Kind::Speech(speech) = &loaded.kind else {
-        return Err(Status::invalid_argument(
-            "this model isn't a speech-to-text model",
-        ));
-    };
-    let speech = speech.clone();
-    speech.check_alive()?;
+    let speech = speech_model(loaded, Bundle::Whisper)?;
     // counted from now, so that an exit waits for it
     let counted = InFlight::new(loaded);
     let (request, samples) = receive(parts).await?;
     let options = options(request);
     // what the model can't do is the call's own error, before any stream
-    speech.model.check(&options).map_err(status)?;
+    if let Model::Whisper(model) = &speech.model {
+        model.check(&options).map_err(status)?;
+    }
     let (tx, rx) = mpsc::unbounded_channel();
     let loaded = loaded.clone();
     tokio::spawn(async move {
@@ -465,22 +562,51 @@ pub(crate) async fn transcribe(
     Ok(Response::new(UnboundedReceiverStream::new(rx)))
 }
 
-async fn run(
-    loaded: Arc<Loaded>,
-    speech: Arc<Speech>,
-    samples: Vec<f32>,
-    options: Options,
-    tx: mpsc::UnboundedSender<Result<pb::TranscribeEvent, Status>>,
-) {
+/// Serve one `Speak` request.
+pub(crate) async fn speak(
+    loaded: &Arc<Loaded>,
+    request: pb::SpeakRequest,
+) -> Result<Response<SpeakEvents>, Status> {
+    let speech = speech_model(loaded, Bundle::Phonon)?;
+    let counted = InFlight::new(loaded);
+    let options = SpeakOptions {
+        voice: Some(request.voice),
+        // every request samples anew, as ollama and OpenAI do
+        seed: std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), ()),
+    };
+    let text = request.text;
+    if let Model::Phonon(model) = &speech.model {
+        model.check(&text, &options).map_err(status)?;
+    }
+    let (tx, rx) = mpsc::unbounded_channel();
+    let loaded = loaded.clone();
+    tokio::spawn(async move {
+        let _counted = counted;
+        run_speak(loaded, speech, text, options, tx).await;
+    });
+    Ok(Response::new(UnboundedReceiverStream::new(rx)))
+}
+
+type Sender<E> = mpsc::UnboundedSender<Result<E, Status>>;
+
+/// Run `work` when this request's turn comes, off the async threads, and say
+/// what it made and how long it took. `None`: the client has gone. A panic
+/// ends the worker.
+async fn in_turn<E: Send + 'static, T: Send + 'static>(
+    loaded: &Arc<Loaded>,
+    speech: &Arc<Speech>,
+    tx: &Sender<E>,
+    what: &str,
+    work: impl FnOnce(&Model, &Sender<E>) -> aie_speech::Result<T> + Send + 'static,
+) -> Option<Result<(T, Duration), Status>> {
     // tokio's semaphore is fair
     let permit = tokio::select! {
         permit = speech.turn.clone().acquire_owned() => permit,
-        _ = tx.closed() => return,
+        _ = tx.closed() => return None,
     };
-    let Ok(permit) = permit else { return };
+    let permit = permit.ok()?;
     if let Err(status) = speech.check_alive() {
-        let _ = tx.send(Err(status));
-        return;
+        return Some(Err(status));
     }
     let (this, client) = (speech.clone(), tx.clone());
     let result = tokio::task::spawn_blocking(move || {
@@ -489,40 +615,109 @@ async fn run(
         // dropped before the permit: the next in line sees it
         let _fail = FailOnPanic(&this.failed);
         let t0 = Instant::now();
-        let out = this
-            .model
-            .transcribe(&samples, &options, &|| client.is_closed(), &mut |s| {
-                let _ = client.send(Ok(segment(s)));
-            });
+        let out = work(&this.model, &client);
         (out, t0.elapsed())
     })
     .await;
-    let last = match result {
-        Ok((Ok(t), took)) => {
-            // no response format has room to say so: the log does (no text)
-            for w in &t.dropped_windows {
-                eprintln!(
-                    "warning: {}: left {:.1}-{:.1} s of a recording out of its transcript: \
-                     no decoding of it was usable",
-                    speech.name, w.start, w.end
-                );
-            }
+    match result {
+        Ok((Ok(made), took)) => {
             let mut s = loaded.stats.lock().unwrap_or_else(|e| e.into_inner());
             s.requests += 1;
             s.decode_ns += took.as_nanos() as u64;
-            Ok(pb::TranscribeEvent {
-                event: Some(Event::Done(done(t))),
-            })
+            Some(Ok((made, took)))
         }
         // the client has gone
-        Ok((Err(aie_speech::Error::Cancelled), _)) => return,
-        Ok((Err(e), _)) => Err(status(e)),
+        Ok((Err(aie_speech::Error::Cancelled), _)) => None,
+        Ok((Err(e), _)) => Some(Err(status(e))),
         Err(e) => {
             // a panic in a kernel can leave candle unusable
-            exit_soon(&loaded, &format!("transcription panicked: {e}"));
-            Err(Status::internal(format!("transcription panicked: {e}")))
+            exit_soon(loaded, &format!("{what} panicked: {e}"));
+            Some(Err(Status::internal(format!("{what} panicked: {e}"))))
         }
+    }
+}
+
+/// A request whose model is of the other family: [`speech_model`] refuses it.
+fn wrong_family() -> aie_speech::Error {
+    aie_speech::Error::Model("not this family of speech model".into())
+}
+
+async fn run(
+    loaded: Arc<Loaded>,
+    speech: Arc<Speech>,
+    samples: Vec<f32>,
+    options: Options,
+    tx: Sender<pb::TranscribeEvent>,
+) {
+    let done_work = in_turn(&loaded, &speech, &tx, "transcription", move |model, tx| {
+        let Model::Whisper(model) = model else {
+            return Err(wrong_family());
+        };
+        model.transcribe(&samples, &options, &|| tx.is_closed(), &mut |s| {
+            let _ = tx.send(Ok(segment(s)));
+        })
+    });
+    let Some(result) = done_work.await else {
+        return;
     };
+    let last = result.map(|(t, _)| {
+        // no response format has room to say so: the log does (no text)
+        for w in &t.dropped_windows {
+            eprintln!(
+                "warning: {}: left {:.1}-{:.1} s of a recording out of its transcript: \
+                 no decoding of it was usable",
+                speech.name, w.start, w.end
+            );
+        }
+        pb::TranscribeEvent {
+            event: Some(Event::Done(done(t))),
+        }
+    });
+    let _ = tx.send(last);
+}
+
+async fn run_speak(
+    loaded: Arc<Loaded>,
+    speech: Arc<Speech>,
+    text: String,
+    options: SpeakOptions,
+    tx: Sender<pb::SpeakEvent>,
+) {
+    let done_work = in_turn(&loaded, &speech, &tx, "speech", move |model, tx| {
+        let Model::Phonon(model) = model else {
+            return Err(wrong_family());
+        };
+        let sample_rate = model.sample_rate();
+        model.speak(&text, &options, &|| tx.is_closed(), &mut |samples| {
+            let audio = pb::SpeechAudio {
+                sample_rate,
+                samples: samples.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            };
+            let _ = tx.send(Ok(pb::SpeakEvent {
+                event: Some(speak_event::Event::Audio(audio)),
+            }));
+        })
+    });
+    let Some(result) = done_work.await else {
+        return;
+    };
+    let last = result.map(|(spoken, _)| {
+        if spoken.capped > 0 {
+            eprintln!(
+                "warning: {}: {} of {} parts of a text reached the length cap before the model \
+                 ended them: their audio may be cut off, or run on",
+                speech.name, spoken.capped, spoken.chunks
+            );
+        }
+        pb::SpeakEvent {
+            event: Some(speak_event::Event::Done(pb::SpeakDone {
+                input_tokens: spoken.input_tokens as u64,
+                output_frames: spoken.frames as u64,
+                chunks: spoken.chunks as u32,
+                capped: spoken.capped as u32,
+            })),
+        }
+    });
     let _ = tx.send(last);
 }
 
@@ -563,7 +758,11 @@ mod tests {
         i.layers = vec![Share::new(Tier::Ram, Amount::Fraction(0.5))];
         let e = placement_tier(&i).unwrap_err();
         assert!(e.contains("unplaced"), "{e}");
-        let e = placement_tier(&Intent::all_on(Tier::Ram, 0)).unwrap_err();
+        // no engine named is candle; llama.cpp has no speech models
+        assert!(placement_tier(&Intent::all_on(Tier::Ram, 0)).is_ok());
+        let mut llama = candle(Tier::Ram);
+        llama.backend = Backend::Llama;
+        let e = placement_tier(&llama).unwrap_err();
         assert!(e.contains("candle"), "{e}");
     }
 

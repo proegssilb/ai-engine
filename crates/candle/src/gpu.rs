@@ -54,6 +54,51 @@ pub fn mem_info(ordinal: usize) -> Option<(u64, u64)> {
     }
 }
 
+/// What a placement is chosen by, about one GPU.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gpu {
+    /// As [`mem_info`] reports it, so with a context open on the GPU.
+    pub free: u64,
+    pub total: u64,
+    /// As [`pci_address`] writes it.
+    pub pci_address: Option<String>,
+    /// [`aie_kernels::flash_attention_device`].
+    pub flash_attention: bool,
+}
+
+/// [`mem_info`] and [`pci_address`] of CUDA device `ordinal` from one context,
+/// released again before this returns: a GPU that a layout then leaves unused
+/// keeps none of this process's memory.
+pub fn probe(ordinal: usize) -> Option<Gpu> {
+    #[cfg(feature = "cuda")]
+    {
+        let device = candle_core::Device::new_cuda(ordinal).ok()?;
+        let stream = device.as_cuda_device().ok()?.cuda_stream();
+        let ctx = stream.context();
+        let (free, total) = ctx.mem_get_info().ok()?;
+        Some(Gpu {
+            free: free as u64,
+            total: total as u64,
+            pci_address: pci_of(ctx),
+            flash_attention: aie_kernels::flash_attention_device(&device),
+        })
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = ordinal;
+        None
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn pci_of(ctx: &candle_core::cuda_backend::cudarc::driver::CudaContext) -> Option<String> {
+    use candle_core::cuda_backend::cudarc::driver::sys::CUdevice_attribute;
+    let domain = ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID);
+    let bus = ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_PCI_BUS_ID);
+    let device = ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID);
+    Some(format_pci(domain.ok()?, bus.ok()?, device.ok()?))
+}
+
 /// The PCI address of CUDA device `ordinal`, as Linux names it in sysfs
 /// (`0000:c1:00.0`); `None` without the `cuda` feature, or when there is no
 /// such device. It opens a context on the GPU, like [`mem_info`] but with no
@@ -61,12 +106,8 @@ pub fn mem_info(ordinal: usize) -> Option<(u64, u64)> {
 pub fn pci_address(ordinal: usize) -> Option<String> {
     #[cfg(feature = "cuda")]
     {
-        use candle_core::cuda_backend::cudarc::driver::{CudaContext, sys::CUdevice_attribute};
-        let ctx = CudaContext::new(ordinal).ok()?;
-        let domain = ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID);
-        let bus = ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_PCI_BUS_ID);
-        let device = ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID);
-        Some(format_pci(domain.ok()?, bus.ok()?, device.ok()?))
+        use candle_core::cuda_backend::cudarc::driver::CudaContext;
+        pci_of(&*CudaContext::new(ordinal).ok()?)
     }
     #[cfg(not(feature = "cuda"))]
     {

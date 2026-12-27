@@ -66,7 +66,8 @@ pub mod qwen4;
 mod routing;
 
 pub use attention::{
-    decode_attention, decode_attention_supported, decode_attention_takes, prefill_attention,
+    decode_attention, decode_attention_supported, decode_attention_takes, flash_attention_device,
+    prefill_attention, prefill_attention_shape,
 };
 pub use moe::{moe_ffn, moe_prefill, moe_prefill_mmq};
 pub use routing::{Routing, set_reference_nudge, topk_softmax};

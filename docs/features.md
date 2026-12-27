@@ -39,7 +39,7 @@ Draft: stages marked **?** are open questions, not decisions.
 | Push models to an OCI registry | v1 |
 | Search Hugging Face, ranked by what fits this machine | v1 **?** |
 | Import from ollama's model store | v1 **?** |
-| Safetensors model folders ("bundles") for the families the engine runs itself, Whisper only so far: `pull` of such a repo, or `add DIR` | v1 |
+| Safetensors model folders ("bundles") for the families the engine runs itself, Whisper and Phonon so far: `pull` of such a repo, or `add DIR` | v1 |
 | Other non-GGUF models (safetensors) via another backend | v2 |
 
 ## 3. Serving
@@ -58,7 +58,7 @@ Draft: stages marked **?** are open questions, not decisions.
 | Embeddings: Ollama `/api/embed` and `/api/embeddings`, OpenAI `/v1/embeddings`, on the candle backend. Text only, causal models with last-token pooling (Qwen3-Embedding style); no BERT-family models, EmbeddingGemma, rerankers, or image and audio embeddings (#54) | v1 |
 | Listens on localhost by default; the listen address is an ordinary setting. Optional second address for the web UI and model management (`management_listen`, `AIE_MANAGEMENT_HOST`): set, the main address serves only inference and model listing (for a gateway), and the management address serves everything; unset, everything is on one address. Optional API keys (`api_keys`, `AIE_API_KEY`): once one is set, the endpoints that pull, add or delete models or change placements need `Authorization: Bearer <key>` (the CLI sends `AIE_API_KEY`), and without one ollama's `keep_alive` can't unload or pin models. Access control for inference belongs in a gateway in front (as with vLLM, TGI and ollama deployments) | MVP |
 | API keys for inference too, several users with their own keys | later, if users ask |
-| Text-to-speech (the mockup's Kokoro) | v2 **?** |
+| Text-to-speech: Gradium Phonon (English) on candle, OpenAI `/v1/audio/speech` (streamed `mp3`, `opus`, `flac`, `wav`, `pcm`, or `sse`) and `/v1/audio/voices`. No speed or style control, no voice cloning (the mockup showed Kokoro) | v1 |
 | Image input for models with a vision file (`mmproj`), candle backend: Ollama, OpenAI and Anthropic forms, images sent in the request (nothing is fetched) (#62) | v1 |
 
 ## 4. Placement (the differentiator)
@@ -87,6 +87,7 @@ Draft: stages marked **?** are open questions, not decisions.
 |---|---|
 | Per model: tokens/s (prompt and generation), requests, memory per device | MVP |
 | Per device: memory used by which model and subsystem | MVP |
+| Memory use measured from outside the worker (NVML, `/proc`), per model copy and device; estimates are marked | MVP |
 | How much of the disk tier is actually in RAM right now | MVP |
 | Expert cache hit rate | v1 |
 | Prometheus metrics | v1 |

@@ -9,6 +9,7 @@ pub mod embeddings;
 pub mod images;
 pub mod ollama;
 pub mod openai;
+pub mod speak;
 pub mod ui;
 mod unsupported;
 
@@ -96,6 +97,12 @@ fn inference_routes() -> Router<Arc<Daemon>> {
                 .route("/v1/audio/translations", post(audio::translations))
                 .layer(DefaultBodyLimit::max(crate::speech::MAX_UPLOAD + (1 << 20))),
         )
+        .merge(
+            Router::new()
+                .route("/v1/audio/speech", post(speak::speech))
+                .layer(DefaultBodyLimit::max(speak::MAX_BODY)),
+        )
+        .route("/v1/audio/voices", get(speak::voices))
 }
 
 /// Changing what the server holds and where, machine stats, and the web
@@ -736,7 +743,8 @@ mod tests {
         let path = model(&home, "m.gguf", Some(3));
         let r = d.resolve(&path).unwrap();
         let spec = d.load_spec(&r, Some(100)).unwrap();
-        assert_eq!(spec.backend(), Backend::Candle);
+        // the worker chooses candle for an embedding model, and says why
+        assert_eq!(spec.backend(), Backend::Auto);
         let Placement::Intent { intent } = spec.placement else {
             panic!("not an intent")
         };
@@ -773,8 +781,9 @@ mod tests {
             );
             assert!(got.subsystems.contains_key(&Subsystem::RoutedExperts));
         }
-        // a saved placement keeps everything but its backend
-        let saved = Intent::all_on(Tier::Disk, 200);
+        // a saved placement that asks for llama.cpp is moved to candle
+        let mut saved = Intent::all_on(Tier::Disk, 200);
+        saved.backend = Backend::Llama;
         d.save_intent(&r.name, Some(&saved)).unwrap();
         let spec = d.load_spec(&r, None).unwrap();
         assert_eq!((spec.backend(), spec.n_ctx), (Backend::Candle, 200));
@@ -782,6 +791,9 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         model(&home, "m.gguf", None);
         assert_eq!(d.load_spec(&r, None).unwrap().backend(), Backend::Llama);
+        d.save_intent(&r.name, Some(&Intent::all_on(Tier::Ram, 200)))
+            .unwrap();
+        assert_eq!(d.load_spec(&r, None).unwrap().backend(), Backend::Auto);
         d.save_intent(&r.name, None).unwrap();
         let spec = d.load_spec(&r, None).unwrap();
         assert!(matches!(spec.placement, Placement::Auto { .. }));

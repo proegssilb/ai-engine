@@ -10,16 +10,27 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ## [0.2.0] - unreleased
 
-This release adds a second backend, candle, written in Rust beside llama.cpp:
-it batches requests, streams experts from disk, and takes images. The server
-also gains the Anthropic Messages API, structured output, embeddings and
-speech to text.
+This release adds a second backend, candle, written in Rust beside llama.cpp,
+and makes it the default for the chat models it supports. It batches requests,
+streams experts from disk, and takes images. The server also gains the
+Anthropic Messages API, structured output, embeddings, speech to text and text
+to speech, and reports the memory each model really holds.
 
 ### Upgrading from 0.1.0
 
 - Saved placements, `config.toml` and installed models keep working. Chat
-  models stay on llama.cpp unless their placement says `"backend": "candle"`.
-  Embedding and Whisper models always use candle.
+  models of architecture `qwen3`, `qwen3moe`, `qwen4exp`, `llama` and `gemma3`
+  move to candle, saved placements included, where candle can run them as
+  placed. Some get slower, small dense models and CPU-only runs most; the
+  first entry under Changed has the figures. To keep one on llama.cpp, save
+  its placement with `"backend": "llama"`. Embedding and speech models always
+  use candle.
+- candle keeps room for up to 4 contexts (`n_ctx`), llama.cpp for one, so a
+  model that moves can hold more GPU memory. `max_batch = 1` in `config.toml`
+  keeps it to one.
+- `/api/ps` `size` is now all the memory a model holds, not the size of its
+  weights (now `size_weights`).
+- A candle model that can't fit is refused with HTTP 507.
 - Some things that 0.1.0 accepted and silently ignored now get a 400. On a
   model running on llama.cpp:
   - structured output (ollama `format`, OpenAI `response_format` other than
@@ -44,8 +55,8 @@ speech to text.
 
 ### Added
 
-- A second backend, candle, chosen per model with `"backend": "candle"` in a
-  saved intent (llama.cpp stays the default). It runs `qwen3`, `qwen3moe`,
+- A second backend, candle, the default for the chat models it supports (see
+  Changed). It runs `qwen3`, `qwen3moe`,
   `qwen4exp` (Qwen 4), `llama` and `gemma3` GGUFs, split files included, on
   the CPU or, built with the `cuda` feature, on NVIDIA GPUs (tested on a
   V100). A model in RAM takes no GPU memory, and on a machine with several CPU
@@ -70,9 +81,8 @@ speech to text.
   and the cache's hit rate and bytes streamed beside the RAM bar.
 - Continuous batching on candle: `max_batch` (config file or `AIE_MAX_BATCH`,
   default 4, at most 256) requests run together in one engine, sharing a KV
-  pool of `kv_tokens` (`AIE_KV_TOKENS`, default `n_ctx * max_batch`), which
-  is 4x `n_ctx` by default: set `max_batch = 1` to keep memory for one
-  request. `ps` and `/api/aie/stats` show `active` and `max_batch` next to
+  pool of `kv_tokens` (`AIE_KV_TOKENS`, default `n_ctx * max_batch`, or less
+  where needed to fit). Set `max_batch = 1` to keep memory for one request. `ps` and `/api/aie/stats` show `active` and `max_batch` next to
   `queued`; a worker's status reports its batch and KV block use.
   `AIE_MAX_BATCH=0` keeps a one-request-at-a-time queue (models on upstream
   candle's model code always use it). `scripts/vm-candle-batch.sh` measures
@@ -97,12 +107,29 @@ speech to text.
   tokens the candle backend prefills in one model step, 64 to 8192, default
   1024. On a V100 with Qwen 4, 1024 prefills 5-15% faster than 512 for about
   0.2 GB more GPU memory. Longer steps need more GPU memory.
-- A faster decode path (CUDA graphs) for Qwen 4 and Qwen 3 MoE on one GPU,
-  off by default: `AIE_OWNED_DECODE=1`. It keeps at most 8 graphs (about
+- A faster decode path (CUDA graphs) for Qwen 4 and Qwen 3 MoE on one GPU;
+  `AIE_OWNED_DECODE=0` turns it off. It keeps at most 8 graphs (about
   30 MiB each on Qwen 4); `AIE_OWNED_MAX_GRAPHS` changes the number.
 - `AIE_GPU_MEM_LOG=<seconds>` makes a candle worker log its GPUs' memory
   (free and total, CUDA graphs, KV blocks, retained sequences and snapshots)
   when it changes.
+- Text to speech: Gradium Phonon (English) behind OpenAI's
+  `/v1/audio/speech` (`mp3`, `opus`, `flac`, `wav`, `pcm`, streamed, or as
+  `sse` events) and `GET /v1/audio/voices`. `pull
+  hf.co/gradium/phonon-31m-en --voices hf.co/gradium/phonon-voices` installs
+  it. `/api/show` lists the `speech` capability and `voices`. In RAM, or
+  whole on one GPU. No `speed`, `instructions`, `aac` or custom voices. One
+  request's audio is at most 15 minutes, and at most 32 are answered at
+  once. See the README.
+- `THIRD-PARTY-NOTICES.md`, shipped in release tarballs.
+- A candle model that can't fit is refused before anything is allocated, with
+  the device, the MiB needed and free and what to change (HTTP 507). Estimated
+  memory that may never be needed (scratch, the expert cache, disk read
+  buffers, state snapshots, pictures, an embedding model's pool) only warns
+  (#163).
+- When a model is ready, the daemon logs the most memory it may use per
+  device, what it holds so far, and any warnings. A load refused for lack of
+  memory is logged with its reason.
 - Speech to text: Whisper models from their safetensors repos, behind
   OpenAI's `/v1/audio/transcriptions` and `/v1/audio/translations` (`json`,
   `text`, `srt`, `vtt`, `verbose_json` with word and segment times,
@@ -182,6 +209,50 @@ speech to text.
 
 ### Changed
 
+- **A chat model now runs on the candle backend by default wherever candle
+  supports it**, on llama.cpp otherwise. This also moves placements saved by
+  0.1.0, which name no engine. The worker decides before each load: candle
+  takes a model whose files it computes in full (a tensor it would leave out,
+  or a type a GPU can't take, means llama.cpp), then a saved placement if it
+  can run it in the free memory, or else a layout of its own. llama.cpp keeps
+  its automatic fit for the rest, and saved placements that set
+  `expert_cache_bytes`. `ps`, `ai-engine ps` and `place`, the placement API
+  and the web UI say which engine runs a model and why.
+  **To pin llama.cpp**, save a placement with `"backend": "llama"` (the web
+  UI's placement editor has an Engine selector). `"backend": "candle"` pins
+  candle, and logs a warning where the model wouldn't get it by itself.
+  **It is slower than llama.cpp for some models.** On a V100, candle reads
+  prompts at 0.3 to 0.4 times llama.cpp's speed for small dense models
+  (Llama 3.2 3B, Qwen3-0.6B) and writes at 0.64 to 0.68; for Qwen 4 35B it
+  reads at about half and writes at 0.88, and Qwen3-30B-A3B is within 6% on
+  both. On a CPU it reads at 0.18 to 0.44 and writes at 0.74 to 0.87. Pin
+  llama.cpp where that matters.
+- **candle's KV pool shrinks before a model leaves a GPU.** It holds 4, then
+  2, then 1 context (`n_ctx`), before the model is split over more GPUs or
+  moved to RAM. `max_batch` doesn't change: requests share the pool and wait
+  for room, and each reserves its prompt plus `max_tokens` (the whole context
+  when `max_tokens` isn't set), so with a pool of one context such requests
+  run one at a time. Setting `max_batch` or `kv_tokens` (config or
+  environment) fixes the pool: it is never shrunk.
+- **What "fits" means when candle chooses:** everything it predicts, scratch
+  memory and decode graphs included. A layout of its own also leaves 512 MiB
+  free on each GPU and in RAM. A saved placement takes the biggest pool where
+  all of it fits, and at the smallest is accepted as a load would accept it
+  (only weights and KV cache must fit). A model with a vision file is given
+  room for pictures by a smaller pool or more GPUs; where keeping them would
+  move it further off the GPUs, it loads without pictures and says so.
+- `/api/ps` `size` is now all the memory a model copy holds, GPU and RAM;
+  `size - size_vram` is its RAM share. It used to be the size of the weights,
+  which is now `size_weights`. `size_vram` is the GPU memory of the worker
+  process as nvidia-smi counts it (context and scratch included), not only
+  the weights on GPUs. Without NVML, or when NVML doesn't list the process
+  (as inside some containers), it is estimated, and `usage.source` says so.
+  `ai-engine ps` shows SIZE, GPU and RAM, with `~` on estimates.
+- `/api/ps` and `/api/aie/machine` models have a `usage` object: GPU and RAM
+  per part. The machine view's GPUs have `used`, `used_by_models`,
+  `used_by_others` and `source`, with NVML's totals; `ram` has
+  `used_by_models`. In the RAM history, a model's `ours` is now all of its
+  process's own memory, with a new `other` part.
 - Request fields that would change the answer and aren't supported
   (`logit_bias`, `logprobs`, ...) are refused rather than ignored.
 - The OpenAI and ollama routes take request bodies up to 64 MiB, not 2 MiB.
@@ -196,6 +267,12 @@ speech to text.
 
 ### Fixed
 
+- On a machine with several CPU sockets, the candle backend ran a thread per
+  CPU of the whole machine on the one socket it is pinned to. Without
+  `threads` set it now runs one per CPU of that socket.
+- An embedding model with dense layers, which the candle backend refuses, is
+  now refused before a worker is started for it. Each request for it used to
+  unload idle models.
 - The automatic choice of CPU socket skips sockets the process may not use
   (`taskset`, a cpuset). Choosing one made the load fail.
 - A reply cut off by its worker stopping could end without an error on the

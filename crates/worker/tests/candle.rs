@@ -10,7 +10,7 @@
 #[path = "../../candle/tests/common/mod.rs"]
 mod common;
 
-use aie_plan::{Backend, Intent, Tier};
+use aie_plan::{Backend, Engine, Intent, Tier};
 use aie_proto::worker::generate_event::Event;
 use aie_proto::worker::generate_request::Input;
 use aie_proto::worker::worker_client::WorkerClient;
@@ -31,6 +31,10 @@ fn candle_intent(n_ctx: u64) -> Intent {
     let mut i = Intent::all_on(Tier::Ram, n_ctx);
     i.backend = Backend::Candle;
     i
+}
+
+fn llama_intent(n_ctx: u64) -> Intent {
+    Intent::all_on(Tier::Ram, n_ctx).resolved(Engine::Llama)
 }
 
 fn config(model: std::path::PathBuf, intent: Intent) -> Config {
@@ -891,7 +895,7 @@ async fn penalties_by_backend() {
         assert_ne!(plain, penalised, "{name}");
     }
 
-    let llama = config(model.0.clone(), Intent::all_on(Tier::Ram, 256));
+    let llama = config(model.0.clone(), llama_intent(256));
     let (mut client, _socket) = start(llama, "penalty-llama").await;
     let (plain, _) = collect(&mut client, prompt(TEXT, 12)).await;
     for r in [with(1.5, 0.0, true), with(0.0, 1.5, true)] {
@@ -974,7 +978,7 @@ async fn thinking_is_capped() {
         assert_eq!((answer.as_str(), all), ("", 400), "{name}");
     }
 
-    let llama = config(model.0.clone(), Intent::all_on(Tier::Ram, 1024));
+    let llama = config(model.0.clone(), llama_intent(1024));
     let (mut client, _socket) = start(llama, "budget-llama").await;
     let mut asked = chat(Some(8), true);
     asked.json_schema = None;

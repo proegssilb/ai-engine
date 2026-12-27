@@ -7,7 +7,7 @@
   import type { Machine } from './api'
   import { dnd } from './dnd.svelte'
   import { dropReason, type Subject } from './pending'
-  import { amount, bigsize, boxHeight, pair, type Chip, type HwBox, type ModelView, type View } from './view'
+  import { amount, bigsize, boxHeight, ESTIMATE, MiB, pair, size, type Chip, type HwBox, type ModelView, type View } from './view'
 
   let {
     view,
@@ -46,9 +46,10 @@
   const ours = (b: HwBox) => chipsOf(b).reduce((s, c) => s + c.bytes, 0)
   const isSel = (c: Chip) => !!selected && selected.model === c.model && selected.sub !== null && selected.sub === c.sub
   // header: used / capacity. Devices and disks: what the device reports (the same number
-  // their bar draws); RAM: our models' exact memory.
-  const used = (b: HwBox) => projected[b.key] ?? Math.max(b.deviceUsed ?? 0, ours(b))
-  const headText = (b: HwBox) => (b.kind === 'ram' ? pair(ours(b), b.total) : pair(used(b), b.total))
+  // their bar draws); RAM: our models and everything else that can't be dropped, so
+  // not the disk cache. "~" marks an estimate.
+  const used = (b: HwBox) => projected[b.key] ?? (b.kind === 'gpu' ? (b.deviceUsed ?? 0) : Math.max(b.deviceUsed ?? 0, ours(b)))
+  const headText = (b: HwBox) => (b.estimated ? '~' : '') + pair(b.kind === 'ram' ? ours(b) + (memBox(b.node)?.segments.other.latest ?? 0) : used(b), b.total)
   // linear usage bar: our pieces in model colours, then whatever else the device reports used
   function segs(b: HwBox) {
     const T = Math.max(b.total, 1)
@@ -99,7 +100,7 @@
                   {#if b.kind === 'cpu'}
                     <span class="muted mono">{b.detail}</span>
                   {:else}
-                    <span class="muted mono">{headText(b)}</span>
+                    <span class="muted mono" title={b.estimated ? ESTIMATE : undefined}>{headText(b)}</span>
                   {/if}
                 </div>
                 {#if dnd.active && reason(b.key) && reason(b.key) !== 'It is already here.'}
@@ -113,12 +114,17 @@
                   {/each}
                 {:else}
                   {#if b.kind === 'ram'}
-                    <RamBar mem={memBox(b.node)} total={b.total} node={b.node ?? 0} models={view.models} exact={view.ram} />
+                    <RamBar mem={memBox(b.node)} total={b.total} node={b.node ?? 0} models={view.models} exact={view.ram} estimated={b.estimated} />
                   {:else if s}
                     <div class="bar">
                       {#each s.out as x, i (i)}<span class={x.kind} style="width: {x.w}%; background: {x.color}"></span>{/each}
                       {#if s.other > 0}<span style="width: {s.other}%; background: var(--seg-other, #7d8597)" title="used by other processes"></span>{/if}
                     </div>
+                    {#if b.kind === 'gpu' && (b.others ?? 0) >= MiB}
+                      <div class="others muted" title={['Memory in use that no loaded model holds: other programs and the driver.', b.estimated ? ESTIMATE : ''].filter(Boolean).join('\n')}>
+                        <i></i>Other use {b.estimated ? '~' : ''}{size(b.others!)}
+                      </div>
+                    {/if}
                   {/if}
                   {#each chipsOf(b) as c (c.id)}
                     {@render chip(c)}
@@ -160,7 +166,7 @@
     <span class="badge">{m?.letter}</span>
     <span class="lbl">{c.problem ? '! ' : ''}{c.label}</span>
     {#if c.badge}<span class="held" class:no={!c.badge.ok}>{c.badge.label}</span>{/if}
-    <span class="amt mono">{c.kind === 'runs' ? 'runs' : amount(c)}</span>
+    <span class="amt mono">{c.kind === 'runs' ? 'runs' : `${c.estimated ? '~' : ''}${amount(c)}`}</span>
   </button>
 {/snippet}
 
@@ -254,6 +260,21 @@
   .bar span.kv {
     opacity: 0.6;
   }
+  .bar span.overhead {
+    opacity: 0.35;
+  }
+  .others {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+  }
+  .others i {
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    background: var(--seg-other, #7d8597);
+  }
   .chip {
     display: flex;
     align-items: center;
@@ -342,6 +363,13 @@
   .held.no {
     border-color: #f2c14a;
     color: #f2c14a;
+  }
+  .chip.overhead {
+    border-color: color-mix(in srgb, var(--c) 55%, var(--line));
+    background: var(--bg);
+  }
+  .chip.overhead .lbl {
+    color: var(--muted);
   }
   .chip.scratch .lbl {
     font-style: italic;

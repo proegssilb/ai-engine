@@ -2,14 +2,14 @@
   // One RAM box as a bar on a linear scale, left to right:
   //   our models, exact: per model its RAM-tier weights, KV cache and compute scratch
   //   | free | other processes and kernel | disk cache (the kernel's)
-  // Our memory is drawn with sharp edges from the workers' own measurements.
+  // Our memory is drawn with sharp edges from each model process's own figures.
   // Everything else is fuzzy on purpose: each of its borders fades from the
   // smallest to the largest position it had in the daemon's last minute. The
   // part of the cache that is a model's disk tier is shaded in the model's
   // colour at the right end, as "may be dropped": it is the kernel's cache, not
   // ours, and never counted as model memory.
   import { bytes, type MemBox } from './api'
-  import { size, type ModelView } from './view'
+  import { size, type ModelView, type RamPieces } from './view'
 
   let {
     mem,
@@ -17,13 +17,16 @@
     node,
     models,
     exact,
+    estimated = false,
   }: {
     mem?: MemBox
     total: number
     node: number
     models: ModelView[]
     /** model -> node -> exact bytes */
-    exact: Record<string, Record<number, { weights: number; kv: number; scratch: number }>>
+    exact: Record<string, Record<number, RamPieces>>
+    /** some of our figures here are estimates */
+    estimated?: boolean
   } = $props()
 
   const T = $derived(Math.max(total, 1))
@@ -38,6 +41,7 @@
         { key: `${m.name}/w`, color: m.color, bytes: e.weights, what: 'RAM-tier weights', m, style: '' },
         { key: `${m.name}/kv`, color: m.color, bytes: e.kv, what: 'KV cache', m, style: 'kv' },
         { key: `${m.name}/s`, color: m.color, bytes: e.scratch, what: 'compute scratch', m, style: 'scratch' },
+        { key: `${m.name}/o`, color: m.color, bytes: e.other, what: 'runtime', m, style: 'overhead' },
       ].filter((p) => p.bytes > 0)
     }),
   )
@@ -76,7 +80,7 @@
 
   const tooltip = $derived(
     [
-      `Our models' memory in this box, exact (measured by the workers): ${size(ours)}`,
+      estimated ? `Our models' memory in this box, estimated (the system didn't say): ~${size(ours)}` : `Our models' own memory in this box: ${size(ours)}`,
       ...(mem
         ? [
             `Free: ${spread(mem.segments.free)}, memory nobody uses`,
@@ -117,8 +121,10 @@
   {/each}
   {#if mem}
     <div class="legend muted">
+      <span>models {estimated ? '~' : ''}{size(ours)}</span>
       <span>free {size(mem.segments.free.latest)}</span>
       <span>other {size(mem.segments.other.latest)}</span>
+      <span title="Kernel memory it can drop when something needs the room">kernel cache {size(mem.segments.slab.latest)}</span>
       <span title={tierSum > 0 ? `${size(tierSum)} of the cache is a model's disk tier: the kernel's page cache, in the hatched part. It may be dropped at any time and read again; it is not our memory and not placed on this socket.` : 'File pages the kernel can drop at any time'}>disk cache {size(mem.segments.cache.latest)}{#if tierSum > 0}, {size(tierSum)} may be dropped{/if}</span>
     </div>
   {/if}
@@ -155,6 +161,9 @@
   }
   .ours span.scratch {
     background: repeating-linear-gradient(45deg, var(--c) 0 3px, color-mix(in srgb, var(--c) 40%, black) 3px 6px);
+  }
+  .ours span.overhead {
+    background: color-mix(in srgb, var(--c) 45%, var(--bg));
   }
   .tier {
     position: absolute;

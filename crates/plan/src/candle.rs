@@ -357,14 +357,14 @@ pub fn compile(a: &Anatomy, plan: &Plan, gpus: u32) -> Result<Map, CompileError>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::{Amount, Intent, Share, plan};
+    use crate::{Amount, Engine, Intent, Share, plan};
     use aie_gguf::{GgmlType, Gguf, write::Writer};
 
     /// The anatomy of a tiny model with `layers` layers (header only, so
     /// no weights are written). `moe` gives it experts and a router.
-    fn anatomy(layers: u32, moe: bool, tied: bool) -> Anatomy {
+    pub(crate) fn anatomy(layers: u32, moe: bool, tied: bool) -> Anatomy {
         let arch = if moe { "qwen3moe" } else { "qwen3" };
         let k = |s: &str| format!("{arch}.{s}");
         let mut w = Writer::new()
@@ -418,7 +418,7 @@ mod tests {
 
     /// Planned from an intent with the layers split over RAM and GPUs.
     fn planned(a: &Anatomy, layers: Vec<Share>, gpus: u32) -> Plan {
-        let mut i = Intent::all_on(Tier::Ram, 128);
+        let mut i = Intent::all_on(Tier::Ram, 128).resolved(Engine::Llama);
         i.layers = layers;
         i.embeddings = Some(Tier::Ram);
         // unset, the planner puts the output head with the last GPU layer,
@@ -482,7 +482,7 @@ mod tests {
             "{e}"
         );
         // the planner itself leaves unset embeddings on disk
-        let mut i = Intent::all_on(Tier::Ram, 128);
+        let mut i = Intent::all_on(Tier::Ram, 128).resolved(Engine::Llama);
         i.embeddings = None;
         let p = plan(&a, &i, 0).unwrap();
         assert!(matches!(compile(&a, &p, 0), Err(CompileError::Disk(_))));
@@ -495,7 +495,7 @@ mod tests {
 
     /// An intent with the routed experts on disk (router and the rest in RAM).
     fn experts_on_disk(a: &Anatomy, experts: Vec<Share>) -> Plan {
-        let mut i = Intent::all_on(Tier::Ram, 128);
+        let mut i = Intent::all_on(Tier::Ram, 128).resolved(Engine::Llama);
         i.embeddings = Some(Tier::Ram);
         i.output = Some(Tier::Ram);
         i.subsystems.insert(Subsystem::RoutedExperts, experts);
@@ -683,7 +683,7 @@ mod tests {
     /// An intent for the candle engine with the routed experts split
     /// `ram` : rest-on-disk.
     fn split_intent(ram: Amount) -> Intent {
-        let mut i = Intent::all_on(Tier::Ram, 128);
+        let mut i = Intent::all_on(Tier::Ram, 128).resolved(Engine::Llama);
         i.backend = crate::Backend::Candle;
         i.embeddings = Some(Tier::Ram);
         i.output = Some(Tier::Ram);

@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod auto;
 pub mod candle;
 pub mod fit;
 pub mod llama;
@@ -109,27 +110,49 @@ pub struct Intent {
     /// in a worker of its own (#17). Absent = one.
     #[serde(default, skip_serializing_if = "Copies::is_one")]
     pub copies: Copies,
-    /// Which engine runs the model. Absent = llama.cpp, so intents saved
-    /// before this field existed keep working.
-    #[serde(default, skip_serializing_if = "Backend::is_llama")]
+    /// Which engine runs the model. Absent = [`Backend::Auto`], which has
+    /// to be resolved before the intent can be planned
+    /// ([`Intent::resolved`]).
+    #[serde(default, skip_serializing_if = "Backend::is_auto")]
     pub backend: Backend,
 }
 
-/// The engine that runs a model. llama.cpp is the default; candle is the
-/// pure-Rust engine, which runs on the CPU and, built with the `cuda`
-/// feature, on NVIDIA GPUs.
+/// The engine a user asked for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
+    /// No choice: candle where candle supports the model, llama.cpp
+    /// otherwise. This crate does not know which models those are, so the
+    /// caller decides and says so with [`Intent::resolved`]; [`plan()`]
+    /// refuses an unresolved intent.
     #[default]
+    Auto,
     Llama,
+    /// The pure-Rust engine.
     Candle,
 }
 
 impl Backend {
-    /// For `skip_serializing_if`: keeps llama intents byte-for-byte as before.
-    pub fn is_llama(&self) -> bool {
-        *self == Backend::Llama
+    /// For `skip_serializing_if`: no choice is not written.
+    pub fn is_auto(&self) -> bool {
+        *self == Backend::Auto
+    }
+}
+
+/// An engine that can actually run a model: what [`Backend::Auto`] is
+/// resolved to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    Llama,
+    Candle,
+}
+
+impl From<Engine> for Backend {
+    fn from(e: Engine) -> Backend {
+        match e {
+            Engine::Llama => Backend::Llama,
+            Engine::Candle => Backend::Candle,
+        }
     }
 }
 
@@ -216,8 +239,17 @@ impl Intent {
             allow_repack: false,
             host_node: None,
             copies: Copies::default(),
-            backend: Backend::Llama,
+            backend: Backend::Auto,
         }
+    }
+
+    /// This intent with [`Backend::Auto`] settled as `auto`. A backend the
+    /// user chose is kept.
+    pub fn resolved(mut self, auto: Engine) -> Intent {
+        if self.backend == Backend::Auto {
+            self.backend = auto.into();
+        }
+        self
     }
 }
 
@@ -374,22 +406,43 @@ mod backend_tests {
     }
 
     #[test]
-    fn old_intents_load_as_llama_and_llama_intents_serialise_unchanged() {
+    fn old_intents_load_as_auto_and_auto_is_not_written() {
         let i = Intent::all_on(Tier::Ram, 512);
+        assert_eq!(i.backend, Backend::Auto);
         let text = serde_json::to_string(&i).unwrap();
         assert!(!text.contains("backend"));
         let back: Intent = serde_json::from_str(&text).unwrap();
-        assert_eq!(back.backend, Backend::Llama);
+        assert_eq!(back, i);
     }
 
     #[test]
-    fn candle_backend_parses_and_round_trips() {
+    fn every_backend_round_trips() {
+        for (backend, written) in [
+            (Backend::Auto, None),
+            (Backend::Llama, Some("llama")),
+            (Backend::Candle, Some("candle")),
+        ] {
+            let mut i = Intent::all_on(Tier::Ram, 512);
+            i.backend = backend;
+            let v = serde_json::to_value(&i).unwrap();
+            assert_eq!(v.get("backend").and_then(|b| b.as_str()), written);
+            let back: Intent = serde_json::from_value(v).unwrap();
+            assert_eq!(back, i);
+        }
+        // "auto" written out is read too
         let mut v = serde_json::to_value(Intent::all_on(Tier::Ram, 512)).unwrap();
-        v["backend"] = "candle".into();
+        v["backend"] = "auto".into();
         let i: Intent = serde_json::from_value(v).unwrap();
-        assert_eq!(i.backend, Backend::Candle);
-        let text = serde_json::to_string(&i).unwrap();
-        assert!(text.contains(r#""backend":"candle""#));
+        assert_eq!(i.backend, Backend::Auto);
+    }
+
+    #[test]
+    fn resolving_settles_auto_and_keeps_a_choice() {
+        let i = Intent::all_on(Tier::Ram, 512);
+        assert_eq!(i.clone().resolved(Engine::Candle).backend, Backend::Candle);
+        let llama = i.resolved(Engine::Llama);
+        assert_eq!(llama.backend, Backend::Llama);
+        assert_eq!(llama.resolved(Engine::Candle).backend, Backend::Llama);
     }
 }
 

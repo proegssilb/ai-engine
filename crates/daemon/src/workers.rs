@@ -182,30 +182,67 @@ impl LoadSpec {
         }
     }
 
-    /// The engine that will run it (llama.cpp unless an intent says otherwise).
+    /// The engine asked for; [`aie_plan::Backend::Auto`] is decided by the
+    /// worker.
     pub fn backend(&self) -> aie_plan::Backend {
         match &self.placement {
             Placement::Intent { intent } => intent.backend,
-            _ => aie_plan::Backend::Llama,
+            Placement::Auto { .. } => aie_plan::Backend::Auto,
+            Placement::Planned { .. } => aie_plan::Backend::Llama,
         }
     }
 }
 
-/// Environment for a worker that runs `backend` on `threads` threads.
+/// Environment for a worker that may run `backend`, candle on `threads`
+/// threads.
 ///
 /// candle sizes its thread pool from `RAYON_NUM_THREADS` and `CANDLE_NUM_THREADS`
 /// and reads them once per process, and without `CANDLE_NUM_THREADS` it asks
 /// the OS for the CPU count on every matrix product. Setting both when the
 /// worker starts is the only safe way to pin and cache the count (the worker
 /// forbids unsafe code, and `std::env::set_var` is unsafe). llama.cpp
-/// needs neither.
+/// needs neither and reads neither, so a worker that has yet to decide
+/// ([`aie_plan::Backend::Auto`]) gets them too.
 pub fn candle_env(backend: aie_plan::Backend, threads: usize) -> Vec<(&'static str, String)> {
     match backend {
         aie_plan::Backend::Llama => Vec::new(),
-        aie_plan::Backend::Candle => vec![
+        aie_plan::Backend::Candle | aie_plan::Backend::Auto => vec![
             ("RAYON_NUM_THREADS", threads.to_string()),
             ("CANDLE_NUM_THREADS", threads.to_string()),
         ],
+    }
+}
+
+/// The CPUs of the socket a worker pins to, at most `available`. The worker
+/// chooses the socket after it has its environment, so without one asked for
+/// this is the smallest (sockets are usually alike).
+fn socket_threads(
+    topo: &aie_worker::numa::Topology,
+    requested: Option<u32>,
+    available: usize,
+) -> usize {
+    topo.sockets()
+        .into_iter()
+        .filter(|n| requested.is_none_or(|r| n.id == r))
+        .map(|n| n.cpus.len())
+        .filter(|&cpus| cpus > 0)
+        .min()
+        .map_or(available, |cpus| cpus.min(available))
+}
+
+/// The most threads speech synthesis uses by default. Phonon is small and
+/// computes a frame at a time, so more threads cost more than they give:
+/// measured on a Ryzen 5800X (8 cores) with the real model, the real-time
+/// factor was 0.136 with 4 threads, 0.174 with 8 and 0.177 with 1.
+const SPEAKING_THREADS: usize = 4;
+
+/// The configured count, else `available`, but no more than
+/// [`SPEAKING_THREADS`] for a text-to-speech model.
+fn candle_threads(configured: i32, bundle: Option<aie_worker::Bundle>, available: usize) -> usize {
+    match usize::try_from(configured) {
+        Ok(n) if n > 0 => n,
+        _ if bundle.is_some_and(aie_worker::Bundle::speaks) => available.min(SPEAKING_THREADS),
+        _ => available,
     }
 }
 
@@ -541,6 +578,27 @@ impl Manager {
         true
     }
 
+    /// Run `f` while no load is under way or can start; `None`, without
+    /// running it, when one is.
+    async fn unless_loading<T>(&self, f: impl Future<Output = T>) -> Option<T> {
+        let _one = self.loading.try_lock().ok()?;
+        Some(f.await)
+    }
+
+    /// [`crate::usage::measure`], reading the GPUs' bus ids first if that is
+    /// safe now.
+    pub async fn measure(
+        &self,
+        workers: &[Arc<Worker>],
+    ) -> (
+        Vec<crate::usage::Usage>,
+        Option<Vec<crate::usage::GpuReading>>,
+    ) {
+        self.unless_loading(crate::usage::fill_pci(&self.cfg.worker_exe))
+            .await;
+        crate::usage::measure(workers).await
+    }
+
     /// A copy of the model for one request, claimed for it (see `Lease`).
     async fn get_or_load(&self, spec: &LoadSpec) -> Result<Arc<Worker>, String> {
         let copies = spec.copies().count();
@@ -551,6 +609,8 @@ impl Manager {
             return Ok(w);
         }
         let _one = self.loading.lock().await;
+        // while nothing is loading, which a probe could starve
+        crate::usage::fill_pci(&self.cfg.worker_exe).await;
         let live = self.alive(&spec.name).await;
         if live.iter().any(|w| w.n_ctx < spec.n_ctx) {
             // a bigger context was asked for: reload
@@ -597,22 +657,30 @@ impl Manager {
         }
     }
 
-    /// Threads for a candle worker: the configured count, else one per
-    /// available CPU. (llama.cpp's worker picks its own default per socket.)
-    fn candle_threads(&self) -> usize {
-        if self.cfg.threads > 0 {
-            self.cfg.threads as usize
-        } else {
-            std::thread::available_parallelism().map_or(1, |n| n.get())
-        }
+    /// The threads of a candle worker: [`candle_threads`] of the CPUs one
+    /// socket has ([`socket_threads`]).
+    fn candle_threads(&self, spec: &LoadSpec) -> usize {
+        let requested = match &spec.placement {
+            Placement::Intent { intent } => intent.host_node,
+            Placement::Planned { plan, .. } => plan.host_node,
+            Placement::Auto { .. } => None,
+        };
+        let available = socket_threads(
+            &aie_worker::numa::Topology::read(Path::new("/")),
+            requested,
+            std::thread::available_parallelism().map_or(1, |n| n.get()),
+        );
+        candle_threads(self.cfg.threads, spec.bundle, available)
     }
 
     fn worker_config(&self, spec: &LoadSpec) -> aie_worker::Config {
-        // The same number goes to the worker's config and, for candle, to its
-        // environment (see [`candle_env`]), so they can't disagree.
+        // A speech model or a pinned candle one gets the number that goes to
+        // its environment (see [`candle_env`]), so they can't disagree. With
+        // the engine still open, 0 lets llama.cpp pick its own per socket.
         let threads = match spec.backend() {
-            aie_plan::Backend::Llama => self.cfg.threads.max(0),
-            aie_plan::Backend::Candle => self.candle_threads() as i32,
+            aie_plan::Backend::Candle => self.candle_threads(spec) as i32,
+            _ if spec.bundle.is_some() => self.candle_threads(spec) as i32,
+            aie_plan::Backend::Llama | aie_plan::Backend::Auto => self.cfg.threads.max(0),
         };
         aie_worker::Config {
             bundle: spec.bundle,
@@ -623,7 +691,7 @@ impl Manager {
             context: aie_worker::ContextParams {
                 n_ctx: spec.n_ctx,
                 n_batch: self.cfg.n_batch,
-                // 0 = the worker uses one thread per CPU of its socket.
+                // 0 = one thread per CPU of the socket the worker pins to
                 threads,
                 // llama.cpp ignores both: it runs one request at a time
                 max_batch: self.cfg.max_batch,
@@ -650,6 +718,8 @@ impl Manager {
                 vision: spec.vision.clone(),
                 max_image_tokens: self.cfg.max_image_tokens,
                 model_name: spec.name.clone(),
+                no_pictures: false,
+                fixed_pool: self.cfg.fixed_pool,
             },
         }
     }
@@ -762,7 +832,7 @@ impl Manager {
                 cmd.env(var, narrow(inherited.as_deref(), gpus)?);
             }
         }
-        for (key, value) in candle_env(spec.backend(), self.candle_threads()) {
+        for (key, value) in candle_env(spec.backend(), self.candle_threads(spec)) {
             cmd.env(key, value);
         }
         let mut child = cmd
@@ -781,12 +851,19 @@ impl Manager {
         let deadline = Instant::now() + self.cfg.load_timeout;
         let (client, status) = loop {
             if let Some(code) = child.try_wait().map_err(|e| e.to_string())? {
-                report_exit(&spec.name, copy, pid, code, &log_path);
-                return Err(format!(
-                    "loading {} failed ({code}):\n{}",
-                    spec.name,
-                    tail(&log_path, 12)
-                ));
+                let why = load_failure(
+                    &spec.name,
+                    &code.to_string(),
+                    gpus.as_deref(),
+                    &tail(&log_path, 40),
+                );
+                // a refusal is no crash: say why instead
+                if why.contains(aie_plan::fit::DOESNT_FIT) {
+                    eprintln!("{} {why}", aie_sys::rfc3339(SystemTime::now()));
+                } else {
+                    report_exit(&spec.name, copy, pid, code, &log_path);
+                }
+                return Err(why);
             }
             if Instant::now() > deadline {
                 let _ = child.kill().await;
@@ -830,6 +907,11 @@ impl Manager {
             .entry(spec.name.clone())
             .or_default()
             .push(w.clone());
+        for warning in &w.status.warnings {
+            eprintln!("{}: warning: {warning}", w.name);
+        }
+        let own_rows = spec.bundle.is_some() || spec.backend() == aie_plan::Backend::Candle;
+        tokio::spawn(crate::usage::log_ready(w.clone(), own_rows));
         Ok(w)
     }
 
@@ -1147,6 +1229,30 @@ fn tail(path: &Path, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
+/// What the caller of a failed load is told: the end of the worker's log, or,
+/// where it was refused for lack of memory, only why.
+fn load_failure(name: &str, code: &str, gpus: Option<&[u32]>, log: &str) -> String {
+    let reason = error_reason(log);
+    if !log.contains("error: ") || !reason.contains(aie_plan::fit::DOESNT_FIT) {
+        let last: Vec<&str> = log.lines().collect();
+        let last = last[last.len().saturating_sub(12)..].join("\n");
+        return format!("loading {name} failed ({code}):\n{last}");
+    }
+    // a copy limited to some GPUs numbers them from 0
+    let numbers = match gpus {
+        Some(g) => {
+            let g: Vec<String> = g
+                .iter()
+                .enumerate()
+                .map(|(k, n)| format!("its GPU {k} is GPU {n}"))
+                .collect();
+            format!(" (this copy numbers its GPUs from 0: {})", g.join(", "))
+        }
+        None => String::new(),
+    };
+    format!("loading {name} failed: {reason}{numbers}")
+}
+
 /// The reason from a CLI's stderr, on one line: what follows its last
 /// `error: `, which may span lines (the fit report). For a fit report, only
 /// the devices that don't fit are kept. Callers add the model's name.
@@ -1171,6 +1277,16 @@ fn error_reason(stderr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_synthesis_takes_four_threads_unless_told() {
+        use aie_worker::Bundle::{Phonon, Whisper};
+        assert_eq!(candle_threads(0, Some(Phonon), 16), 4);
+        assert_eq!(candle_threads(0, Some(Phonon), 2), 2);
+        assert_eq!(candle_threads(12, Some(Phonon), 16), 12);
+        assert_eq!(candle_threads(0, Some(Whisper), 16), 16);
+        assert_eq!(candle_threads(0, None, 16), 16);
+    }
 
     #[test]
     fn a_models_profile_is_named_by_its_blob_digest_or_its_path() {
@@ -1240,9 +1356,36 @@ mod tests {
     }
 
     #[test]
+    fn candle_gets_the_threads_of_one_socket() {
+        use aie_worker::numa::{Node, Topology};
+        let topo = |sizes: &[u32]| Topology {
+            nodes: sizes
+                .iter()
+                .zip(0..)
+                .map(|(&n, id)| Node {
+                    id,
+                    cpus: (0..n).collect(),
+                    cpulist: String::new(),
+                    total: 0,
+                    free: 0,
+                })
+                .collect(),
+        };
+        assert_eq!(socket_threads(&topo(&[16, 16]), None, 32), 16);
+        assert_eq!(socket_threads(&topo(&[16, 8]), Some(0), 24), 16);
+        assert_eq!(socket_threads(&topo(&[16, 8]), None, 24), 8);
+        // fewer may be used than the socket has
+        assert_eq!(socket_threads(&topo(&[16, 16]), None, 4), 4);
+        // a memory-only node, and a kernel that names no CPUs
+        assert_eq!(socket_threads(&topo(&[8, 0]), None, 8), 8);
+        assert_eq!(socket_threads(&topo(&[0]), None, 6), 6);
+    }
+
+    #[test]
     fn only_a_candle_worker_gets_thread_variables() {
         use aie_plan::Backend;
         assert!(candle_env(Backend::Llama, 8).is_empty());
+        assert_eq!(candle_env(Backend::Auto, 8), candle_env(Backend::Candle, 8));
         let env = candle_env(Backend::Candle, 8);
         assert_eq!(
             env,
@@ -1314,6 +1457,32 @@ mod tests {
             super::error_reason("error: GPU 3 doesn't exist (this machine has 0)\n"),
             "GPU 3 doesn't exist (this machine has 0)"
         );
+    }
+
+    #[tokio::test]
+    async fn nothing_probes_while_a_model_loads() {
+        let m = Manager::new(Config::new(std::env::temp_dir().join("aie-workers-test")));
+        let load = m.loading.lock().await;
+        assert_eq!(m.unless_loading(async { unreachable!() }).await, None::<()>);
+        drop(load);
+        assert_eq!(m.unless_loading(async { 1 }).await, Some(1));
+    }
+
+    #[test]
+    fn a_refused_load_says_only_why() {
+        let log =
+            "warning: x\nerror: this placement doesn't fit: GPU 0 needs 9 MiB and has 1 MiB free\n";
+        let e = load_failure("m", "exit status: 1", None, log);
+        assert_eq!(
+            e,
+            "loading m failed: this placement doesn't fit: GPU 0 needs 9 MiB and has 1 MiB free"
+        );
+        assert_eq!(crate::ApiError::load(e).0, 507);
+        let e = load_failure("m", "exit status: 1", Some(&[2]), log);
+        assert!(e.ends_with("its GPU 0 is GPU 2)"), "{e}");
+        let e = load_failure("m", "signal: 9", None, "a\nb");
+        assert_eq!(e, "loading m failed (signal: 9):\na\nb");
+        assert_eq!(crate::ApiError::load(e).0, 500);
     }
 
     /// A worker that is not running anything real: a child process that

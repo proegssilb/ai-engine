@@ -5,7 +5,7 @@
 
 use aie_anatomy::Anatomy;
 use aie_llama::{ContextParams, LoadOptions};
-use aie_plan::{Intent, Tier, llama::compile, plan};
+use aie_plan::{Engine, Intent, Tier, llama::compile, plan};
 use aie_proto::worker::generate_event::Event;
 use aie_proto::worker::generate_request::Input;
 use aie_proto::worker::{
@@ -74,7 +74,8 @@ async fn serves_a_model_over_a_unix_socket() {
         return;
     };
     let anatomy = Anatomy::from_gguf(&aie_gguf::Gguf::open(&path).unwrap()).unwrap();
-    let p = plan(&anatomy, &Intent::all_on(Tier::Ram, 1024), 0).unwrap();
+    let intent = Intent::all_on(Tier::Ram, 1024).resolved(Engine::Llama);
+    let p = plan(&anatomy, &intent, 0).unwrap();
     let settings = compile(&anatomy, &p, 0).unwrap();
     let mut pin = LoadOptions::cpu().pin;
     pin.mlock = false;
@@ -172,7 +173,7 @@ async fn serves_a_model_over_a_unix_socket() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn auto_placement_is_llama_cpp_fit_and_checked() {
+async fn a_model_with_no_saved_placement_runs_on_candle() {
     let Some(path) = model_path() else {
         eprintln!("skipping: no test model");
         return;
@@ -209,23 +210,14 @@ async fn auto_placement_is_llama_cpp_fit_and_checked() {
     }
     let mut client = client.expect("worker never became ready");
     let st = client.status(StatusRequest {}).await.unwrap().into_inner();
-    assert_eq!(st.misplaced, 0);
-    // The recorded plan is the measured one (#14): every weight the check
-    // found on a tier is recorded on that tier.
-    assert!(st.plan_measured);
-    let plan: aie_plan::Plan = serde_json::from_str(&st.plan_json).unwrap();
-    let report: serde_json::Value = serde_json::from_str(&st.placement_json).unwrap();
-    let mut on_tiers = 0;
-    for (name, w) in report["weights"].as_object().unwrap() {
-        if let Some(t) = w.get("Tier") {
-            let t: Tier = serde_json::from_value(t.clone()).unwrap();
-            assert_eq!(plan.tensors[name], t, "{name}");
-            on_tiers += 1;
-        }
-    }
-    assert!(on_tiers > 0, "{report}");
-    // No GPU here: llama.cpp keeps everything on the CPU, i.e. the mapped file.
-    assert!(plan.tensors.values().all(|t| *t == Tier::Disk));
+    // candle supports the test model, so it gets it, and says why. (llama.cpp's
+    // own fit, for the models it lacks, is covered by the CLI's engine test.)
+    assert_eq!(st.backend, "candle");
+    assert!(
+        st.backend_reason.contains("candle supports"),
+        "{}",
+        st.backend_reason
+    );
     let (_, done) = collect(&mut client, chat("Hi", 3, vec![])).await;
     assert_eq!(done.completion_tokens, 3);
     let _ = std::fs::remove_file(&socket);

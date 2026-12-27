@@ -1231,6 +1231,8 @@ impl Scheduler {
                 self.pool.release(&mut e.seq);
             }
         }
+        // before the caller hears of it, so that `stats` then includes the end
+        self.publish();
         done(Ok(Generation {
             prompt_tokens: prompt.len(),
             reused_tokens: reused,

@@ -28,7 +28,7 @@ export interface Intent {
   allow_repack: boolean
   host_node?: number | null
   copies?: Copies
-  /** engine; absent = llama.cpp. Kept as saved so a UI save doesn't switch it back. */
+  /** engine; absent = automatic (candle where it can run the model, else llama.cpp). Kept as saved so a UI save doesn't change it. */
   backend?: Backend
 }
 export type Backend = 'llama' | 'candle'
@@ -54,7 +54,7 @@ export interface EditState {
   /** carried over from the saved intent */
   copies?: Copies
   backend?: Backend
-  /** a speech-to-text model: only `layerPct` places it, whole */
+  /** a speech model: only `layerPct` places it, whole */
   speech?: boolean
 }
 
@@ -117,11 +117,11 @@ export function toShares(pct: Pct, keys: string[]): Share[] {
 
 export const pctOk = (pct: Pct, keys: string[]) => Math.abs(keys.reduce((s, k) => s + (pct[k] ?? 0), 0) - 100) < 0.5
 
-/** The intent these edits mean: null for automatic (llama.cpp's own fit). Throws when a split doesn't make 100%. */
+/** The intent these edits mean: null for automatic. Throws when a split doesn't make 100%. */
 export function toIntent(st: EditState, ctx: Ctx): Intent | null {
   if (st.mode !== 'custom') return null
   if (st.speech) {
-    // one piece on the candle engine; the daemon refuses anything split
+    // one piece, always on candle; the daemon refuses anything split
     return {
       n_ctx: 0,
       layers: toShares(st.layerPct, layerTiers(ctx.gpus)),
@@ -132,7 +132,7 @@ export function toIntent(st: EditState, ctx: Ctx): Intent | null {
       allow_repack: false,
       host_node: ctx.sockets > 1 ? st.hostNode : null,
       ...(st.copies ? { copies: st.copies } : {}),
-      backend: 'candle',
+      ...(st.backend ? { backend: st.backend } : {}),
     }
   }
   const lt = layerTiers(ctx.gpus)
@@ -286,4 +286,26 @@ export function localPlan(labels: PlanLabel[], st: EditState): Record<string, Re
     else out[l.label] = st[l.edit] ? { [st[l.edit]!]: l.bytes } : l.current
   }
   return out
+}
+
+/**
+ * A model's KV cache and scratch per tier, from the check: what it needs on a
+ * device beyond the weights planned there and the CUDA context (`runtime`,
+ * which the boxes already show as measured).
+ */
+export function extraFromCheck(
+  devices: { name: string; by_model: Record<string, number>; runtime?: Record<string, number> }[],
+  planned: Record<string, Record<string, number>>,
+  model: string,
+): Record<string, number> {
+  const extra: Record<string, number> = {}
+  for (const d of devices) {
+    const by = d.by_model[model]
+    if (!by) continue
+    const tier = d.name === 'RAM' ? 'ram' : `gpu${d.name.replace(/^CUDA/, '')}`
+    const weights = Object.values(planned).reduce((s, t) => s + (t[tier] ?? 0), 0)
+    const more = by - weights - (d.runtime?.[model] ?? 0)
+    if (more > 0) extra[tier] = more
+  }
+  return extra
 }

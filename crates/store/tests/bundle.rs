@@ -516,7 +516,7 @@ async fn gguf_manifests_are_written_and_read_as_before() {
     let d = dir("gguf");
     let (hub, repo) = serve(&[
         ("M-Q4_K_M.gguf", &[1; 100]),
-        ("config.json", CONFIG),
+        ("config.json", br#"{"model_type":"llama"}"#),
         ("model.safetensors", WEIGHTS),
     ])
     .await;
@@ -527,7 +527,8 @@ async fn gguf_manifests_are_written_and_read_as_before() {
         .unwrap();
     assert_eq!(m.manifest.name, "hf.co/o/r:Q4_K_M");
     assert_eq!((m.format(), m.bundle_dir()), (Format::Gguf, None));
-    assert_eq!(repo.take(), ["M-Q4_K_M.gguf"]);
+    // its config.json is looked at, and names no bundle
+    assert_eq!(repo.take(), ["M-Q4_K_M.gguf", "config.json"]);
 
     // exactly what earlier versions wrote
     let old = format!(
@@ -557,7 +558,7 @@ async fn gguf_manifests_are_written_and_read_as_before() {
     assert_eq!(store.get(&target("hf.co/o/r:Q4_K_M")).unwrap(), Some(m));
 
     // one from a newer version is refused
-    std::fs::write(&path, old.replace("\"schema\": 1", "\"schema\": 3")).unwrap();
+    std::fs::write(&path, old.replace("\"schema\": 1", "\"schema\": 4")).unwrap();
     let err = store.get(&target("hf.co/o/r:Q4_K_M")).unwrap_err();
     assert!(err.to_string().contains("newer"), "{err}");
 }

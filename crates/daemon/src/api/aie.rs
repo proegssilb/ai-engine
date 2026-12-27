@@ -127,6 +127,11 @@ pub async fn stats(st: State) -> Json<Value> {
     Json(Value::Object(out))
 }
 
+/// `backend_reason` of a status, `null` where there is none.
+pub(crate) fn reason(st: &aie_proto::worker::StatusReply) -> Option<&str> {
+    Some(st.backend_reason.as_str()).filter(|r| !r.is_empty())
+}
+
 /// Whether a placement is a speech model's on a GPU.
 fn speech_on_gpu(i: Option<&Intent>) -> bool {
     i.is_some_and(|i| matches!(aie_worker::speech::placement_tier(i), Ok(Tier::Gpu(_))))
@@ -137,64 +142,6 @@ fn worker_anatomy(w: &Worker) -> Result<Anatomy, ApiError> {
     let on_gpu = serde_json::from_str::<Plan>(&w.status.plan_json)
         .is_ok_and(|p| p.layer_home.iter().any(|t| matches!(t, Tier::Gpu(_))));
     anatomy(&w.model_path, on_gpu)
-}
-
-/// Bytes of weights on GPUs, as the load check measured them; per the
-/// worker's plan only for weights the check never saw.
-pub fn gpu_bytes(w: &Worker) -> u64 {
-    let Ok(a) = worker_anatomy(w) else {
-        return 0;
-    };
-    status_gpu_bytes(&a, &w.status)
-}
-
-/// [`gpu_bytes`] from a worker's status, as it reports it.
-fn status_gpu_bytes(a: &Anatomy, status: &aie_proto::worker::StatusReply) -> u64 {
-    let plan = serde_json::from_str::<Plan>(&status.plan_json).ok();
-    let report = serde_json::from_str::<Value>(&status.placement_json).ok();
-    weights_on_gpus(a, plan.as_ref(), report.as_ref())
-}
-
-/// See [`gpu_bytes`]. A weight the check found on a tier counts as
-/// measured, and so does one seen only through copies (host memory); one in
-/// a buffer outside the tiers, or not seen, counts per the plan.
-fn weights_on_gpus(a: &Anatomy, plan: Option<&Plan>, report: Option<&Value>) -> u64 {
-    let measured = report
-        .and_then(|r| r.get("weights"))
-        .and_then(Value::as_object);
-    // what the plan puts on GPUs (experts placed one by one count per expert)
-    let planned_gpu = |p: &aie_anatomy::Part| -> u64 {
-        plan.map_or(0, |pl| {
-            pl.part_bytes(p)
-                .into_iter()
-                .filter(|(t, _)| matches!(t, Tier::Gpu(_)))
-                .map(|(_, b)| b)
-                .sum()
-        })
-    };
-    a.parts
-        .iter()
-        .map(|p| {
-            let seen = measured.and_then(|m| m.get(&p.name));
-            let on_gpu = |yes: bool| if yes { p.bytes } else { 0 };
-            match seen.and_then(|w| w.get("Tier")) {
-                Some(t) => on_gpu(
-                    serde_json::from_value::<Tier>(t.clone())
-                        .is_ok_and(|t| matches!(t, Tier::Gpu(_))),
-                ),
-                None if seen.is_some_and(|w| w == "HostViaCopy") => 0,
-                // a host buffer of llama.cpp's (CPU_REPACK, CUDA_Host) isn't VRAM
-                None if seen
-                    .and_then(|w| w.get("Buffer"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|b| b.starts_with("CPU") || b.ends_with("_Host")) =>
-                {
-                    0
-                }
-                None => planned_gpu(p),
-            }
-        })
-        .sum()
 }
 
 /// Bytes of the "other" subsystem that belong to no layer.
@@ -330,19 +277,6 @@ async fn routing_profile_state(st: &State, w: &Worker) -> Value {
     json!({ "enabled": enabled, "saved": saved, "live_steps": live })
 }
 
-/// What a running copy holds per device, with its GPUs numbered as the
-/// daemon sees them (a copy limited to GPU 1 calls it `CUDA0`).
-fn host_usage(a: &Anatomy, w: &Worker) -> Option<crate::apply::Usage> {
-    let plan = w.host_plan(serde_json::from_str::<Plan>(&w.status.plan_json).ok()?);
-    let mut m: Vec<aie_worker::Measured> = serde_json::from_str(&w.status.memory_json).ok()?;
-    for d in &mut m {
-        if d.kind == "device" {
-            d.name = w.host_device(&d.name);
-        }
-    }
-    Some(crate::apply::usage(a, &plan, &m))
-}
-
 /// How many GPUs an intent mentions (the daemon has no CUDA to ask).
 fn intent_gpus(i: &Intent) -> u32 {
     let gpu = |t: &Tier| {
@@ -429,7 +363,8 @@ pub async fn get_placement(
     Query(q): Query<ModelQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let r = st.0.resolve(&q.model)?;
-    let speech = crate::speech::bundle(&r)?.is_some();
+    let bundle = crate::speech::bundle(&r)?;
+    let speech = bundle.is_some();
     let saved = st.0.saved_intent(&r.name)?;
     let a = match st.0.workers.get(&r.name).await.filter(|_| speech) {
         Some(w) => worker_anatomy(&w)?,
@@ -445,8 +380,9 @@ pub async fn get_placement(
         "anatomy": {
             "architecture": a.architecture,
             "supported": speech || a.is_supported(),
-            // a speech-to-text model: one piece, in RAM or on one GPU
+            // a speech model: one piece, in RAM or on one GPU
             "speech": speech,
+            "task": bundle.map(|b| b.task()),
             "layers": a.layers,
             "moe": a.moe,
             "kv": a.kv,
@@ -471,7 +407,7 @@ pub async fn get_placement(
                 .map(|t| aie_worker::speech::plan(t, i.host_node))
         } else {
             let i = st.0.effective_intent(&r.path, i);
-            aie_plan::plan(&a, &i, intent_gpus(&i)).ok()
+            crate::plan_intent(&a, &i, intent_gpus(&i)).ok()
         }
     {
         out["intended"] = json!(planned_by_subsystem(&a, &plan));
@@ -503,6 +439,11 @@ pub async fn get_placement(
         out["loaded"] = json!({
             "description": w.status.description,
             "n_ctx": w.n_ctx,
+            // the engine, why (only where the engine chose) and candle's KV
+            // pool in token positions
+            "backend": w.status.backend,
+            "backend_reason": reason(&w.status),
+            "kv_tokens": w.status.kv_tokens,
             "misplaced": w.status.misplaced,
             // automatic placement: `plan` is what was measured, so nothing
             // can be misplaced; `unmeasured` weights keep llama.cpp's
@@ -554,7 +495,7 @@ pub async fn put_placement(st: State, Body(r): Body<PutReq>) -> Result<Json<Valu
                 .map_err(|e| ApiError::bad_request(format!("{}: {e}", res.name)))?;
         } else {
             let a = anatomy(&res.path, false)?;
-            aie_plan::plan(&a, i, gpus).map_err(|e| ApiError::bad_request(e.to_string()))?;
+            crate::plan_intent(&a, i, gpus).map_err(|e| ApiError::bad_request(e.to_string()))?;
         }
         i.copies.check(gpus).map_err(ApiError::bad_request)?;
         // The socket must exist here (the daemon reads the same sysfs the workers do).
@@ -573,8 +514,7 @@ pub async fn put_placement(st: State, Body(r): Body<PutReq>) -> Result<Json<Valu
     ))
 }
 
-/// One model's pending placement: an intent, or `null` for automatic
-/// (llama.cpp's own fit).
+/// One model's pending placement: an intent, or `null` for automatic.
 #[derive(Deserialize)]
 pub struct Edit {
     model: String,
@@ -592,7 +532,7 @@ struct Prepared {
     name: String,
     intent: Option<Intent>,
     spec: Option<crate::workers::LoadSpec>,
-    need: Result<crate::apply::Usage, String>,
+    need: Result<crate::apply::Need, String>,
     planned: Value,
     loaded: Option<crate::apply::Usage>,
 }
@@ -629,16 +569,13 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
                 return p;
             }
         };
-        // what unloading it frees: every copy's memory
+        // what unloading it frees: every copy's memory, as measured
         let running = st.0.workers.copies(&r.name).await;
-        for w in &running {
-            // a speech model's size differs between a GPU and RAM
-            let loaded_as = bundle.and_then(|_| worker_anatomy(w).ok());
-            if let Some(u) = host_usage(loaded_as.as_ref().unwrap_or(&a), w) {
-                let total = p.loaded.get_or_insert_with(Default::default);
-                for (dev, b) in u {
-                    *total.entry(dev).or_default() += b;
-                }
+        if !running.is_empty() {
+            let (usage, _) = st.0.workers.measure(&running).await;
+            let total = p.loaded.get_or_insert_with(Default::default);
+            for u in &usage {
+                crate::apply::add_held(total, u);
             }
         }
         let w = running.first();
@@ -648,7 +585,7 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
         if let Some(i) = &intent {
             // a speech model's placement is checked by `speech_spec` below
             if bundle.is_none()
-                && let Err(err) = aie_plan::plan(&a, i, intent_gpus(i))
+                && let Err(err) = crate::plan_intent(&a, i, intent_gpus(i))
             {
                 p.need = Err(err.to_string());
                 return p;
@@ -706,7 +643,7 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
         {
             Ok(d) => {
                 p.planned = json!(planned_by_subsystem(&a, &d.plan));
-                p.need = Ok(crate::apply::usage(&a, &d.plan, &d.measured));
+                p.need = Ok(crate::apply::usage(&a, &d.plan, &d.measured, d.backend));
                 p.spec = Some(spec);
             }
             Err(err) => p.need = Err(err),
@@ -720,16 +657,31 @@ async fn check_prepared(
     st: &State,
     prepared: &[Prepared],
 ) -> Result<crate::apply::Check, ApiError> {
-    let probe = probe(&st.0.cfg.worker_exe).await?;
+    let mut probe = probe(&st.0.cfg.worker_exe).await?;
+    let gpus = tokio::task::spawn_blocking(crate::usage::read_gpus)
+        .await
+        .ok()
+        .flatten();
+    crate::usage::overlay(&mut probe, gpus.as_deref());
+    let cuda_context = aie_plan::fit::Overheads::default().cuda_context;
     let mut devices: Vec<crate::apply::Device> = probe["devices"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|d| d["gpu"].as_bool() == Some(true))
-        .map(|d| crate::apply::Device {
-            name: d["name"].as_str().unwrap_or_default().to_string(),
-            total: d["total"].as_u64().unwrap_or(0),
-            free: d["free"].as_u64().unwrap_or(0),
+        .map(|d| {
+            let total = d["total"].as_u64().unwrap_or(0);
+            let mut free = d["free"].as_u64().unwrap_or(0);
+            // Without NVML, `free` is what the probe saw with a CUDA context
+            // of its own open: give that back, since the check counts one.
+            if d["source"] != crate::usage::MEASURED && free > 0 {
+                free = (free + cuda_context).min(total.max(free));
+            }
+            crate::apply::Device {
+                name: d["name"].as_str().unwrap_or_default().to_string(),
+                total,
+                free,
+            }
         })
         .collect();
     devices.push(crate::apply::Device {
@@ -756,13 +708,19 @@ fn check_json(prepared: &[Prepared], c: &crate::apply::Check) -> Value {
                 p.name.clone(),
                 json!({
                     "planned": p.planned,
-                    "need": p.need.as_ref().ok(),
+                    "need": p.need.as_ref().ok().map(|n| &n.all),
                     "error": p.need.as_ref().err(),
                 }),
             )
         })
         .collect();
-    json!({ "fits": c.fits, "devices": c.devices, "problems": c.problems, "models": models })
+    json!({
+        "fits": c.fits,
+        "devices": c.devices,
+        "problems": c.problems,
+        "warnings": c.warnings,
+        "models": models,
+    })
 }
 
 /// Check pending placements for several models together, without changing
@@ -840,7 +798,7 @@ fn disk(path: &std::path::Path) -> Option<(u64, u64)> {
     Some((d.free, d.total))
 }
 
-async fn probe(exe: &std::path::Path) -> Result<Value, ApiError> {
+pub(crate) async fn probe(exe: &std::path::Path) -> Result<Value, ApiError> {
     static CACHE: std::sync::Mutex<Option<(std::time::Instant, Value)>> =
         std::sync::Mutex::new(None);
     if let Some((t, v)) = CACHE.lock().unwrap().as_ref()
@@ -881,8 +839,34 @@ pub async fn machine(st: State) -> Result<Json<Value>, ApiError> {
             .collect();
     v["disk"] = disks[0].clone();
     v["disks"] = json!(disks);
+    let workers = st.0.workers.list().await;
+    // measured for every copy, also those the list below has to skip
+    let (usage, gpus) = st.0.workers.measure(&workers).await;
+    crate::usage::overlay(&mut v, gpus.as_deref());
+    for d in v["devices"].as_array_mut().into_iter().flatten() {
+        if d["gpu"] != true {
+            continue;
+        }
+        let mine: u64 = usage
+            .iter()
+            .flat_map(|u| &u.devices)
+            .filter(|u| d["name"] == u.name.as_str())
+            .map(|u| u.bytes)
+            .sum();
+        d["used_by_models"] = json!(mine);
+        d["used_by_others"] = json!(d["used"].as_u64().unwrap_or(0).saturating_sub(mine));
+    }
+    v["ram"]["used_by_models"] = json!(usage.iter().map(|u| u.ram).sum::<u64>());
+    let estimated = usage
+        .iter()
+        .any(|u| u.host.source == crate::usage::ESTIMATED);
+    v["ram"]["source"] = json!(if estimated {
+        crate::usage::ESTIMATED
+    } else {
+        crate::usage::MEASURED
+    });
     let mut models = Vec::new();
-    for w in st.0.workers.list().await {
+    for (w, usage) in workers.into_iter().zip(usage) {
         let Ok(plan) = serde_json::from_str::<Plan>(&w.status.plan_json) else {
             continue;
         };
@@ -916,6 +900,7 @@ pub async fn machine(st: State) -> Result<Json<Value>, ApiError> {
         models.push(json!({
             "model": w.name,
             "copy": w.copy,
+            "usage": usage,
             "bytes_by_tier": by,
             "planned": planned_by_subsystem(&a, &plan),
             // what the live context allocated per device and on the host
@@ -1048,8 +1033,6 @@ mod tests {
         }
         assert_eq!(summed, tiers);
         assert_eq!(summed.values().sum::<u64>(), 150);
-        // the planned GPU bytes count the experts there, not the whole stack
-        assert_eq!(weights_on_gpus(&a, Some(&p), None), 10 + 50);
     }
 
     #[test]
@@ -1139,54 +1122,5 @@ mod tests {
         let mut on_disk = plan.clone();
         on_disk.tensors.insert("c".into(), Tier::Disk);
         assert_eq!(misplaced_detail(&a, &on_disk, &report).len(), 1);
-    }
-
-    #[test]
-    fn gpu_bytes_follow_what_was_measured() {
-        let a = anatomy();
-        // the plan puts a on disk and b and c on GPU 0 ...
-        let plan = Plan {
-            layer_home: vec![Tier::Ram],
-            tensors: [
-                ("a".to_string(), Tier::Disk),
-                ("b".to_string(), Tier::Gpu(0)),
-                ("c".to_string(), Tier::Gpu(0)),
-            ]
-            .into(),
-            n_ctx: 1,
-            expert_cache_bytes: 0,
-            expert_ram_cache_bytes: 0,
-            allow_repack: false,
-            host_node: None,
-            expert_tiers: Default::default(),
-        };
-        // ... the check found a on GPU 1, b in a buffer outside the tiers
-        // (so the plan's GPU 0 stands), and c only through copies (host)
-        let report = json!({ "weights": {
-            "a": { "Tier": { "Gpu": 1 } },
-            "b": { "Buffer": "CUDA_Split" },
-            "c": "HostViaCopy",
-        }});
-        // through the worker's status, as `gpu_bytes` reads it
-        let status = aie_proto::worker::StatusReply {
-            plan_json: serde_json::to_string(&plan).unwrap(),
-            placement_json: report.to_string(),
-            ..Default::default()
-        };
-        assert_eq!(status_gpu_bytes(&a, &status), 10 + 20);
-        // b in a host buffer instead: host memory, whatever the plan says
-        let host = json!({ "weights": {
-            "a": { "Tier": { "Gpu": 1 } },
-            "b": { "Buffer": "CUDA_Host" },
-            "c": "HostViaCopy",
-        }});
-        assert_eq!(weights_on_gpus(&a, Some(&plan), Some(&host)), 10);
-        // with no report, the plan is all there is
-        let status = aie_proto::worker::StatusReply {
-            placement_json: String::new(),
-            ..status
-        };
-        assert_eq!(status_gpu_bytes(&a, &status), 20 + 40);
-        assert_eq!(weights_on_gpus(&a, None, None), 0);
     }
 }

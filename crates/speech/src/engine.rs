@@ -43,9 +43,9 @@ fn is_silent(samples: &[f32], window: Window) -> bool {
 pub struct Memory {
     /// The loaded weights.
     pub weights_bytes: u64,
-    /// The most one transcription adds while it runs, not counting the
-    /// spectrogram (400 bytes a second of audio for each mel bin) or a GPU's
-    /// driver context.
+    /// The most one request adds while it runs, not counting a GPU's driver
+    /// context, or for a transcription the spectrogram (400 bytes a second of
+    /// audio for each mel bin).
     pub working_bytes: u64,
 }
 

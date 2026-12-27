@@ -2,7 +2,7 @@
 // (no test framework is installed; node's own runner is enough for pure code)
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { newState, toIntent, type Ctx } from './pending.ts'
+import { extraFromCheck, newState, toIntent, type Ctx } from './pending.ts'
 
 const ctx: Ctx = { moe: false, gpus: 0, sockets: 1 } as Ctx
 
@@ -20,7 +20,7 @@ test('the saved backend is carried into the intent', () => {
   assert.equal(toIntent(st, ctx)?.backend, 'candle')
 })
 
-test('an intent without a backend stays without one (llama.cpp)', () => {
+test('an intent without a backend stays without one (automatic)', () => {
   const i = toIntent(custom(), ctx)
   assert.ok(i && !('backend' in i))
 })
@@ -38,4 +38,14 @@ test('an edit state that never heard of the RAM cache saves it as 0, not undefin
   const st = custom()
   delete st.ramCacheGiB
   assert.equal(toIntent(st, ctx)?.expert_ram_cache_bytes, 0)
+})
+
+test('the KV cache and scratch of a check leave out the weights and the runtime', () => {
+  const devices = [
+    { name: 'CUDA1', by_model: { m: 1000 }, runtime: { m: 300 } },
+    { name: 'RAM', by_model: { m: 50 }, runtime: {} },
+    { name: 'CUDA0', by_model: {} },
+  ]
+  const planned = { attention: { gpu1: 500, ram: 50 } }
+  assert.deepEqual(extraFromCheck(devices, planned, 'm'), { gpu1: 200 })
 })

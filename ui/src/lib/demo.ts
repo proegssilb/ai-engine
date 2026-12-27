@@ -317,11 +317,12 @@ export function fakeCheck(machine: Machine, models: FakeModel[]): CheckResult {
     const total = Object.values(by_model).reduce((a, b) => a + b, 0)
     const fits = total <= available
     if (!fits) problems.push(`${label(d.name)} would need ${gib(total)} but only ${gib(available)} will be free (${Object.entries(by_model).map(([m, b]) => `${m} ${gib(b)}`).join(', ')})`)
-    return { name: d.name, total: d.total, free: d.free, reclaimed, available, need: total, by_model, fits }
+    return { name: d.name, total: d.total, free: d.free, reclaimed, available, need: total, by_model, runtime: {}, fits }
   })
   return {
     fits: problems.length === 0,
     problems,
+    warnings: [],
     devices,
     models: Object.fromEntries(models.map((m) => [m.name, { planned: m.planned, need: {}, error: null }])),
   }

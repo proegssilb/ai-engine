@@ -8,6 +8,21 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+/// The longest context the owned path's buffers are made for unless
+/// `AIE_OWNED_MAX_CTX` says otherwise (for `qwen4exp`: unless the model's file
+/// or that says otherwise); longer sequences run on candle's path.
+const DEFAULT_MAX_CTX: usize = 32 * 1024;
+
+/// That length, for a model whose file says `model_ctx`.
+pub(crate) fn owned_max_keys(model_ctx: Option<usize>) -> usize {
+    std::env::var("AIE_OWNED_MAX_CTX")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .or(model_ctx)
+        .unwrap_or(DEFAULT_MAX_CTX)
+        .max(1)
+}
+
 /// A map of at most `cap` entries that drops the least recently used one to
 /// make room.
 pub(crate) struct Lru<K, V> {
@@ -76,6 +91,8 @@ pub(crate) static GRAPHS_EVICTED: AtomicU64 = AtomicU64::new(0);
 /// tokens of a generation), so few are needed. Measured on Qwen4 on a V100:
 /// roughly 30 MiB per graph, so 8 graphs hold about 240 MiB.
 pub(crate) const DEFAULT_MAX_GRAPHS: usize = 8;
+/// What one graph holds, by that measurement.
+pub(crate) const GRAPH_BYTES: u64 = 30 << 20;
 
 /// How many graphs to keep: `asked` (`AIE_OWNED_MAX_GRAPHS`, at least 1) or
 /// [`DEFAULT_MAX_GRAPHS`], and no more than there can be (`possible`).

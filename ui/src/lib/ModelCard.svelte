@@ -9,7 +9,7 @@
   import { dnd } from './dnd.svelte'
   import type { Role, Target } from './pending'
   import { tierOfBox, type ModelEdit } from './edit.svelte'
-  import { short, size, type ModelView, type SubView, type View } from './view'
+  import { size, type ModelView, type SubView, type View } from './view'
 
   let {
     mv,
@@ -52,6 +52,7 @@
   } = $props()
 
   const isSel = $derived(selected?.model === mv.name)
+  const engineName = { candle: 'candle', llama: 'llama.cpp' }
 
   // "GPU 2 + 3", "RAM 0", "NVMe 0 + RAM 0"
   function where(s: SubView): string {
@@ -100,12 +101,19 @@
       <span class="name">{mv.title}</span>
       <span class="sub-line">{mv.desc}{#if running}<span class="ok" title="loaded"> ●</span>{/if}</span>
     </span>
-    <span class="total mono">{size(mv.size)}</span>
+    <span class="total mono" title="Size of the model file">{size(mv.size)}</span>
   </button>
   <div class="status">
-    <span class="mark {mv.status.kind}" title={mv.status.kind === 'verified' ? 'Every weight verified where planned' : mv.status.kind === 'misplaced' ? 'Some weights are not where planned; the chips say which' : mv.status.kind === 'measured' ? 'Automatic placement: shown where the load check found each weight (any it could not locate are where llama.cpp predicted)' : 'Not loaded'}>{mv.status.kind === 'verified' ? '✓ ' : mv.status.kind === 'misplaced' ? '! ' : ''}{mv.status.text}</span>
+    <span class="mark {mv.status.kind}" title={mv.status.kind === 'verified' ? 'Every weight verified where planned' : mv.status.kind === 'misplaced' ? 'Some weights are not where planned; the chips say which' : mv.status.kind === 'measured' ? 'Automatic placement: shown where the load check found each weight (any it could not locate are where the engine predicted)' : 'Not loaded'}>{mv.status.kind === 'verified' ? '✓ ' : mv.status.kind === 'misplaced' ? '! ' : ''}{mv.status.text}</span>
     {#if mv.statsLine}<span class="muted mono">{mv.statsLine}</span>{/if}
   </div>
+  <div class="status muted">Engine: {mv.engine ? engineName[mv.engine] : 'automatic, chosen at load'}{mv.engineReason ? ` · ${mv.engineReason}` : ''}</div>
+  {#if mv.using}
+    {@const u = mv.using}
+    <div class="using" title={['Memory the loaded model holds right now, not the size of its file.', u.copies > 1 ? `All ${u.copies} copies together.` : '', u.gpuEstimated || u.ramEstimated ? "~ marks an estimate: the driver or system didn't say." : ''].filter(Boolean).join('\n')}>
+      Using {#if u.gpu > 0}<b>{u.gpuEstimated ? '~' : ''}{size(u.gpu)}</b> GPU{' · '}{/if}<b>{u.ramEstimated ? '~' : ''}{size(u.ram)}</b> RAM
+    </div>
+  {/if}
   {#if installed}<VerifyPanel model={mv.name} loaded={mv.loaded} {onrepaired} />{/if}
   {#each mv.warnings as w (w)}<div class="warn bad">{w}</div>{/each}
   {#if mv.fixes.length}
@@ -123,7 +131,16 @@
       </div>
       <div class="row">
         {#if !mv.speech}<label>Context <input type="number" min="512" step="512" bind:value={edit.nCtx} oninput={touched} /> tokens</label>{/if}
-        {#if mv.moe && edit.backend === 'candle'}
+        {#if !mv.speech && edit.mode === 'custom'}
+          <label>Engine
+            <select bind:value={edit.backend} onchange={touched}>
+              <option value={undefined}>Automatic</option>
+              <option value="candle">candle</option>
+              <option value="llama">llama.cpp</option>
+            </select>
+          </label>
+        {/if}
+        {#if mv.moe && (edit.backend ?? mv.engine ?? 'candle') === 'candle'}
           <label title="Host RAM the engine keeps recently used disk experts in. Cold experts are read from the model file when the router picks them.">Hot-expert cache <input type="number" min="0" step="0.5" bind:value={edit.ramCacheGiB} oninput={touched} /> GiB in RAM</label>
         {:else if mv.moe}
           <label>Expert cache <input type="number" min="0" step="0.5" bind:value={edit.cacheGiB} oninput={touched} /> GiB</label>
@@ -165,7 +182,7 @@
     <div class="sub" class:sel>
       <button class="row" onclick={() => onselect(mv.name, s.id)}>
         <span class="nm">{s.label}</span>
-        <span class="amt mono">{#if sel && s.split}{size(s.bytes) + " · split in " + s.dests.length}{:else}{short(s.bytes)}{#if where(s)}{" → " + where(s)}{/if}{/if}</span>
+        <span class="amt mono">{#if sel && s.split}{size(s.bytes) + " · split in " + s.dests.length}{:else}{size(s.bytes)}{#if where(s)}{" → " + where(s)}{/if}{/if}</span>
       </button>
       {#if isSel && s.desc}<p class="desc">{s.desc}</p>{/if}
       {#if isSel && s.contents?.length}
@@ -264,6 +281,15 @@
   .total {
     color: var(--muted);
     align-self: flex-start;
+  }
+  .using {
+    padding: 0 4px;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  .using b {
+    color: var(--text);
+    font-weight: 600;
   }
   .sub {
     background: var(--panel-2);

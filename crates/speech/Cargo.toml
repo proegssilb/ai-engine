@@ -1,6 +1,6 @@
 [package]
 name = "aie-speech"
-description = "Speech to text: Whisper from Hugging Face safetensors on candle, on the CPU and (with `cuda`) on NVIDIA GPUs"
+description = "Speech to text (Whisper) and text to speech (Phonon) from Hugging Face safetensors on candle, on the CPU and (with `cuda`) on NVIDIA GPUs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,6 +16,9 @@ candle-nn = "0.11"
 # zlib's compression ratio is Whisper's repetition check; miniz_oxide backend.
 miniz_oxide = "0.9"
 half = "2"
+# Unicode tables the text normaliser needs (already in the workspace's tree).
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+icu_properties = "2"
 # candle runs its CPU kernels on rayon's pool; the logits are split over it.
 rayon = "1"
 realfft = "3"
@@ -26,3 +29,7 @@ tokenizers = { version = "0.23", default-features = false, features = ["fancy-re
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# examples/speak.rs writes what it speaks as a WAV file.
+aie-audio = { path = "../audio" }

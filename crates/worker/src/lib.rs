@@ -8,8 +8,10 @@
 #![forbid(unsafe_code)]
 
 mod candle_backend;
+pub use candle_backend::{DeviceNeed, candle_fit};
 pub mod chat;
 mod embed;
+mod engine;
 mod images;
 pub mod numa;
 pub mod profile;
@@ -20,11 +22,18 @@ pub mod speech;
 pub mod stop;
 pub use speech::Bundle;
 
-/// Whether an embedding model with this header can be run, and if not, why.
-/// The candle engine's own checks, for the daemon to make before it asks for
-/// a worker.
-pub fn embedding_support(header: &aie_gguf::Gguf) -> Result<(), String> {
-    aie_candle::Config::from_gguf(header).map(drop)
+/// Whether an embedding model in these files (as [`aie_gguf::open_shards`]
+/// gives them) can be run, and if not, why. The candle loader's own checks of
+/// the headers, for the daemon to make before it asks for a worker.
+pub fn embedding_support(shards: &[aie_gguf::Shard]) -> Result<(), String> {
+    aie_candle::loadable(shards)
+}
+
+/// Whether the candle engine can run the model in these files (as
+/// [`aie_gguf::open_shards`] gives them) for chat, and if not, why. Reads
+/// their headers only.
+pub fn chat_support(shards: &[aie_gguf::Shard]) -> Result<(), String> {
+    aie_candle::support(shards)
 }
 
 use aie_backend::{PenaltyScope, Sampling};
@@ -79,10 +88,10 @@ pub struct Config {
     /// How the RAM tier's pinned buffer behaves.
     pub pin: PinOptions,
     pub context: ContextParams,
-    /// Dry runs only: bytes per device (`CUDA0`, `RAM`) that will be free
+    /// Bytes per device (`CUDA0`, `RAM`) that will be free
     /// by the time this placement loads, though they're in use now: what
     /// the copies of this model that are loaded hold, since applying a new
-    /// placement unloads them first. A real load ignores it.
+    /// placement unloads them first. The daemon gives it to dry runs only.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub reclaim: std::collections::BTreeMap<String, u64>,
     /// Settings for the candle engine only.
@@ -131,6 +140,12 @@ pub struct CandleSettings {
     pub shared_chunk_tokens: usize,
     /// The part of the time replies get to themselves while a prompt is read.
     pub reply_share: f32,
+    /// Load without the vision file: there is no memory for it beside the
+    /// layout chosen. Set by the worker when it chooses one.
+    pub no_pictures: bool,
+    /// The user set `max_batch` or `kv_tokens`: the KV pool is what they
+    /// make it, never shrunk to fit.
+    pub fixed_pool: bool,
 }
 
 impl Default for CandleSettings {
@@ -144,20 +159,42 @@ impl Default for CandleSettings {
             model_name: String::new(),
             shared_chunk_tokens: DEFAULT_SHARED_CHUNK,
             reply_share: DEFAULT_REPLY_SHARE,
+            no_pictures: false,
+            fixed_pool: false,
         }
     }
 }
 
 impl Config {
-    /// The engine that runs this model: what the intent asks for. A plan the
-    /// daemon compiled for llama.cpp, and automatic placement (llama.cpp's
-    /// own fit), are llama.cpp's.
+    /// The engine the config asks for: the intent's, [`Backend::Auto`] with
+    /// no saved placement (the worker decides before it loads). A plan the
+    /// daemon compiled for llama.cpp is llama.cpp's.
+    ///
+    /// [`Backend::Auto`]: aie_plan::Backend::Auto
     pub fn backend(&self) -> aie_plan::Backend {
         match &self.placement {
             Placement::Intent { intent } => intent.backend,
-            Placement::Auto { .. } | Placement::Planned { .. } => aie_plan::Backend::Llama,
+            Placement::Auto { .. } => aie_plan::Backend::Auto,
+            Placement::Planned { .. } => aie_plan::Backend::Llama,
         }
     }
+}
+
+/// Bytes of weights the load check found in llama.cpp's own host buffers
+/// (`CPU`, `CPU_REPACK`, `CUDA_Host`): process memory. Not counted: the RAM
+/// tier (measured by its pages) and the mapped file (the check gives those as
+/// tiers), and what it saw only through copies or not at all, which it can't
+/// place.
+fn host_weight_bytes(report: &verify::Report, parts: &[aie_anatomy::Part]) -> u64 {
+    let in_host_buffer = |name: &str| {
+        matches!(report.weights.get(name), Some(verify::Where::Buffer(b))
+            if (b.starts_with("CPU") || b.ends_with("_Host")) && b != "CPU_Mapped")
+    };
+    parts
+        .iter()
+        .filter(|p| in_host_buffer(&p.name))
+        .map(|p| p.bytes)
+        .sum()
 }
 
 /// What `ai-engine probe` prints: the devices as llama.cpp sees them, host RAM
@@ -453,8 +490,9 @@ impl Loaded {
         match &self.kind {
             Kind::Llm(llm) => Ok(llm),
             Kind::Speech(s) => Err(Status::invalid_argument(format!(
-                "{} is a speech-to-text model: it only transcribes audio",
-                s.name
+                "{} is a {} model: it doesn't generate or embed text",
+                s.name,
+                s.bundle().task()
             ))),
         }
     }
@@ -830,17 +868,27 @@ fn busy_gpu_warnings(devices: &[aie_llama::Device], used: &[String]) -> Vec<Stri
 pub struct DryRun {
     pub plan: Plan,
     pub measured: Vec<aie_llama::fit::Measured>,
+    /// The engine this is for.
+    #[serde(default)]
+    pub backend: aie_plan::Backend,
+    /// Why that one, when the choice was the engine's ([`engine`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_reason: Option<String>,
 }
 
-/// [`DryRun`] for the engine the config asks for.
+/// [`DryRun`] for the engine [`engine::settle`] chooses for the config.
 pub fn dry_run(cfg: &Config) -> Result<DryRun, String> {
-    match cfg.bundle {
-        Some(Bundle::Whisper) => speech::dry_run(cfg),
+    let (cfg, reason) = engine::settle(cfg)?;
+    let mut run = match cfg.bundle {
+        Some(bundle) => speech::dry_run(&cfg, bundle),
         None => match cfg.backend() {
-            aie_plan::Backend::Llama => dry_run_llama(cfg),
-            aie_plan::Backend::Candle => candle_backend::dry_run_candle(cfg),
+            aie_plan::Backend::Candle => candle_backend::dry_run_candle(&cfg),
+            // `Auto` left over means llama.cpp's own fit
+            aie_plan::Backend::Llama | aie_plan::Backend::Auto => dry_run_llama(&cfg),
         },
-    }
+    }?;
+    run.backend_reason = reason;
+    Ok(run)
 }
 
 fn dry_run_llama(cfg: &Config) -> Result<DryRun, String> {
@@ -870,19 +918,37 @@ fn dry_run_llama(cfg: &Config) -> Result<DryRun, String> {
     let opts = LoadOptions { settings, pin };
     let measured =
         aie_llama::fit::measure(&cfg.model, &opts, &cfg.context).map_err(|e| e.to_string())?;
-    Ok(DryRun { plan, measured })
+    Ok(DryRun {
+        plan,
+        measured,
+        backend: aie_plan::Backend::Llama,
+        backend_reason: None,
+    })
 }
 
-/// Load the model with the engine the config asks for. Blocking; run before
-/// serving.
+/// Load the model with the engine [`engine::settle`] chooses for the config.
+/// Once chosen, a load that fails is an error: there is no second choice.
+/// Blocking; run before serving.
 fn load(cfg: &Config) -> Result<Loaded, String> {
-    match cfg.bundle {
-        Some(bundle @ Bundle::Whisper) => speech::load(cfg, bundle),
-        None => match cfg.backend() {
-            aie_plan::Backend::Llama => load_llama(cfg),
-            aie_plan::Backend::Candle => candle_backend::load_candle(cfg),
-        },
+    let (cfg, reason) = engine::settle(cfg)?;
+    if let Some(why) = &reason {
+        eprintln!("{why}");
     }
+    let backend = cfg.backend();
+    let mut loaded = match cfg.bundle {
+        Some(bundle) => speech::load(&cfg, bundle),
+        None => match backend {
+            aie_plan::Backend::Candle => candle_backend::load_candle(&cfg),
+            aie_plan::Backend::Llama | aie_plan::Backend::Auto => load_llama(&cfg),
+        },
+    }?;
+    loaded.status.backend = match backend {
+        aie_plan::Backend::Candle => "candle",
+        aie_plan::Backend::Llama | aie_plan::Backend::Auto => "llama",
+    }
+    .into();
+    loaded.status.backend_reason = reason.unwrap_or_default();
+    Ok(loaded)
 }
 
 /// Embedding models are the candle engine's: llama.cpp would be asked to
@@ -1040,6 +1106,8 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
         .iter()
         .find(|r| r.kind == "host")
         .map(|r| numa::HostAlloc {
+            // not the row's `model`: that counts mapped files too
+            weights: host_weight_bytes(&report, &anatomy.parts),
             kv_cache: r.context,
             compute: r.compute,
         })
@@ -1069,6 +1137,8 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
         memory_json,
         plan_measured,
         unmeasured,
+        // the daemon reads the host parts of a copy's usage from here
+        host_json: serde_json::to_string(&hr).unwrap_or_default(),
         ..Default::default()
     };
     Ok(Loaded {
@@ -1272,7 +1342,7 @@ impl Worker for Service {
         let llm = match &self.0.kind {
             Kind::Llm(llm) => Some(llm),
             Kind::Speech(s) => {
-                st.vision_unavailable = "speech-to-text models don't take pictures".into();
+                st.vision_unavailable = "speech models don't take pictures".into();
                 taking_turns(&mut st, s.turn.available_permits() == 0);
                 None
             }
@@ -1380,6 +1450,15 @@ impl Worker for Service {
         r: Request<pb::EmbedRequest>,
     ) -> Result<Response<Self::EmbedStream>, Status> {
         embed::embed(&self.0, r.into_inner()).await
+    }
+
+    type SpeakStream = speech::SpeakEvents;
+
+    async fn speak(
+        &self,
+        r: Request<pb::SpeakRequest>,
+    ) -> Result<Response<Self::SpeakStream>, Status> {
+        speech::speak(&self.0, r.into_inner()).await
     }
 
     type TranscribeStream = speech::Events;
@@ -2156,6 +2235,35 @@ fn reuses_cache(owner: Option<u64>, key: Option<u64>) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn host_buffer_weights_are_those_in_process_memory() {
+        use aie_llama::verify::{Report, Where};
+        let found = [
+            Where::Buffer("CPU".into()),
+            Where::Buffer("CPU_REPACK".into()),
+            Where::Buffer("CUDA_Host".into()),
+            Where::Buffer("CPU_Mapped".into()),
+            Where::Tier(Tier::Ram),
+            Where::Tier(Tier::Disk),
+            Where::Tier(Tier::Gpu(0)),
+            Where::HostViaCopy,
+        ];
+        let part = |i: usize| aie_anatomy::Part {
+            name: format!("t{i}"),
+            subsystem: aie_anatomy::Subsystem::Other,
+            layer: None,
+            ty: aie_gguf::GgmlType::F32,
+            bytes: 1 << i,
+        };
+        // one more part than found: a tensor the check never saw
+        let parts: Vec<_> = (0..=found.len()).map(part).collect();
+        let report = Report {
+            weights: parts.iter().map(|p| p.name.clone()).zip(found).collect(),
+            ..Default::default()
+        };
+        assert_eq!(host_weight_bytes(&report, &parts), 1 + 2 + 4);
+    }
+
+    #[test]
     fn a_thinking_budget_leaves_room_to_close() {
         assert_eq!(within(1024, 4096, 24), 1024);
         assert_eq!(within(1024, 1040, 24), 1016);
@@ -2166,7 +2274,7 @@ mod tests {
     }
 
     #[test]
-    fn the_backend_comes_from_the_intent_and_defaults_to_llama() {
+    fn the_backend_comes_from_the_intent_and_defaults_to_auto() {
         use super::{Config, Placement};
         use aie_plan::{Backend, Intent, Tier};
         let with = |placement| Config {
@@ -2184,7 +2292,7 @@ mod tests {
                 intent: intent.clone()
             })
             .backend(),
-            Backend::Llama
+            Backend::Auto
         );
         intent.backend = Backend::Candle;
         assert_eq!(
@@ -2195,7 +2303,7 @@ mod tests {
             n_ctx_min: 1,
             margin: 0,
         };
-        assert_eq!(with(auto).backend(), Backend::Llama);
+        assert_eq!(with(auto).backend(), Backend::Auto);
     }
 
     #[test]
@@ -2255,7 +2363,7 @@ mod tests {
             gpus: vec![cap("CUDA0", 32 * G, 16 * G), cap("CUDA1", 32 * G, 16 * G)],
             ram: cap("RAM", 64 * G, 32 * G),
         };
-        let intent = aie_plan::Intent::all_on(Tier::Gpu(0), 512);
+        let intent = aie_plan::Intent::all_on(Tier::Gpu(0), 512).resolved(aie_plan::Engine::Llama);
         // against what's free now, it doesn't fit
         let err = plan_intent(&a, &intent, &now).unwrap_err();
         assert!(err.contains("DOES NOT FIT"), "{err}");
