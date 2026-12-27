@@ -71,6 +71,21 @@ pub fn drop_page_cache(file: &std::fs::File, offset: u64, len: u64) -> io::Resul
     Ok(())
 }
 
+/// Tell the kernel `file`'s bytes in `[offset, offset + len)` will be read
+/// soon (`posix_fadvise(WILLNEED)`): it starts reading what is not in the page
+/// cache and doesn't wait for it. Many small ranges announced before the first
+/// is read reach the disk together, instead of one after another. Only a
+/// hint; callers can ignore the error.
+pub fn read_ahead(file: &std::fs::File, offset: u64, len: u64) -> io::Result<()> {
+    // len 0 would mean "to the end of the file" to fadvise
+    if len == 0 {
+        return Ok(());
+    }
+    let len = std::num::NonZeroU64::new(len);
+    rustix::fs::fadvise(file, offset, len, rustix::fs::Advice::WillNeed)?;
+    Ok(())
+}
+
 /// Make SIGPIPE terminate the process (the default action), so writing to
 /// a closed pipe (`cmd | head`) ends the program quietly instead of
 /// returning EPIPE. Process-wide; call it early in `main`.
@@ -175,6 +190,19 @@ mod tests {
         // not a file: the error comes back (EBADF), not a panic
         let ro = std::fs::File::open("/dev/null").unwrap();
         let _ = drop_page_cache(&ro, 0, 10);
+    }
+
+    #[test]
+    fn read_ahead_is_only_a_hint() {
+        let f = tempfile_in_target();
+        std::os::unix::fs::FileExt::write_all_at(&f, &[7u8; 8192], 0).unwrap();
+        read_ahead(&f, 0, 0).unwrap();
+        read_ahead(&f, 100, 5000).unwrap();
+        // past the end is no error
+        read_ahead(&f, 1 << 40, 10).unwrap();
+        let mut b = [0u8; 4];
+        std::os::unix::fs::FileExt::read_exact_at(&f, &mut b, 100).unwrap();
+        assert_eq!(b, [7; 4]);
     }
 
     fn tempfile_in_target() -> std::fs::File {

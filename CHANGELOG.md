@@ -41,6 +41,10 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Changed
 
+- Qwen 4 on the candle backend announces all the n-gram rows of a prompt step
+  to the kernel before it reads the first, so the disk fetches them together.
+  It used to wait for each one, which more than halved the reading speed of
+  a prompt whose text it hadn't seen.
 - On a machine with several CPU sockets, a candle model with nothing on a GPU
   now runs on the socket with the most free memory instead of the one next to
   GPU 0. So does any model whose GPU's socket the kernel doesn't know, which

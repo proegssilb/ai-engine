@@ -112,9 +112,21 @@ impl PleTable {
 
 impl PleTable {
     /// The rows `rows`, decoded to f32 on `device`: `(rows.len(), width)`.
-    /// Types: F32, F16, BF16, IQ4_NL and every quantization candle has. Reads one row at a time with [`read_row`](Self::read_row).
+    /// Types: F32, F16, BF16, IQ4_NL and every quantization candle has.
+    ///
+    /// The rows are all over a table far bigger than RAM, so most are not in
+    /// the page cache for a text not seen before. All are announced to the
+    /// kernel first, so the disk fetches them side by side; read one by one
+    /// without that, a prompt spends most of its time waiting.
     pub(crate) fn read_rows(&self, rows: &[usize], device: &Device) -> Result<Tensor> {
         let rb = self.row_bytes();
+        if rows.len() > 1 {
+            for &row in rows.iter().filter(|&&r| r < self.n_rows) {
+                // a hint: without it the reads below are only slower
+                let at = self.offset + (row * rb) as u64;
+                let _ = aie_sys::read_ahead(&self.file, at, rb as u64);
+            }
+        }
         let mut raw = vec![0u8; rows.len() * rb];
         for (&row, buf) in rows.iter().zip(raw.chunks_exact_mut(rb)) {
             self.read_row(row, buf)?;
