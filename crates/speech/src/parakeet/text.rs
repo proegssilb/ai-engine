@@ -152,7 +152,9 @@ impl<'a, 'b> Assembler<'a, 'b> {
     }
 
     fn seconds(&self, frame: usize) -> f64 {
-        (frame as f64 * self.frame).min(self.duration)
+        // whole milliseconds: 41 frames are 3.28 s, not 3.2800000000000002
+        let ms = (frame as f64 * self.frame * 1000.0).round();
+        (ms / 1000.0).min(self.duration)
     }
 
     fn finish_word(&mut self) {

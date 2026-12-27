@@ -15,7 +15,8 @@ stage of [docs/vision.md](docs/vision.md)).
   languages, CC-BY-4.0), on the same audio routes as Whisper, with segment and
   word times. It can't translate, takes no prompt or temperature above 0, and
   doesn't say which language it heard, so `verbose_json` then has
-  `"language": "unknown"`. See the README.
+  `"language": "unknown"`. It is best in English; in French it can garble or
+  drop speech, so prefer Whisper there. See the README.
 
 ## [0.2.0] - 2026-12-27
 

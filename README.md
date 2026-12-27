@@ -365,12 +365,17 @@ times, model loading excluded:
 | whisper-large-v3-turbo | V100 | 0.3 s | 3.2 s |
 | whisper-large-v3-turbo | Ryzen 5800X, CPU | 20 s (*) | 115 s |
 | whisper-small | Ryzen 5800X, CPU | 2.5 s | 66 s |
+| parakeet-tdt-0.6b-v3 (**) | V100 | 0.04 s | 0.9 s |
+| parakeet-tdt-0.6b-v3 (**) | Ryzen 5800X, CPU | 1.1 s | 27 s (loading included) |
 
 (*) Measured when a short clip was still encoded twice; about half is expected
 now. Turbo takes about 2.5 GB of GPU memory. On the CPU expect a long wait for long
 recordings, and consider a smaller model or a GPU. Through the server, with
 the model loaded on the V100, the 11 s clip comes back in 0.22 s with turbo
 and 0.15 s with whisper-small.
+
+(**) Through the server. Parakeet takes 1.6 GB of GPU memory, 2.0 GB at its
+peak, or 2.7 GB of RAM.
 
 A model is placed whole: `ai-engine place MODEL --set intent.json` or the web
 UI, all of it in RAM or all of it on one GPU. Splits, the disk tier and the llama.cpp
@@ -466,6 +471,14 @@ and the small decoder in F32. These differ:
   from window to window, so no word is cut at an edge.
 
 Each refusal is a 400 that names the field (`model` for translations).
+
+**Which to choose.** In our tests Parakeet was fast and accurate in English: a
+2.3% word error rate on 500 s of an audiobook. It is less dependable in other
+languages. Of four French recordings it garbled one (56% of the words wrong,
+Whisper turbo 12%) and left 8 s of speech out of another, with nothing in the
+response to say so. NVIDIA's model gave the same text in transformers. Two
+German recordings came out well. Use Whisper turbo where a language other than
+English matters.
 
 ### Text to speech
 
