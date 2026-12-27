@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "ai-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aie-audio",
  "aie-backend",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "aie-anatomy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aie-gguf",
  "serde",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "aie-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chelys-mp3",
  "flacenc",
@@ -75,14 +75,14 @@ dependencies = [
 
 [[package]]
 name = "aie-backend"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "aie-candle"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aie-backend",
  "aie-constrain",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "aie-constrain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aie-backend",
  "regex",
@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "aie-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aie-anatomy",
  "aie-audio",
@@ -139,11 +139,11 @@ dependencies = [
 
 [[package]]
 name = "aie-gguf"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "aie-image"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "image",
  "sha2 0.11.1",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "aie-kernels"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "candle-core",
  "candle-kernels",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "aie-llama"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aie-anatomy",
  "aie-backend",
@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "aie-plan"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aie-anatomy",
  "aie-gguf",
@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "aie-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "prost",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "aie-speech"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aie-audio",
  "candle-core",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "aie-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aie-gguf",
  "axum",
@@ -232,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "aie-sys"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "rustix",
@@ -240,7 +240,7 @@ dependencies = [
 
 [[package]]
 name = "aie-tokenizer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aie-backend",
  "aie-gguf",
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "aie-worker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aie-anatomy",
  "aie-backend",

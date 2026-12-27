@@ -68,7 +68,7 @@ pub(crate) fn resolve(
     let llama = |why: String| chose(Engine::Llama, Some(why));
     match model {
         Use::Embedding => return candle("Embedding models run on candle."),
-        Use::Speech => return candle("Speech-to-text models run on candle."),
+        Use::Speech => return candle("Speech models run on candle."),
         Use::Chat => {}
     }
     if let Err(why) = support() {

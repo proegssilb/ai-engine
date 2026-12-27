@@ -8,8 +8,111 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
+This release adds a second backend, candle, written in Rust beside llama.cpp,
+and makes it the default for the chat models it supports. It batches requests,
+streams experts from disk, and takes images. The server also gains the
+Anthropic Messages API, structured output, embeddings, speech to text and text
+to speech, and reports the memory each model really holds.
+
+### Upgrading from 0.1.0
+
+- Saved placements, `config.toml` and installed models keep working. Chat
+  models of architecture `qwen3`, `qwen3moe`, `qwen4exp`, `llama` and `gemma3`
+  move to candle, saved placements included, where candle can run them as
+  placed. Some get slower, small dense models and CPU-only runs most; the
+  first entry under Changed has the figures. To keep one on llama.cpp, save
+  its placement with `"backend": "llama"`. Embedding and speech models always
+  use candle.
+- candle keeps room for up to 4 contexts (`n_ctx`), llama.cpp for one, so a
+  model that moves can hold more GPU memory. `max_batch = 1` in `config.toml`
+  keeps it to one.
+- `/api/ps` `size` is now all the memory a model holds, not the size of its
+  weights (now `size_weights`).
+- A candle model that can't fit is refused with HTTP 507.
+- Some things that 0.1.0 accepted and silently ignored now get a 400. On a
+  model running on llama.cpp:
+  - structured output (ollama `format`, OpenAI `response_format` other than
+    `text`);
+  - `tool_choice` `required` or a named function;
+  - nonzero penalties in a request (ollama's `repeat_penalty` 1.1 alone is
+    still ignored);
+  - `thinking_token_budget`;
+  - ollama `images`.
+- On either backend these are refused too: `logit_bias`, `logprobs`,
+  `top_logprobs`, `functions`, a `function_call` object, `audio`,
+  `modalities` other than text, `web_search_options`, `suffix`, `echo`,
+  `best_of` over 1 and tools that aren't functions on the OpenAI API; ollama
+  `suffix`, `template`, `context`, `logprobs` and `top_logprobs`; a penalty
+  value out of range; a `tool_choice` of an unknown form; a `strict` tool
+  whose schema can't be enforced (where the template's tool-call syntax is
+  known); and a message role other than `system`, `developer`, `user`,
+  `assistant`, `tool` or `function`. Fields left at their default (0, false,
+  empty) are still accepted.
+- The CUDA builds need one more library at run time, cuRAND
+  (`libcurand.so.10`), beside the CUDA 12 runtime and cuBLAS.
+
 ### Added
 
+- A second backend, candle, the default for the chat models it supports (see
+  Changed). It runs `qwen3`, `qwen3moe`,
+  `qwen4exp` (Qwen 4), `llama` and `gemma3` GGUFs, split files included, on
+  the CPU or, built with the `cuda` feature, on NVIDIA GPUs (tested on a
+  V100). A model in RAM takes no GPU memory, and on a machine with several CPU
+  sockets one with nothing on a GPU runs on the socket with the most free
+  memory. Placements it cannot do are refused with the reason. See
+  [docs/backend-replacement.md](docs/backend-replacement.md).
+- Disk tier and per-expert placement on candle: a layer's routed experts can
+  be split between GPU, RAM and disk. Disk experts are read on dedicated
+  reader threads, through a hot-expert cache in RAM with its own budget,
+  `expert_ram_cache_bytes` in the intent (default 0, so saved intents load
+  unchanged; `expert_cache_bytes` stays llama.cpp's GPU budget and candle
+  ignores it). Each range read is followed by a best-effort
+  `posix_fadvise(DONTNEED)` so the page cache does not hold a second copy;
+  `candle_drop_page_cache` (`AIE_CANDLE_DROP_PAGE_CACHE`, on by default)
+  turns that off. The daemon records which experts each model's router picks
+  and keeps the most used in RAM when only some fit; `routing_profiles`
+  (`AIE_ROUTING_PROFILES`, on by default) turns that off.
+- Placement API and UI for candle: `loaded.expert_tiers` (experts per tier for
+  each layer), `loaded.routing_profile`, `stats.expert_cache.rejected`, and
+  `intended_expert_tiers` for a saved placement. The UI edits the RAM
+  hot-expert cache size, and shows a per-layer GPU/RAM/disk strip of experts
+  and the cache's hit rate and bytes streamed beside the RAM bar.
+- Continuous batching on candle: `max_batch` (config file or `AIE_MAX_BATCH`,
+  default 4, at most 256) requests run together in one engine, sharing a KV
+  pool of `kv_tokens` (`AIE_KV_TOKENS`, default `n_ctx * max_batch`, or less
+  where needed to fit). Set `max_batch = 1` to keep memory for one request. `ps` and `/api/aie/stats` show `active` and `max_batch` next to
+  `queued`; a worker's status reports its batch and KV block use.
+  `AIE_MAX_BATCH=0` keeps a one-request-at-a-time queue (models on upstream
+  candle's model code always use it). `scripts/vm-candle-batch.sh` measures
+  the throughput (#19).
+- While a reply is being written, candle reads another request's prompt in
+  pieces of at most 512 tokens, with steps for the replies alone in between,
+  for a third of the time. On a V100 with Qwen 4 the reply then runs at 21
+  tokens/s, and a 25,000-token prompt takes 59 seconds instead of 36.
+  `reply_share` and `shared_chunk_tokens` in a model's `model_defaults` change
+  that split. With no reply going on, prompts are read at full speed.
+- A candle step that runs out of GPU memory doesn't fail its requests or end
+  the worker: the engine frees what it can and the requests of that step
+  process their prompt and generated text again (one request a step, in
+  smaller chunks, for a while), with no token lost or repeated. It gives up
+  after 16 such steps with no new token, or when a prompt can't get past the
+  same place in the smallest steps.
+- After a cancelled reply, candle goes back to a point shortly before the end
+  of the earlier prompt for Qwen 4 instead of reading the whole conversation
+  again. The saved copies of its recurrent state (up to four per conversation)
+  are in host memory, and the memory report counts them there.
+- `prefill_chunk_tokens` (config file, or `AIE_PREFILL_CHUNK_TOKENS`): prompt
+  tokens the candle backend prefills in one model step, 64 to 8192, default
+  1024. On a V100 with Qwen 4, 1024 prefills 5-15% faster than 512 for about
+  0.2 GB more GPU memory. Longer steps need more GPU memory.
+- A faster decode path (CUDA graphs) for Qwen 4 and Qwen 3 MoE on one GPU;
+  `AIE_OWNED_DECODE=0` turns it off. It keeps at most 8 graphs (about
+  30 MiB each on Qwen 4); `AIE_OWNED_MAX_GRAPHS` changes the number.
+- `AIE_GPU_MEM_LOG=<seconds>` makes a candle worker log its GPUs' memory
+  (free and total, CUDA graphs, KV blocks, retained sequences and snapshots)
+  when it changes.
 - Text to speech: Gradium Phonon (English) behind OpenAI's
   `/v1/audio/speech` (`mp3`, `opus`, `flac`, `wav`, `pcm`, streamed, or as
   `sse` events) and `GET /v1/audio/voices`. `pull
@@ -24,14 +127,9 @@ stage of [docs/vision.md](docs/vision.md)).
   memory that may never be needed (scratch, the expert cache, disk read
   buffers, state snapshots, pictures, an embedding model's pool) only warns
   (#163).
-- The placement check counts a CUDA context per GPU (`runtime` per device),
-  frees what loaded copies measurably hold, uses NVML's free memory, and
-  returns `warnings` (#163).
 - When a model is ready, the daemon logs the most memory it may use per
   device, what it holds so far, and any warnings. A load refused for lack of
   memory is logged with its reason.
-- The estimate of a CUDA context is 300 MiB, down from 400 (280 measured on a
-  V100).
 - Speech to text: Whisper models from their safetensors repos, behind
   OpenAI's `/v1/audio/transcriptions` and `/v1/audio/translations` (`json`,
   `text`, `srt`, `vtt`, `verbose_json` with word and segment times,
@@ -39,27 +137,75 @@ stage of [docs/vision.md](docs/vision.md)).
   `add DIR` takes a model folder already on disk. They run in RAM, or whole
   on one GPU. No speaker labels, `include`, `keywords` or `server_vad`.
   `/api/show` lists the `audio` capability. See the README.
-- The web UI has "Verify files" on each installed model: progress, a report of
-  what is missing, damaged or extra with sizes, and a button to re-download
-  when there is something to download.
 - Embeddings (#54): Ollama `/api/embed` and `/api/embeddings`, and OpenAI
   `/v1/embeddings` (`float` or `base64`, `dimensions`), for causal embedding
   models with last-token pooling, such as Qwen3-Embedding, on the candle
   backend. `/api/show` lists the `embedding` capability. Text only:
   BERT-family models, EmbeddingGemma, rerankers, and image and audio
   embeddings are not supported. See the README.
-- `ai-engine verify MODEL` (`POST /api/aie/verify`, needs an API key like
-  other changes) checks an installed model: its files' sizes and hashes, and
-  for a Hugging Face model the files of the commit it was pulled at, the
-  vision file included. It only reports; `--repair` downloads missing and
-  damaged files from that commit. `--quick` skips the hashes. See the README.
 - Image input (#62) for models with a vision file, on the candle backend:
   Ollama `images`, OpenAI `image_url` data URLs and Anthropic `image` blocks
   (also in `tool_result`s). `pull` fetches the repo's `mmproj` file (or the
   registry's projector layer), again for a model pulled before; `add` takes
   `--vision`. `/api/show` lists the `vision` capability.
   `max_image_tokens` (`AIE_MAX_IMAGE_TOKENS`) caps an image's size, 0 turns
-  images off. Inference requests may now be 64 MiB (was 32). See the README.
+  images off. See the README.
+- `ai-engine verify MODEL` (`POST /api/aie/verify`, needs an API key like
+  other changes) checks an installed model: its files' sizes and hashes, and
+  for a Hugging Face model the files of the commit it was pulled at, the
+  vision file included. It only reports; `--repair` downloads missing and
+  damaged files from that commit. `--quick` skips the hashes. See the README.
+- The web UI has "Verify files" on each installed model: progress, a report of
+  what is missing, damaged or extra with sizes, and a button to re-download
+  when there is something to download.
+- Anthropic's Messages API (#65): `POST /v1/messages`, streamed or not, with
+  tools, thinking, stop sequences and `output_config` (`effort`, and
+  `json_schema` `format`, #66), and `POST /v1/messages/count_tokens`. API
+  keys can be sent as `x-api-key`. The README lists the differences from the
+  spec.
+- Structured output on the candle backend (#63, #64): Ollama's `format`
+  (`"json"` or a JSON Schema) on `/api/generate` and `/api/chat`, and
+  OpenAI's `response_format` (`json_object`, `json_schema`) on
+  `/v1/chat/completions`. Tokens that would break the JSON are masked;
+  reasoning is left free, and so is a tool call. The schema is not added to
+  the prompt. Output doesn't start with whitespace, and has at most one
+  newline and its indent between tokens. Supported: types, properties,
+  required, additionalProperties, items, minItems, maxItems, enum and const of
+  plain values, anyOf, `$ref` within the schema, and the keywords in the next
+  entry. Anything else that would limit the output (`oneOf`, `not`, ...) is
+  refused with a 400.
+- JSON Schema `pattern`, `format`, `minLength`, `maxLength`, `minimum`,
+  `maximum`, `exclusiveMinimum`, `exclusiveMaximum` and integer `multipleOf`
+  are enforced, in structured output and tool arguments (#66). Nullable and
+  other union parameters work with Qwen 4's XML call syntax.
+- A `tool_choice` that demands a call (Anthropic's `any` and `tool`, OpenAI's
+  `required` and named function) is enforced, on the candle backend; where it
+  can't be, the request is refused.
+- `strict` tools are enforced under `tool_choice` `auto` too (Anthropic's and
+  OpenAI's), on the candle backend: a call the model starts is held to the
+  tool-call syntax, and a strict tool's arguments to its schema. A strict tool
+  whose schema can't be enforced is refused. So is a tool whose name,
+  parameter names or `enum` values hold a closing tag of the model's call
+  syntax; an output that can still go no further ends as cut off (`length`).
+- Thinking budgets (#132): the candle backend closes a reply's reasoning at a
+  cap, set by Anthropic's `thinking.budget_tokens`, vLLM's
+  `thinking_token_budget` on the OpenAI chat API, or `model_defaults`.
+  `budget_tokens` has to be at least 1024 and, without interleaved thinking,
+  under `max_tokens`, as Anthropic requires.
+- Sampling penalties (#131): `presence_penalty`, `frequency_penalty` and
+  `repetition_penalty` on the OpenAI API, and `repeat_penalty`,
+  `presence_penalty`, `frequency_penalty` and `repeat_last_n` in ollama's
+  `options`. The candle backend applies them, including ollama's
+  `repeat_penalty` 1.1 and penalties in a model's registry params or GGUF
+  keys. Special and end-of-generation tokens are never penalised. The
+  llama.cpp backend refuses a request's nonzero penalties (except a
+  `repeat_penalty` of 1.1 alone, which it ignores) and ignores a model's own
+  with a warning.
+- `model_defaults` in config.toml: sampling defaults per model, penalties
+  included.
+- OpenAI's `stream_options.include_usage`; `disable_parallel_tool_use` and
+  `parallel_tool_calls: false` are enforced; silent OpenAI and ollama streams
+  are kept alive.
 
 ### Changed
 
@@ -74,7 +220,7 @@ stage of [docs/vision.md](docs/vision.md)).
   and the web UI say which engine runs a model and why.
   **To pin llama.cpp**, save a placement with `"backend": "llama"` (the web
   UI's placement editor has an Engine selector). `"backend": "candle"` pins
-  candle, and now logs a warning where the model wouldn't get it by itself.
+  candle, and logs a warning where the model wouldn't get it by itself.
   **It is slower than llama.cpp for some models.** On a V100, candle reads
   prompts at 0.3 to 0.4 times llama.cpp's speed for small dense models
   (Llama 3.2 3B, Qwen3-0.6B) and writes at 0.64 to 0.68; for Qwen 4 35B it
@@ -95,12 +241,6 @@ stage of [docs/vision.md](docs/vision.md)).
   (only weights and KV cache must fit). A model with a vision file is given
   room for pictures by a smaller pool or more GPUs; where keeping them would
   move it further off the GPUs, it loads without pictures and says so.
-- The owned GPU decode path is on by default; `AIE_OWNED_DECODE=0` turns it
-  off.
-- Qwen 4 on the candle backend announces all the n-gram rows of a prompt step
-  to the kernel before it reads the first, so the disk fetches them together.
-  It used to wait for each one, which nearly halved the reading speed of
-  a prompt whose text it hadn't seen.
 - `/api/ps` `size` is now all the memory a model copy holds, GPU and RAM;
   `size - size_vram` is its RAM share. It used to be the size of the weights,
   which is now `size_weights`. `size_vram` is the GPU memory of the worker
@@ -113,17 +253,17 @@ stage of [docs/vision.md](docs/vision.md)).
   `used_by_others` and `source`, with NVML's totals; `ram` has
   `used_by_models`. In the RAM history, a model's `ours` is now all of its
   process's own memory, with a new `other` part.
-- On a machine with several CPU sockets, a candle model with nothing on a GPU
-  now runs on the socket with the most free memory instead of the one next to
-  GPU 0. So does any model whose GPU's socket the kernel doesn't know, which
-  used to go to socket 0. A model with no layers but other parts on a GPU runs
-  next to that GPU, not always GPU 0.
-- Penalties are applied on the candle backend instead of being refused. This
-  includes ollama's `repeat_penalty` 1.1, which used to be accepted and have
-  no effect, and penalties in a model's registry params or GGUF keys, which
-  used to be ignored.
-- The CUDA release builds need the CUDA 12 cuRAND library too, beside the
-  runtime and cuBLAS: candle uses it. Building them also takes NVRTC.
+- Request fields that would change the answer and aren't supported
+  (`logit_bias`, `logprobs`, ...) are refused rather than ignored.
+- The OpenAI and ollama routes take request bodies up to 64 MiB, not 2 MiB.
+- A tool call cut off by `max_tokens` no longer appears as text.
+- On a machine with several CPU sockets, a model whose GPU's socket the kernel
+  doesn't know goes to the socket with the most free memory, not socket 0. A
+  model with no layers but other parts on a GPU runs next to that GPU, not
+  always GPU 0.
+- `install.sh` checks that a CUDA build's shared libraries are all present
+  before installing it. If any are missing it stops and leaves the old install
+  as it was.
 
 ### Fixed
 
@@ -135,25 +275,6 @@ stage of [docs/vision.md](docs/vision.md)).
   unload idle models.
 - The automatic choice of CPU socket skips sockets the process may not use
   (`taskset`, a cpuset). Choosing one made the load fail.
-- The candle backend no longer opens a CUDA context on GPUs a model doesn't
-  use (280 MiB each on a V100). A model in RAM takes no GPU memory.
-- A reply almost stopped (one token per 1024 prompt tokens, under one a second
-  with Qwen 4) while another request's prompt was read on the candle backend.
-  The prompt is now read in pieces of at most 512 tokens while another request
-  is replying, with steps for the replies alone in between, for a third of the
-  time. On a V100 the reply then runs at 21 tokens/s, and a 25,000-token prompt
-  takes 59 seconds instead of 36. `reply_share` and `shared_chunk_tokens` in a
-  model's `model_defaults` change that split. With no reply going on, prompts
-  are read as fast as before.
-- Two or more Qwen 4 replies at once left the owned decode path
-  (`AIE_OWNED_DECODE=1`) for one that is many times slower on a long
-  conversation: 5 tokens/s each at 88,000 tokens on a V100, now 29.
-- Running out of GPU memory in a step of the candle batch engine failed every
-  request and ended the worker process. The engine now frees what it can and
-  goes on: the requests of that step process their prompt and generated text
-  again (one request a step, in smaller chunks, for a while), with no token
-  lost or repeated. It gives up after 16 such steps with no new token, or
-  when a prompt can't get past the same place in the smallest steps. A failed copy of recurrent state (qwen4exp) is only logged.
 - A reply cut off by its worker stopping could end without an error on the
   OpenAI and Ollama routes, and a lost connection's error could be sent
   twice. Every cut-off stream now ends with exactly one error.
@@ -162,17 +283,8 @@ stage of [docs/vision.md](docs/vision.md)).
 - A worker's log was emptied when its model was loaded again, so what a
   crashed worker said was lost: the last 3 logs are now kept
   (`<model>.log.1` to `.3`). The daemon reports a worker that exits by itself
-  (its exit status and why, if its log says), and the worker's `fatal:` line says
-  why and when.
-- Qwen 4 reread the whole conversation (minutes, for a long one) after a
-  reply was cancelled and the chat went on with another message. It now
-  goes back to a point shortly before the end of the earlier prompt. The
-  saved copies of its recurrent state (up to four per conversation) are in
-  host memory, no longer on the GPU, and the memory report counts them
-  there.
-- The owned decode path keeps at most 8 CUDA graphs (was up to 128; about 30 MiB each on Qwen4), so the
-  GPU memory they hold stops growing sooner. `AIE_OWNED_MAX_GRAPHS` changes
-  the number.
+  (its exit status and why, if its log says), and the worker's `fatal:` line
+  says why and when.
 - Security: special token names in a chat (`<|im_end|>`, `<tool_call>`,
   `<think>` and the like) in messages, tool results, tool calls or tool
   definitions were read as the tokens themselves, so a file or web page
@@ -183,112 +295,8 @@ stage of [docs/vision.md](docs/vision.md)).
   `<tool_call>` block in its answer still makes that call. Raw prompts
   (Ollama `raw: true`, `/v1/completions`) still read special tokens: their
   sender writes the template.
-- A chat message's role must now be `system`, `developer`, `user`,
-  `assistant`, `tool` or `function`; others are refused.
-- Qwen 4 on the candle backend ran out of GPU memory on prompts of about
-  28,000 tokens or more: each step of prefill held scores over the whole
-  context. Past the length where the indexer starts dropping blocks, prefill
-  now reads only the keys each query picked, and the memory estimate counts
-  a bounded amount for it.
-
-### Added
-
-- Thinking budgets (#132): the candle backend closes a reply's reasoning at a
-  cap, set by Anthropic's `thinking.budget_tokens`, vLLM's
-  `thinking_token_budget` on the OpenAI chat API, or `model_defaults`.
-  `budget_tokens` now has to be at least 1024 and, without interleaved
-  thinking, under `max_tokens`, as Anthropic requires.
-- Sampling penalties (#131): `presence_penalty`, `frequency_penalty` and
-  `repetition_penalty` on the OpenAI API, and `repeat_penalty`,
-  `presence_penalty`, `frequency_penalty` and `repeat_last_n` in ollama's
-  `options`. Special and end-of-generation tokens are never penalised. The
-  llama.cpp backend refuses a request's penalties.
-- `model_defaults` in config.toml: sampling defaults per model, penalties
-  included.
-- `AIE_GPU_MEM_LOG=<seconds>` makes a candle worker log its GPUs' memory
-  (free and total, CUDA graphs, KV blocks, retained sequences and snapshots)
-  when it changes.
-- `strict` tools are enforced under `tool_choice` `auto` too (Anthropic's and
-  OpenAI's): a call the model starts is held to the tool-call syntax, and a
-  strict tool's arguments to its schema. A strict tool whose schema can't be
-  enforced is refused. So is a tool whose name, parameter names or `enum`
-  values hold a closing tag of the model's call syntax; an output that can
-  still go no further ends as cut off (`length`).
-- JSON Schema `pattern`, `format`, `minLength`, `maxLength`, `minimum`,
-  `maximum`, `exclusiveMinimum`, `exclusiveMaximum` and integer `multipleOf`
-  are enforced, in structured output and tool arguments (#66). Nullable and
-  other union parameters work with Qwen 4's XML call syntax.
-- Anthropic's Messages API (#65): `POST /v1/messages`, streamed or not, with
-  tools, thinking, stop sequences and `output_config` (`effort`, and
-  `json_schema` `format`, #66), and `POST /v1/messages/count_tokens`. API
-  keys can be sent as `x-api-key`. The README lists the differences from the
-  spec.
-- OpenAI's `stream_options.include_usage`; `disable_parallel_tool_use` and
-  `parallel_tool_calls: false` are enforced; silent OpenAI and ollama streams
-  are kept alive.
-- A `tool_choice` that demands a call (Anthropic's `any` and `tool`, OpenAI's
-  `required` and named function) is now enforced, on the candle backend; where
-  it can't be, the request is refused.
-- Request fields that would change the answer and aren't supported (images,
-  `logit_bias`, `logprobs`, ...) are now refused rather than
-  ignored.
-- The OpenAI and ollama routes take bodies up to 32 MB, not 2 MB.
-- A tool call cut off by `max_tokens` no longer appears as text.
-- Structured output no longer starts with whitespace, and has at most one
-  newline and its indent between tokens.
-- Structured output on the candle backend (#63, #64): Ollama's `format`
-  (`"json"` or a JSON Schema) on `/api/generate` and `/api/chat`, and
-  OpenAI's `response_format` (`json_object`, `json_schema`) on
-  `/v1/chat/completions`. Tokens that would break the JSON are masked;
-  reasoning is left free, and so is a tool call. The schema is not added to
-  the prompt. Supported: types, properties, required, additionalProperties,
-  items, minItems, maxItems, enum and const of plain values, anyOf, and
-  `$ref` within the schema (more keywords above). Anything else that would
-  limit the output (`oneOf`, `not`, ...) is refused with a 400, as is
-  structured output on the llama.cpp backend.
-- `prefill_chunk_tokens` (config file, or `AIE_PREFILL_CHUNK_TOKENS`): prompt
-  tokens the candle backend prefills in one model step, 64 to 8192, default
-  1024 (was 512). On a V100 with Qwen 4, 1024 prefills 5-15% faster than 512
-  for about 0.2 GB more GPU memory. Longer steps need more GPU memory. Qwen 4 prefill no longer
-  holds unused attention masks on the GPU, and its dense attention takes at
-  most 512 queries at a time, so a longer step does not multiply its memory
-  by the context length.
-- Placement API and UI for candle: `loaded.expert_tiers` (experts per tier for
-  each layer), `loaded.routing_profile`, `stats.expert_cache.rejected`, and
-  `intended_expert_tiers` for a saved placement. The UI edits the RAM
-  hot-expert cache size (and no longer resets `expert_ram_cache_bytes` when
-  saving an intent), shows a per-layer GPU/RAM/disk strip of experts and the
-  cache's hit rate and bytes streamed beside the RAM bar.
-- Choose the engine per model: `"backend": "candle"` in a saved intent runs
-  the model on the pure-Rust candle backend instead of llama.cpp (the
-  default). It runs from one GGUF file, on the CPU or, built with the `cuda`
-  feature, on NVIDIA GPUs (tested on a V100); `AIE_OWNED_DECODE=1` opts a
-  Qwen 3 MoE model on one GPU into a faster decode path (CUDA graphs).
-  Placements it cannot do are refused with the reason.
-  See [docs/backend-replacement.md](docs/backend-replacement.md).
-- Candle's hot-expert cache for experts streamed from disk has its own
-  budget, `expert_ram_cache_bytes` in the intent (default 0, so saved intents
-  load unchanged); `expert_cache_bytes` stays llama.cpp's GPU budget and candle
-  ignores it. Disk reads run on dedicated reader threads, and each range read
-  is followed by a best-effort `posix_fadvise(DONTNEED)` so the page cache does
-  not hold a second copy of the cache.
-- Continuous batching for the candle backend: `max_batch` (config file or
-  `AIE_MAX_BATCH`, default 4) requests run together in one engine, sharing a
-  KV pool of `kv_tokens` (`AIE_KV_TOKENS`, default `n_ctx * max_batch`).
-  `ps` and `/api/aie/stats` show `active` and `max_batch` next to `queued`;
-  a worker's status reports its batch and KV block use.
-  `scripts/vm-candle-batch.sh` measures the throughput. Closes #19.
-  `max_batch` is at most 256. The default KV pool is 4x `n_ctx`, so set
-  `max_batch = 1` to keep a candle model's memory as before. Candle models
-  that run on the engine's own model code go through the batcher, so prompt
-  caching follows the batcher's per-key retained sequences;
-  `AIE_MAX_BATCH=0` keeps the old one-request-at-a-time queue (models on
-  upstream's code always use it).
-
-### Changed
-
-- candle: sampling no longer sorts the whole vocabulary for every token when
-  top-k, top-p or min-p is set. The tokens drawn are the same as before.
+- A chat message's role must be `system`, `developer`, `user`, `assistant`,
+  `tool` or `function`; others are refused.
 
 ## [0.1.0] - 2026-12-13
 
@@ -366,5 +374,6 @@ the llama.cpp backend.
   load and can't use their newer instructions; build from source with a newer
   toolkit for those.
 
-[Unreleased]: https://github.com/proegssilb/ai-engine/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/proegssilb/ai-engine/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/proegssilb/ai-engine/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/proegssilb/ai-engine/releases/tag/v0.1.0

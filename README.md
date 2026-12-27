@@ -35,7 +35,15 @@ curl -fsSL https://raw.githubusercontent.com/proegssilb/ai-engine/main/install.s
 
 `--system` installs to `/usr/local/bin` instead of `~/.local/bin`, `--version`,
 `--cpu-only` and `--level v2|v3|v4` override the choices, and rerunning
-upgrades. For a private repo or a mirror, set `AIE_RELEASE_BASE` (and
+upgrades.
+
+A CUDA build needs these on the machine at run time: the NVIDIA driver, the
+CUDA 12 runtime (`libcudart.so.12`), cuBLAS and cuBLASLt (`libcublas.so.12`,
+`libcublasLt.so.12`) and cuRAND (`libcurand.so.10`). `install.sh` checks for
+them with `ldd` and leaves an existing install alone if any are missing;
+`--cpu-only` installs the build that needs none of them.
+
+For a private repo or a mirror, set `AIE_RELEASE_BASE` (and
 `AIE_CURL_AUTH="Authorization: Bearer ..."`).
 
 Releases come from `tools/release.sh`, one binary per x86-64 level (v2, v3 =
@@ -46,7 +54,11 @@ v4) makes a portable one.
 Or build from source:
 
 Linux, Rust 1.100+, cmake, clang (for bindgen), protoc. CUDA 12.x for NVIDIA
-GPUs (12.x still builds for Volta / V100; CUDA 13 doesn't).
+GPUs (12.x still builds for Volta / V100; CUDA 13 doesn't). A build with the
+`cuda` feature needs `nvcc`, the CUDA runtime, cuBLAS (with cuBLASLt), cuRAND,
+NVRTC and NVML development files, and `libcuda.so` from the driver or the
+toolkit's stubs. Candle's kernel build asks `nvidia-smi` for the GPU's compute
+capability unless `CUDA_COMPUTE_CAP` is set (70 for a V100).
 
 ```bash
 git submodule update --init
@@ -79,8 +91,10 @@ A chat model runs on the **candle** backend (pure Rust; CPU, or NVIDIA GPUs
 when built with the `cuda` feature, tested on a V100) wherever candle supports
 it, and on **llama.cpp** otherwise. The choice is made before each load:
 
-- candle supports a model when it computes everything its files describe. A
-  tensor it would leave out, or a type a GPU can't take, means llama.cpp.
+- candle supports GGUF models, split files included, of architecture `qwen3`,
+  `qwen3moe`, `qwen4exp`, `llama` and `gemma3`, when it computes everything
+  their files describe. A tensor it would leave out, or a type a GPU can't
+  take, means llama.cpp.
 - With a saved placement, candle runs it if it can in the free memory, and
   the placement doesn't set `expert_cache_bytes` (a llama.cpp cache).
 - With none saved, candle lays the model out itself: GPUs first, then RAM.
@@ -122,14 +136,18 @@ target/release/ai-engine place hf.co/Qwen/Qwen3-8B-GGUF --set intent.json
 
 Settings go in `~/.ai-engine/config.toml` (`listen`, `management_listen`, `stores` (one per disk),
 `keep_alive`, `n_ctx`, `n_batch`, `threads`, `load_timeout`, `anonymous_cache`, `max_batch`,
-`kv_tokens`, `prefill_chunk_tokens`, `max_image_tokens`, `api_keys`, `model_defaults`) or `AIE_HOME` / `AIE_HOST` / `AIE_MANAGEMENT_HOST` / `AIE_API_KEY` /
-`AIE_MAX_BATCH` / `AIE_KV_TOKENS` / `AIE_MAX_IMAGE_TOKENS`.
+`kv_tokens`, `prefill_chunk_tokens`, `candle_drop_page_cache`, `routing_profiles`,
+`max_image_tokens`, `api_keys`, `model_defaults`) or `AIE_HOME` / `AIE_HOST` / `AIE_MANAGEMENT_HOST` / `AIE_API_KEY` /
+`AIE_MAX_BATCH` / `AIE_KV_TOKENS` / `AIE_MAX_IMAGE_TOKENS` /
+`AIE_CANDLE_DROP_PAGE_CACHE` / `AIE_ROUTING_PROFILES`.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `max_batch` | `4` | Requests a model on the candle backend runs at once (continuous batching); more wait their turn. `1` is one at a time. llama.cpp always runs one at a time and ignores it. |
 | `kv_tokens` | `0` | Token positions of KV cache the candle backend shares between those requests; `0` means `n_ctx * max_batch`, or less where needed to fit ([above](#which-engine-runs-a-model)); setting it or `max_batch` fixes the pool. Memory for all of them is allocated when the model loads, and the placement check counts it. |
 | `prefill_chunk_tokens` | `1024` | Prompt tokens the candle backend prefills in one model step, 64 to 8192 (`AIE_PREFILL_CHUNK_TOKENS`). Longer steps are fuller and can prefill faster, but need more GPU memory (which the placement's headroom must cover). While another request's reply is being written, the model's `shared_chunk_tokens` applies instead ([below](#replies-while-a-prompt-is-read)). llama.cpp ignores it (see `n_batch`). |
+| `candle_drop_page_cache` | `true` | Whether the candle backend asks the kernel to drop the page cache under the experts it reads from disk, so they aren't held twice (`AIE_CANDLE_DROP_PAGE_CACHE`, 0 or 1). Turning it off can help under a memory cap. |
+| `routing_profiles` | `true` | Whether the daemon records which experts each candle model's router picks and keeps the most used in RAM when only some fit (`AIE_ROUTING_PROFILES`, 0 or 1). Off, the lowest-numbered experts come first. |
 | `max_image_tokens` | `4096` | The most tokens one image may take ([image input](#image-input); `AIE_MAX_IMAGE_TOKENS`). Bigger images are scaled down (a token is 32x32 pixels with Qwen), so a lower cap means shorter prompts, faster replies and less detail. `0` turns image input off. |
 
 ### Model defaults and penalties
@@ -742,15 +760,14 @@ A real deployment should have its gateway require a session id, set
 
 ## Status
 
-The MVP's serving path works end to end on CPU and is tested against real
-models; the GPU path builds but hasn't run since the spike (the test box is
-busy). Against the MVP list in [features.md](docs/features.md):
+The serving path works end to end on CPU and GPU, and has been run with real
+models on V100s with both backends. Against the MVP list in [features.md](docs/features.md):
 
 | Area | Done | Not yet |
 |---|---|---|
-| Install | one binary (daemon, worker, CLI); config file; CUDA build (links; GPU run pending); systemd unit (`contrib/systemd`); portable CPU builds (x86-64 v2/v3/v4, `AIE_CPU_TARGET`); `tools/release.sh` and `install.sh` (see below for what is verified) | CUDA release builds not yet run on a GPU; v4 build compiled but not run (no AVX-512 here) |
+| Install | one binary (daemon, worker, CLI); config file; CUDA build; systemd unit (`contrib/systemd`); portable CPU builds (x86-64 v2/v3/v4, `AIE_CPU_TARGET`); `tools/release.sh` and `install.sh` (see below for what is verified) | CUDA release builds not yet run on a GPU; v4 build compiled but not run (no AVX-512 here) |
 | Models | pull by Hugging Face shorthand and from OCI registries (verified, resumable, split models); local GGUF files; Whisper and Phonon safetensors folders (pulled or added); list, verify and repair, remove; several stores, one per disk, chosen at pull (`--store`) | registry credentials (v1) |
-| Serving | ollama and OpenAI APIs with streaming; several models at once; keep-alive; one request at a time per model copy, with optional copies per model (#17); image input for models with a vision file, candle backend (#62); text embeddings, candle backend (#54); speech to text with Whisper; English text to speech with Phonon | image input on llama.cpp; realtime audio and audio input to chat; video |
+| Serving | ollama and OpenAI APIs with streaming; several models at once; keep-alive; one request at a time per model copy on llama.cpp, continuous batching on candle, with optional copies per model (#17); image input for models with a vision file, candle backend (#62); text embeddings, candle backend (#54); speech to text with Whisper; English text to speech with Phonon | image input on llama.cpp; realtime audio and audio input to chat; video |
 | Placement | anatomy; auto-place (candle's layout, or llama.cpp's fit); intents by share per tier; fit check by our estimate, then llama.cpp's dry run before loading; apply on reload; every load verified weight by weight; web UI with machine view and placement editor (`/ui/`) | KV cache placement (v1) |
 | Monitoring | per model: requests, tokens, prompt and generation speed, disk-tier residency (`/api/aie/stats`, UI); per device: used and free memory, and what each model holds as measured by NVML and the kernel (`/api/ps`, `ai-engine ps`, `/api/aie/machine`; see "Memory usage"); the machine view's RAM bar shows the last minute of host memory (ours, free, other, disk cache; blurred by how much each border moved), per NUMA node on multi-socket machines (verified on a one-node machine only); placement panel shows per-device weights/KV/scratch, expert cache split and disk-tier residency | Prometheus (v1) |
 
