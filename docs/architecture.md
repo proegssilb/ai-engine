@@ -218,6 +218,24 @@ Where the first implementation refined the design above:
 
 How each placement promise in the UI is held and checked (weights, RAM tier, disk tier, host socket): [reference/placement-guarantees.md](reference/placement-guarantees.md).
 
+## Memory usage
+
+Totals are measured from outside the worker, not added up from what it thinks
+it allocated (`crates/daemon/src/usage.rs`).
+
+- GPU: NVML's used memory for the worker's pid, per GPU. NVML's GPUs are
+  matched to CUDA's by PCI bus id, since their order differs.
+- RAM: `RssAnon + RssShmem + HugetlbPages` of `/proc/<pid>/status`. Mapped
+  files (`RssFile`) are reported apart.
+- The worker's own rows only split a total into weights, context and compute,
+  in that order and never past the total; the rest is `other`. Parts the
+  engine can only guess at (candle's scratch) stay in `other` and are named
+  in `in_other`.
+- Where nothing can be measured, the figure is the rows' sum (plus a CUDA
+  context per GPU) and is marked `estimated`.
+
+The placement check before a load still uses the estimate and dry run above.
+
 ## When a step or a worker fails
 
 The candle batch engine survives a step that runs out of GPU memory: the

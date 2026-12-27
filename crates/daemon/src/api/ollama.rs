@@ -1124,8 +1124,9 @@ pub async fn delete(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiE
 
 pub async fn ps(st: State) -> Json<Value> {
     let mut list = Vec::new();
-    for w in st.0.workers.list().await {
-        let vram = super::aie::gpu_bytes(&w);
+    let workers = st.0.workers.list().await;
+    let (usage, _) = crate::usage::measure(&workers, &st.0.cfg.worker_exe).await;
+    for (w, usage) in workers.into_iter().zip(usage) {
         // as /api/tags gives it
         let digest =
             st.0.resolve(&w.name)
@@ -1135,8 +1136,12 @@ pub async fn ps(st: State) -> Json<Value> {
         list.push(json!({
             "name": w.name,
             "model": w.name,
-            "size": w.status.weight_bytes,
-            "size_vram": vram,
+            // all the memory it holds; size - size_vram is in RAM
+            "size": usage.gpu + usage.ram,
+            "size_vram": usage.gpu,
+            // Not Ollama's: the weights' size in the files, and the breakdown
+            "size_weights": w.status.weight_bytes,
+            "usage": usage,
             "digest": digest,
             "details": details(&w.model_path),
             "expires_at": w.expires_at().map(rfc3339).unwrap_or_else(|| "9999-12-31T23:59:59Z".into()),

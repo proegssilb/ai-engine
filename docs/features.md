@@ -87,6 +87,7 @@ Draft: stages marked **?** are open questions, not decisions.
 |---|---|
 | Per model: tokens/s (prompt and generation), requests, memory per device | MVP |
 | Per device: memory used by which model and subsystem | MVP |
+| Memory use measured from outside the worker (NVML, `/proc`), per model copy and device; estimates are marked | MVP |
 | How much of the disk tier is actually in RAM right now | MVP |
 | Expert cache hit rate | v1 |
 | Prometheus metrics | v1 |

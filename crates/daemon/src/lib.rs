@@ -13,6 +13,7 @@ pub mod memory;
 pub mod sampling;
 pub mod speech;
 pub mod stores;
+pub mod usage;
 pub mod workers;
 
 pub use aie_sys::rfc3339;

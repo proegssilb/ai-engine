@@ -100,12 +100,18 @@
       <span class="name">{mv.title}</span>
       <span class="sub-line">{mv.desc}{#if running}<span class="ok" title="loaded"> ●</span>{/if}</span>
     </span>
-    <span class="total mono">{size(mv.size)}</span>
+    <span class="total mono" title="Size of the model file">{size(mv.size)}</span>
   </button>
   <div class="status">
     <span class="mark {mv.status.kind}" title={mv.status.kind === 'verified' ? 'Every weight verified where planned' : mv.status.kind === 'misplaced' ? 'Some weights are not where planned; the chips say which' : mv.status.kind === 'measured' ? 'Automatic placement: shown where the load check found each weight (any it could not locate are where llama.cpp predicted)' : 'Not loaded'}>{mv.status.kind === 'verified' ? '✓ ' : mv.status.kind === 'misplaced' ? '! ' : ''}{mv.status.text}</span>
     {#if mv.statsLine}<span class="muted mono">{mv.statsLine}</span>{/if}
   </div>
+  {#if mv.using}
+    {@const u = mv.using}
+    <div class="using" title={['Memory the loaded model holds right now, not the size of its file.', u.copies > 1 ? `All ${u.copies} copies together.` : '', u.gpuEstimated || u.ramEstimated ? "~ marks an estimate: the driver or system didn't say." : ''].filter(Boolean).join('\n')}>
+      Using {#if u.gpu > 0}<b>{u.gpuEstimated ? '~' : ''}{size(u.gpu)}</b> GPU{' · '}{/if}<b>{u.ramEstimated ? '~' : ''}{size(u.ram)}</b> RAM
+    </div>
+  {/if}
   {#if installed}<VerifyPanel model={mv.name} loaded={mv.loaded} {onrepaired} />{/if}
   {#each mv.warnings as w (w)}<div class="warn bad">{w}</div>{/each}
   {#if mv.fixes.length}
@@ -264,6 +270,15 @@
   .total {
     color: var(--muted);
     align-self: flex-start;
+  }
+  .using {
+    padding: 0 4px;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  .using b {
+    color: var(--text);
+    font-weight: 600;
   }
   .sub {
     background: var(--panel-2);
