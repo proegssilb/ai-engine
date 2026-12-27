@@ -39,9 +39,9 @@ pub const MAX_SECONDS: u32 = aie_worker::speech::MAX_AUDIO_SECONDS;
 const AUDIO_BUDGET: u32 = 2 * MAX_SECONDS * aie_worker::speech::SAMPLE_RATE;
 
 /// Speech requests answered at once. Each can hold audio its client hasn't
-/// read (all of it: 4096 characters of prose are about 5 minutes, some 29 MB;
-/// text read out symbol by symbol, several times that), so this bounds what
-/// slow readers cost. One past it is told the server is busy.
+/// read (all of it: at most `aie_speech::MAX_AUDIO_SECONDS`, 86 MB), so this
+/// bounds what slow readers cost. One past it is told the server is busy; one
+/// whose client reads nothing for a while is given up.
 pub const MAX_SPEECHES: usize = 32;
 
 /// Samples in one message to a worker (4 bytes each).

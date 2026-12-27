@@ -44,8 +44,8 @@ pub use engine::{Memory, Transcriber};
 pub use error::{Error, Result};
 pub use languages::{LANGUAGES, language_code, language_name};
 pub use phonon::{
-    DEFAULT_VOICE, MAX_INPUT_CHARS, SpeakOptions, SpeakTimings, Speaker, Spoken, find_voice,
-    unknown_voice, voice_names,
+    DEFAULT_VOICE, MAX_AUDIO_SECONDS, MAX_INPUT_CHARS, SpeakOptions, SpeakTimings, Speaker, Spoken,
+    find_voice, unknown_voice, voice_names,
 };
 pub use weights::{Info, info};
 

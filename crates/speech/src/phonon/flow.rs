@@ -78,10 +78,9 @@ impl Head {
         for (i, t) in [0.0, 1.0].into_iter().enumerate() {
             let p = format!("{p}.time_embed.{i}");
             let name = format!("{p}.freqs");
-            let half = s
-                .weights
-                .shape(&name)
-                .map_or(0, |shape| shape.iter().product());
+            let half = s.weights.shape(&name).map_or(0, |shape| {
+                shape.iter().fold(1, |n: usize, &d| n.saturating_mul(d))
+            });
             if half == 0 || half > 1 << 12 {
                 return model_err(format!("tensor {name} is missing or the wrong size"));
             }

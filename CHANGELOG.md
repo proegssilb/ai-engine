@@ -15,8 +15,9 @@ stage of [docs/vision.md](docs/vision.md)).
   `sse` events) and `GET /v1/audio/voices`. `pull
   hf.co/gradium/phonon-31m-en --voices hf.co/gradium/phonon-voices` installs
   it. `/api/show` lists the `speech` capability and `voices`. In RAM, or
-  whole on one GPU. No `speed`, `instructions`, `aac` or custom voices. See
-  the README.
+  whole on one GPU. No `speed`, `instructions`, `aac` or custom voices. One
+  request's audio is at most 15 minutes, and at most 32 are answered at
+  once. See the README.
 - `THIRD-PARTY-NOTICES.md`, shipped in release tarballs.
 - Speech to text: Whisper models from their safetensors repos, behind
   OpenAI's `/v1/audio/transcriptions` and `/v1/audio/translations` (`json`,

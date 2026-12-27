@@ -397,6 +397,14 @@ speech-to-text model is: in RAM unless placed whole on one GPU. One request
 at a time is spoken per model copy; a slow reader doesn't delay the next one,
 and a client that hangs up stops its request.
 
+**Speed and memory.** Measured with the real model on a Ryzen 5800X CPU:
+speech starts after about 40 ms with the default voice (about 90 ms the first
+time another voice is used), 46 s of audio takes 6.3 s to make with 4
+threads, and the model takes about 260 MB of RAM. Whisper large-v3-turbo,
+transcribing a 441-word text read by it, got 0 to 0.2% of the words wrong. A
+text-to-speech model gets at most 4 threads by default, as more were slower
+there; the `threads` setting overrides that.
+
 **Request** (JSON, up to 1 MiB):
 
 - `model`, and `input`: 1 to 4096 characters. Numbers, prices, dates, e-mail
@@ -435,7 +443,16 @@ model.
 - any field not listed above, such as `language`, `seed` or `sample_rate`
 
 Also not supported: languages other than English, and cloning a voice from a
-recording. More than 32 speech requests at once get a 503.
+recording.
+
+**Limits.** More than 32 speech requests at once get a 503. A request whose
+audio could pass 15 minutes, by the length limits of its groups of sentences,
+is refused with a 400 before any is made: 4096 characters of prose are well
+within it, the same of digits or symbols, which are read out as words, may
+not be. So the audio a request holds in the server until its client takes it
+is at most 86 MB, and 2.8 GB over 32 requests. A response whose client takes
+nothing for 60 s is given up: its place and its audio are freed, and the
+response breaks off if it is read again.
 
 ### Verifying a model
 

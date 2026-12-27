@@ -209,6 +209,22 @@ pub fn candle_env(backend: aie_plan::Backend, threads: usize) -> Vec<(&'static s
     }
 }
 
+/// The most threads speech synthesis uses by default. Phonon is small and
+/// computes a frame at a time, so more threads cost more than they give:
+/// measured on a Ryzen 5800X (8 cores) with the real model, the real-time
+/// factor was 0.136 with 4 threads, 0.174 with 8 and 0.177 with 1.
+const SPEAKING_THREADS: usize = 4;
+
+/// The configured count, else one per available CPU, but no more than
+/// [`SPEAKING_THREADS`] for a text-to-speech model.
+fn candle_threads(configured: i32, bundle: Option<aie_worker::Bundle>, available: usize) -> usize {
+    match usize::try_from(configured) {
+        Ok(n) if n > 0 => n,
+        _ if bundle.is_some_and(aie_worker::Bundle::speaks) => available.min(SPEAKING_THREADS),
+        _ => available,
+    }
+}
+
 /// Sessions remembered at once; past this the map starts over.
 const MAX_SESSIONS: usize = 4096;
 
@@ -597,14 +613,11 @@ impl Manager {
         }
     }
 
-    /// Threads for a candle worker: the configured count, else one per
-    /// available CPU. (llama.cpp's worker picks its own default per socket.)
-    fn candle_threads(&self) -> usize {
-        if self.cfg.threads > 0 {
-            self.cfg.threads as usize
-        } else {
-            std::thread::available_parallelism().map_or(1, |n| n.get())
-        }
+    /// Threads for a candle worker: [`candle_threads`] of this machine.
+    /// (llama.cpp's worker picks its own default per socket.)
+    fn candle_threads(&self, spec: &LoadSpec) -> usize {
+        let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+        candle_threads(self.cfg.threads, spec.bundle, available)
     }
 
     fn worker_config(&self, spec: &LoadSpec) -> aie_worker::Config {
@@ -612,7 +625,7 @@ impl Manager {
         // environment (see [`candle_env`]), so they can't disagree.
         let threads = match spec.backend() {
             aie_plan::Backend::Llama => self.cfg.threads.max(0),
-            aie_plan::Backend::Candle => self.candle_threads() as i32,
+            aie_plan::Backend::Candle => self.candle_threads(spec) as i32,
         };
         aie_worker::Config {
             bundle: spec.bundle,
@@ -762,7 +775,7 @@ impl Manager {
                 cmd.env(var, narrow(inherited.as_deref(), gpus)?);
             }
         }
-        for (key, value) in candle_env(spec.backend(), self.candle_threads()) {
+        for (key, value) in candle_env(spec.backend(), self.candle_threads(spec)) {
             cmd.env(key, value);
         }
         let mut child = cmd
@@ -1171,6 +1184,16 @@ fn error_reason(stderr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_synthesis_takes_four_threads_unless_told() {
+        use aie_worker::Bundle::{Phonon, Whisper};
+        assert_eq!(candle_threads(0, Some(Phonon), 16), 4);
+        assert_eq!(candle_threads(0, Some(Phonon), 2), 2);
+        assert_eq!(candle_threads(12, Some(Phonon), 16), 12);
+        assert_eq!(candle_threads(0, Some(Whisper), 16), 16);
+        assert_eq!(candle_threads(0, None, 16), 16);
+    }
 
     #[test]
     fn a_models_profile_is_named_by_its_blob_digest_or_its_path() {

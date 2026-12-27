@@ -26,6 +26,8 @@ use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
+use std::time::Duration;
+use tokio::sync::mpsc;
 
 /// The largest request body.
 pub const MAX_BODY: usize = 1 << 20;
@@ -35,6 +37,9 @@ const MAX_INPUT_CHARS: usize = 4096;
 
 /// The rate of the audio sent: what clients of OpenAI's `pcm` assume.
 const RATE: u32 = 24_000;
+
+/// How long a response waits for its client to take more of it.
+const CLIENT_IDLE: Duration = Duration::from_secs(60);
 
 /// A request with every field checked.
 struct Request {
@@ -303,6 +308,44 @@ fn pieces(
     ))
 }
 
+/// `pieces`, given up when the client takes nothing for `idle`: what they
+/// hold (the request's place among the speeches, the audio not yet sent, the
+/// worker's call) is let go, and the response ends in an error if it is ever
+/// read again. The body is only polled when the connection can take more, so
+/// this has a task of its own.
+fn while_taken(
+    pieces: impl Stream<Item = Result<Piece, ApiError>> + Send + 'static,
+    idle: Duration,
+) -> impl Stream<Item = Result<Piece, ApiError>> + Send + 'static {
+    let (tx, rx) = mpsc::channel(1);
+    tokio::spawn(async move {
+        let mut pieces = Box::pin(pieces);
+        loop {
+            let next = tokio::select! {
+                next = pieces.next() => next,
+                _ = tx.closed() => break,
+            };
+            let Some(next) = next else { break };
+            // waits only while the client doesn't take the one before
+            if let Err(mpsc::error::SendTimeoutError::Timeout(_)) =
+                tx.send_timeout(next, idle).await
+            {
+                eprintln!("warning: speech given up: its client stopped reading");
+                break;
+            }
+        }
+    });
+    futures_util::stream::unfold(Some(rx), |rx| async move {
+        let mut rx = rx?;
+        match rx.recv().await {
+            // `Done` or an error is the last of them
+            Some(piece @ Ok(Piece::Audio(_))) => Some((piece, Some(rx))),
+            Some(last) => Some((last, None)),
+            None => Some((Err(ApiError::internal("the client stopped reading")), None)),
+        }
+    })
+}
+
 /// The audio itself as the body. An error breaks the connection, so that what
 /// was sent isn't taken for the whole.
 fn audio_body(
@@ -396,7 +439,7 @@ async fn serve(st: State, body: Result<Bytes, BytesRejection>) -> Result<Respons
         Some(Err(e)) => return Err(about_input(e)),
         None => return Err(ApiError::internal("speech ended without a result").into()),
     };
-    let pieces = pieces(events, first, r.format)?;
+    let pieces = while_taken(pieces(events, first, r.format)?, CLIENT_IDLE);
     Ok(match r.sse {
         true => events_body(pieces),
         false => audio_body(pieces, r.format),
@@ -477,7 +520,7 @@ mod tests {
             Format::Pcm,
         )
         .map_err(|e| e.1)?;
-        let response = audio_body(pieces, Format::Pcm);
+        let response = audio_body(while_taken(pieces, CLIENT_IDLE), Format::Pcm);
         axum::body::to_bytes(response.into_body(), 1 << 24)
             .await
             .map(|b| b.len())
@@ -495,6 +538,35 @@ mod tests {
         ] {
             assert!(body(broken, RATE).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_stops_reading_loses_its_place() {
+        let held = std::sync::Arc::new(());
+        let inside = held.clone();
+        let events = futures_util::stream::repeat_with(move || {
+            let _ = &inside;
+            Ok(audio(RATE, 2400))
+        });
+        let pieces = pieces(events, audio(RATE, 2400), Format::Pcm)
+            .map_err(|e| e.1)
+            .unwrap();
+        let idle = Duration::from_millis(20);
+        let response = audio_body(while_taken(pieces, idle), Format::Pcm);
+        // nothing is read of it
+        for _ in 0..500 {
+            if std::sync::Arc::strong_count(&held) == 1 {
+                break;
+            }
+            tokio::time::sleep(idle).await;
+        }
+        assert_eq!(std::sync::Arc::strong_count(&held), 1);
+        // and what is read later is not taken for the whole
+        assert!(
+            axum::body::to_bytes(response.into_body(), 1 << 24)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

@@ -17,7 +17,9 @@ use crate::{
 use std::collections::HashSet;
 
 const CATALOG: &str = "voices.jsonl";
-/// More voices than a catalog has.
+/// The name of the voice a model has outside `voices/`.
+const DEFAULT_NAME: &str = "default";
+/// More voices than a catalog has, and as many as a model loads.
 const MAX_VOICES: usize = 4096;
 /// The longest NAME, in bytes: room is left for a suffix and the extension.
 const MAX_NAME: usize = 200;
@@ -41,11 +43,13 @@ pub(crate) fn no_voices(of: &str, kind: &str) -> Error {
     Error::Invalid(format!("{of}: a {kind} model has no voices"))
 }
 
-/// The names (folded) that voices among `paths` have.
+/// The names (folded) that voices among `paths` have, and `default`, which a
+/// model refuses as a name in `voices/`.
 pub(crate) fn taken<'a>(paths: impl Iterator<Item = &'a str>) -> HashSet<String> {
     paths
         .filter_map(bundle::voice_name)
         .map(str::to_lowercase)
+        .chain([DEFAULT_NAME.to_string()])
         .collect()
 }
 
@@ -270,7 +274,8 @@ impl Store {
                     f.path
                 )));
             }
-            if chosen.len() == MAX_VOICES {
+            // counted with the model's own: it loads no more than this
+            if taken.len() >= MAX_VOICES {
                 return Err(Error::Invalid(format!(
                     "{of}: more than {MAX_VOICES} voices"
                 )));
@@ -398,5 +403,16 @@ impl Store {
         for sha in gone.difference(&used) {
             std::fs::remove_file(self.blob_path(sha)).ok();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_voices_repo_cannot_take_the_default_voices_name() {
+        let mut names = taken([].into_iter());
+        assert_eq!(unique("Default", &mut names), "Default-2");
     }
 }

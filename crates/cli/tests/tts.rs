@@ -210,13 +210,16 @@ async fn formats(s: &Server) {
     )
     .await;
     assert_eq!((said.code, said.kind.as_str()), (200, "audio/mpeg"));
-    // the longest input is taken
-    let said = speech(
-        s,
-        json!({ "model": MODEL, "input": "é".repeat(4096), "response_format": "pcm" }),
-    )
-    .await;
+    // the longest input is taken, unless reading it out would take too long
+    let input = |text: String| json!({ "model": MODEL, "input": text, "response_format": "pcm" });
+    let said = speech(s, input(format!("{:<4096}", "a test"))).await;
     assert_eq!(said.code, 200, "{}", String::from_utf8_lossy(&said.body));
+    let said = speech(s, input("é".repeat(4096))).await;
+    assert_eq!(said.code, 400);
+    assert_eq!(
+        parsed(&String::from_utf8_lossy(&said.body))["error"]["param"],
+        "input"
+    );
 }
 
 async fn events(s: &Server) {
@@ -419,7 +422,7 @@ async fn placement(s: &Server) {
 
 /// A request that takes the model a good while.
 fn long() -> Value {
-    let text = "A long test of the voice, and of the one who waits. ".repeat(78);
+    let text = "A long test of the voice, and of the one who waits. ".repeat(30);
     json!({ "model": MODEL, "input": text, "response_format": "pcm" })
 }
 

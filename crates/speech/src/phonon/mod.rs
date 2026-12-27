@@ -47,6 +47,10 @@ const MAX_VOICES: usize = 4096;
 /// The longest text taken, in characters.
 pub const MAX_INPUT_CHARS: usize = 16_384;
 const FADE_IN_SECONDS: f64 = 0.02;
+/// The most audio one request may ask for, by the length caps of its groups
+/// of sentences. Reading digits and symbols out makes a short text long; this
+/// bounds what one request's audio takes (86 MB as samples at 24 kHz).
+pub const MAX_AUDIO_SECONDS: usize = 15 * 60;
 
 /// How to speak a text.
 #[derive(Debug, Clone, Default)]
@@ -341,6 +345,19 @@ impl Speaker {
             .tokenizer
             .chunks(text)
             .ok_or_else(|| Error::Request("the input has no text to speak".into()))?;
+        let rate = self.cfg.frame_rate;
+        let frames = chunks
+            .iter()
+            .filter_map(|chunk| prepare(chunk))
+            .map(|(prepared, _)| frame_budget(self.tokenizer.encode(&prepared).len(), rate))
+            .fold(0usize, usize::saturating_add);
+        if frames as f64 > MAX_AUDIO_SECONDS as f64 * rate {
+            return Err(Error::Request(format!(
+                "the text, as it is read out, could take more than {} minutes of audio: \
+                 send it in parts",
+                MAX_AUDIO_SECONDS / 60
+            )));
+        }
         Ok((voice, chunks))
     }
 

@@ -448,3 +448,13 @@ fn unsupported_and_broken_models_are_refused() {
     });
     assert!(matches!(load, Err(Error::Model(_))));
 }
+
+#[test]
+fn a_text_that_reads_out_too_long_is_refused() {
+    let s = speaker();
+    let options = SpeakOptions::default();
+    let Err(Error::Request(message)) = s.check(&"≤ ".repeat(2048), &options) else {
+        panic!("symbols read out for hours must be refused");
+    };
+    assert!(message.contains("15 minutes"), "{message}");
+}

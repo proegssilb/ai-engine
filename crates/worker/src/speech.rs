@@ -483,8 +483,8 @@ fn done(t: Transcript) -> pb::TranscriptDone {
 
 /// Events are never waited for: a client that reads slowly must not keep
 /// the model from the next one. A request's queue is bounded by what one
-/// request can produce (a transcript; or the audio of its 4096 characters,
-/// some tens of MB for ordinary text).
+/// request can produce (a transcript; or at most
+/// `aie_speech::MAX_AUDIO_SECONDS` of audio).
 pub(crate) type Events = UnboundedReceiverStream<Result<pb::TranscribeEvent, Status>>;
 
 /// Sends a `Speak` call's events.
