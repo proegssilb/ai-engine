@@ -3,7 +3,7 @@
 // GPUs and disks, and one chip per (model, subsystem) piece placed on a box.
 // Pure functions, so the real UI and the demo page share them.
 
-import { sockets, type ExpertCache, type ExpertTiers, type RoutingProfileState, type Machine, type Measured, type Usage, type UsageParts, type MachineModel, type ModelTag, type OtherPart, type Placement } from './api.ts'
+import { sockets, type ExpertCache, type ExpertTiers, type RoutingProfileState, type Machine, type Usage, type UsageParts, type MachineModel, type ModelTag, type OtherPart, type Placement } from './api.ts'
 import type { Role } from './pending'
 
 export const GiB = 1 << 30
@@ -49,6 +49,8 @@ export type ChipKind = 'weights' | 'kv' | 'scratch' | 'overhead' | 'runs'
 
 export const ESTIMATE = "Estimate: the driver didn't say"
 const OVERHEAD = 'CUDA context, allocator and other memory the process holds beyond weights, KV cache and scratch.'
+const IN_OTHER = { context: 'the KV cache', compute: 'compute scratch' }
+const OVERHEAD_RAM = 'Allocator, runtime and other memory the process holds beyond weights, KV cache and scratch.'
 
 export interface Chip {
   id: string
@@ -303,8 +305,10 @@ export function boxHeight(total: number): number {
 export interface PendingPlan {
   /** subsystem label -> tier key -> bytes */
   planned: Record<string, Record<string, number>>
-  /** KV cache and scratch per tier key (gpuN, ram) */
-  extra: Record<string, number>
+  /** KV cache and scratch of one copy per tier key (gpuN, ram); absent: each copy keeps what it holds now */
+  extra?: Record<string, number>
+  /** the intent's GPUs per copy: a plan's GPU n is copy k's copyGpus[k][n] (absent: GPU n) */
+  copyGpus?: number[][]
   hostNode?: number | null
   /** subsystem label -> tier keys whose bytes differ from what is placed now: those chips are the pending ones */
   changed: Record<string, string[]>
@@ -319,92 +323,66 @@ export interface ViewInput {
   pending?: Record<string, PendingPlan | undefined>
 }
 
-function addMaps(into: Record<string, number>, from: Record<string, number> | undefined) {
-  for (const [k, v] of Object.entries(from ?? {})) into[k] = (into[k] ?? 0) + v
+/** One copy's bytes of one thing on one box; the chips are these, added up over the copies. */
+interface Piece {
+  sub: string
+  box: string
+  kind: Exclude<ChipKind, 'runs'>
+  bytes: number
+  pending?: boolean
+  estimated?: boolean
 }
 
-function addParts<T extends UsageParts>(a: T, b: T): T {
-  const source = a.source === 'estimated' || b.source === 'estimated' ? 'estimated' : 'measured'
-  return { ...a, source, bytes: a.bytes + b.bytes, weights: a.weights + b.weights, context: a.context + b.context, compute: a.compute + b.compute, other: a.other + b.other }
-}
-
-/** Several copies' usage as one; undefined unless every copy says. */
-function sumUsage(copies: MachineModel[]): Usage | undefined {
-  const all = copies.flatMap((c) => (c.usage ? [c.usage] : []))
-  if (!all.length || all.length < copies.length) return undefined
-  return all.reduce((a, b) => {
-    const devices = a.devices.map((d) => ({ ...d }))
-    for (const d of b.devices) {
-      const i = devices.findIndex((x) => x.name === d.name)
-      if (i < 0) devices.push(d)
-      else devices[i] = addParts(devices[i], d)
+/** Adds pieces of the same (sub, box, kind) together. */
+function sumPieces(pieces: Piece[]): Piece[] {
+  const out = new Map<string, Piece>()
+  for (const p of pieces) {
+    const key = `${p.sub}/${p.box}/${p.kind}`
+    const have = out.get(key)
+    if (!have) out.set(key, { ...p })
+    else {
+      have.bytes += p.bytes
+      have.pending ||= p.pending
+      have.estimated ||= p.estimated
     }
-    const source = a.source === 'estimated' || b.source === 'estimated' ? 'estimated' : 'measured'
-    return { gpu: a.gpu + b.gpu, ram: a.ram + b.ram, source, devices, host: addParts(a.host, b.host) }
-  })
-}
-
-/** The daemon reports one entry per loaded copy: add them up, since what is shown is what the model holds in all. */
-function mergeCopies(copies: MachineModel[]): MachineModel | undefined {
-  if (copies.length < 2) return copies[0]
-  const planned: Record<string, Record<string, number>> = {}
-  for (const c of copies) for (const [label, tiers] of Object.entries(c.planned ?? {})) addMaps((planned[label] ??= {}), tiers)
-  const hosts = copies.flatMap((c) => (c.host ? [c.host] : []))
-  const sumHost = (key: 'ram_tier_by_node' | 'kv_cache_by_node' | 'compute_by_node') => {
-    const out: Record<string, number> = {}
-    for (const h of hosts) addMaps(out, h[key])
-    return out
   }
-  const host = hosts.length
-    ? {
-        ...hosts[0],
-        ram_tier_by_node: sumHost('ram_tier_by_node'),
-        kv_cache_by_node: sumHost('kv_cache_by_node'),
-        compute_by_node: sumHost('compute_by_node'),
-        ram_tier_exact: hosts.every((h) => h.ram_tier_exact !== false),
-        problems: hosts.flatMap((h) => h.problems),
-      }
-    : null
-  const rows: Measured[] = copies.flatMap((c) => c.memory ?? [])
-  const hostRows = rows.filter((r) => r.kind === 'host')
-  const memory = [...rows.filter((r) => r.kind !== 'host'), ...(hostRows.length ? [{ ...hostRows[0], compute: hostRows.reduce((s, r) => s + r.compute, 0) }] : [])]
-  return { ...copies[0], planned, memory, host, usage: sumUsage(copies) }
+  return [...out.values()]
 }
 
 /**
- * Makes one model's chips of one kind add up to `target`, sharing it out in
- * proportion; adds a chip when there is none. Weights well above what the
- * chips hold (buffers of weights no subsystem accounts for) get their own.
+ * Makes these pieces of one kind add up to `target`, sharing it out in
+ * proportion; adds one on `box` when there is none. Weights well above what
+ * the pieces hold (buffers of weights no subsystem accounts for) get their own.
  */
-function fitChips(chips: Chip[], model: string, box: string, kind: 'weights' | 'kv' | 'scratch' | 'overhead', target: number, hostSide: (box: string) => boolean) {
-  const of = chips.filter((c) => c.kind === kind && (c.box === box || (hostSide(box) && hostSide(c.box))))
-  const have = of.reduce((s, c) => s + c.bytes, 0)
-  const extra = (label: string, bytes: number) => {
-    if (bytes >= MiB) chips.push({ id: `${model}/${label}/${box}`, model, sub: kind === 'kv' || kind === 'scratch' ? kind : '', label, bytes, piece: false, box, kind })
+function fit(pieces: Piece[], on: (box: string) => boolean, box: string, kind: Piece['kind'], target: number) {
+  const of = pieces.filter((p) => p.kind === kind && on(p.box))
+  const have = of.reduce((s, p) => s + p.bytes, 0)
+  const own = kind === 'weights' ? 'buffers' : kind
+  if (have <= 0 || (kind === 'weights' && target - have >= Math.max(64 * MiB, 0.1 * have))) {
+    if (target - have >= MiB) pieces.push({ sub: own, box, kind, bytes: target - have })
+    return
   }
-  const label = { weights: 'Weight buffers', kv: 'KV cache', scratch: 'Compute scratch', overhead: 'Runtime' }[kind]
-  if (have <= 0) return extra(label, target)
-  if (kind === 'weights' && target - have >= Math.max(64 * MiB, 0.1 * have)) return extra(label, target - have)
   let left = target
-  of.forEach((c, i) => {
-    c.bytes = i === of.length - 1 ? left : Math.round((target * c.bytes) / have)
-    left -= c.bytes
+  of.forEach((p, i) => {
+    p.bytes = i === of.length - 1 ? left : Math.round((target * p.bytes) / have)
+    left -= p.bytes
   })
 }
 
-/** Chips of a pending plan, with what didn't move taken from what is measured now. */
-function keepMeasured(planned: Chip[], now: Chip[], pend: PendingPlan, members: Map<string, string[]>, ramBox: string): Chip[] {
-  const tierOf = (box: string) => (box.startsWith('gpu') ? box : box.startsWith('ram') ? 'ram' : 'disk')
-  const moved = (sub: string, box: string) => (members.get(sub) ?? []).some((l) => pend.changed[l]?.includes(tierOf(box)))
-  const here = (c: Chip): Chip => (c.box.startsWith('ram') && pend.hostNode != null ? { ...c, box: ramBox, id: `${c.id}>${ramBox}` } : c)
-  const unmoved = now.filter((c) => c.kind === 'weights' && members.has(c.sub) && !moved(c.sub, c.box) && planned.some((p) => p.sub === c.sub && tierOf(p.box) === tierOf(c.box)))
-  const out = [...planned.filter((p) => !(p.kind === 'weights' && unmoved.some((c) => c.sub === p.sub && tierOf(c.box) === tierOf(p.box)))), ...unmoved.map(here)]
-  // the plan has no runtime figure (nor buffers beyond the subsystems): keep
-  // the current ones, unless everything else moves off that GPU
-  const extras = now.filter((c) => c.kind === 'overhead' || (c.kind === 'weights' && !members.has(c.sub)))
-  const piece = (c: Chip) => !extras.includes(c) && c.kind !== 'runs'
-  const left = (box: string) => box.startsWith('gpu') && now.some((c) => c.box === box && piece(c)) && !out.some((c) => c.box === box && piece(c))
-  return [...out, ...extras.filter((c) => !left(c.box)).map(here)]
+/** Fits one copy's pieces to what was measured of it; its host figures go on its own socket. */
+function fitUsage(pieces: Piece[], usage: Usage, ramBox: string) {
+  const parts: [UsageParts, (box: string) => boolean, string][] = usage.devices.flatMap((d) => {
+    const index = /(\d+)$/.exec(d.name)
+    return index ? [[d, (b: string) => b === `gpu${index[1]}`, `gpu${index[1]}`]] : []
+  })
+  parts.push([usage.host, (b) => b.startsWith('ram'), ramBox])
+  for (const [u, on, box] of parts) {
+    fit(pieces, on, box, 'weights', u.weights)
+    fit(pieces, on, box, 'kv', u.context)
+    fit(pieces, on, box, 'scratch', u.compute)
+    fit(pieces, on, box, 'overhead', u.other)
+    for (const p of pieces) if (p.kind === 'overhead' && on(p.box)) p.estimated = u.source === 'estimated'
+  }
 }
 
 /** Temperature words for the pieces of a split expert bank: busy on the GPU, rest in RAM, cold on disk. */
@@ -415,8 +393,6 @@ function pieceWord(role: SubView['role'], moe: boolean, tier: string, n: number,
 
 export function buildView(input: ViewInput): View {
   const { machine, tags, placements } = input
-  // what is measured now: what didn't move in a pending plan stays at that
-  const current = Object.values(input.pending ?? {}).some(Boolean) ? buildView({ ...input, pending: undefined }) : null
   const catalog = input.catalog ?? anatomyCatalog
 
   // ---- hardware -------------------------------------------------------
@@ -498,97 +474,132 @@ export function buildView(input: ViewInput): View {
 
   tags.forEach((tag, mi) => {
     const p = placements[tag.name]
-    const copies = machine.models.filter((m) => m.model === tag.name)
-    const mm = mergeCopies(copies)
+    const loadedCopies = machine.models.filter((m) => m.model === tag.name)
+    const mm: MachineModel | undefined = loadedCopies[0]
+    // one entry per loaded copy; a model that isn't loaded still has its saved placement to show
+    const copies: Partial<MachineModel>[] = loadedCopies.length ? loadedCopies : [{ planned: p?.loaded?.planned ?? p?.intended, memory: p?.loaded?.measured, host: p?.loaded?.host }]
     const pend = input.pending?.[tag.name]
-    // a plan is for one copy
-    const n = Math.max(1, copies.length)
-    const planned = pend
-      ? Object.fromEntries(Object.entries(pend.planned).map(([l, t]) => [l, Object.fromEntries(Object.entries(t).map(([k, b]) => [k, b * n]))]))
-      : (mm?.planned ?? p?.loaded?.planned ?? p?.intended)
-    const usage = mm?.usage ?? undefined
     const moe = !!p?.anatomy.moe
-    const host = mm?.host ?? p?.loaded?.host ?? null
-    const hostNode = pend?.hostNode !== undefined && pend.hostNode !== null && socks.some((s) => s.node === pend.hostNode) ? pend.hostNode : host && socks.some((s) => s.node === host.node) ? host.node : socks[0].node
+    const validNode = (n: number | null | undefined) => socks.find((s) => s.node === n)?.node
+    const hostOf = (c: Partial<MachineModel>) => c.host ?? p?.loaded?.host ?? null
+    const host = hostOf(copies[0])
+    const nodeFor = (c: Partial<MachineModel>) => validNode(pend?.hostNode) ?? validNode(hostOf(c)?.node) ?? socks[0].node
+    const hostNode = nodeFor(copies[0])
 
     // which box a tier key means for this model
     const diskIndex = Math.max(0, disks.findIndex((d) => d.path === (mm?.store ?? disks[0]?.path)))
-    const boxOf = (t: string): string => (t === 'ram' ? `ram${hostNode}` : t === 'disk' ? `disk${diskIndex}` : t)
+    const boxOf = (t: string, node = hostNode): string => (t === 'ram' ? `ram${node}` : t === 'disk' ? `disk${diskIndex}` : t)
 
     // subsystems, merged as the catalog says
     const merged = new Map<string, SubView>()
     const sizes = p?.anatomy.subsystems ?? {}
-    const labels = new Set([...Object.keys(sizes), ...Object.keys(planned ?? {})])
-    for (const label of labels) {
+    const plans = [pend?.planned, ...copies.map((c) => c.planned ?? p?.loaded?.planned ?? p?.intended)]
+    const labelsOf = new Set([...Object.keys(sizes), ...plans.flatMap((x) => Object.keys(x ?? {}))])
+    for (const label of labelsOf) {
       const e = catalog(label, tag.name)
       let sv = merged.get(e.id)
       if (!sv) {
         sv = { id: e.id, label: e.label, short: e.short ?? e.label, desc: e.desc, bytes: 0, role: e.role, dests: [], split: false, members: [], order: e.order, edit: e.edit }
         merged.set(e.id, sv)
       }
-      sv.bytes += sizes[label] ?? Object.values(planned?.[label] ?? {}).reduce((a, b) => a + b, 0) / n
+      sv.bytes += sizes[label] ?? Object.values(plans.find((x) => x?.[label])?.[label] ?? {}).reduce((a, b) => a + b, 0)
       sv.members.push(label)
       if (label === 'other' && p?.anatomy.other_parts?.length) sv.contents = p.anatomy.other_parts
-      for (const [t, b] of Object.entries(planned?.[label] ?? {})) {
-        if (b <= 0) continue
-        const box = boxOf(t)
-        const d = sv.dests.find((x) => x.box === box)
-        if (d) d.bytes += b
-        else sv.dests.push({ box, bytes: b })
-      }
     }
+    const subOf = (label: string) => catalog(label, tag.name).id
 
-    // The RAM tier's weights as the worker measured them: per node, they
-    // replace the planned bytes of the RAM-tier subsystems (same total,
-    // shared out in proportion), so chips, bar and table are one number.
-    const measuredTier = Object.entries(pend ? {} : (host?.ram_tier_by_node ?? {}))
-      .map(([n, b]) => [Number(n), b] as const)
-      .filter(([, b]) => b > 0)
-    const tierSubs = [...merged.values()].filter((s) => s.dests.some((d) => d.box === `ram${hostNode}`))
-    const plannedRam = tierSubs.reduce((s, sv) => s + (sv.dests.find((d) => d.box === `ram${hostNode}`)?.bytes ?? 0), 0)
-    const measuredTotal = measuredTier.reduce((s, [, b]) => s + b, 0)
-    if (measuredTotal > 0 && plannedRam > 0) {
-      for (const sv of tierSubs) {
-        const d = sv.dests.find((x) => x.box === `ram${hostNode}`)!
-        const share = d.bytes / plannedRam
-        sv.dests = sv.dests.filter((x) => x !== d)
-        let left = Math.round(measuredTotal * share)
-        measuredTier.forEach(([n, b], i) => {
-          const v = i === measuredTier.length - 1 ? left : Math.round(b * share)
-          left -= v
-          if (v > 0) sv.dests.push({ box: `ram${n}`, bytes: v })
-        })
-      }
-    }
+    /** A plan's weights as pieces; `gpu` says which GPU the plan's GPU n is. */
+    const weightsOf = (plan: Record<string, Record<string, number>> | undefined, node: number, gpu = (t: string) => t): Piece[] =>
+      sumPieces(
+        Object.entries(plan ?? {}).flatMap(([label, tiers]) =>
+          Object.entries(tiers)
+            .filter(([, b]) => b > 0)
+            .map(([t, bytes]): Piece => ({ sub: subOf(label), box: boxOf(gpu(t), node), kind: 'weights', bytes })),
+        ),
+      )
 
-    const addDest = (list: SubDest[], box: string, bytes: number) => {
-      const d = list.find((x) => x.box === box)
-      if (d) d.bytes += bytes
-      else list.push({ box, bytes })
-    }
-    // KV cache and compute scratch, from the live breakdown (devices) and the host report (RAM)
-    const kvDests: SubDest[] = []
-    const scratch: SubDest[] = []
-    if (pend) {
-      // a pending plan: what the dry run says the KV cache and scratch add up to, per device
-      for (const [t, b] of Object.entries(pend.extra)) if (b > 0) kvDests.push({ box: t === 'ram' ? `ram${hostNode}` : t, bytes: b })
-    } else {
-      for (const r of mm?.memory ?? p?.loaded?.measured ?? []) {
-        if (r.kind === 'device') {
-          const m = /(\d+)$/.exec(r.name)
-          const box = m ? `gpu${m[1]}` : ''
-          if (!boxes[box]) continue
-          if (r.context > 0) addDest(kvDests, box, r.context)
-          if (r.compute > 0) addDest(scratch, box, r.compute)
+    /** One copy as it is now: its weights as planned, and its pieces as measured. */
+    function measure(c: Partial<MachineModel>): { weights: Piece[]; pieces: Piece[] } {
+      const h = hostOf(c)
+      const node = validNode(h?.node) ?? socks[0].node
+      let weights = weightsOf(c.planned ?? p?.loaded?.planned ?? p?.intended, node)
+
+      // The RAM tier's weights as the worker measured them: per node, they
+      // replace the planned bytes of the RAM-tier subsystems (same total,
+      // shared out in proportion), so chips, bar and table are one number.
+      const tier = Object.entries(h?.ram_tier_by_node ?? {}).filter(([, b]) => b > 0)
+      const inRam = weights.filter((w) => w.box === `ram${node}`)
+      const plannedRam = inRam.reduce((s, w) => s + w.bytes, 0)
+      const total = tier.reduce((s, [, b]) => s + b, 0)
+      if (total > 0 && plannedRam > 0) {
+        weights = weights.filter((w) => w.box !== `ram${node}`)
+        for (const w of inRam) {
+          const share = w.bytes / plannedRam
+          let left = Math.round(total * share)
+          tier.forEach(([n, b], i) => {
+            const v = i === tier.length - 1 ? left : Math.round(b * share)
+            left -= v
+            if (v > 0) weights.push({ ...w, box: `ram${n}`, bytes: v })
+          })
         }
       }
+
+      // KV cache and compute scratch, from the live breakdown (devices) and the host report (RAM)
+      const work: Piece[] = []
+      const push = (kind: 'kv' | 'scratch', box: string, bytes: number) => work.push({ sub: kind, box, kind, bytes })
+      for (const r of c.memory ?? []) {
+        const index = /(\d+)$/.exec(r.name)
+        if (r.kind !== 'device' || !index || !boxes[`gpu${index[1]}`]) continue
+        if (r.context > 0) push('kv', `gpu${index[1]}`, r.context)
+        if (r.compute > 0) push('scratch', `gpu${index[1]}`, r.compute)
+      }
       // a stray page or two on another socket isn't a piece worth drawing
-      for (const [n, b] of Object.entries(host?.kv_cache_by_node ?? {})) if (b >= MiB) kvDests.push({ box: `ram${n}`, bytes: b })
-      for (const [n, b] of Object.entries(host?.compute_by_node ?? {})) if (b >= MiB) scratch.push({ box: `ram${n}`, bytes: b })
+      for (const [n, b] of Object.entries(h?.kv_cache_by_node ?? {})) if (b >= MiB) push('kv', `ram${n}`, b)
+      for (const [n, b] of Object.entries(h?.compute_by_node ?? {})) if (b >= MiB) push('scratch', `ram${n}`, b)
+
+      const pieces = [...weights.map((w) => ({ ...w })), ...work]
+      if (c.usage) fitUsage(pieces, c.usage, `ram${node}`)
+      // empty pieces of the working memory aren't worth a chip; empty weights stay, to be moved
+      return { weights, pieces: pieces.filter((x) => x.bytes > 0 || x.kind === 'weights') }
     }
+
+    /**
+     * One copy under the pending plan. What didn't move stays as measured; so do
+     * the runtime figure and the weight buffers, which a plan doesn't have.
+     */
+    function pendingCopy(c: Partial<MachineModel>, k: number, plan: PendingPlan): { weights: Piece[]; pieces: Piece[] } {
+      const now = measure(c)
+      const node = nodeFor(c)
+      const gpu = (t: string) => (t.startsWith('gpu') ? `gpu${plan.copyGpus?.[k]?.[Number(t.slice(3))] ?? t.slice(3)}` : t)
+      const changed = new Map<string, string[]>()
+      for (const [label, tiers] of Object.entries(plan.changed)) changed.set(subOf(label), [...(changed.get(subOf(label)) ?? []), ...tiers.map((t) => boxOf(gpu(t), node))])
+      const stays = new Set(now.weights.map((w) => w.sub).filter((sub) => !changed.get(sub)?.length))
+      const moveHost = (x: Piece): Piece => (x.box.startsWith('ram') && validNode(plan.hostNode) !== undefined ? { ...x, box: `ram${node}` } : x)
+      const combine = (planned: Piece[], measured: Piece[]) => [
+        ...planned.filter((x) => !stays.has(x.sub)).map((x) => ({ ...x, pending: !!changed.get(x.sub)?.includes(x.box) })),
+        ...measured.filter((x) => x.kind === 'weights' && stays.has(x.sub)).map(moveHost),
+      ]
+      const planned = weightsOf(plan.planned, node, gpu)
+      const moving = [...changed.values()].flat()
+      const work: Piece[] = plan.extra
+        ? Object.entries(plan.extra)
+            .filter(([, b]) => b > 0)
+            .map(([t, bytes]) => ({ sub: 'kv', box: boxOf(gpu(t), node), kind: 'kv', bytes, pending: moving.includes(boxOf(gpu(t), node)) }))
+        : now.pieces.filter((x) => x.kind === 'kv' || x.kind === 'scratch').map(moveHost)
+      const pieces = [...combine(planned, now.pieces), ...work]
+      // the runtime and buffers stay, unless everything else moves off that GPU
+      const rest = now.pieces.filter((x) => x.kind === 'overhead' || x.sub === 'buffers')
+      const leaves = (box: string) => box.startsWith('gpu') && now.pieces.some((x) => x.box === box && !rest.includes(x)) && !pieces.some((x) => x.box === box)
+      return { weights: combine(planned, now.weights), pieces: [...pieces, ...rest.filter((x) => !leaves(x.box)).map(moveHost)] }
+    }
+
+    const perCopy = copies.map((c, k) => (pend ? pendingCopy(c, k, pend) : measure(c)))
+    for (const w of sumPieces(perCopy.flatMap((c) => c.weights))) merged.get(w.sub)?.dests.push({ box: w.box, bytes: w.bytes })
+    const pieces = sumPieces(perCopy.flatMap((c) => c.pieces))
+    const kvDests = pieces.filter((x) => x.kind === 'kv').map((x) => ({ box: x.box, bytes: x.bytes }))
     if (kvDests.length) {
       const k = catalog('kv', tag.name)
-      merged.set('kv', { id: k.id, label: k.label, short: pend ? 'KV + scratch' : (k.short ?? k.label), desc: k.desc, role: 'kv', order: k.order, bytes: kvDests.reduce((s, d) => s + d.bytes, 0), dests: kvDests, split: false, members: [] })
+      merged.set('kv', { id: k.id, label: k.label, short: pend?.extra ? 'KV + scratch' : (k.short ?? k.label), desc: k.desc, role: 'kv', order: k.order, bytes: kvDests.reduce((s, d) => s + d.bytes, 0), dests: kvDests, split: false, members: [] })
     }
 
     const subs = [...merged.values()].sort((a, b) => {
@@ -597,6 +608,8 @@ export function buildView(input: ViewInput): View {
       return o[a.role] - o[b.role] || b.bytes - a.bytes
     })
     for (const sv of subs) sv.split = sv.dests.length > 1
+    const usages = loadedCopies.flatMap((c) => (c.usage ? [c.usage] : []))
+    const usage = usages.length > 0 && usages.length === loadedCopies.length
 
     // chips: one per (subsystem, box) piece, for models that are loaded
     const loaded = !!mm || !!p?.loaded || !!pend
@@ -611,60 +624,65 @@ export function buildView(input: ViewInput): View {
       const k = `${catalog(m.subsystem, tag.name).id}/${boxOf(m.planned)}`
       bad.set(k, [...(bad.get(k) ?? []), `${m.tensors} weight${m.tensors === 1 ? '' : 's'} (${size(m.bytes)}) planned here ${m.tensors === 1 ? 'is' : 'are'} in ${m.actual}`])
     }
-    // this model's chips, put on the boxes once they add up to what is measured
-    let own: Chip[] = []
-    const keep = (c: Chip) => own.push(c)
-    const hostRow = (mm?.memory ?? ld?.measured ?? []).find((r) => r.kind === 'host')
+    // GPU memory the engine can only guess at, so it is part of the rest
+    const inOther = [...new Set(usages.flatMap((u) => u.devices.flatMap((d) => d.in_other ?? [])))]
+    const hostRows = copies.flatMap((c) => c.memory ?? []).filter((r) => r.kind === 'host')
+    const reserved = hostRows.reduce((s, r) => s + r.compute, 0)
     if (loaded) {
-      for (const sv of subs) {
-        sv.dests.forEach((d) => {
-          const word = sv.split ? pieceWord(sv.role, moe, d.box.startsWith('gpu') ? d.box : d.box.startsWith('ram') ? 'ram' : 'disk', sv.dests.length, d.bytes, sv.bytes) : ''
-          const label = sv.split ? (sv.role === 'bulk' && moe ? `${sv.short} · ${word}` : `${sv.short}, ${word}`) : sv.short
-          keep({
-            id: `${tag.name}/${sv.id}/${d.box}`,
-            model: tag.name,
-            sub: sv.id,
-            label,
-            bytes: d.bytes,
-            whole: sv.split ? sv.bytes : undefined,
-            piece: sv.split,
-            box: d.box,
-            kind: sv.role === 'kv' ? 'kv' : 'weights',
-            pending: !!pend && (sv.role === 'kv' ? Object.values(pend.changed).some((t) => t.includes(d.box.startsWith('gpu') ? d.box : 'ram')) : sv.members.some((l) => pend.changed[l]?.includes(d.box.startsWith('gpu') ? d.box : d.box.startsWith('ram') ? 'ram' : 'disk'))),
-            edit: sv.role === 'kv' ? undefined : sv.edit,
-            title: [
+      for (const x of pieces) {
+        const sv = x.kind === 'weights' || x.kind === 'kv' ? merged.get(x.sub) : undefined
+        const ram = x.box.startsWith('ram')
+        const base = { id: `${tag.name}/${x.sub}/${x.box}`, model: tag.name, box: x.box, kind: x.kind, bytes: x.bytes, piece: false, pending: !!x.pending, estimated: x.estimated }
+        if (!sv) {
+          const title =
+            x.kind === 'overhead'
+              ? [ram ? OVERHEAD_RAM : OVERHEAD, !ram && inOther.length ? `Includes ${inOther.map((k) => IN_OTHER[k]).join(' and ')}, which this engine can't measure apart.` : '', x.estimated ? ESTIMATE : ''].filter(Boolean).join('\n')
+              : x.kind === 'scratch'
+                ? ram && reserved > x.bytes
+                  ? `llama.cpp reserves ${size(reserved)} on the host; ${size(x.bytes)} of it is in RAM so far. Pages are counted once first used, so this grows after the first requests.`
+                  : 'Temporary working memory for computing a batch'
+                : undefined
+          const label = x.kind === 'overhead' ? (!ram && inOther.length ? 'Scratch + runtime' : 'Runtime') : x.kind === 'scratch' ? 'Compute scratch' : x.kind === 'kv' ? 'KV cache' : 'Weight buffers'
+          put({ ...base, sub: x.kind === 'scratch' ? 'scratch' : '', label, title })
+          continue
+        }
+        const word = sv.split ? pieceWord(sv.role, moe, x.box.startsWith('gpu') ? x.box : ram ? 'ram' : 'disk', sv.dests.length, x.bytes, sv.bytes) : ''
+        // "X of Y": Y is what the pieces add up to (all copies, as measured)
+        const whole = usage || copies.length > 1 ? pieces.filter((o) => o.sub === x.sub && o.kind === x.kind).reduce((s, o) => s + o.bytes, 0) : sv.bytes
+        put({
+          ...base,
+          sub: sv.id,
+          label: sv.split ? (sv.role === 'bulk' && moe ? `${sv.short} · ${word}` : `${sv.short}, ${word}`) : sv.short,
+          whole: sv.split ? whole : undefined,
+          piece: sv.split,
+          edit: sv.role === 'kv' ? undefined : sv.edit,
+          title:
+            [
               sv.members.length > 1 ? `${sv.label}: ${sv.members.join(', ')}` : '',
               sv.role === 'kv' ? 'The KV cache follows the layers: move the layers to move it.' : '',
               pend ? 'Pending: not applied yet' : '',
               // the RAM tier: held or not, how, and how its size was found
-              ...(rt && d.box.startsWith('ram') && sv.role !== 'kv'
+              ...(rt && ram && sv.role !== 'kv'
                 ? [
                     `RAM tier: ${rt.held ? (rt.held_by_os ? 'held' : 'held only by the GPU driver, no OS backstop') : 'not held, may be swapped out'}`,
-                    ...rt.mechanisms.map((x) => `${x.ok ? '✓' : '·'} ${x.name}${x.layer !== 'os' ? ` (${x.layer})` : ''}`),
+                    ...rt.mechanisms.map((m) => `${m.ok ? '✓' : '·'} ${m.name}${m.layer !== 'os' ? ` (${m.layer})` : ''}`),
                     ...(host?.ram_tier_exact === false ? ['Size estimated from a sample of its pages.'] : []),
                   ]
                 : []),
               // the disk tier: in the model file, the kernel's page cache
-              ...(d.box.startsWith('disk') && sv.role !== 'kv' && st && st.disk_tier_bytes > 0
+              ...(x.box.startsWith('disk') && sv.role !== 'kv' && st && st.disk_tier_bytes > 0
                 ? [`In the model file; ${size(st.disk_tier_resident)} of the model's ${size(st.disk_tier_bytes)} disk tier is in RAM now, in the kernel's page cache: it may be dropped and read again.`]
                 : []),
             ]
               .filter(Boolean)
               .join('\n') || undefined,
-            problem: bad.get(`${sv.id}/${d.box}`)?.join('; '),
-            badge:
-              !pend && rt && d.box.startsWith('ram') && sv.role !== 'kv'
-                ? { label: rt.held_by_os ? 'held' : rt.held ? 'driver only' : 'not held', ok: rt.held_by_os }
-                : undefined,
-          })
+          problem: bad.get(`${sv.id}/${x.box}`)?.join('; '),
+          badge: !pend && rt && ram && sv.role !== 'kv' ? { label: rt.held_by_os ? 'held' : rt.held ? 'driver only' : 'not held', ok: rt.held_by_os } : undefined,
         })
       }
-      for (const d of scratch) {
-        keep({ id: `${tag.name}/scratch/${d.box}`, model: tag.name, sub: 'scratch', label: 'Compute scratch', bytes: d.bytes, piece: false, box: d.box, kind: 'scratch', pending: false, title: d.box.startsWith('ram') && hostRow && hostRow.compute > d.bytes ? `llama.cpp reserves ${size(hostRow.compute)} on the host; ${size(d.bytes)} of it is in RAM so far. Pages are counted once first used, so this grows after the first requests.` : 'Temporary working memory for computing a batch' })
-      }
-      // "runs" chips: the model's threads run on its socket
-      const runNode = pend?.hostNode != null && socks.some((s) => s.node === pend.hostNode) ? pend.hostNode : host && socks.some((s) => s.node === host.node) ? host.node : null
-      if (runNode !== null) {
+      // "runs" chips: the model's threads run on its socket (copies may be on different ones)
+      const runNodes = new Set(copies.flatMap((c) => validNode(pend?.hostNode) ?? validNode(hostOf(c)?.node) ?? []))
+      for (const runNode of runNodes) {
         const here = subs.filter((s) => s.role !== 'kv' && s.dests.some((d) => d.box === `ram${runNode}`))
         const parts = subs.filter((s) => s.role !== 'kv')
         const short = tag.name.replace(/^.*\//, '').split(/[-:]/)[0]
@@ -673,71 +691,21 @@ export function buildView(input: ViewInput): View {
             ? `${short}, ${here.length === 2 ? 'both' : 'all'} parts`
             : here.map((s) => (s.split ? chipLabel(s, moe, `ram${runNode}`) : s.short)).join(' + ')
           : 'Host side'
-        keep({ id: `${tag.name}/runs`, model: tag.name, sub: here.length === 1 ? here[0].id : '', label, bytes: 0, piece: false, box: `cpu${runNode}`, kind: 'runs', pending: false })
+        put({ id: `${tag.name}/runs/${runNode}`, model: tag.name, sub: here.length === 1 ? here[0].id : '', label, bytes: 0, piece: false, box: `cpu${runNode}`, kind: 'runs', pending: false })
       }
     }
-
-    const hostSide = (box: string) => box.startsWith('ram')
-    if (usage && !pend) {
-      for (const d of usage.devices) {
-        const index = /(\d+)$/.exec(d.name)
-        const box = index ? `gpu${index[1]}` : ''
-        if (!boxes[box]) continue
-        fitChips(own, tag.name, box, 'weights', d.weights, hostSide)
-        fitChips(own, tag.name, box, 'kv', d.context, hostSide)
-        fitChips(own, tag.name, box, 'scratch', d.compute, hostSide)
-        fitChips(own, tag.name, box, 'overhead', d.other, hostSide)
-        for (const c of own) if (c.box === box && c.kind === 'overhead') Object.assign(c, { estimated: d.source === 'estimated', title: [OVERHEAD, d.source === 'estimated' ? ESTIMATE : ''].filter(Boolean).join('\n') })
-      }
-      // the host figures are not told apart by node: fit all RAM boxes together
-      const h = usage.host
-      const ramBox = `ram${hostNode}`
-      fitChips(own, tag.name, ramBox, 'weights', h.weights, hostSide)
-      fitChips(own, tag.name, ramBox, 'kv', h.context, hostSide)
-      fitChips(own, tag.name, ramBox, 'scratch', h.compute, hostSide)
-      fitChips(own, tag.name, ramBox, 'overhead', h.other, hostSide)
-      for (const c of own)
-        if (hostSide(c.box) && c.kind === 'overhead')
-          Object.assign(c, { estimated: h.source === 'estimated', title: ['Allocator, runtime and other memory the process holds beyond weights, KV cache and scratch.', h.source === 'estimated' ? "Estimate: the system didn't say" : ''].filter(Boolean).join('\n') })
-      // empty pieces of the working memory aren't worth a chip; empty weights stay, to be moved
-      own = own.filter((c) => c.bytes > 0 || c.kind === 'weights' || c.kind === 'runs')
-      // the card's KV cache row says the same as the chips
-      const kv = subs.find((s) => s.role === 'kv')
-      if (kv) {
-        kv.dests = own.filter((c) => c.kind === 'kv').map((c) => ({ box: c.box, bytes: c.bytes }))
-        kv.bytes = kv.dests.reduce((s, d) => s + d.bytes, 0)
-        kv.split = kv.dests.length > 1
-      }
-    }
-    if (pend && current) {
-      const members = new Map(subs.filter((s) => s.role !== 'kv').map((s) => [s.id, s.members]))
-      const now = Object.values(current.chips).flat().filter((c) => c.model === tag.name)
-      if (now.length && usage) own = keepMeasured(own, now, pend, members, `ram${hostNode}`)
-    }
-    // "X of Y": Y is what the pieces add up to (all copies, as measured)
-    if (usage || copies.length > 1) for (const c of own) if (c.piece) c.whole = own.filter((x) => x.sub === c.sub && x.kind === c.kind).reduce((s, x) => s + x.bytes, 0)
-    own.forEach(put)
 
     // exact RAM-box numbers per node, for the bar
-    if (usage || pend) {
+    if (loaded && (usage || pend || host)) {
       const key = { weights: 'weights', kv: 'kv', scratch: 'scratch', overhead: 'other' } as const
-      for (const c of own) {
-        if (!hostSide(c.box) || c.kind === 'runs' || c.bytes <= 0) continue
-        const at = ((ramExact[tag.name] ??= {})[Number(c.box.slice(3))] ??= { weights: 0, kv: 0, scratch: 0, other: 0 })
-        at[key[c.kind]] += c.bytes
-      }
-    } else if (loaded && host) {
-      const nodes = new Set([...Object.keys(host.ram_tier_by_node ?? {}), ...Object.keys(host.kv_cache_by_node ?? {}), ...Object.keys(host.compute_by_node ?? {})])
-      for (const n of nodes) {
-        ;(ramExact[tag.name] ??= {})[Number(n)] = {
-          weights: host.ram_tier_by_node?.[n] ?? 0,
-          kv: (host.kv_cache_by_node?.[n] ?? 0) >= MiB ? host.kv_cache_by_node![n] : 0,
-          scratch: (host.compute_by_node?.[n] ?? 0) >= MiB ? host.compute_by_node![n] : 0,
-          other: 0,
-        }
+      for (const x of pieces) {
+        if (!x.box.startsWith('ram') || x.bytes <= 0) continue
+        const at = ((ramExact[tag.name] ??= {})[Number(x.box.slice(3))] ??= { weights: 0, kv: 0, scratch: 0, other: 0 })
+        at[key[x.kind]] += x.bytes
       }
     }
-    if (usage?.host.source === 'estimated') for (const c of own) if (hostSide(c.box) && boxes[c.box]) boxes[c.box].estimated = true
+    for (const c of loadedCopies)
+      if (c.usage?.host.source === 'estimated') for (const x of pieces) if (x.box.startsWith('ram')) boxes[x.box].estimated = true
 
     const desc = tag.details.summary ?? [
       tag.details.family,
@@ -753,13 +721,15 @@ export function buildView(input: ViewInput): View {
       title: tag.name.replace(/^hf\.co\//, ''),
       desc,
       size: p?.anatomy.bytes ?? tag.size,
-      using: usage && {
-        gpu: usage.gpu,
-        ram: usage.ram,
-        gpuEstimated: usage.devices.some((d) => d.source === 'estimated'),
-        ramEstimated: usage.host.source === 'estimated',
-        copies: copies.length,
-      },
+      using: usage
+        ? {
+            gpu: usages.reduce((s, u) => s + u.gpu, 0),
+            ram: usages.reduce((s, u) => s + u.ram, 0),
+            gpuEstimated: usages.some((u) => u.devices.some((d) => d.source === 'estimated')),
+            ramEstimated: usages.some((u) => u.host.source === 'estimated'),
+            copies: usages.length,
+          }
+        : undefined,
       loaded,
       pending: !!pend,
       storeBox: disks.length ? `disk${diskIndex}` : null,

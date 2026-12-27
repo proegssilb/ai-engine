@@ -88,20 +88,65 @@ test('an older daemon without usage is drawn from the rows, as before', () => {
   assert.equal(v.boxes.gpu0.deviceUsed, (32768 - 2764) * M)
 })
 
+const still: PendingPlan = { planned: { attention: { gpu0: 4000 * M } }, changed: {} }
+const totals = (v: View) => Object.fromEntries(Object.keys(v.boxes).map((k) => [k, sum(v, k)]))
+
 test('a pending plan that moves nothing changes nothing', () => {
   for (const copies of [1, 2]) {
     const models = Array.from({ length: copies }, () => copy(usage()))
-    const now = build(models)
-    // what the app hands over: the KV cache and scratch as measured
-    const extra = { gpu0: (of(now, 'gpu0', 'kv')! + of(now, 'gpu0', 'scratch')!) }
-    const v = build(models, { m: { planned: { attention: { gpu0: 4000 * M } }, extra, changed: {} } })
-    assert.equal(sum(v, 'gpu0'), sum(now, 'gpu0'))
-    assert.equal(of(v, 'gpu0', 'overhead'), 500 * M * copies)
+    assert.deepEqual(totals(build(models, { m: still })), totals(build(models)))
   }
+})
+
+test('copies on two GPUs each stay on their own', () => {
+  const second = copy(usage())
+  second.planned = { attention: { gpu1: 4000 * M } }
+  second.memory![0].name = 'CUDA1'
+  second.usage!.devices[0].name = 'CUDA1'
+  const mach = machine([copy(usage()), second])
+  mach.devices.push({ ...mach.devices[0], name: 'CUDA1' })
+  const run = (pending?: Record<string, PendingPlan>) =>
+    buildView({ machine: mach, tags: [{ name: 'm', size: 4000 * M, modified_at: '', details: {} }], placements: { m: placement }, pending })
+  const now = run()
+  assert.equal(sum(now, 'gpu0'), 5700 * M)
+  assert.equal(sum(now, 'gpu1'), 5700 * M)
+  assert.deepEqual(totals(run({ m: still })), totals(now))
+  // a moved plan lands on each copy's GPUs as the intent numbers them
+  const moved = run({ m: { ...still, changed: { attention: ['gpu0'] }, copyGpus: [[0], [1]] } })
+  assert.equal(of(moved, 'gpu0', 'weights'), 4000 * M)
+  assert.equal(of(moved, 'gpu1', 'weights'), 4000 * M)
+})
+
+test("copies on two sockets put their host memory on their own", () => {
+  const on = (node: number) => {
+    const c = copy(usage())
+    c.host = { node, ram_tier_by_node: {}, kv_cache_by_node: {}, compute_by_node: { [node]: 100 * M }, problems: [] } as unknown as MachineModel['host']
+    return c
+  }
+  const mach = machine([on(0), on(1)])
+  mach.numa.push({ node: 1, total: 65536 * M, free: 32768 * M, cpus: '8-15' })
+  const run = (pending?: Record<string, PendingPlan>) =>
+    buildView({ machine: mach, tags: [{ name: 'm', size: 4000 * M, modified_at: '', details: {} }], placements: { m: placement }, pending })
+  const now = run()
+  for (const box of ['ram0', 'ram1']) {
+    assert.equal(sum(now, box), 900 * M)
+    assert.equal(of(now, box, 'overhead'), 800 * M)
+  }
+  assert.equal(now.chips.cpu1.length, 1)
+  assert.deepEqual(totals(run({ m: still })), totals(now))
 })
 
 test('the runtime figure leaves a GPU the model moves off', () => {
   const v = build([copy(usage())], { m: { planned: { attention: { ram: 4000 * M } }, extra: {}, changed: { attention: ['gpu0', 'ram'] } } })
   assert.equal(sum(v, 'gpu0'), 0)
   assert.equal(of(v, 'ram0', 'overhead'), 800 * M)
+})
+
+test('a part the engine can only guess at is named in the rest', () => {
+  const u = usage(700)
+  Object.assign(u.devices[0], { bytes: 5700 * M, compute: 0, in_other: ['compute'] })
+  const chip = on(build([copy(u)]), 'gpu0').find((c) => c.kind === 'overhead')
+  assert.equal(chip?.label, 'Scratch + runtime')
+  assert.match(chip?.title ?? '', /compute scratch/)
+  assert.equal(chip?.bytes, 700 * M)
 })

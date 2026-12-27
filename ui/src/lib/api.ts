@@ -52,6 +52,8 @@ export interface UsageParts {
   compute: number
   /** CUDA context, allocator, graphs, runtime */
   other: number
+  /** parts the engine can only guess at, reported within `other` */
+  in_other?: ('context' | 'compute')[]
 }
 
 /** What one loaded model copy holds, measured from outside its process. */

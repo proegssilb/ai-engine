@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const MEASURED: &str = "measured";
 pub const ESTIMATED: &str = "estimated";
@@ -41,22 +42,60 @@ pub fn bus_id(s: &str) -> String {
     }
 }
 
+/// How long a failed NVML init stands before it is tried again.
+const RETRY: Duration = Duration::from_secs(10);
+
+/// A value kept for good once made; a failure is only kept for [`RETRY`].
+/// At boot the daemon can be up before the GPU driver is.
+struct Retried<T> {
+    ready: OnceLock<T>,
+    failed: Mutex<Option<Instant>>,
+}
+
+impl<T> Retried<T> {
+    const fn new() -> Self {
+        Retried {
+            ready: OnceLock::new(),
+            failed: Mutex::new(None),
+        }
+    }
+
+    fn get(&self, now: Instant, init: impl FnOnce() -> Option<T>) -> Option<&T> {
+        if let Some(v) = self.ready.get() {
+            return Some(v);
+        }
+        // held while trying, so only one caller tries
+        let mut failed = self.failed.lock().unwrap();
+        if let Some(v) = self.ready.get() {
+            return Some(v);
+        }
+        if failed.is_some_and(|t| now.duration_since(t) < RETRY) {
+            return None;
+        }
+        match init() {
+            Some(v) => Some(self.ready.get_or_init(|| v)),
+            None => {
+                *failed = Some(now);
+                None
+            }
+        }
+    }
+}
+
 /// Every GPU's numbers, or `None` without NVML. Blocking.
 pub fn read_gpus() -> Option<Vec<GpuReading>> {
     use nvml_wrapper::Nvml;
     use nvml_wrapper::enums::device::UsedGpuMemory;
 
-    static NVML: OnceLock<Option<Nvml>> = OnceLock::new();
-    let nvml = NVML
-        .get_or_init(|| {
-            // the crate's default name only exists with the dev packages
-            Nvml::builder()
-                .lib_path(OsStr::new("libnvidia-ml.so.1"))
-                .init()
-                .or_else(|_| Nvml::init())
-                .ok()
-        })
-        .as_ref()?;
+    static NVML: Retried<Nvml> = Retried::new();
+    let nvml = NVML.get(Instant::now(), || {
+        // the crate's default name only exists with the dev packages
+        Nvml::builder()
+            .lib_path(OsStr::new("libnvidia-ml.so.1"))
+            .init()
+            .or_else(|_| Nvml::init())
+            .ok()
+    })?;
     let count = nvml.device_count().ok()?;
     let mut out = Vec::new();
     for i in 0..count {
@@ -204,6 +243,9 @@ pub struct DeviceUsage {
     pub context: u64,
     pub compute: u64,
     pub other: u64,
+    /// Parts the engine can only guess at (`context`, `compute`): they are
+    /// 0 here, and what the process holds of them is within `other`.
+    pub in_other: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -265,6 +307,25 @@ fn device(name: String, bytes: u64, parts: Parts, source: &'static str) -> Devic
         context: p.context,
         compute: p.compute,
         other: bytes - p.sum(),
+        in_other: Vec::new(),
+    }
+}
+
+/// A measured GPU. A guess (candle's scratch) isn't shown as if it were
+/// measured: it would swallow the CUDA context and look exact.
+fn measured(name: String, bytes: u64, mut parts: Parts, guessed: (bool, bool)) -> DeviceUsage {
+    let mut in_other = Vec::new();
+    if guessed.0 && parts.context > 0 {
+        parts.context = 0;
+        in_other.push("context");
+    }
+    if guessed.1 && parts.compute > 0 {
+        parts.compute = 0;
+        in_other.push("compute");
+    }
+    DeviceUsage {
+        in_other,
+        ..device(name, bytes, parts, MEASURED)
     }
 }
 
@@ -278,9 +339,11 @@ pub fn build(
     pid: Option<u32>,
     proc: Option<ProcStatus>,
 ) -> Usage {
-    let mut by_name = BTreeMap::<&str, Parts>::new();
+    let mut by_name = BTreeMap::<&str, (Parts, (bool, bool))>::new();
     for r in rows.iter().filter(|r| r.kind == "device") {
-        let p = by_name.entry(&r.name).or_default();
+        let (p, guessed) = by_name.entry(&r.name).or_default();
+        guessed.0 |= r.context_estimated;
+        guessed.1 |= r.compute_estimated;
         p.weights += r.model;
         p.context += r.context;
         p.compute += r.compute;
@@ -290,7 +353,7 @@ pub fn build(
     let mut devices = Vec::new();
     let mut matched = BTreeSet::new();
     let mut unmatched = false;
-    for (name, parts) in by_name {
+    for (name, (parts, guessed)) in by_name {
         let at = gpus.and_then(|g| find_gpu(g, pci.get(name).map(String::as_str)));
         match at {
             Some(i) => {
@@ -299,7 +362,7 @@ pub fn build(
             None => unmatched = true,
         }
         match at.and_then(|i| listed(&gpus?[i])) {
-            Some(Some(bytes)) => devices.push(device(name.into(), bytes, parts, MEASURED)),
+            Some(Some(bytes)) => devices.push(measured(name.into(), bytes, parts, guessed)),
             // not listed, and nothing to hold: really nothing
             None if parts.sum() == 0 => {}
             _ => devices.push(device(
@@ -465,6 +528,8 @@ mod tests {
             model,
             context,
             compute,
+            context_estimated: false,
+            compute_estimated: false,
         }
     }
 
@@ -506,6 +571,17 @@ mod tests {
             (h.bytes, u.gpu),
             (u.ram, u.devices.iter().map(|d| d.bytes).sum())
         );
+    }
+
+    #[test]
+    fn a_failed_init_is_tried_again_later_and_success_is_kept() {
+        let cell = Retried::<u32>::new();
+        let t = Instant::now();
+        assert_eq!(cell.get(t, || None), None);
+        // too soon: not even tried
+        assert_eq!(cell.get(t + RETRY / 2, || unreachable!()), None);
+        assert_eq!(cell.get(t + RETRY, || Some(1)), Some(&1));
+        assert_eq!(cell.get(t + RETRY * 2, || unreachable!()), Some(&1));
     }
 
     #[test]
@@ -614,6 +690,34 @@ mod tests {
         let h = &u.host;
         assert_eq!((h.weights, h.context, h.compute, h.other), (100, 20, 0, 0));
         adds_up(&u);
+    }
+
+    #[test]
+    fn guessed_parts_are_not_shown_as_measured() {
+        // Qwen3-0.6B on candle, 4096 context, in MiB: 594 of scratch was a guess
+        let mut r = row("CUDA0", 446, 1792, 594);
+        r.compute_estimated = true;
+        let gpus = [gpu("0000:c1:00.0", &[(5, Some(2774))])];
+        let go = |r: &Measured, gpus| {
+            let rows = std::slice::from_ref(r);
+            build(rows, Parts::default(), gpus, &pci(), Some(5), ram_status(1))
+        };
+        let u = go(&r, Some(&gpus[..]));
+        let d = &u.devices[0];
+        assert_eq!((d.weights, d.context, d.compute), (446, 1792, 0));
+        assert_eq!((d.other, &d.in_other[..]), (536, &["compute"][..]));
+        adds_up(&u);
+        // an embedding model's KV pool isn't there until a request needs it
+        r.context_estimated = true;
+        let u = go(&r, Some(&gpus[..]));
+        assert_eq!(u.devices[0].other, 2774 - 446);
+        assert_eq!(u.devices[0].in_other, ["context", "compute"]);
+        // with nothing measured, the guess is all there is
+        let u = go(&r, None);
+        assert_eq!(
+            (u.devices[0].compute, u.devices[0].in_other.len()),
+            (594, 0)
+        );
     }
 
     #[test]

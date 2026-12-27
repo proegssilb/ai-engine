@@ -276,6 +276,8 @@ mod tests {
                 model,
                 context,
                 compute,
+                context_estimated: false,
+                compute_estimated: false,
             };
         let measured = [
             m("CUDA0", "device", 1000, 100, 20, 30),

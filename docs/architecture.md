@@ -208,7 +208,9 @@ it allocated (`crates/daemon/src/usage.rs`).
 - RAM: `RssAnon + RssShmem + HugetlbPages` of `/proc/<pid>/status`. Mapped
   files (`RssFile`) are reported apart.
 - The worker's own rows only split a total into weights, context and compute,
-  in that order and never past the total; the rest is `other`.
+  in that order and never past the total; the rest is `other`. Parts the
+  engine can only guess at (candle's scratch) stay in `other` and are named
+  in `in_other`.
 - Where nothing can be measured, the figure is the rows' sum (plus a CUDA
   context per GPU) and is marked `estimated`.
 

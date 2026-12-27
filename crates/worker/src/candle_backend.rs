@@ -398,6 +398,9 @@ fn memory_rows(
                 context: kv.get(&place).copied().unwrap_or(0)
                     + recurrent.get(&place).copied().unwrap_or(0),
                 compute,
+                context_estimated: false,
+                // temporaries come and go: never a measurement on a GPU
+                compute_estimated: matches!(place, Place::Cuda(_)),
             }
         })
         .collect()
@@ -771,6 +774,12 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
         disk_scratch,
         aie_candle::gpu::mem_info,
     );
+    // these make their KV pool when a request needs it, not at load
+    if embeds || !batched {
+        for r in &mut rows {
+            r.context_estimated = r.kind == "device";
+        }
+    }
     let chat = ChatMeta::read(header);
     let mut warnings = p.warnings.clone();
     let (images, vision_bytes) = if embeds {
