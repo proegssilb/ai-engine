@@ -81,7 +81,7 @@ impl Bundle {
 /// GPU. Anything else is refused, with what to change.
 pub fn placement_tier(intent: &Intent) -> Result<Tier, String> {
     const HOW: &str = "a speech model is placed as one piece: put all of it in RAM or on one GPU";
-    if intent.backend != Backend::Candle {
+    if intent.backend == Backend::Llama {
         return Err(
             "speech models run on the candle engine: set \"backend\": \"candle\" in this \
              model's placement"
@@ -250,7 +250,7 @@ fn prepare(cfg: &Config, bundle: Bundle) -> Result<Prepared, String> {
     }
     let topo = numa::Topology::read(Path::new("/"));
     let plan = plan(tier, intent.host_node);
-    let choice = candle_backend::choose_node(&topo, &plan)?;
+    let choice = candle_backend::choose_node(&topo, &plan, aie_candle::gpu::pci_address)?;
     Ok(Prepared {
         plan,
         tier,
@@ -273,6 +273,8 @@ pub(crate) fn dry_run(cfg: &Config, bundle: Bundle) -> Result<DryRun, String> {
     Ok(DryRun {
         plan: p.plan,
         measured: p.rows,
+        backend: Backend::Candle,
+        backend_reason: None,
     })
 }
 
@@ -756,7 +758,11 @@ mod tests {
         i.layers = vec![Share::new(Tier::Ram, Amount::Fraction(0.5))];
         let e = placement_tier(&i).unwrap_err();
         assert!(e.contains("unplaced"), "{e}");
-        let e = placement_tier(&Intent::all_on(Tier::Ram, 0)).unwrap_err();
+        // no engine named is candle; llama.cpp has no speech models
+        assert!(placement_tier(&Intent::all_on(Tier::Ram, 0)).is_ok());
+        let mut llama = candle(Tier::Ram);
+        llama.backend = Backend::Llama;
+        let e = placement_tier(&llama).unwrap_err();
         assert!(e.contains("candle"), "{e}");
     }
 

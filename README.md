@@ -73,14 +73,46 @@ would put where and whether they fit together, without changing anything;
 `POST /api/aie/placement/apply` with the same body applies them all, or none
 if they don't fit.
 
-To run a model on the candle backend (one GGUF file; CPU, or NVIDIA GPUs when
-built with the `cuda` feature, tested on a V100; llama.cpp stays the default), save an intent with `"backend": "candle"`. `AIE_OWNED_DECODE=1` opts a
-Qwen 3 MoE model on one GPU into a faster decode path (CUDA graphs; off by
-default):
+### Which engine runs a model
+
+A chat model runs on the **candle** backend (pure Rust; CPU, or NVIDIA GPUs
+when built with the `cuda` feature, tested on a V100) wherever candle supports
+it, and on **llama.cpp** otherwise. The choice is made before each load:
+
+- candle supports a model when it computes everything its files describe. A
+  tensor it would leave out, or a type a GPU can't take, means llama.cpp.
+- With a saved placement, candle runs it if it can in the free memory, and
+  the placement doesn't set `expert_cache_bytes` (a llama.cpp cache).
+- With none saved, candle lays the model out itself: GPUs first, then RAM.
+  Without an NVIDIA GPU, everything is in RAM. A layout must hold everything
+  candle predicts, scratch memory included, with 512 MiB to spare on each
+  device. If none does, llama.cpp's own fit is used.
+
+`ai-engine ps`, `ai-engine place MODEL` and the web UI say which engine runs a
+model, and why. A load that fails after the choice is an error; the other
+engine isn't tried.
+
+**The KV pool.** candle allocates its KV cache at load, for 4 contexts
+(`n_ctx`) by default, one per request of a batch. To keep a model on its GPU
+it shrinks that to 2 or 1 context before splitting the model over more GPUs or
+moving part of it to RAM. Requests then share the pool and wait for room: each
+reserves its prompt plus `max_tokens`, or a whole context when `max_tokens`
+isn't set, so with a pool of one context such requests run one at a time. Set
+`max_batch` or `kv_tokens` to fix the pool; it is then used as it is.
+
+A model with a vision file is given room for pictures by the same means. Where
+keeping them would move more of the model off the GPUs, it loads without them,
+and says so.
+
+**Pinning an engine.** Save a placement with `"backend": "llama"` or
+`"backend": "candle"` (without one, the engine is chosen as above). The web
+UI's placement editor has an Engine selector. On one GPU, a Qwen 3 MoE or
+Qwen 4 model on candle uses a faster decode path (CUDA graphs);
+`AIE_OWNED_DECODE=0` turns it off.
 
 ```sh
 cat > intent.json <<'EOF'
-{"n_ctx": 4096, "backend": "candle",
+{"n_ctx": 4096, "backend": "llama",
  "layers": [{"tier": "Ram", "amount": "Rest"}],
  "subsystems": {}, "embeddings": null, "output": null,
  "expert_cache_bytes": 0, "allow_repack": false}
@@ -95,8 +127,8 @@ Settings go in `~/.ai-engine/config.toml` (`listen`, `management_listen`, `store
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `max_batch` | `1` | Requests a model on the candle backend runs at once (continuous batching); more wait their turn. `1` is one at a time. llama.cpp always runs one at a time and ignores it. |
-| `kv_tokens` | `0` | Token positions of KV cache the candle backend shares between those requests; `0` means `n_ctx * max_batch`. Memory for all of them is allocated when the model loads, and the placement check counts it. |
+| `max_batch` | `4` | Requests a model on the candle backend runs at once (continuous batching); more wait their turn. `1` is one at a time. llama.cpp always runs one at a time and ignores it. |
+| `kv_tokens` | `0` | Token positions of KV cache the candle backend shares between those requests; `0` means `n_ctx * max_batch`, or less where needed to fit ([above](#which-engine-runs-a-model)); setting it or `max_batch` fixes the pool. Memory for all of them is allocated when the model loads, and the placement check counts it. |
 | `prefill_chunk_tokens` | `1024` | Prompt tokens the candle backend prefills in one model step, 64 to 8192 (`AIE_PREFILL_CHUNK_TOKENS`). Longer steps are fuller and can prefill faster, but need more GPU memory (which the placement's headroom must cover). While another request's reply is being written, the model's `shared_chunk_tokens` applies instead ([below](#replies-while-a-prompt-is-read)). llama.cpp ignores it (see `n_batch`). |
 | `max_image_tokens` | `4096` | The most tokens one image may take ([image input](#image-input); `AIE_MAX_IMAGE_TOKENS`). Bigger images are scaled down (a token is 32x32 pixels with Qwen), so a lower cap means shorter prompts, faster replies and less detail. `0` turns image input off. |
 
@@ -217,8 +249,8 @@ them. `max_batch` must be above 1 for two requests to run together at all.
 ### Image input
 
 A model with a vision file (an `mmproj` GGUF, as for Qwen 4) takes images,
-on the candle backend only: its placement says `"backend": "candle"`, and
-`max_batch` is 1 or more.
+on the candle backend only ([which is the default](#which-engine-runs-a-model)
+where it supports the model), and `max_batch` must be 1 or more.
 
 - **Getting the vision file.** `pull` fetches it with the model when the
   Hugging Face repo has one (F16, else BF16, else F32) or the registry
@@ -719,7 +751,7 @@ busy). Against the MVP list in [features.md](docs/features.md):
 | Install | one binary (daemon, worker, CLI); config file; CUDA build (links; GPU run pending); systemd unit (`contrib/systemd`); portable CPU builds (x86-64 v2/v3/v4, `AIE_CPU_TARGET`); `tools/release.sh` and `install.sh` (see below for what is verified) | CUDA release builds not yet run on a GPU; v4 build compiled but not run (no AVX-512 here) |
 | Models | pull by Hugging Face shorthand and from OCI registries (verified, resumable, split models); local GGUF files; Whisper and Phonon safetensors folders (pulled or added); list, verify and repair, remove; several stores, one per disk, chosen at pull (`--store`) | registry credentials (v1) |
 | Serving | ollama and OpenAI APIs with streaming; several models at once; keep-alive; one request at a time per model copy, with optional copies per model (#17); image input for models with a vision file, candle backend (#62); text embeddings, candle backend (#54); speech to text with Whisper; English text to speech with Phonon | image input on llama.cpp; realtime audio and audio input to chat; video |
-| Placement | anatomy; auto-place (llama.cpp's fit); intents by share per tier; fit check by our estimate, then llama.cpp's dry run before loading; apply on reload; every load verified weight by weight; web UI with machine view and placement editor (`/ui/`) | KV cache placement (v1) |
+| Placement | anatomy; auto-place (candle's layout, or llama.cpp's fit); intents by share per tier; fit check by our estimate, then llama.cpp's dry run before loading; apply on reload; every load verified weight by weight; web UI with machine view and placement editor (`/ui/`) | KV cache placement (v1) |
 | Monitoring | per model: requests, tokens, prompt and generation speed, disk-tier residency (`/api/aie/stats`, UI); per device: used and free memory, and what each model holds as measured by NVML and the kernel (`/api/ps`, `ai-engine ps`, `/api/aie/machine`; see "Memory usage"); the machine view's RAM bar shows the last minute of host memory (ours, free, other, disk cache; blurred by how much each border moved), per NUMA node on multi-socket machines (verified on a one-node machine only); placement panel shows per-device weights/KV/scratch, expert cache split and disk-tier residency | Prometheus (v1) |
 
 Release tooling: tagging `vX.Y.Z` (matching the workspace version in

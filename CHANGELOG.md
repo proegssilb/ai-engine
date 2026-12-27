@@ -63,6 +63,40 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Changed
 
+- **A chat model now runs on the candle backend by default wherever candle
+  supports it**, on llama.cpp otherwise. This also moves placements saved by
+  0.1.0, which name no engine. The worker decides before each load: candle
+  takes a model whose files it computes in full (a tensor it would leave out,
+  or a type a GPU can't take, means llama.cpp), then a saved placement if it
+  can run it in the free memory, or else a layout of its own. llama.cpp keeps
+  its automatic fit for the rest, and saved placements that set
+  `expert_cache_bytes`. `ps`, `ai-engine ps` and `place`, the placement API
+  and the web UI say which engine runs a model and why.
+  **To pin llama.cpp**, save a placement with `"backend": "llama"` (the web
+  UI's placement editor has an Engine selector). `"backend": "candle"` pins
+  candle, and now logs a warning where the model wouldn't get it by itself.
+  **It is slower than llama.cpp for some models.** On a V100, candle reads
+  prompts at 0.3 to 0.4 times llama.cpp's speed for small dense models
+  (Llama 3.2 3B, Qwen3-0.6B) and writes at 0.64 to 0.68; for Qwen 4 35B it
+  reads at about half and writes at 0.88, and Qwen3-30B-A3B is within 6% on
+  both. On a CPU it reads at 0.18 to 0.44 and writes at 0.74 to 0.87. Pin
+  llama.cpp where that matters.
+- **candle's KV pool shrinks before a model leaves a GPU.** It holds 4, then
+  2, then 1 context (`n_ctx`), before the model is split over more GPUs or
+  moved to RAM. `max_batch` doesn't change: requests share the pool and wait
+  for room, and each reserves its prompt plus `max_tokens` (the whole context
+  when `max_tokens` isn't set), so with a pool of one context such requests
+  run one at a time. Setting `max_batch` or `kv_tokens` (config or
+  environment) fixes the pool: it is never shrunk.
+- **What "fits" means when candle chooses:** everything it predicts, scratch
+  memory and decode graphs included. A layout of its own also leaves 512 MiB
+  free on each GPU and in RAM. A saved placement takes the biggest pool where
+  all of it fits, and at the smallest is accepted as a load would accept it
+  (only weights and KV cache must fit). A model with a vision file is given
+  room for pictures by a smaller pool or more GPUs; where keeping them would
+  move it further off the GPUs, it loads without pictures and says so.
+- The owned GPU decode path is on by default; `AIE_OWNED_DECODE=0` turns it
+  off.
 - Qwen 4 on the candle backend announces all the n-gram rows of a prompt step
   to the kernel before it reads the first, so the disk fetches them together.
   It used to wait for each one, which nearly halved the reading speed of
@@ -93,6 +127,12 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Fixed
 
+- On a machine with several CPU sockets, the candle backend ran a thread per
+  CPU of the whole machine on the one socket it is pinned to. Without
+  `threads` set it now runs one per CPU of that socket.
+- An embedding model with dense layers, which the candle backend refuses, is
+  now refused before a worker is started for it. Each request for it used to
+  unload idle models.
 - The automatic choice of CPU socket skips sockets the process may not use
   (`taskset`, a cpuset). Choosing one made the load fail.
 - The candle backend no longer opens a CUDA context on GPUs a model doesn't

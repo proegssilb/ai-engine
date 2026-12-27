@@ -116,24 +116,35 @@ pub fn capabilities<'a>(templates: impl IntoIterator<Item = &'a str>) -> Vec<&'s
 
 /// Whether pictures can be sent to a model, as ollama's `vision` capability
 /// says. A loaded copy knows. Otherwise: it has a vision file, pictures are
-/// on, and its placement is one that takes them (the candle backend,
-/// batched). A vision file that turns out not to load is only known then.
+/// on, and it would load on the candle backend, batched. A vision file that
+/// turns out not to load is only known then, as is a model candle supports
+/// but has no room for.
 async fn sees(d: &crate::Daemon, res: &crate::Resolved) -> Result<bool, ApiError> {
     let loaded = d.workers.list().await;
     if let Some(w) = loaded.iter().find(|w| w.name == res.name) {
         return Ok(w.status.vision);
     }
-    Ok(res.vision.is_some() && takes_pictures(d, &res.name)?)
+    Ok(res.vision.is_some() && takes_pictures(d, &res.name, &res.path)?)
 }
 
 /// Whether a model with a vision file, loaded now, would take pictures:
-/// pictures are on, and its placement is one that takes them (the candle
-/// backend, batched).
-fn takes_pictures(d: &crate::Daemon, name: &str) -> Result<bool, ApiError> {
-    let candle = d
-        .saved_intent(name)?
-        .is_some_and(|i| i.backend == aie_plan::Backend::Candle);
-    Ok(d.cfg.max_image_tokens > 0 && d.cfg.max_batch > 0 && candle)
+/// pictures are on, and it would run on the candle backend, batched.
+fn takes_pictures(d: &crate::Daemon, name: &str, path: &std::path::Path) -> Result<bool, ApiError> {
+    use aie_plan::Backend;
+    if d.cfg.max_image_tokens == 0 || d.cfg.max_batch == 0 {
+        return Ok(false);
+    }
+    let saved = d.saved_intent(name)?;
+    Ok(match saved.as_ref().map(|i| i.backend) {
+        Some(Backend::Llama) => false,
+        Some(Backend::Candle) => true,
+        // what the worker goes by, short of whether it fits
+        Some(Backend::Auto) | None => {
+            saved.is_none_or(|i| i.expert_cache_bytes == 0)
+                && aie_gguf::open_shards(path, false)
+                    .is_ok_and(|s| aie_worker::chat_support(&s).is_ok())
+        }
+    })
 }
 
 /// Whether a pull gave a model a vision file it didn't have (`before`, the
@@ -802,7 +813,8 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
                 // likewise for voices, which are read at load
                 let new_voices = old.is_some_and(|o| o.manifest.voices != m.manifest.voices);
                 if new_voices
-                    || (new_vision(old, &m.manifest) && takes_pictures(&d, name).unwrap_or(false))
+                    || (new_vision(old, &m.manifest)
+                        && takes_pictures(&d, name, &m.path).unwrap_or(false))
                 {
                     for w in d.workers.copies(name).await {
                         d.workers.unload_if_idle(&w).await;
@@ -1141,6 +1153,10 @@ pub async fn ps(st: State) -> Json<Value> {
             "details": details(&w.model_path),
             "expires_at": w.expires_at().map(rfc3339).unwrap_or_else(|| "9999-12-31T23:59:59Z".into()),
             "context_length": w.n_ctx,
+            // Not Ollama's: the engine, and why where the engine chose
+            "backend": w.status.backend,
+            "backend_reason": super::aie::reason(&w.status),
+            "kv_tokens": w.status.kv_tokens,
             // which copy, when the placement serves several (#17)
             "copy": w.copy,
             // Not Ollama's: requests running on this copy, how many it runs
@@ -1266,6 +1282,10 @@ mod tests {
         cfg.max_image_tokens = 0;
         assert!(!has(&crate::Daemon::new(cfg).unwrap()).await, "turned off");
         // llama.cpp takes none
+        intent.backend = aie_plan::Backend::Llama;
+        d.save_intent(&name, Some(&intent)).unwrap();
+        assert!(!has(&d).await);
+        // nothing saved, and a model candle can't run (no config in it)
         d.save_intent(&name, None).unwrap();
         assert!(!has(&d).await);
         std::fs::remove_dir_all(&dir).ok();

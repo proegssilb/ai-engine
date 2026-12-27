@@ -8,6 +8,21 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+/// The longest context the owned path's buffers are made for unless
+/// `AIE_OWNED_MAX_CTX` says otherwise (for `qwen4exp`: unless the model's file
+/// or that says otherwise); longer sequences run on candle's path.
+const DEFAULT_MAX_CTX: usize = 32 * 1024;
+
+/// That length, for a model whose file says `model_ctx`.
+pub(crate) fn owned_max_keys(model_ctx: Option<usize>) -> usize {
+    std::env::var("AIE_OWNED_MAX_CTX")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .or(model_ctx)
+        .unwrap_or(DEFAULT_MAX_CTX)
+        .max(1)
+}
+
 /// A map of at most `cap` entries that drops the least recently used one to
 /// make room.
 pub(crate) struct Lru<K, V> {

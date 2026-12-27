@@ -762,8 +762,8 @@ async fn list(host: &str) -> Result<(), String> {
 async fn ps(host: &str) -> Result<(), String> {
     let v = call(host, reqwest::Method::GET, "/api/ps", None).await?;
     println!(
-        "{:<55} {:>10} {:>10} {:>10} {:>7} {:>6}  UNTIL",
-        "NAME", "SIZE", "GPU", "RAM", "CONTEXT", "QUEUED"
+        "{:<55} {:>10} {:>10} {:>10} {:>7} {:>6} {:<9}  UNTIL",
+        "NAME", "SIZE", "GPU", "RAM", "CONTEXT", "QUEUED", "ENGINE"
     );
     for m in v["models"].as_array().into_iter().flatten() {
         // `~`: not all of it could be measured
@@ -777,7 +777,7 @@ async fn ps(host: &str) -> Result<(), String> {
                 .map_or("-".to_string(), |b| format!("{mark}{}", human(b)))
         };
         println!(
-            "{:<55} {:>10} {:>10} {:>10} {:>7} {:>6}  {}",
+            "{:<55} {:>10} {:>10} {:>10} {:>7} {:>6} {:<9}  {}",
             m["name"].as_str().unwrap_or(""),
             size(&m["size"]),
             size(&m["size_vram"]),
@@ -785,10 +785,23 @@ async fn ps(host: &str) -> Result<(), String> {
             size(&m["usage"]["ram"]),
             m["context_length"].as_u64().unwrap_or(0),
             m["queued"].as_u64().unwrap_or(0),
+            // a daemon from before engines were chosen doesn't say
+            m["backend"].as_str().map_or("-", engine_name),
             m["expires_at"].as_str().unwrap_or("")
         );
+        if let Some(why) = m["backend_reason"].as_str() {
+            println!("  {why}");
+        }
     }
     Ok(())
+}
+
+/// An engine as it is shown.
+fn engine_name(backend: &str) -> &str {
+    match backend {
+        "llama" => "llama.cpp",
+        other => other,
+    }
 }
 
 async fn place(
@@ -854,12 +867,28 @@ async fn place(
     println!(
         "placement: {}",
         match (v["intent"].is_null(), speech) {
-            (true, false) => "automatic (llama.cpp's fit)",
+            (true, false) => "automatic",
             (true, true) => "automatic (in RAM)",
             (false, _) => "saved intent",
         }
     );
     let loaded = &v["loaded"];
+    match loaded["backend"].as_str() {
+        Some(b) => println!(
+            "engine: {}{}",
+            engine_name(b),
+            loaded["backend_reason"]
+                .as_str()
+                .map(|why| format!(": {why}"))
+                .unwrap_or_default()
+        ),
+        None => println!(
+            "engine: {}",
+            v["intent"]["backend"]
+                .as_str()
+                .map_or("automatic, chosen at load", engine_name)
+        ),
+    }
     if loaded.is_null() {
         println!("\nnot loaded; subsystem sizes:");
         for (s, b) in a["subsystems"].as_object().into_iter().flatten() {

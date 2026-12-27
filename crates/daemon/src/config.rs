@@ -51,6 +51,10 @@ pub struct Config {
     /// Token positions of KV cache a candle worker shares between its
     /// requests; 0 = `n_ctx * max_batch`. `AIE_KV_TOKENS` overrides the file.
     pub kv_tokens: u64,
+    /// Whether the file or the environment sets `max_batch` or `kv_tokens`.
+    /// Set, the pool they make is used as it is; otherwise candle may make
+    /// it smaller than `max_batch` contexts so that a model fits.
+    pub fixed_pool: bool,
     /// Prompt tokens a candle worker prefills in one model step (64 to
     /// 8192; default 1024). Longer steps prefill faster, need more GPU
     /// memory and hold up other requests' tokens for longer.
@@ -144,6 +148,7 @@ impl Config {
             anonymous_cache: true,
             max_batch: 4,
             kv_tokens: 0,
+            fixed_pool: false,
             prefill_chunk_tokens: aie_worker::DEFAULT_PREFILL_CHUNK,
             candle_drop_page_cache: true,
             routing_profiles: true,
@@ -203,9 +208,11 @@ impl Config {
             }
             if let Some(v) = f.max_batch {
                 c.max_batch = check_max_batch(v).map_err(|e| format!("{}: {e}", path.display()))?;
+                c.fixed_pool = true;
             }
             if let Some(v) = f.kv_tokens {
                 c.kv_tokens = v;
+                c.fixed_pool = true;
             }
             if let Some(v) = f.prefill_chunk_tokens {
                 c.prefill_chunk_tokens = aie_worker::check_prefill_chunk(v)
@@ -242,12 +249,14 @@ impl Config {
                 .parse()
                 .map_err(|_| format!("AIE_MAX_BATCH: not a number: {v:?}"))
                 .and_then(|n| check_max_batch(n).map_err(|e| format!("AIE_MAX_BATCH: {e}")))?;
+            c.fixed_pool = true;
         }
         if let Ok(v) = std::env::var("AIE_KV_TOKENS") {
             c.kv_tokens = v
                 .trim()
                 .parse()
                 .map_err(|_| format!("AIE_KV_TOKENS: not a number: {v:?}"))?;
+            c.fixed_pool = true;
         }
         if let Ok(v) = std::env::var("AIE_PREFILL_CHUNK_TOKENS") {
             c.prefill_chunk_tokens = parse_prefill_chunk(&v)?;

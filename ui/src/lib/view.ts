@@ -4,7 +4,7 @@
 // Pure functions, so the real UI and the demo page share them.
 
 import { sockets, type ExpertCache, type ExpertTiers, type RoutingProfileState, type Machine, type Usage, type UsageParts, type MachineModel, type ModelTag, type OtherPart, type Placement } from './api.ts'
-import type { Role } from './pending'
+import type { Role, Backend } from './pending'
 
 export const GiB = 1 << 30
 export const MiB = 1 << 20
@@ -113,6 +113,10 @@ export interface ModelView {
   /** what the loaded model holds now, all copies; absent when not loaded or the daemon doesn't say */
   using?: { gpu: number; ram: number; gpuEstimated: boolean; ramEstimated: boolean; copies: number }
   loaded: boolean
+  /** the engine running it, or else the one its saved placement names (absent: decided at load) */
+  engine?: Backend
+  /** why that engine, when loaded and the engine chose */
+  engineReason: string | null
   /** has pending edits */
   pending: boolean
   /** the disk box its model file is on: where its disk tier can be */
@@ -621,7 +625,8 @@ export function buildView(input: ViewInput): View {
     const ld = p?.loaded ?? null
     const st = ld?.stats ?? null
     const rt = st?.ram_tier && st.ram_tier.bytes > 0 ? st.ram_tier : null
-    const candle = p?.intent?.backend === 'candle'
+    const engine = ld?.backend ?? p?.intent?.backend
+    const candle = engine === 'candle'
     const ec = st?.expert_cache ?? null
     // weights verify found elsewhere than planned, by (subsystem id, box)
     const bad = new Map<string, string[]>()
@@ -751,6 +756,8 @@ export function buildView(input: ViewInput): View {
       statsLine: st ? `${st.requests} request${st.requests === 1 ? '' : 's'}${st.requests > 0 ? ` · prompt ${st.prefill_tps.toFixed(0)} tok/s · generation ${st.decode_tps.toFixed(1)} tok/s` : ''}` : null,
       fixes: rt && !rt.held_by_os ? rt.fixes : [],
       warnings: [...new Set([...(host?.problems ?? []), ...(ld?.warnings ?? [])])],
+      engine,
+      engineReason: ld?.backend_reason ?? null,
       experts: moe && candle ? ((ld ? ld.expert_tiers : p?.intended_expert_tiers) ?? null) : null,
       expertCache: candle && ec && (ec.budget > 0 || ec.bytes_read > 0) ? { ...ec, hitRate: hitRate(ec) } : null,
       routingProfile: candle ? (ld?.routing_profile ?? null) : null,

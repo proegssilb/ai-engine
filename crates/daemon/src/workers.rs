@@ -182,31 +182,52 @@ impl LoadSpec {
         }
     }
 
-    /// The engine that will run it (llama.cpp unless an intent says otherwise).
+    /// The engine asked for; [`aie_plan::Backend::Auto`] is decided by the
+    /// worker.
     pub fn backend(&self) -> aie_plan::Backend {
         match &self.placement {
             Placement::Intent { intent } => intent.backend,
-            _ => aie_plan::Backend::Llama,
+            Placement::Auto { .. } => aie_plan::Backend::Auto,
+            Placement::Planned { .. } => aie_plan::Backend::Llama,
         }
     }
 }
 
-/// Environment for a worker that runs `backend` on `threads` threads.
+/// Environment for a worker that may run `backend`, candle on `threads`
+/// threads.
 ///
 /// candle sizes its thread pool from `RAYON_NUM_THREADS` and `CANDLE_NUM_THREADS`
 /// and reads them once per process, and without `CANDLE_NUM_THREADS` it asks
 /// the OS for the CPU count on every matrix product. Setting both when the
 /// worker starts is the only safe way to pin and cache the count (the worker
 /// forbids unsafe code, and `std::env::set_var` is unsafe). llama.cpp
-/// needs neither.
+/// needs neither and reads neither, so a worker that has yet to decide
+/// ([`aie_plan::Backend::Auto`]) gets them too.
 pub fn candle_env(backend: aie_plan::Backend, threads: usize) -> Vec<(&'static str, String)> {
     match backend {
         aie_plan::Backend::Llama => Vec::new(),
-        aie_plan::Backend::Candle => vec![
+        aie_plan::Backend::Candle | aie_plan::Backend::Auto => vec![
             ("RAYON_NUM_THREADS", threads.to_string()),
             ("CANDLE_NUM_THREADS", threads.to_string()),
         ],
     }
+}
+
+/// The CPUs of the socket a worker pins to, at most `available`. The worker
+/// chooses the socket after it has its environment, so without one asked for
+/// this is the smallest (sockets are usually alike).
+fn socket_threads(
+    topo: &aie_worker::numa::Topology,
+    requested: Option<u32>,
+    available: usize,
+) -> usize {
+    topo.sockets()
+        .into_iter()
+        .filter(|n| requested.is_none_or(|r| n.id == r))
+        .map(|n| n.cpus.len())
+        .filter(|&cpus| cpus > 0)
+        .min()
+        .map_or(available, |cpus| cpus.min(available))
 }
 
 /// The most threads speech synthesis uses by default. Phonon is small and
@@ -215,7 +236,7 @@ pub fn candle_env(backend: aie_plan::Backend, threads: usize) -> Vec<(&'static s
 /// factor was 0.136 with 4 threads, 0.174 with 8 and 0.177 with 1.
 const SPEAKING_THREADS: usize = 4;
 
-/// The configured count, else one per available CPU, but no more than
+/// The configured count, else `available`, but no more than
 /// [`SPEAKING_THREADS`] for a text-to-speech model.
 fn candle_threads(configured: i32, bundle: Option<aie_worker::Bundle>, available: usize) -> usize {
     match usize::try_from(configured) {
@@ -636,19 +657,30 @@ impl Manager {
         }
     }
 
-    /// Threads for a candle worker: [`candle_threads`] of this machine.
-    /// (llama.cpp's worker picks its own default per socket.)
+    /// The threads of a candle worker: [`candle_threads`] of the CPUs one
+    /// socket has ([`socket_threads`]).
     fn candle_threads(&self, spec: &LoadSpec) -> usize {
-        let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let requested = match &spec.placement {
+            Placement::Intent { intent } => intent.host_node,
+            Placement::Planned { plan, .. } => plan.host_node,
+            Placement::Auto { .. } => None,
+        };
+        let available = socket_threads(
+            &aie_worker::numa::Topology::read(Path::new("/")),
+            requested,
+            std::thread::available_parallelism().map_or(1, |n| n.get()),
+        );
         candle_threads(self.cfg.threads, spec.bundle, available)
     }
 
     fn worker_config(&self, spec: &LoadSpec) -> aie_worker::Config {
-        // The same number goes to the worker's config and, for candle, to its
-        // environment (see [`candle_env`]), so they can't disagree.
+        // A speech model or a pinned candle one gets the number that goes to
+        // its environment (see [`candle_env`]), so they can't disagree. With
+        // the engine still open, 0 lets llama.cpp pick its own per socket.
         let threads = match spec.backend() {
-            aie_plan::Backend::Llama => self.cfg.threads.max(0),
             aie_plan::Backend::Candle => self.candle_threads(spec) as i32,
+            _ if spec.bundle.is_some() => self.candle_threads(spec) as i32,
+            aie_plan::Backend::Llama | aie_plan::Backend::Auto => self.cfg.threads.max(0),
         };
         aie_worker::Config {
             bundle: spec.bundle,
@@ -659,7 +691,7 @@ impl Manager {
             context: aie_worker::ContextParams {
                 n_ctx: spec.n_ctx,
                 n_batch: self.cfg.n_batch,
-                // 0 = the worker uses one thread per CPU of its socket.
+                // 0 = one thread per CPU of the socket the worker pins to
                 threads,
                 // llama.cpp ignores both: it runs one request at a time
                 max_batch: self.cfg.max_batch,
@@ -686,6 +718,8 @@ impl Manager {
                 vision: spec.vision.clone(),
                 max_image_tokens: self.cfg.max_image_tokens,
                 model_name: spec.name.clone(),
+                no_pictures: false,
+                fixed_pool: self.cfg.fixed_pool,
             },
         }
     }
@@ -1322,9 +1356,36 @@ mod tests {
     }
 
     #[test]
+    fn candle_gets_the_threads_of_one_socket() {
+        use aie_worker::numa::{Node, Topology};
+        let topo = |sizes: &[u32]| Topology {
+            nodes: sizes
+                .iter()
+                .zip(0..)
+                .map(|(&n, id)| Node {
+                    id,
+                    cpus: (0..n).collect(),
+                    cpulist: String::new(),
+                    total: 0,
+                    free: 0,
+                })
+                .collect(),
+        };
+        assert_eq!(socket_threads(&topo(&[16, 16]), None, 32), 16);
+        assert_eq!(socket_threads(&topo(&[16, 8]), Some(0), 24), 16);
+        assert_eq!(socket_threads(&topo(&[16, 8]), None, 24), 8);
+        // fewer may be used than the socket has
+        assert_eq!(socket_threads(&topo(&[16, 16]), None, 4), 4);
+        // a memory-only node, and a kernel that names no CPUs
+        assert_eq!(socket_threads(&topo(&[8, 0]), None, 8), 8);
+        assert_eq!(socket_threads(&topo(&[0]), None, 6), 6);
+    }
+
+    #[test]
     fn only_a_candle_worker_gets_thread_variables() {
         use aie_plan::Backend;
         assert!(candle_env(Backend::Llama, 8).is_empty());
+        assert_eq!(candle_env(Backend::Auto, 8), candle_env(Backend::Candle, 8));
         let env = candle_env(Backend::Candle, 8);
         assert_eq!(
             env,

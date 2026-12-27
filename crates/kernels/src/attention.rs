@@ -88,6 +88,25 @@ pub fn decode_attention_takes(
     false
 }
 
+/// Whether [`prefill_attention`] takes heads of this shape: `dim` 64 or 128,
+/// a multiple of 8 query heads per kv head. The shape half of the choice;
+/// the other half is [`flash_attention_device`]. Needs no GPU, so that memory
+/// can be predicted by the same rule the launch follows.
+pub fn prefill_attention_shape(n_head: usize, n_kv: usize, dim: usize) -> bool {
+    n_kv > 0 && n_head.is_multiple_of(8 * n_kv) && matches!(dim, 64 | 128)
+}
+
+/// Whether the flash-attention kernels run on this device: the crate built
+/// with `cuda`, the kernels on, and a Volta GPU.
+pub fn flash_attention_device(device: &candle_core::Device) -> bool {
+    #[cfg(feature = "cuda")]
+    if crate::enabled() {
+        return crate::cuda::fattn_device_ok(device);
+    }
+    let _ = device;
+    false
+}
+
 /// Attention of `n` queries over a causal prefix, on llama.cpp's
 /// tensor-core flash attention (prefill; the keys and values are made
 /// contiguous by the caller's gather, then converted to F16 for the kernel).

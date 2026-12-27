@@ -11,6 +11,7 @@ mod candle_backend;
 pub use candle_backend::{DeviceNeed, candle_fit};
 pub mod chat;
 mod embed;
+mod engine;
 mod images;
 pub mod numa;
 pub mod profile;
@@ -21,11 +22,18 @@ pub mod speech;
 pub mod stop;
 pub use speech::Bundle;
 
-/// Whether an embedding model with this header can be run, and if not, why.
-/// The candle engine's own checks, for the daemon to make before it asks for
-/// a worker.
-pub fn embedding_support(header: &aie_gguf::Gguf) -> Result<(), String> {
-    aie_candle::Config::from_gguf(header).map(drop)
+/// Whether an embedding model in these files (as [`aie_gguf::open_shards`]
+/// gives them) can be run, and if not, why. The candle loader's own checks of
+/// the headers, for the daemon to make before it asks for a worker.
+pub fn embedding_support(shards: &[aie_gguf::Shard]) -> Result<(), String> {
+    aie_candle::loadable(shards)
+}
+
+/// Whether the candle engine can run the model in these files (as
+/// [`aie_gguf::open_shards`] gives them) for chat, and if not, why. Reads
+/// their headers only.
+pub fn chat_support(shards: &[aie_gguf::Shard]) -> Result<(), String> {
+    aie_candle::support(shards)
 }
 
 use aie_backend::{PenaltyScope, Sampling};
@@ -132,6 +140,12 @@ pub struct CandleSettings {
     pub shared_chunk_tokens: usize,
     /// The part of the time replies get to themselves while a prompt is read.
     pub reply_share: f32,
+    /// Load without the vision file: there is no memory for it beside the
+    /// layout chosen. Set by the worker when it chooses one.
+    pub no_pictures: bool,
+    /// The user set `max_batch` or `kv_tokens`: the KV pool is what they
+    /// make it, never shrunk to fit.
+    pub fixed_pool: bool,
 }
 
 impl Default for CandleSettings {
@@ -145,18 +159,23 @@ impl Default for CandleSettings {
             model_name: String::new(),
             shared_chunk_tokens: DEFAULT_SHARED_CHUNK,
             reply_share: DEFAULT_REPLY_SHARE,
+            no_pictures: false,
+            fixed_pool: false,
         }
     }
 }
 
 impl Config {
-    /// The engine that runs this model: what the intent asks for. A plan the
-    /// daemon compiled for llama.cpp, and automatic placement (llama.cpp's
-    /// own fit), are llama.cpp's.
+    /// The engine the config asks for: the intent's, [`Backend::Auto`] with
+    /// no saved placement (the worker decides before it loads). A plan the
+    /// daemon compiled for llama.cpp is llama.cpp's.
+    ///
+    /// [`Backend::Auto`]: aie_plan::Backend::Auto
     pub fn backend(&self) -> aie_plan::Backend {
         match &self.placement {
             Placement::Intent { intent } => intent.backend,
-            Placement::Auto { .. } | Placement::Planned { .. } => aie_plan::Backend::Llama,
+            Placement::Auto { .. } => aie_plan::Backend::Auto,
+            Placement::Planned { .. } => aie_plan::Backend::Llama,
         }
     }
 }
@@ -849,17 +868,27 @@ fn busy_gpu_warnings(devices: &[aie_llama::Device], used: &[String]) -> Vec<Stri
 pub struct DryRun {
     pub plan: Plan,
     pub measured: Vec<aie_llama::fit::Measured>,
+    /// The engine this is for.
+    #[serde(default)]
+    pub backend: aie_plan::Backend,
+    /// Why that one, when the choice was the engine's ([`engine`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_reason: Option<String>,
 }
 
-/// [`DryRun`] for the engine the config asks for.
+/// [`DryRun`] for the engine [`engine::settle`] chooses for the config.
 pub fn dry_run(cfg: &Config) -> Result<DryRun, String> {
-    match cfg.bundle {
-        Some(bundle) => speech::dry_run(cfg, bundle),
+    let (cfg, reason) = engine::settle(cfg)?;
+    let mut run = match cfg.bundle {
+        Some(bundle) => speech::dry_run(&cfg, bundle),
         None => match cfg.backend() {
-            aie_plan::Backend::Llama => dry_run_llama(cfg),
-            aie_plan::Backend::Candle => candle_backend::dry_run_candle(cfg),
+            aie_plan::Backend::Candle => candle_backend::dry_run_candle(&cfg),
+            // `Auto` left over means llama.cpp's own fit
+            aie_plan::Backend::Llama | aie_plan::Backend::Auto => dry_run_llama(&cfg),
         },
-    }
+    }?;
+    run.backend_reason = reason;
+    Ok(run)
 }
 
 fn dry_run_llama(cfg: &Config) -> Result<DryRun, String> {
@@ -889,19 +918,37 @@ fn dry_run_llama(cfg: &Config) -> Result<DryRun, String> {
     let opts = LoadOptions { settings, pin };
     let measured =
         aie_llama::fit::measure(&cfg.model, &opts, &cfg.context).map_err(|e| e.to_string())?;
-    Ok(DryRun { plan, measured })
+    Ok(DryRun {
+        plan,
+        measured,
+        backend: aie_plan::Backend::Llama,
+        backend_reason: None,
+    })
 }
 
-/// Load the model with the engine the config asks for. Blocking; run before
-/// serving.
+/// Load the model with the engine [`engine::settle`] chooses for the config.
+/// Once chosen, a load that fails is an error: there is no second choice.
+/// Blocking; run before serving.
 fn load(cfg: &Config) -> Result<Loaded, String> {
-    match cfg.bundle {
-        Some(bundle) => speech::load(cfg, bundle),
-        None => match cfg.backend() {
-            aie_plan::Backend::Llama => load_llama(cfg),
-            aie_plan::Backend::Candle => candle_backend::load_candle(cfg),
-        },
+    let (cfg, reason) = engine::settle(cfg)?;
+    if let Some(why) = &reason {
+        eprintln!("{why}");
     }
+    let backend = cfg.backend();
+    let mut loaded = match cfg.bundle {
+        Some(bundle) => speech::load(&cfg, bundle),
+        None => match backend {
+            aie_plan::Backend::Candle => candle_backend::load_candle(&cfg),
+            aie_plan::Backend::Llama | aie_plan::Backend::Auto => load_llama(&cfg),
+        },
+    }?;
+    loaded.status.backend = match backend {
+        aie_plan::Backend::Candle => "candle",
+        aie_plan::Backend::Llama | aie_plan::Backend::Auto => "llama",
+    }
+    .into();
+    loaded.status.backend_reason = reason.unwrap_or_default();
+    Ok(loaded)
 }
 
 /// Embedding models are the candle engine's: llama.cpp would be asked to
@@ -2227,7 +2274,7 @@ mod tests {
     }
 
     #[test]
-    fn the_backend_comes_from_the_intent_and_defaults_to_llama() {
+    fn the_backend_comes_from_the_intent_and_defaults_to_auto() {
         use super::{Config, Placement};
         use aie_plan::{Backend, Intent, Tier};
         let with = |placement| Config {
@@ -2245,7 +2292,7 @@ mod tests {
                 intent: intent.clone()
             })
             .backend(),
-            Backend::Llama
+            Backend::Auto
         );
         intent.backend = Backend::Candle;
         assert_eq!(
@@ -2256,7 +2303,7 @@ mod tests {
             n_ctx_min: 1,
             margin: 0,
         };
-        assert_eq!(with(auto).backend(), Backend::Llama);
+        assert_eq!(with(auto).backend(), Backend::Auto);
     }
 
     #[test]
@@ -2316,7 +2363,7 @@ mod tests {
             gpus: vec![cap("CUDA0", 32 * G, 16 * G), cap("CUDA1", 32 * G, 16 * G)],
             ram: cap("RAM", 64 * G, 32 * G),
         };
-        let intent = aie_plan::Intent::all_on(Tier::Gpu(0), 512);
+        let intent = aie_plan::Intent::all_on(Tier::Gpu(0), 512).resolved(aie_plan::Engine::Llama);
         // against what's free now, it doesn't fit
         let err = plan_intent(&a, &intent, &now).unwrap_err();
         assert!(err.contains("DOES NOT FIT"), "{err}");

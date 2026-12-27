@@ -1,6 +1,6 @@
 // Typed access to the daemon: ollama-compatible /api and placement /api/aie.
 
-import type { Intent, Tier } from './pending'
+import type { Intent, Tier, Backend } from './pending'
 export type { Amount, Intent, Share, Tier } from './pending'
 
 export interface ModelTag {
@@ -213,6 +213,10 @@ export interface Placement {
   loaded: null | {
     description: string
     n_ctx: number
+    /** the engine running it (absent from an older daemon) */
+    backend?: Backend
+    /** why that one, when the engine chose (the placement names none) */
+    backend_reason?: string | null
     misplaced: number
     /** automatic placement: the plan is what the load check measured, so there's nothing to verify it against */
     plan_measured: boolean
@@ -287,7 +291,7 @@ export interface RamTier {
   fixes: string[]
 }
 
-/** One model's pending placement: an intent, or null for automatic (llama.cpp's own fit). */
+/** One model's pending placement: an intent, or null for automatic. */
 export interface Edit {
   model: string
   intent: Intent | null

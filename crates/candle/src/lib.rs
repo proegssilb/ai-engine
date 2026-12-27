@@ -78,6 +78,7 @@ mod recurrent;
 mod sampler;
 #[doc(hidden)]
 pub mod scratch;
+mod support;
 mod testhooks;
 #[doc(hidden)]
 pub use testhooks::StateBits;
@@ -95,7 +96,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub use accounting::{
-    Allocated, disk_scratch_bytes, expert_cache_bytes, kv_per_token, predict, scratch_bytes,
+    Allocated, decode_scratch_bytes, disk_scratch_bytes, expert_cache_bytes, kv_per_token, predict,
+    scratch_bytes,
 };
 pub use batch::{
     BatchOptions, Batcher, DEFAULT_REPLY_SHARE, DEFAULT_SHARED_CHUNK, MAX_REPLY_SHARE,
@@ -105,6 +107,7 @@ pub use cache::CacheStats;
 pub use config::{Arch, Config, ExpertGating, IndexerConfig, PleConfig, Qwen4Config, SsmConfig};
 pub use placement::{Devices, Place, Placement};
 pub use sampler::Sampler;
+pub use support::{gpu_support, loadable, support};
 #[cfg(feature = "cuda")]
 #[doc(hidden)]
 pub use weights::{
@@ -137,6 +140,16 @@ pub fn check_prefill_chunk(n: usize) -> std::result::Result<usize, String> {
             "a prefill chunk of {n} tokens is outside {MIN_PREFILL_CHUNK}..={MAX_PREFILL_CHUNK}"
         ))
     }
+}
+
+/// Every token needs its row of the embedding matrix.
+fn check_vocab(tokens: usize, rows: usize) -> std::result::Result<(), String> {
+    if tokens > rows {
+        return Err(format!(
+            "the vocabulary has {tokens} tokens but the embedding matrix {rows} rows"
+        ));
+    }
+    Ok(())
 }
 
 /// Candle's errors as ours. Running out of GPU memory is told apart (the
@@ -447,13 +460,7 @@ impl Model {
                 )
             }
         };
-        if tokenizer.n_vocab() > n_vocab {
-            return Err(Error(format!(
-                "the vocabulary has {} tokens but the embedding matrix {} rows",
-                tokenizer.n_vocab(),
-                n_vocab
-            )));
-        }
+        check_vocab(tokenizer.n_vocab(), n_vocab).map_err(Error)?;
         let pool = match opts.threads {
             Some(n) => Some(
                 rayon::ThreadPoolBuilder::new()

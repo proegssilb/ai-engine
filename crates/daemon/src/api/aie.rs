@@ -127,6 +127,11 @@ pub async fn stats(st: State) -> Json<Value> {
     Json(Value::Object(out))
 }
 
+/// `backend_reason` of a status, `null` where there is none.
+pub(crate) fn reason(st: &aie_proto::worker::StatusReply) -> Option<&str> {
+    Some(st.backend_reason.as_str()).filter(|r| !r.is_empty())
+}
+
 /// Whether a placement is a speech model's on a GPU.
 fn speech_on_gpu(i: Option<&Intent>) -> bool {
     i.is_some_and(|i| matches!(aie_worker::speech::placement_tier(i), Ok(Tier::Gpu(_))))
@@ -402,7 +407,7 @@ pub async fn get_placement(
                 .map(|t| aie_worker::speech::plan(t, i.host_node))
         } else {
             let i = st.0.effective_intent(&r.path, i);
-            aie_plan::plan(&a, &i, intent_gpus(&i)).ok()
+            crate::plan_intent(&a, &i, intent_gpus(&i)).ok()
         }
     {
         out["intended"] = json!(planned_by_subsystem(&a, &plan));
@@ -434,6 +439,11 @@ pub async fn get_placement(
         out["loaded"] = json!({
             "description": w.status.description,
             "n_ctx": w.n_ctx,
+            // the engine, why (only where the engine chose) and candle's KV
+            // pool in token positions
+            "backend": w.status.backend,
+            "backend_reason": reason(&w.status),
+            "kv_tokens": w.status.kv_tokens,
             "misplaced": w.status.misplaced,
             // automatic placement: `plan` is what was measured, so nothing
             // can be misplaced; `unmeasured` weights keep llama.cpp's
@@ -485,7 +495,7 @@ pub async fn put_placement(st: State, Body(r): Body<PutReq>) -> Result<Json<Valu
                 .map_err(|e| ApiError::bad_request(format!("{}: {e}", res.name)))?;
         } else {
             let a = anatomy(&res.path, false)?;
-            aie_plan::plan(&a, i, gpus).map_err(|e| ApiError::bad_request(e.to_string()))?;
+            crate::plan_intent(&a, i, gpus).map_err(|e| ApiError::bad_request(e.to_string()))?;
         }
         i.copies.check(gpus).map_err(ApiError::bad_request)?;
         // The socket must exist here (the daemon reads the same sysfs the workers do).
@@ -504,8 +514,7 @@ pub async fn put_placement(st: State, Body(r): Body<PutReq>) -> Result<Json<Valu
     ))
 }
 
-/// One model's pending placement: an intent, or `null` for automatic
-/// (llama.cpp's own fit).
+/// One model's pending placement: an intent, or `null` for automatic.
 #[derive(Deserialize)]
 pub struct Edit {
     model: String,
@@ -576,7 +585,7 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
         if let Some(i) = &intent {
             // a speech model's placement is checked by `speech_spec` below
             if bundle.is_none()
-                && let Err(err) = aie_plan::plan(&a, i, intent_gpus(i))
+                && let Err(err) = crate::plan_intent(&a, i, intent_gpus(i))
             {
                 p.need = Err(err.to_string());
                 return p;
@@ -626,11 +635,6 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
                 }
             }
         };
-        // speech runs on candle, whatever its placement says
-        let engine = match bundle {
-            Some(_) => aie_plan::Backend::Candle,
-            None => spec.backend(),
-        };
         match st
             .0
             .workers
@@ -639,7 +643,7 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
         {
             Ok(d) => {
                 p.planned = json!(planned_by_subsystem(&a, &d.plan));
-                p.need = Ok(crate::apply::usage(&a, &d.plan, &d.measured, engine));
+                p.need = Ok(crate::apply::usage(&a, &d.plan, &d.measured, d.backend));
                 p.spec = Some(spec);
             }
             Err(err) => p.need = Err(err),

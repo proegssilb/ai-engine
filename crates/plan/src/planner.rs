@@ -7,6 +7,9 @@ use std::fmt;
 /// Why an intent can't be planned.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlanError {
+    /// The intent's backend is still [`Backend::Auto`]: the engines plan
+    /// differently, so it has to be settled first ([`Intent::resolved`]).
+    UnresolvedBackend,
     NoLayerShares,
     /// Layers (attention + KV cache) must live on a GPU or in RAM.
     LayersOnDisk,
@@ -33,6 +36,10 @@ pub enum PlanError {
 impl fmt::Display for PlanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            PlanError::UnresolvedBackend => write!(
+                f,
+                "the backend is \"auto\" and has not been resolved to llama or candle"
+            ),
             PlanError::NoLayerShares => write!(f, "no placement given for the layers"),
             PlanError::LayersOnDisk => write!(
                 f,
@@ -66,6 +73,7 @@ impl fmt::Display for PlanError {
 impl std::error::Error for PlanError {}
 
 /// Turn an intent into a concrete plan for a model on a machine with `gpus` GPUs.
+/// The intent's backend must be resolved ([`Intent::resolved`]).
 pub fn plan(a: &Anatomy, intent: &Intent, gpus: u32) -> Result<Plan, PlanError> {
     plan_with_hints(a, intent, gpus, &Hints::default())
 }
@@ -80,6 +88,9 @@ pub fn plan_with_hints(
     gpus: u32,
     hints: &Hints,
 ) -> Result<Plan, PlanError> {
+    if intent.backend == Backend::Auto {
+        return Err(PlanError::UnresolvedBackend);
+    }
     let check_tier = |t: Tier| match t {
         Tier::Gpu(i) if i >= gpus => Err(PlanError::NoSuchGpu { index: i, gpus }),
         _ => Ok(()),
@@ -360,6 +371,9 @@ fn assign(
 /// are all on one GPU stays whole only when that GPU is the layer's home
 /// (`home`); otherwise it is "mixed" with every expert on that GPU.
 ///
+/// Without hints, each GPU's experts come from the layers homed on it first,
+/// so no hop between devices is added where one can be avoided.
+///
 /// When the layers already hold the counts asked for (and a GPU layer is on
 /// its own GPU), nothing changes.
 fn split_experts(
@@ -446,14 +460,35 @@ fn split_experts(
     // `slots` are in priority order: the first go to the most used experts
     // (with no hints, the first in layer order)
     let mut order: Vec<usize> = (0..total).collect();
-    if !hints.is_empty() {
+    let mut by_expert: Vec<Option<Tier>> = vec![None; total];
+    if hints.is_empty() {
+        // first, every GPU takes experts of its own layers
+        for &(t, c) in want.values() {
+            if !matches!(t, Tier::Gpu(_)) {
+                continue;
+            }
+            let own = (0..total).filter(|&i| home.get(layers[i / n_experts]) == Some(&t));
+            for i in own.take(c) {
+                by_expert[i] = Some(t);
+            }
+        }
+        for t in by_expert.iter().flatten() {
+            if let Some(k) = slots.iter().position(|s| s == t) {
+                slots.remove(k);
+            }
+        }
+        order.retain(|&i| by_expert[i].is_none());
+    } else {
         let used = |i: usize| hints.use_of(layers[i / n_experts], i % n_experts);
         order.sort_by(|&x, &y| used(y).total_cmp(&used(x)));
     }
-    let mut by_expert = vec![Tier::Disk; total];
     for (slot, &i) in slots.iter().zip(&order) {
-        by_expert[i] = *slot;
+        by_expert[i] = Some(*slot);
     }
+    let by_expert: Vec<Tier> = by_expert
+        .into_iter()
+        .map(|t| t.unwrap_or(Tier::Disk))
+        .collect();
     let mut mixed = BTreeMap::new();
     for (k, &l) in layers.iter().enumerate() {
         let tiers = &by_expert[k * n_experts..(k + 1) * n_experts];

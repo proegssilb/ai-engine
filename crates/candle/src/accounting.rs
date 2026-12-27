@@ -43,14 +43,18 @@
 //! [`Weights::allocated`]: crate::weights::Weights::allocated
 
 use crate::blocks::StateNeed;
+use crate::blocks::attention::{PREFILL_ATTN_MIN_TOKENS, prefill_on_kernel};
 use crate::blocks::qsa::{QSA_ATTN_ROWS, QSA_GATHER_BYTES, QSA_SCORE_BYTES, UNION_WIDTHS};
 use crate::config::{Arch, Config};
 use crate::kv::BLOCK_SIZE;
-use crate::owned_util::qsa_dense_keys;
+use crate::owned_util::{owned_max_keys, qsa_dense_keys};
 use crate::placement::{Place, Placement};
 use crate::recurrent::MAX_SNAPSHOTS;
 use aie_gguf::{GgmlType, Shard, TensorInfo};
 use std::collections::BTreeMap;
+
+/// Keys per tile of the flash-attention kernels: what they pad to.
+const KV_PAD: u64 = 256;
 
 /// What a model holds, per place.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -188,7 +192,7 @@ pub(crate) enum Role {
 pub(crate) fn role(cfg: &Config, name: &str) -> Option<Role> {
     match name {
         "token_embd.weight" | "output.weight" => return Some(Role::Matrix),
-        "output_norm.weight" => return Some(Role::Norm),
+        "output_norm.weight" => return (cfg.arch != Arch::Qwen4Exp).then_some(Role::Norm),
         "rope_freqs.weight" => return (cfg.arch == Arch::Llama).then_some(Role::HostTable),
         _ => {}
     }
@@ -220,6 +224,77 @@ pub(crate) fn role(cfg: &Config, name: &str) -> Option<Role> {
     }
 }
 
+/// Every per-layer tensor name (without `blk.<n>.`) some model loads;
+/// [`role`] says which of them a given layer does.
+const BLOCK_TENSORS: &[&str] = &[
+    "attn_norm.weight",
+    "attn_q.weight",
+    "attn_k.weight",
+    "attn_v.weight",
+    "attn_output.weight",
+    "attn_q_norm.weight",
+    "attn_k_norm.weight",
+    "post_attention_norm.weight",
+    "post_ffw_norm.weight",
+    "ffn_norm.weight",
+    "ffn_gate.weight",
+    "ffn_up.weight",
+    "ffn_down.weight",
+    "ffn_gate_inp.weight",
+    "ffn_gate_exps.weight",
+    "ffn_up_exps.weight",
+    "ffn_down_exps.weight",
+    "ffn_gate_inp_shexp.weight",
+    "ffn_gate_shexp.weight",
+    "ffn_up_shexp.weight",
+    "ffn_down_shexp.weight",
+    "attn_qkv_gate.weight",
+    "ssm_conv1d.weight",
+    "ssm_beta_alpha.weight",
+    "ssm_a",
+    "ssm_dt.bias",
+    "ssm_norm.weight",
+    "ssm_out.weight",
+    "indexer.q_proj.weight",
+    "indexer.k_proj.weight",
+    "indexer.q_norm.weight",
+    "indexer.k_norm.weight",
+    "hc_attn_norm.weight",
+    "hc_attn_down_inject.weight",
+    "hc_attn_up.weight",
+    "hc_ffn_norm.weight",
+    "hc_ffn_down_inject.weight",
+    "hc_ffn_up.weight",
+    "ple_key.weight",
+    "ple_value.weight",
+    "ple_conv1d.weight",
+    "ple_norm_conv.weight",
+    "ple_norm_key.weight",
+    "ple_norm_query.weight",
+];
+
+/// The tensors a model of this config can't load without: [`role`]'s, less
+/// the optional `output.weight` and `rope_freqs.weight`.
+pub(crate) fn required_tensors(cfg: &Config) -> impl Iterator<Item = String> + '_ {
+    let top = [
+        "token_embd.weight",
+        "output_norm.weight",
+        "output_hc_norm.weight",
+        "output_hc_down.weight",
+        "output_hc_up.weight",
+        "per_layer_token_embd.weight",
+    ];
+    top.into_iter()
+        .map(str::to_string)
+        // lazy, so a file that claims a billion layers costs nothing
+        .chain((0..cfg.n_layer).flat_map(|il| {
+            BLOCK_TENSORS
+                .iter()
+                .map(move |base| format!("blk.{il}.{base}"))
+        }))
+        .filter(|name| role(cfg, name).is_some())
+}
+
 /// [`role`] for `qwen4exp`. The multi-token-prediction layers (`blk.<n>` from
 /// `cfg.n_layer` on) are not loaded yet.
 fn qwen4_role(cfg: &Config, name: &str) -> Option<Role> {
@@ -237,8 +312,15 @@ fn qwen4_role(cfg: &Config, name: &str) -> Option<Role> {
     if layer >= cfg.n_layer {
         return None;
     }
-    // PLE tensors only count in the layers the file lists
-    if base.starts_with("ple_") && !cfg.qwen4.as_ref().is_some_and(|q| q.is_ple(layer)) {
+    // PLE tensors only count in the layers the file lists, and each mixer's
+    // only in the layers of its kind
+    let q = cfg.qwen4.as_ref()?;
+    if base.starts_with("ple_") && !q.is_ple(layer) {
+        return None;
+    }
+    let delta_net = base.starts_with("ssm_") || base == "attn_qkv_gate.weight";
+    let qsa = base.starts_with("indexer.") || (base.starts_with("attn_") && !delta_net);
+    if (delta_net && !q.recurrent[layer]) || (qsa && q.recurrent[layer]) {
         return None;
     }
     match base {
@@ -496,7 +578,9 @@ fn predict_state(cfg: &Config, placement: &Placement) -> Allocated {
 /// context of `n_ctx` (`chunk` is the prefill chunk):
 /// - attention scores, f32 `(n_head, n, n_ctx)`, held twice (scores and the
 ///   softmax of them); `qwen4exp` instead holds [`qsa_scratch_bytes`], which
-///   stops growing with the context;
+///   stops growing with the context, and a model whose prefill goes to the
+///   flash-attention kernel holds [`kernel_attention_bytes`], which has no
+///   score matrix;
 /// - the feed-forward's gate and up products and their product, three f32
 ///   `(n, width)` where the width is taken as the larger of four times the
 ///   embedding width and the expert width (the dense width is not in
@@ -507,16 +591,96 @@ fn predict_state(cfg: &Config, placement: &Placement) -> Allocated {
 /// own for a run of tokens (its F16 copy of the input and f32 outputs, about
 /// `n * n_expert_used * width` values); the `ffn` term, which takes the
 /// larger of the two widths, is meant to cover them.
-pub fn scratch_bytes(cfg: &Config, n_ctx: u64, chunk: usize) -> u64 {
+///
+/// `flash_gpu`: every GPU that runs layers takes the flash-attention kernels
+/// ([`crate::gpu::Gpu::flash_attention`]).
+pub fn scratch_bytes(cfg: &Config, n_ctx: u64, chunk: usize, flash_gpu: bool) -> u64 {
     let n = (chunk as u64).min(n_ctx.max(1));
     let scores = match cfg.arch {
         Arch::Qwen4Exp => qsa_scratch_bytes(cfg, n_ctx, chunk),
-        _ => 2 * cfg.n_head as u64 * n * n_ctx * 4,
+        _ if on_kernel(cfg, flash_gpu) => kernel_attention_bytes(cfg, n_ctx, n),
+        _ => score_bytes(cfg, n_ctx, n),
     };
     let ff = (4 * cfg.n_embd).max(cfg.n_ff_exp) as u64;
     let ffn = 3 * n * ff * 4;
     let attn = 4 * n * (cfg.n_head * cfg.head_dim) as u64 * 4;
     scores + ffn + attn
+}
+
+fn on_kernel(cfg: &Config, flash_gpu: bool) -> bool {
+    prefill_on_kernel(flash_gpu, cfg.n_head, cfg.n_head_kv, cfg.head_dim)
+}
+
+/// candle's own attention of `n` queries: the f32 scores, twice.
+fn score_bytes(cfg: &Config, n_ctx: u64, n: u64) -> u64 {
+    2 * cfg.n_head as u64 * n * n_ctx * 4
+}
+
+/// What one layer's attention allocates for a prefill piece of up to `n`
+/// tokens in a model that runs on the flash-attention kernel:
+/// - the additive mask `(n, n_ctx)`, f32, which the step's tables hold even
+///   though the kernel makes its own (two with a sliding window);
+/// - the gathered keys and values: f32 copies and, while they are made from
+///   the pool's f16 in several runs, f16 ones (`12 * n_kv * keys * dim`;
+///   more than the kernel's own f16 copies beside the f32 ones);
+/// - the kernel's f16 mask and per-tile key counts (its output is in the
+///   `attn` term of [`scratch_bytes`]).
+///
+/// A piece shorter than [`PREFILL_ATTN_MIN_TOKENS`] takes candle's scores
+/// instead, and which comes is known only at run time: the larger counts.
+/// A Qwen 3 MoE model also has the owned decode path's attention buffers,
+/// which are kept, sized by that path's longest context and not by `n_ctx`.
+fn kernel_attention_bytes(cfg: &Config, n_ctx: u64, n: u64) -> u64 {
+    let (n_kv, dim) = (cfg.n_head_kv as u64, cfg.head_dim as u64);
+    let pad = n_ctx.max(1).next_multiple_of(KV_PAD);
+    let gathered = 12 * n_kv * pad * dim;
+    let masks = 1 + u64::from(cfg.sliding_window.is_some());
+    let mask = |n: u64| masks * n * n_ctx * 4;
+    let kernel = if n >= PREFILL_ATTN_MIN_TOKENS as u64 {
+        mask(n) + gathered + n.next_multiple_of(8) * pad * 2 + n.div_ceil(8) * 4
+    } else {
+        0
+    };
+    let short = n.min(PREFILL_ATTN_MIN_TOKENS as u64 - 1);
+    let candle = mask(short) + gathered + score_bytes(cfg, n_ctx, short);
+    let owned = if cfg.arch == Arch::Qwen3Moe {
+        let keys = (owned_max_keys(None) as u64).next_multiple_of(KV_PAD);
+        // k and v in f16, and the partial results of up to 512 blocks
+        4 * n_kv * keys * dim + cfg.n_head as u64 * (keys / 64).max(2) * (dim + 2) * 4
+    } else {
+        0
+    };
+    kernel.max(candle) + owned
+}
+
+/// The temporary memory of the batched decode attention on the kernel: one
+/// new token for each of up to `seqs` sequences, over a pool of `tokens`
+/// positions. 0 for a model that doesn't take it (candle's scores for a row
+/// per sequence are within [`scratch_bytes`]'s).
+///
+/// A group of sequences is padded to its longest, which is at most twice its
+/// shortest: its keys are at most `seqs * n_ctx`, and at most twice the pool.
+pub fn decode_scratch_bytes(
+    cfg: &Config,
+    n_ctx: u64,
+    tokens: u64,
+    seqs: u64,
+    flash_gpu: bool,
+) -> u64 {
+    if cfg.arch == Arch::Qwen4Exp || !on_kernel(cfg, flash_gpu) {
+        return 0;
+    }
+    let (n_head, n_kv) = (cfg.n_head as u64, cfg.n_head_kv as u64);
+    let dim = cfg.head_dim as u64;
+    let keys = seqs
+        .saturating_mul(n_ctx.max(1).next_multiple_of(KV_PAD))
+        .min(tokens.saturating_mul(2).saturating_add(seqs * KV_PAD));
+    // per key: k and v in f16, the f16 mask, the gather index and two masks
+    let per_key = 4 * n_kv * dim + 2 + 3 * 4;
+    // per sequence: the partial results of up to 32 blocks, and the output
+    let per_seq = n_head * 32 * (dim + 2) * 4 + n_head * dim * 4;
+    keys.saturating_mul(per_key)
+        .saturating_add(seqs.saturating_mul(per_seq))
 }
 
 /// The temporary memory of one QSA layer's prefill (layers run one after the
@@ -652,7 +816,7 @@ mod tests {
         (cfg.n_embd, cfg.n_head, cfg.n_head_kv, cfg.head_dim) = (2048, 16, 2, 256);
         let q = cfg.qwen4.as_mut().unwrap();
         (q.indexer.n_head, q.indexer.head_dim, q.indexer.top_k) = (4, 128, 2048);
-        let at = |n_ctx| scratch_bytes(&cfg, n_ctx, 1024);
+        let at = |n_ctx| scratch_bytes(&cfg, n_ctx, 1024, true);
         assert_eq!(at(28_000), at(100_000));
         assert_eq!(at(28_000), at(262_144));
         let qsa = qsa_scratch_bytes(&cfg, 262_144, 1024);
@@ -661,9 +825,59 @@ mod tests {
         assert!(qsa_scratch_bytes(&cfg, 512, 1024) < qsa);
     }
 
+    /// Qwen3-30B-A3B's sizes on a V100: the kernel builds no score matrix.
     #[test]
-    fn kv_per_token_of_an_all_attention_model_is_unchanged() {
+    fn a_model_on_the_attention_kernel_has_no_score_matrix() {
         let cfg = Config {
+            arch: Arch::Qwen3Moe,
+            n_embd: 2048,
+            n_head: 32,
+            n_head_kv: 4,
+            head_dim: 128,
+            n_ff_exp: 768,
+            ..plain_config()
+        };
+        let (n_ctx, n) = (32_768, 1024);
+        let attention = kernel_attention_bytes(&cfg, n_ctx, n);
+        assert!(attention < 768 << 20, "{attention}");
+        let all = scratch_bytes(&cfg, n_ctx, 1024, true);
+        assert!(all < 1 << 30, "{all}");
+        // never less than a piece too short for the kernel takes
+        assert!(attention > score_bytes(&cfg, n_ctx, 31));
+        // a GPU without the kernel, or the CPU: candle's scores, as before
+        let plain = scratch_bytes(&cfg, n_ctx, 1024, false);
+        assert_eq!(plain - all, score_bytes(&cfg, n_ctx, n) - attention);
+        assert_eq!(decode_scratch_bytes(&cfg, n_ctx, n_ctx, 1, false), 0);
+        // batched decode grows with the sequences, not past twice the pool
+        let decode = |seqs| decode_scratch_bytes(&cfg, n_ctx, 4 * n_ctx, seqs, true);
+        assert!(decode(1) < decode(4));
+        assert!(decode(32) < 9 * decode(1));
+    }
+
+    /// Llama 3.2 3B's and Qwen3-0.6B's heads are not a multiple of 8 per kv
+    /// head: candle's path, on any device.
+    #[test]
+    fn a_model_on_the_plain_path_keeps_its_estimate() {
+        for (n_head, n_head_kv) in [(24, 8), (16, 8)] {
+            let cfg = Config {
+                n_embd: 1024,
+                n_head,
+                n_head_kv,
+                head_dim: 128,
+                ..plain_config()
+            };
+            let want = 2 * n_head as u64 * 1024 * 32_768 * 4
+                + 3 * 1024 * 4096 * 4
+                + 4 * 1024 * (n_head * 128) as u64 * 4;
+            for flash_gpu in [false, true] {
+                assert_eq!(scratch_bytes(&cfg, 32_768, 1024, flash_gpu), want);
+                assert_eq!(decode_scratch_bytes(&cfg, 32_768, 32_768, 4, flash_gpu), 0);
+            }
+        }
+    }
+
+    fn plain_config() -> Config {
+        Config {
             arch: Arch::Qwen3,
             n_layer: 3,
             n_embd: 16,
@@ -686,7 +900,12 @@ mod tests {
             n_expert_used: 0,
             n_ff_exp: 0,
             qwen4: None,
-        };
+        }
+    }
+
+    #[test]
+    fn kv_per_token_of_an_all_attention_model_is_unchanged() {
+        let cfg = plain_config();
         let mut p = Placement::single(Place::Cpu);
         p.layer_home = vec![Place::Cpu, Place::Cuda(0), Place::Cuda(0)];
         let m = kv_per_token(&cfg, &p);

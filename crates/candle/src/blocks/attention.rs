@@ -85,7 +85,7 @@ pub(crate) struct Attention {
 /// llama.cpp's flash-attention kernel (`aie_kernels::prefill_attention`)
 /// instead of candle's matmul, mask and softmax. `AIE_CANDLE_PREFILL_ATTN=candle`
 /// keeps candle's ops (read once).
-const PREFILL_ATTN_MIN_TOKENS: usize = 32;
+pub(crate) const PREFILL_ATTN_MIN_TOKENS: usize = 32;
 
 pub(crate) fn prefill_attn_kernel() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -93,6 +93,14 @@ pub(crate) fn prefill_attn_kernel() -> bool {
         std::env::var("AIE_CANDLE_PREFILL_ATTN").map_or(true, |v| v.trim() != "candle")
     })
 }
+/// Whether prefill attention of a layer of this shape goes to the kernel, for
+/// pieces of at least [`PREFILL_ATTN_MIN_TOKENS`], on a GPU that takes it
+/// ([`aie_kernels::flash_attention_device`]). The launch below and the scratch
+/// estimate ([`crate::scratch_bytes`]) both ask this, so they cannot differ.
+pub(crate) fn prefill_on_kernel(gpu: bool, n_head: usize, n_kv: usize, dim: usize) -> bool {
+    gpu && prefill_attn_kernel() && aie_kernels::prefill_attention_shape(n_head, n_kv, dim)
+}
+
 impl Block for Attention {
     fn kind(&self) -> &'static str {
         "attention"
@@ -177,7 +185,12 @@ impl Block for Attention {
             let index = st.blocks.as_ref().expect("a sequence that is not batched");
             let (k_all, v_all) = pool.gather(il, index)?;
             if span.n >= PREFILL_ATTN_MIN_TOKENS
-                && prefill_attn_kernel()
+                && prefill_on_kernel(
+                    aie_kernels::flash_attention_device(qs.device()),
+                    self.n_head,
+                    self.n_kv_head,
+                    self.head_dim,
+                )
                 && let Some(o) = aie_kernels::prefill_attention(
                     &qs,
                     &k_all,
