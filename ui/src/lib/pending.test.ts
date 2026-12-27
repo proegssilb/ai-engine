@@ -20,7 +20,7 @@ test('the saved backend is carried into the intent', () => {
   assert.equal(toIntent(st, ctx)?.backend, 'candle')
 })
 
-test('an intent without a backend stays without one (llama.cpp)', () => {
+test('an intent without a backend stays without one (automatic)', () => {
   const i = toIntent(custom(), ctx)
   assert.ok(i && !('backend' in i))
 })

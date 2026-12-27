@@ -28,7 +28,7 @@ export interface Intent {
   allow_repack: boolean
   host_node?: number | null
   copies?: Copies
-  /** engine; absent = llama.cpp. Kept as saved so a UI save doesn't switch it back. */
+  /** engine; absent = automatic (candle where it can run the model, else llama.cpp). Kept as saved so a UI save doesn't change it. */
   backend?: Backend
 }
 export type Backend = 'llama' | 'candle'
@@ -117,11 +117,11 @@ export function toShares(pct: Pct, keys: string[]): Share[] {
 
 export const pctOk = (pct: Pct, keys: string[]) => Math.abs(keys.reduce((s, k) => s + (pct[k] ?? 0), 0) - 100) < 0.5
 
-/** The intent these edits mean: null for automatic (llama.cpp's own fit). Throws when a split doesn't make 100%. */
+/** The intent these edits mean: null for automatic. Throws when a split doesn't make 100%. */
 export function toIntent(st: EditState, ctx: Ctx): Intent | null {
   if (st.mode !== 'custom') return null
   if (st.speech) {
-    // one piece on the candle engine; the daemon refuses anything split
+    // one piece, always on candle; the daemon refuses anything split
     return {
       n_ctx: 0,
       layers: toShares(st.layerPct, layerTiers(ctx.gpus)),
@@ -132,7 +132,7 @@ export function toIntent(st: EditState, ctx: Ctx): Intent | null {
       allow_repack: false,
       host_node: ctx.sockets > 1 ? st.hostNode : null,
       ...(st.copies ? { copies: st.copies } : {}),
-      backend: 'candle',
+      ...(st.backend ? { backend: st.backend } : {}),
     }
   }
   const lt = layerTiers(ctx.gpus)

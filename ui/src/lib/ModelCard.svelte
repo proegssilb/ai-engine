@@ -52,6 +52,7 @@
   } = $props()
 
   const isSel = $derived(selected?.model === mv.name)
+  const engineName = { candle: 'candle', llama: 'llama.cpp' }
 
   // "GPU 2 + 3", "RAM 0", "NVMe 0 + RAM 0"
   function where(s: SubView): string {
@@ -103,9 +104,10 @@
     <span class="total mono" title="Size of the model file">{size(mv.size)}</span>
   </button>
   <div class="status">
-    <span class="mark {mv.status.kind}" title={mv.status.kind === 'verified' ? 'Every weight verified where planned' : mv.status.kind === 'misplaced' ? 'Some weights are not where planned; the chips say which' : mv.status.kind === 'measured' ? 'Automatic placement: shown where the load check found each weight (any it could not locate are where llama.cpp predicted)' : 'Not loaded'}>{mv.status.kind === 'verified' ? '✓ ' : mv.status.kind === 'misplaced' ? '! ' : ''}{mv.status.text}</span>
+    <span class="mark {mv.status.kind}" title={mv.status.kind === 'verified' ? 'Every weight verified where planned' : mv.status.kind === 'misplaced' ? 'Some weights are not where planned; the chips say which' : mv.status.kind === 'measured' ? 'Automatic placement: shown where the load check found each weight (any it could not locate are where the engine predicted)' : 'Not loaded'}>{mv.status.kind === 'verified' ? '✓ ' : mv.status.kind === 'misplaced' ? '! ' : ''}{mv.status.text}</span>
     {#if mv.statsLine}<span class="muted mono">{mv.statsLine}</span>{/if}
   </div>
+  <div class="status muted">Engine: {mv.engine ? engineName[mv.engine] : 'automatic, chosen at load'}{mv.engineReason ? ` · ${mv.engineReason}` : ''}</div>
   {#if mv.using}
     {@const u = mv.using}
     <div class="using" title={['Memory the loaded model holds right now, not the size of its file.', u.copies > 1 ? `All ${u.copies} copies together.` : '', u.gpuEstimated || u.ramEstimated ? "~ marks an estimate: the driver or system didn't say." : ''].filter(Boolean).join('\n')}>
@@ -129,7 +131,16 @@
       </div>
       <div class="row">
         {#if !mv.speech}<label>Context <input type="number" min="512" step="512" bind:value={edit.nCtx} oninput={touched} /> tokens</label>{/if}
-        {#if mv.moe && edit.backend === 'candle'}
+        {#if !mv.speech && edit.mode === 'custom'}
+          <label>Engine
+            <select bind:value={edit.backend} onchange={touched}>
+              <option value={undefined}>Automatic</option>
+              <option value="candle">candle</option>
+              <option value="llama">llama.cpp</option>
+            </select>
+          </label>
+        {/if}
+        {#if mv.moe && (edit.backend ?? mv.engine ?? 'candle') === 'candle'}
           <label title="Host RAM the engine keeps recently used disk experts in. Cold experts are read from the model file when the router picks them.">Hot-expert cache <input type="number" min="0" step="0.5" bind:value={edit.ramCacheGiB} oninput={touched} /> GiB in RAM</label>
         {:else if mv.moe}
           <label>Expert cache <input type="number" min="0" step="0.5" bind:value={edit.cacheGiB} oninput={touched} /> GiB</label>
