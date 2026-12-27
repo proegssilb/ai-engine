@@ -705,7 +705,7 @@ export function buildView(input: ViewInput): View {
       }
     }
     for (const c of loadedCopies)
-      if (c.usage?.host.source === 'estimated') for (const x of pieces) if (x.box.startsWith('ram')) boxes[x.box].estimated = true
+      if (c.usage?.host.source === 'estimated') for (const x of pieces) if (x.box.startsWith('ram') && boxes[x.box]) boxes[x.box].estimated = true
 
     const desc = tag.details.summary ?? [
       tag.details.family,

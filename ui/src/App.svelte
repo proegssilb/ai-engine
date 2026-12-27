@@ -100,7 +100,7 @@
             if (by > w) extra[tier] = by - w
           }
         }
-        out[name] = { planned: srv.planned, extra, copyGpus: e.copies?.gpus, hostNode: e.hostNode, changed }
+        out[name] = { planned: srv.planned, extra, copyGpus: e.mode === 'custom' ? e.copies?.gpus : undefined, hostNode: e.hostNode, changed }
         continue
       }
       const cur = currentPlanned(name)
@@ -117,7 +117,7 @@
         moved = {}
         for (const l of lay) for (const [t, b] of Object.entries(planned[l.label] ?? {})) moved[t] = (moved[t] ?? 0) + Math.round((kvTotal * b) / layTotal)
       }
-      out[name] = { planned, extra: moved, copyGpus: e.copies?.gpus, hostNode: e.hostNode, changed }
+      out[name] = { planned, extra: moved, copyGpus: e.mode === 'custom' ? e.copies?.gpus : undefined, hostNode: e.hostNode, changed }
     }
     return out
   })
