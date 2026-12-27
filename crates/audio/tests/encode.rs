@@ -100,6 +100,43 @@ fn lossless_formats_give_the_samples_back() {
     assert_eq!(encode(Format::Pcm, &samples, 100).len(), 2 * samples.len());
 }
 
+/// Lengths around the edges of FLAC's blocks of 1920 samples: none, less
+/// than the shortest block a predictor is tried on, one, and several.
+#[test]
+fn flac_keeps_every_length() {
+    let whole = tone(5760);
+    for len in [0, 1, 31, 63, 64, 65, 1919, 1920, 1921, 3840, 3841, 5760] {
+        let samples = &whole[..len];
+        let expected: Vec<f32> = samples
+            .iter()
+            .map(|&s| f32::from((s * 32768.0).round() as i16) / 32768.0)
+            .collect();
+        let at_once = encode(Format::Flac, samples, len.max(1));
+        assert_eq!(&at_once[..4], b"fLaC", "{len}");
+        // shortest and longest block 1920; frame sizes, length and MD5 unknown
+        assert_eq!(at_once[8..18], [7, 128, 7, 128, 0, 0, 0, 0, 0, 0], "{len}");
+        assert_eq!(at_once[22..42], [0; 20], "{len}");
+        for piece in [1, 7] {
+            assert_eq!(encode(Format::Flac, samples, piece), at_once, "{len}");
+        }
+        if len > 0 {
+            assert_eq!(decode(at_once, RATE, 60.0).unwrap(), expected, "{len}");
+        }
+    }
+}
+
+/// A push ends its page, so tiny pushes make more pages than one big one,
+/// holding the same audio.
+#[test]
+fn opus_sounds_the_same_however_it_is_pushed() {
+    let samples = tone(RATE as usize * 2 + 100);
+    let at_once = decode(encode(Format::Opus, &samples, samples.len()), RATE, 60.0).unwrap();
+    for piece in [1, 481, 1920] {
+        let decoded = decode(encode(Format::Opus, &samples, piece), RATE, 60.0).unwrap();
+        assert_eq!(decoded, at_once, "pieces of {piece}");
+    }
+}
+
 #[test]
 fn flac_is_smaller_than_what_it_holds() {
     let samples = tone(48_000);

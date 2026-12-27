@@ -3,7 +3,9 @@
 //!
 //! The `image` crate's `CatmullRom` filter has the same kernel but keeps the
 //! intermediate picture in floating point, unclipped, and comes out up to 19
-//! levels away at hard edges.
+//! levels away at hard edges. `fast_image_resize`'s `CatmullRom` also came
+//! out up to 19 levels away on this crate's test pictures (measured with
+//! 6.2.0).
 //!
 //! Width is resampled first, then height, each output byte a weighted sum of
 //! the input bytes near it, in fixed point.

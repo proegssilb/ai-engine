@@ -39,6 +39,9 @@ const MP3_KBPS: u32 = 64;
 
 /// A 44-byte header for mono 16-bit WAV holding `len` samples, or a stream
 /// of unknown length. A length too large for WAV reads as unknown.
+//
+// Written here because `hound` needs an output it can seek back in to fill
+// in the length, and this one is sent as it is made.
 pub fn wav_header(rate: u32, len: Option<u32>) -> [u8; 44] {
     let data = len
         .and_then(|n| n.checked_mul(2))
@@ -81,7 +84,7 @@ pub fn pcm16(samples: &[f32], out: &mut Vec<u8>) {
 enum Inner {
     Wav { header: Option<[u8; 44]> },
     Pcm,
-    Flac(flac::Flac),
+    Flac(Box<flac::Flac>),
     Mp3(Box<chelys_mp3::Encoder>),
     Opus(Box<ogg_opus::OggOpus>),
 }
@@ -92,7 +95,7 @@ pub struct Encoder(Inner);
 impl Encoder {
     /// Start a mono stream of `rate` samples a second. MP3 takes the rates
     /// of MPEG (8 to 48 kHz), Opus 8, 12, 16, 24 and 48 kHz, FLAC up to
-    /// 655350 Hz.
+    /// 96 kHz.
     pub fn new(format: Format, rate: u32) -> Result<Self, EncodeError> {
         if rate == 0 {
             return Err(EncodeError("a sample rate of 0".into()));
@@ -102,7 +105,7 @@ impl Encoder {
                 header: Some(wav_header(rate, None)),
             },
             Format::Pcm => Inner::Pcm,
-            Format::Flac => Inner::Flac(flac::Flac::new(rate)?),
+            Format::Flac => Inner::Flac(Box::new(flac::Flac::new(rate)?)),
             Format::Mp3 => {
                 use chelys_mp3::{ChannelMode, Config, Rate};
                 let config =
@@ -124,7 +127,7 @@ impl Encoder {
                 pcm16(samples, out);
             }
             Inner::Pcm => pcm16(samples, out),
-            Inner::Flac(flac) => flac.push(samples, out),
+            Inner::Flac(flac) => flac.push(samples, out)?,
             Inner::Mp3(mp3) => {
                 let mut clean = [0.0f32; 1152];
                 for chunk in samples.chunks(clean.len()) {
@@ -149,7 +152,7 @@ impl Encoder {
         match self.0 {
             Inner::Wav { header } => out.extend(header.into_iter().flatten()),
             Inner::Pcm => {}
-            Inner::Flac(flac) => flac.finish(out),
+            Inner::Flac(flac) => flac.finish(out)?,
             Inner::Mp3(mp3) => {
                 mp3.finish(out);
             }
