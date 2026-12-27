@@ -153,6 +153,7 @@ mod tests {
             (GgmlDType::Q4K, GgmlDType::Q4K, 3, 4),
             (GgmlDType::Q5K, GgmlDType::Q8_0, 2, 1),
             (GgmlDType::Q8_0, GgmlDType::Q6K, 5, 6),
+            (GgmlDType::Q6K, GgmlDType::Q5K, 2, 3),
         ] {
             let (gate, g) = stack((n_exp, ff, width), gtype, 1, &gpu);
             let (up, u) = stack((n_exp, ff, width), gtype, 2, &gpu);
@@ -254,6 +255,7 @@ mod tests {
             (GgmlDType::Q4K, GgmlDType::Q6K),
             (GgmlDType::Q5K, GgmlDType::Q8_0),
             (GgmlDType::Q8_0, GgmlDType::Q4K),
+            (GgmlDType::Q6K, GgmlDType::Q5K),
         ] {
             let (gate, g) = stack((n_exp, ff, width), gtype, 1, &gpu);
             let (up, u) = stack((n_exp, ff, width), gtype, 2, &gpu);
