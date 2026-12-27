@@ -66,6 +66,12 @@ stage of [docs/vision.md](docs/vision.md)).
   **To pin llama.cpp**, save a placement with `"backend": "llama"` (the web
   UI's placement editor has an Engine selector). `"backend": "candle"` pins
   candle, and now logs a warning where the model wouldn't get it by itself.
+  **It is slower than llama.cpp for some models.** On a V100, candle reads
+  prompts at 0.3 to 0.4 times llama.cpp's speed for small dense models
+  (Llama 3.2 3B, Qwen3-0.6B) and writes at 0.64 to 0.68; for Qwen 4 35B it
+  reads at about half and writes at 0.88, and Qwen3-30B-A3B is within 6% on
+  both. On a CPU it reads at 0.18 to 0.44 and writes at 0.74 to 0.87. Pin
+  llama.cpp where that matters.
 - **candle's KV pool shrinks before a model leaves a GPU.** It holds 4, then
   2, then 1 context (`n_ctx`), before the model is split over more GPUs or
   moved to RAM. `max_batch` doesn't change: requests share the pool and wait
