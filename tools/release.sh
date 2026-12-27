@@ -7,7 +7,7 @@
 # Assets are named ai-engine-<version>-linux-x86_64-<level>[-cuda].tar.gz, where
 # <level> is the x86-64 microarchitecture level the CPU code is compiled for
 # (v2 ~ 2009+, v3 = AVX2/FMA ~ 2015+, v4 = AVX-512 ~ 2017+). Each tarball holds
-# ai-engine-<version>-.../ai-engine and ai-engine.service.
+# ai-engine-<version>-.../ai-engine, ai-engine.service and THIRD-PARTY-NOTICES.md.
 #
 # Each variant builds in its own target directory (target-release/<variant>):
 # llama.cpp's cmake cache would otherwise carry options (CUDA on, an earlier
@@ -37,6 +37,10 @@ if [ -z "$version" ]; then
 fi
 # Compute-capability 70 (V100) up to 89 (Ada); 12.4 can't target newer cards.
 export CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES:-70;75;80;86;89}"
+# candle's and our own kernels are PTX for one capability, which the driver
+# compiles for the card at hand: the oldest supported, 70. Unset, their build
+# asks nvidia-smi, and a build machine may have no GPU.
+export CUDA_COMPUTE_CAP="${CUDA_COMPUTE_CAP:-70}"
 
 [ -d vendor/llama.cpp/ggml ] || { echo "vendor/llama.cpp is empty: git submodule update --init --recursive" >&2; exit 1; }
 
@@ -59,7 +63,7 @@ build() { # level, cuda(0|1)
   stage=$(mktemp -d)
   mkdir "$stage/$name"
   cp "target-release/$suffix/release/ai-engine" "$stage/$name/"
-  cp contrib/systemd/ai-engine.service "$stage/$name/"
+  cp contrib/systemd/ai-engine.service THIRD-PARTY-NOTICES.md "$stage/$name/"
   tar -C "$stage" -czf "$out/$name.tar.gz" "$name"
   rm -rf "$stage"
 }

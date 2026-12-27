@@ -20,6 +20,10 @@ service Worker {
   // than one message may be. Segments follow as they are recognised, then
   // one `done`. Dropping the stream cancels.
   rpc Transcribe(stream TranscribeRequest) returns (stream TranscribeEvent);
+  // Text to speech, for a speech model that speaks. A request the model
+  // can't take is the call's own error. Audio follows as it is made, then one
+  // `done`. Dropping the stream cancels.
+  rpc Speak(SpeakRequest) returns (stream SpeakEvent);
   // The candle engine's routing profile so far (which experts the router
   // picked, decayed counts), for the daemon to keep per model. Empty on
   // llama.cpp and on models without routed experts.
@@ -340,5 +344,35 @@ message TranscribeEvent {
   oneof event {
     TranscriptSegment segment = 1;
     TranscriptDone done = 2;
+  }
+}
+
+message SpeakRequest {
+  string text = 1;
+  // One of the model's voices; empty: its default.
+  string voice = 2;
+}
+
+message SpeechAudio {
+  // Samples a second.
+  uint32 sample_rate = 1;
+  // Mono f32 little-endian.
+  bytes samples = 2;
+}
+
+message SpeakDone {
+  uint64 input_tokens = 1;
+  // Latent audio frames generated.
+  uint64 output_frames = 2;
+  // Groups of sentences, and those stopped by their length cap before the
+  // model signalled their end.
+  uint32 chunks = 3;
+  uint32 capped = 4;
+}
+
+message SpeakEvent {
+  oneof event {
+    SpeechAudio audio = 1;
+    SpeakDone done = 2;
   }
 }

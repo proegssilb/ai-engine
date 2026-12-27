@@ -29,7 +29,7 @@ const UPLOAD_IDLE: Duration = Duration::from_secs(60);
 const UPLOAD_DEADLINE: Duration = Duration::from_secs(15 * 60);
 
 /// An error and the request field it is about.
-struct Refusal(ApiError, Option<String>);
+pub(super) struct Refusal(pub(super) ApiError, pub(super) Option<String>);
 
 impl From<ApiError> for Refusal {
     fn from(e: ApiError) -> Refusal {
@@ -37,12 +37,12 @@ impl From<ApiError> for Refusal {
     }
 }
 
-fn refuse(param: &str, why: impl Into<String>) -> Refusal {
+pub(super) fn refuse(param: &str, why: impl Into<String>) -> Refusal {
     Refusal(ApiError::bad_request(why), Some(param.to_string()))
 }
 
 /// OpenAI's error body, all four keys.
-fn error_body(Refusal(e, param): &Refusal) -> Value {
+pub(super) fn error_body(Refusal(e, param): &Refusal) -> Value {
     let kind = match e.0 {
         404 => "not_found_error",
         0..500 => "invalid_request_error",
@@ -386,6 +386,7 @@ async fn serve(st: State, route: Route, body: Posted) -> Result<Response, Refusa
     let model = d.resolve(&r.model).map_err(about_model)?;
     let bundle = speech::bundle(&model)
         .map_err(about_model)?
+        .filter(|b| !b.speaks())
         .ok_or_else(|| {
             refuse(
                 "model",

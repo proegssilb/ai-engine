@@ -5,7 +5,8 @@
 //! and the vision file a pull of that commit takes; for a safetensors bundle,
 //! the files a pull of that commit takes, whatever else the repo has by now
 //! or had then. Every installed blob is checked for presence, size and
-//! SHA-256. Other models have nothing to be
+//! SHA-256. Voices added from a voices repo are compared with that repo at
+//! the commit they were installed from. Other models have nothing to be
 //! compared with here, so only their blobs are checked.
 //!
 //! Callers serialise this with pulls, adds and removals.
@@ -15,7 +16,7 @@ use crate::{
     ref_key, vision_name,
 };
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -95,7 +96,9 @@ impl Report {
 /// A file the model should have.
 struct Wanted {
     file: FileEntry,
-    vision: bool,
+    kind: Kind,
+    /// Where it can be downloaded from, if anywhere.
+    from: Option<Origin>,
     /// The finding about it, if there is one.
     finding: Option<usize>,
     /// Not repaired (yet).
@@ -104,6 +107,33 @@ struct Wanted {
     stored: bool,
     /// This repair downloaded its blob.
     downloaded: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Weights,
+    Vision,
+    /// Added from a voices repo.
+    Voice,
+}
+
+struct Origin {
+    repo: String,
+    revision: String,
+    path: String,
+    /// For a file not stored with LFS: it is downloaded by git blob id.
+    git: Option<hf::RepoFile>,
+}
+
+impl Manifest {
+    /// Whether the manifest has `file` as a file of this kind.
+    fn takes(&self, kind: Kind, file: &FileEntry) -> bool {
+        match kind {
+            Kind::Weights => self.files.contains(file),
+            Kind::Vision => self.vision.as_ref() == Some(file),
+            Kind::Voice => self.voice_files().any(|f| f == file),
+        }
+    }
 }
 
 /// The files a repo has for a model at its recorded commit.
@@ -117,10 +147,6 @@ struct Expected {
     /// Their SHA-256 in `files` is the manifest's, or empty when that can't
     /// be the commit's file.
     git: HashMap<String, hf::RepoFile>,
-}
-
-fn base(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
 }
 
 /// A repo file as a manifest entry. Its hash names a file in the store and
@@ -203,6 +229,11 @@ impl Store {
     ) -> Result<Vec<FileEntry>, Error> {
         let find = |n: &str| all.iter().find(|f| f.path == n);
         let have = |n: &str| m.files.iter().find(|f| f.path == n);
+        let family = m
+            .architecture
+            .as_deref()
+            .and_then(bundle::family)
+            .ok_or_else(|| Error::Manifest("a model of no family this version knows".into()))?;
         let mut names = Vec::new();
         if find(bundle::WEIGHTS).is_some() {
             names.push(bundle::WEIGHTS.to_string());
@@ -216,7 +247,11 @@ impl Store {
         if names.is_empty() {
             return Err(Error::NotFound("no weights at this commit".into()));
         }
-        names.extend(bundle::sidecars(|n| find(n).is_some()).map(String::from));
+        family.add_files(
+            &mut names,
+            |n| find(n).is_some(),
+            all.iter().map(|f| f.path.as_str()),
+        );
         let mut out = Vec::new();
         for n in &names {
             let f = find(n).ok_or_else(|| Error::NotFound(format!("{n}: not at this commit")))?;
@@ -248,6 +283,111 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    /// Check the voices added from a voices repo against that repo at the
+    /// commit they came from, and list them in `wanted`.
+    async fn check_voices(
+        &self,
+        hub: &hf::Hub,
+        m: &Manifest,
+        quick: bool,
+        report: &mut Report,
+        wanted: &mut Vec<Wanted>,
+        progress: &mut (dyn FnMut(Progress) + Send),
+    ) -> Result<(), Error> {
+        let Some(voices) = &m.voices else {
+            return Ok(());
+        };
+        let (repo, revision) = (&voices.repo, &voices.revision);
+        let listed = hub.files(repo, revision).await;
+        if let Err(e) = &listed {
+            report.complete = false;
+            report.notes.push(format!(
+                "couldn't list the voices repo {repo} at {revision}: {e}"
+            ));
+        }
+        let listed = listed.map(|files| {
+            files
+                .into_iter()
+                .map(|f| (f.path.clone(), f))
+                .collect::<HashMap<_, _>>()
+        });
+        for voice in &voices.files {
+            let mut file = voice.file.clone();
+            let at_commit = listed
+                .as_ref()
+                .ok()
+                .and_then(|l| l.get(&voice.source))
+                .filter(|_| bundle::url_safe(&voice.source));
+            let mut git = None;
+            if let Some(f) = at_commit {
+                match &f.sha256 {
+                    Some(sha) => file.sha256 = sha.clone(),
+                    None => {
+                        let other = f.size != file.size
+                            || (!quick
+                                && self.small_blob(&file).await.is_some_and(|data| {
+                                    f.oid.as_deref() != Some(&bundle::git_blob_id(&data))
+                                }));
+                        if other {
+                            file.sha256 = String::new();
+                        }
+                        git = Some(f.clone()).filter(|f| f.size <= bundle::MAX_VOICE);
+                    }
+                }
+                file.size = f.size;
+            }
+            let problem = self.check_blob(&file, quick, progress).await?;
+            let stored = problem.is_none();
+            let finding = if file != voice.file {
+                Some(report.find(
+                    Problem::Damaged,
+                    &file.path,
+                    "the manifest's size or SHA-256 differs from the commit's",
+                ))
+            } else {
+                problem.map(|(p, d)| report.find(p, &file.path, d))
+            };
+            let downloadable = at_commit.is_some_and(|f| f.size <= bundle::MAX_VOICE)
+                && (is_sha256(&file.sha256) || git.is_some());
+            if let Some(i) = finding {
+                report.findings[i].size = file.size;
+                if !stored {
+                    if downloadable {
+                        report.findings[i].download = file.size;
+                    } else {
+                        report.findings[i].unavailable = Some(match &listed {
+                            Ok(_) => {
+                                "the commit it was installed from doesn't have this file".into()
+                            }
+                            Err(e) => format!("couldn't list the voices repo: {e}"),
+                        });
+                    }
+                }
+            } else if listed.is_ok() && at_commit.is_none() {
+                report.find(
+                    Problem::Extra,
+                    &file.path,
+                    "in the manifest, but not a file of the voices repo at its commit",
+                );
+            }
+            wanted.push(Wanted {
+                file,
+                kind: Kind::Voice,
+                from: Some(Origin {
+                    repo: repo.clone(),
+                    revision: revision.clone(),
+                    path: voice.source.clone(),
+                    git,
+                }),
+                finding,
+                bad: finding.is_some(),
+                stored,
+                downloaded: false,
+            });
+        }
+        Ok(())
     }
 
     /// The manifest of an installed model, complete or not.
@@ -439,15 +579,25 @@ impl Store {
                     }
                 }
             }
+            let from = source.as_ref().map(|(repo, _, revision)| Origin {
+                repo: repo.clone(),
+                revision: revision.clone(),
+                path: file.path.clone(),
+                git: by_git(&file.path).cloned(),
+            });
             wanted.push(Wanted {
                 file,
-                vision,
+                kind: if vision { Kind::Vision } else { Kind::Weights },
+                from,
                 finding,
                 bad: finding.is_some(),
                 stored,
                 downloaded: false,
             });
         }
+
+        self.check_voices(hub, &m, opts.quick, &mut report, &mut wanted, progress)
+            .await?;
 
         // installed and listed, but not the model's
         if want.is_some() {
@@ -467,25 +617,19 @@ impl Store {
         }
         // in the model's folder, but in no manifest entry
         let dir = self.model_dir(&ns, &tag);
-        let names: Vec<String> = m
+        let names: HashSet<String> = m
             .files
             .iter()
-            .map(|f| base(&f.path).to_string())
+            .chain(m.voice_files())
+            .map(|f| m.link_name(&f.path).to_string())
             .chain(m.vision.iter().map(|v| vision_name(&m, v)))
             // a file the model should have isn't extra, listed or not
             .chain(wanted.iter().map(|w| link_name(&m, w)))
             .collect();
-        match std::fs::read_dir(&dir) {
-            Ok(entries) => {
-                for e in entries {
-                    let name = e?.file_name().to_string_lossy().into_owned();
-                    if !names.contains(&name) {
-                        report.find(Problem::Extra, &name, "in the model's folder");
-                    }
-                }
+        for name in folder_names(&dir, m.format)? {
+            if !names.contains(&name) {
+                report.find(Problem::Extra, &name, "in the model's folder");
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
         }
         // the links of files whose blob is fine
         let mut links = Vec::new();
@@ -493,7 +637,7 @@ impl Store {
             let name = link_name(&m, w);
             let link = dir.join(&name);
             let problem = match std::fs::read_link(&link) {
-                Ok(to) if to == self.link_target(&dir, &w.file.sha256) => continue,
+                Ok(to) if to == self.link_target(&dir, &name, &w.file.sha256) => continue,
                 Ok(_) => Problem::Damaged,
                 Err(_) if link.symlink_metadata().is_ok() => Problem::Damaged,
                 Err(_) => Problem::Missing,
@@ -513,16 +657,20 @@ impl Store {
                 continue;
             }
             if !w.stored && !fetched.contains(&w.file.sha256) {
-                let Some((repo, _, revision)) = &source else {
+                let Some(from) = &w.from else {
                     continue;
                 };
-                let got = match by_git(&w.file.path) {
-                    Some(f) => match bundle::download_small(hub, repo, revision, f).await {
-                        // the SHA-256 of what the commit has is the one to keep
-                        Ok(data) => self.store_bytes(&data).await.map(|sha| w.file.sha256 = sha),
-                        Err(e) => Err(e),
-                    },
-                    None => self.restore(hub, repo, revision, &w.file, progress).await,
+                let got = match &from.git {
+                    Some(f) => {
+                        match bundle::download_small(hub, &from.repo, &from.revision, f).await {
+                            // the SHA-256 of what the commit has is the one to keep
+                            Ok(data) => {
+                                self.store_bytes(&data).await.map(|sha| w.file.sha256 = sha)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    None => self.restore(hub, from, &w.file, progress).await,
                 };
                 if let Err(e) = got {
                     report.findings[i].error = Some(e.to_string());
@@ -538,25 +686,28 @@ impl Store {
         // The weights change in the manifest only as a whole set: half a new
         // one would be no model at all.
         let before = m.clone();
-        if wanted.iter().filter(|w| !w.vision).all(|w| !w.bad) {
-            m.files = wanted
-                .iter()
-                .filter(|w| !w.vision)
-                .map(|w| w.file.clone())
-                .collect();
+        let weights = || wanted.iter().filter(|w| w.kind == Kind::Weights);
+        if weights().all(|w| !w.bad) {
+            m.files = weights().map(|w| w.file.clone()).collect();
         }
-        if let Some(v) = wanted.iter().find(|w| w.vision && !w.bad) {
+        if let Some(v) = wanted.iter().find(|w| w.kind == Kind::Vision && !w.bad) {
             m.vision = Some(v.file.clone());
+        }
+        for w in wanted.iter().filter(|w| w.kind == Kind::Voice && !w.bad) {
+            if let Some(v) = m
+                .voices
+                .iter_mut()
+                .flat_map(|v| &mut v.files)
+                .find(|v| v.file.path == w.file.path)
+            {
+                v.file = w.file.clone();
+            }
         }
         // A file the manifest didn't take isn't repaired. If it was
         // downloaded just now and nothing else uses it, it is removed here,
         // rather than left for a later collection to delete unannounced.
         for w in &wanted {
-            let taken = if w.vision {
-                m.vision.as_ref() == Some(&w.file)
-            } else {
-                m.files.contains(&w.file)
-            };
+            let taken = m.takes(w.kind, &w.file);
             let Some(i) = w.finding.filter(|_| !taken && !w.bad) else {
                 continue;
             };
@@ -572,21 +723,19 @@ impl Store {
         // links first, then the manifest, each replaced in one rename
         std::fs::create_dir_all(&dir)?;
         for w in wanted.iter().filter(|w| !w.bad) {
-            let used = if w.vision {
-                m.vision.as_ref() == Some(&w.file)
-            } else {
-                m.files.contains(&w.file)
-            };
-            if !used {
+            if !m.takes(w.kind, &w.file) {
                 continue;
             }
             let name = link_name(&m, w);
-            let target = self.link_target(&dir, &w.file.sha256);
+            let target = self.link_target(&dir, &name, &w.file.sha256);
             let link = dir.join(&name);
             if std::fs::read_link(&link).is_ok_and(|to| to == target) {
                 continue;
             }
-            let tmp = dir.join(format!(".{name}.new-{}", std::process::id()));
+            let parent = link.parent().unwrap_or(&dir);
+            std::fs::create_dir_all(parent)?;
+            let file = link.file_name().unwrap_or_default().to_string_lossy();
+            let tmp = parent.join(format!(".{file}.new-{}", std::process::id()));
             let _ = std::fs::remove_file(&tmp);
             std::os::unix::fs::symlink(&target, &tmp)?;
             std::fs::rename(&tmp, &link)?;
@@ -662,8 +811,7 @@ impl Store {
     async fn restore(
         &self,
         hub: &hf::Hub,
-        repo: &str,
-        revision: &str,
+        from: &Origin,
         f: &FileEntry,
         progress: &mut (dyn FnMut(Progress) + Send),
     ) -> Result<(), Error> {
@@ -679,7 +827,7 @@ impl Store {
         if std::fs::metadata(&partial).is_ok_and(|md| md.len() >= f.size) {
             std::fs::remove_file(&partial)?;
         }
-        let url = hub.file_url(repo, revision, &f.path);
+        let url = hub.file_url(&from.repo, &from.revision, &from.path);
         let got = self
             .fetch(&|u| hub.get(u), &url, &f.path, &f.sha256, f.size, progress)
             .await;
@@ -692,21 +840,50 @@ impl Store {
         got
     }
 
-    /// Where a link in the model's folder `dir` points, as a pull makes it.
-    fn link_target(&self, dir: &Path, sha256: &str) -> PathBuf {
+    /// Where the link `name` in the model's folder `dir` points.
+    pub(crate) fn link_target(&self, dir: &Path, name: &str, sha256: &str) -> PathBuf {
         let depth = dir
             .strip_prefix(&self.root)
             .map(|d| d.components().count())
-            .unwrap_or(0);
+            .unwrap_or(0)
+            + name.matches('/').count();
         let up: PathBuf = std::iter::repeat_n("..", depth).collect();
         up.join("blobs/sha256").join(sha256)
     }
 }
 
 fn link_name(m: &Manifest, w: &Wanted) -> String {
-    if w.vision {
+    if w.kind == Kind::Vision {
         vision_name(m, &w.file)
     } else {
-        base(&w.file.path).to_string()
+        m.link_name(&w.file.path).to_string()
     }
+}
+
+/// What is in a model's folder, looking into a bundle's `voices` folder.
+fn folder_names(dir: &Path, format: Format) -> Result<Vec<String>, Error> {
+    let read = |d: &Path| -> Result<Vec<(String, bool)>, Error> {
+        let entries = match std::fs::read_dir(d) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        entries
+            .map(|e| {
+                let e = e?;
+                let is_dir = e.file_type()?.is_dir();
+                Ok((e.file_name().to_string_lossy().into_owned(), is_dir))
+            })
+            .collect()
+    };
+    let mut names = Vec::new();
+    for (name, is_dir) in read(dir)? {
+        if is_dir && name == bundle::VOICES_DIR && format == Format::Safetensors {
+            let inside = read(&dir.join(&name))?;
+            names.extend(inside.into_iter().map(|(n, _)| format!("{name}/{n}")));
+        } else {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }

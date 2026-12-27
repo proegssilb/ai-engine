@@ -180,7 +180,8 @@ Where the first implementation refined the design above:
   not under `AIE_HOME`: Unix socket paths max out at about 108 bytes.
 - **llama.cpp links statically, in dependency order**, through
   `rustc-link-lib` (link arguments don't reach dependent crates). The CUDA
-  runtime and cuBLAS stay dynamic.
+  runtime and cuBLAS stay dynamic, as does cuRAND, which candle uses. Its CUDA
+  bindings also name NVRTC to the linker, but the binary doesn't need it.
 - **Machine view without CUDA in the daemon:** a short-lived `ai-engine probe`
   subprocess reports devices as JSON (cached a few seconds).
 - **Memory: estimate, then dry run.** The worker checks an intent with our
@@ -208,14 +209,22 @@ Where the first implementation refined the design above:
 - **A model is a GGUF file or a bundle** (a safetensors folder: `config.json`,
   tokenizer and weights), installed by pulling its repo or with `add DIR`.
   The manifest says which (`format`, and `architecture` for a bundle), and the
-  daemon and worker dispatch on that, never on the name. Whisper is the only
-  bundle architecture.
+  daemon and worker dispatch on that, never on the name. The bundle
+  architectures are `whisper` and `gradium_phonon_tts`.
 - **Speech to text** runs in the same one-worker-per-model process, without
   llama.cpp: the daemon decodes the upload (`aie-audio`, safe Rust, bounded
   threads and memory, before a model is loaded) and streams 16 kHz samples to
   the worker's `Transcribe`, which answers segment by segment (`aie-speech`,
   Whisper on candle). A bundle is placed whole, in RAM or on one GPU; its
   memory rows come from the speech crate's own figures.
+- **Text to speech** is the same kind of worker: `Speak` streams 32-bit float
+  samples as the model makes them, then one `done` with the token and frame
+  counts. One request computes at a time. The daemon takes the samples as they
+  come (so a slow client holds neither the model nor the connection to the
+  worker), keeps at most 32 such requests, and encodes them (`aie-audio`) as
+  the client reads. It sends no headers before the first audio, and breaks the
+  connection if something fails after. Voices are listed from the files'
+  headers, without loading.
 - **The shim has two functions:** the fit and the dry run, both from
   llama.cpp's `common` library.
 

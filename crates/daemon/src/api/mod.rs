@@ -9,6 +9,7 @@ pub mod embeddings;
 pub mod images;
 pub mod ollama;
 pub mod openai;
+pub mod speak;
 pub mod ui;
 mod unsupported;
 
@@ -96,6 +97,12 @@ fn inference_routes() -> Router<Arc<Daemon>> {
                 .route("/v1/audio/translations", post(audio::translations))
                 .layer(DefaultBodyLimit::max(crate::speech::MAX_UPLOAD + (1 << 20))),
         )
+        .merge(
+            Router::new()
+                .route("/v1/audio/speech", post(speak::speech))
+                .layer(DefaultBodyLimit::max(speak::MAX_BODY)),
+        )
+        .route("/v1/audio/voices", get(speak::voices))
 }
 
 /// Changing what the server holds and where, machine stats, and the web

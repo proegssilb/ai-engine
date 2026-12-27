@@ -119,6 +119,23 @@ impl Weights {
         Ok(Weights { files, tensors })
     }
 
+    /// The tensors of one safetensors file.
+    pub fn open_file(path: &Path) -> Result<Weights> {
+        let tensors = read_header(path)?.into_iter().collect();
+        Ok(Weights {
+            files: vec![path.to_path_buf()],
+            tensors,
+        })
+    }
+
+    pub fn shape(&self, name: &str) -> Option<&[usize]> {
+        self.tensors.get(name).map(|e| e.shape.as_slice())
+    }
+
+    pub fn len(&self) -> usize {
+        self.tensors.len()
+    }
+
     pub fn contains(&self, name: &str) -> bool {
         self.tensors.contains_key(name)
     }

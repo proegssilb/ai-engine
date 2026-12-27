@@ -2,9 +2,12 @@
 //! tokenizer files and `model.safetensors`, or its index and shards), for
 //! model families the engine runs itself ([`BUNDLE_ARCHITECTURES`]).
 //!
+//! What each family needs is in one table ([`FAMILIES`]).
+//!
 //! A bundle has no quantizations, so from a repo it is stored as
 //! `hf.co/OWNER/REPO:latest`; added from a folder, as `local/NAME:TAG`.
-//! Its files are root-level files of the repo or folder. Their names come
+//! Its files are root-level files of the repo or folder, and for a family with
+//! voices also `voices/NAME.safetensors`. Their names come
 //! from a remote service (or from a file that did), so only plain ones are
 //! taken.
 //!
@@ -14,7 +17,7 @@
 
 use crate::{
     AddMode, Error, FileEntry, Format, HfRef, LocalRef, Manifest, Model, ModelRef, Progress,
-    Source, Store, hex, hf, now,
+    SCHEMA_BUNDLE, SCHEMA_VOICES, Source, Store, hex, hf, now,
 };
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -22,14 +25,46 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 /// The `model_type`s (`config.json`) a safetensors bundle can have.
-pub const BUNDLE_ARCHITECTURES: &[&str] = &["whisper"];
+pub const BUNDLE_ARCHITECTURES: &[&str] = &["whisper", "gradium_phonon_tts"];
+
+/// What a bundle of one `model_type` is made of, beside its weights.
+pub(crate) struct Family {
+    pub(crate) model_type: &'static str,
+    /// Files it can't be without.
+    required: &'static [&'static str],
+    /// It takes voices: `voices/NAME.safetensors`.
+    pub(crate) voices: bool,
+}
+
+/// One for each of [`BUNDLE_ARCHITECTURES`].
+const FAMILIES: &[Family] = &[
+    Family {
+        model_type: "whisper",
+        required: &[TOKENIZER],
+        voices: false,
+    },
+    Family {
+        model_type: "gradium_phonon_tts",
+        required: &[TOKENIZER, DEFAULT_VOICE],
+        voices: true,
+    },
+];
+
+pub(crate) fn family(model_type: &str) -> Option<&'static Family> {
+    FAMILIES.iter().find(|f| f.model_type == model_type)
+}
 
 /// The only tag a repo's bundle has.
 pub const BUNDLE_TAG: &str = "latest";
 
-const CONFIG: &str = "config.json";
-/// Every bundle needs it: the engine reads no other form of a tokenizer.
+pub(crate) const CONFIG: &str = "config.json";
+/// Every family needs it: the engine reads no other form of a tokenizer.
 const TOKENIZER: &str = "tokenizer.json";
+const DEFAULT_VOICE: &str = "default-voice.safetensors";
+/// The one folder a bundle has.
+pub(crate) const VOICES_DIR: &str = "voices";
+/// The largest voice file.
+pub(crate) const MAX_VOICE: u64 = 16 << 20;
 pub(crate) const WEIGHTS: &str = "model.safetensors";
 pub(crate) const INDEX: &str = "model.safetensors.index.json";
 
@@ -62,7 +97,7 @@ pub(crate) fn has_safetensors(files: &[hf::RepoFile]) -> bool {
 }
 
 /// A file name that stays in the folder it is put in.
-fn plain_name(n: &str) -> bool {
+pub(crate) fn plain_name(n: &str) -> bool {
     !n.is_empty()
         && n.len() <= 255
         && !n.starts_with('.')
@@ -70,26 +105,82 @@ fn plain_name(n: &str) -> bool {
         && !n.chars().any(|c| c == '/' || c == '\\' || c.is_control())
 }
 
-/// The `model_type` of a `config.json`, if it is one a bundle can have.
-fn architecture(config: &[u8], of: &str) -> Result<String, Error> {
+/// The NAME of `voices/NAME.safetensors`: the only path with a folder that a
+/// bundle's file can have.
+pub(crate) fn voice_name(path: &str) -> Option<&str> {
+    let file = path.strip_prefix(VOICES_DIR)?.strip_prefix('/')?;
+    file.strip_suffix(".safetensors")
+        .filter(|_| plain_name(file))
+}
+
+/// Whether a path in a repo can go into a download URL as it is, and names a
+/// file below the repo's root.
+pub(crate) fn url_safe(path: &str) -> bool {
+    !path.contains(['?', '#', '%']) && path.split('/').all(plain_name)
+}
+
+fn is_voice(path: &str) -> bool {
+    path == DEFAULT_VOICE || voice_name(path).is_some()
+}
+
+fn too_large_voice(of: &str, path: &str, size: u64) -> Error {
+    Error::Invalid(format!(
+        "{of}: {path}: {size} bytes is too large for a voice (limit {MAX_VOICE})"
+    ))
+}
+
+impl Family {
+    /// The files of a bundle beside its weights, of those `has` says are
+    /// there; `listed` is every path there is. `names` (the weights) are
+    /// added to.
+    pub(crate) fn add_files<'a>(
+        &self,
+        names: &mut Vec<String>,
+        has: impl Fn(&str) -> bool,
+        listed: impl Iterator<Item = &'a str>,
+    ) {
+        let mut voices: Vec<&str> = listed
+            .filter(|p| self.voices && voice_name(p).is_some() && url_safe(p))
+            .collect();
+        voices.sort_unstable();
+        let required = self.required.iter().copied().filter(|n| has(n));
+        let fixed = sidecars(&has).chain(required).map(|n| -> &str { n });
+        for n in fixed.chain(voices) {
+            if !names.iter().any(|have| have == n) {
+                names.push(n.to_string());
+            }
+        }
+    }
+
+    /// Refuse a model without a file it needs.
+    fn check_required(&self, of: &str, has: impl Fn(&str) -> bool) -> Result<(), Error> {
+        match self.required.iter().find(|n| !has(n)) {
+            None => Ok(()),
+            Some(&TOKENIZER) => Err(Error::Invalid(format!(
+                "{of}: no {TOKENIZER}, which the model needs (vocab.json and merges.txt alone won't do)"
+            ))),
+            Some(n) => Err(Error::Invalid(format!(
+                "{of}: no {n}, which the model needs"
+            ))),
+        }
+    }
+}
+
+/// The family a `config.json` names, if it is one a bundle can have.
+pub(crate) fn architecture(config: &[u8], of: &str) -> Result<&'static Family, Error> {
     let v: serde_json::Value = serde_json::from_slice(config)
         .map_err(|e| Error::Invalid(format!("{of}: config.json isn't JSON: {e}")))?;
     let supported = BUNDLE_ARCHITECTURES.join(", ");
     match v.get("model_type").and_then(|t| t.as_str()) {
-        Some(t) if BUNDLE_ARCHITECTURES.contains(&t) => Ok(t.to_string()),
-        Some(t) => Err(Error::Invalid(format!(
-            "{of}: safetensors models of model_type {t:?} aren't supported (supported: {supported})"
-        ))),
+        Some(t) => family(t).ok_or_else(|| {
+            Error::Invalid(format!(
+                "{of}: safetensors models of model_type {t:?} aren't supported (supported: {supported})"
+            ))
+        }),
         None => Err(Error::Invalid(format!(
             "{of}: config.json has no model_type (supported: {supported})"
         ))),
     }
-}
-
-fn no_tokenizer(of: &str) -> Error {
-    Error::Invalid(format!(
-        "{of}: no {TOKENIZER}, which the model needs (vocab.json and merges.txt alone won't do)"
-    ))
 }
 
 /// The shard names a `model.safetensors.index.json` gives, sorted.
@@ -251,36 +342,69 @@ impl Store {
         download_small(hub, repo, revision, f).await
     }
 
-    /// [`Store::pull`] of a repo that has safetensors and no GGUF.
-    /// `config.json` is checked before any weights are downloaded.
+    /// The `config.json` of a repo that also has GGUF files, if it says the
+    /// repo is a bundle. One that can't be read says nothing.
+    pub(crate) async fn bundle_config(
+        &self,
+        hub: &hf::Hub,
+        r: &HfRef,
+        revision: &str,
+        files: &[hf::RepoFile],
+    ) -> Option<Vec<u8>> {
+        let f = files.iter().find(|f| f.path == CONFIG)?;
+        let installed = self.installed_bundle(&r.repo);
+        let have = installed
+            .as_ref()
+            .and_then(|m| m.files.iter().find(|f| f.path == CONFIG));
+        let config = self
+            .small_file(hub, &r.repo, revision, f, have)
+            .await
+            .ok()?;
+        architecture(&config, &r.repo).ok().map(|_| config)
+    }
+
+    /// The manifest of the bundle installed from `repo`, if it can be read.
+    fn installed_bundle(&self, repo: &str) -> Option<Manifest> {
+        self.manifest(&ModelRef::Hf(HfRef {
+            repo: repo.into(),
+            tag: Some(BUNDLE_TAG.into()),
+        }))
+        .ok()
+        .flatten()
+    }
+
+    /// [`Store::pull`] of a repo that is a bundle, with the voices of the
+    /// repo `voices` if one is given. `config.json` (`config`, if already
+    /// read) is checked before any weights are downloaded.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn pull_bundle(
         &self,
         hub: &hf::Hub,
         r: &HfRef,
         revision: &str,
         files: &[hf::RepoFile],
+        config: Option<Vec<u8>>,
+        voices: Option<&HfRef>,
         progress: &mut (dyn FnMut(Progress) + Send),
     ) -> Result<Model, Error> {
         let of = format!("hf.co/{}", r.repo);
         let find = |name: &str| files.iter().find(|f| f.path == name);
-        let config = find(CONFIG).ok_or_else(|| {
+        let config_file = find(CONFIG).ok_or_else(|| {
             Error::Invalid(format!(
                 "{of}: no GGUF files, and no config.json to say what its safetensors are"
             ))
         })?;
         // what is installed, so small files there aren't downloaded again
-        let installed = self
-            .manifest(&ModelRef::Hf(HfRef {
-                repo: r.repo.clone(),
-                tag: Some(BUNDLE_TAG.into()),
-            }))
-            .ok()
-            .flatten();
+        let installed = self.installed_bundle(&r.repo);
         let have = |name: &str| installed.as_ref()?.files.iter().find(|f| f.path == name);
-        let config = self
-            .small_file(hub, &r.repo, revision, config, have(CONFIG))
-            .await?;
-        let architecture = architecture(&config, &of)?;
+        let config = match config {
+            Some(c) => c,
+            None => {
+                self.small_file(hub, &r.repo, revision, config_file, have(CONFIG))
+                    .await?
+            }
+        };
+        let family = architecture(&config, &of)?;
         if let Some(tag) = &r.tag
             && !tag.eq_ignore_ascii_case(BUNDLE_TAG)
         {
@@ -288,6 +412,10 @@ impl Store {
                 tag: tag.clone(),
                 offered: vec![BUNDLE_TAG.into()],
             });
+        }
+
+        if voices.is_some() && !family.voices {
+            return Err(crate::voices::no_voices(&of, family.model_type));
         }
 
         // weights first: the first file stands for the model
@@ -306,10 +434,12 @@ impl Store {
             names.push(INDEX.into());
             index = Some(data);
         }
-        if find(TOKENIZER).is_none() {
-            return Err(no_tokenizer(&of));
-        }
-        names.extend(sidecars(|n| find(n).is_some()).map(String::from));
+        family.check_required(&of, |n| find(n).is_some())?;
+        family.add_files(
+            &mut names,
+            |n| find(n).is_some(),
+            files.iter().map(|f| f.path.as_str()),
+        );
         // every file is known to be downloadable before the first one is
         let chosen = names
             .iter()
@@ -317,6 +447,9 @@ impl Store {
                 let f = find(n).ok_or_else(|| {
                     Error::Invalid(format!("{of}: the index names {n}, which isn't there"))
                 })?;
+                if is_voice(n) && f.size > MAX_VOICE {
+                    return Err(too_large_voice(&of, n, f.size));
+                }
                 match &f.sha256 {
                     Some(s) if !crate::verify::is_sha256(s) => Err(Error::Http(format!(
                         "{n}: {s:?} isn't a SHA-256, can't verify it"
@@ -328,6 +461,16 @@ impl Store {
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
+
+        // the voices repo is read, and refused if need be, before the weights
+        let taken = crate::voices::taken(names.iter().map(String::as_str));
+        let plan = match voices {
+            Some(v) => Some(
+                self.plan_voices(hub, v, &config, taken.clone(), progress)
+                    .await?,
+            ),
+            None => None,
+        };
 
         let mut entries = Vec::new();
         for f in chosen {
@@ -363,8 +506,21 @@ impl Store {
                 size: f.size,
             });
         }
-        self.commit(&Manifest {
-            schema: 2,
+        let old = installed.as_ref().and_then(|m| m.voices.clone());
+        let voices = match plan {
+            Some(plan) => Some(self.fetch_voices(hub, plan, old.as_ref(), progress).await?),
+            // the installed ones stay
+            None => match old.clone().filter(|_| family.voices) {
+                Some(v) => Some(self.keep_voices(hub, v, taken, progress).await),
+                None => None,
+            },
+        };
+        let model = self.commit(&Manifest {
+            schema: if voices.is_some() {
+                SCHEMA_VOICES
+            } else {
+                SCHEMA_BUNDLE
+            },
             name: format!("{of}:{BUNDLE_TAG}"),
             source: Source::Hf {
                 repo: r.repo.clone(),
@@ -376,8 +532,11 @@ impl Store {
             params: Default::default(),
             vision: None,
             format: Format::Safetensors,
-            architecture: Some(architecture),
-        })
+            architecture: Some(family.model_type.into()),
+            voices,
+        })?;
+        self.drop_voices(old.as_ref(), &model.manifest);
+        Ok(model)
     }
 
     /// [`Store::add`] of a folder: the same files a pull takes. `r` is
@@ -400,7 +559,7 @@ impl Store {
             )));
         }
         let config = read_small(&dir.join(CONFIG))?;
-        let architecture = architecture(&config, &of)?;
+        let family = architecture(&config, &of)?;
         let mut names = Vec::new();
         let mut index = None;
         if is_file(WEIGHTS) {
@@ -420,10 +579,21 @@ impl Store {
                 "{of}: neither {WEIGHTS} nor {INDEX} is there"
             )));
         }
-        if !is_file(TOKENIZER) {
-            return Err(no_tokenizer(&of));
+        family.check_required(&of, is_file)?;
+        let listed: Vec<String> = std::fs::read_dir(dir.join(VOICES_DIR))
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .map(|n| format!("{VOICES_DIR}/{n}"))
+            .filter(|p| is_file(p))
+            .collect();
+        family.add_files(&mut names, is_file, listed.iter().map(String::as_str));
+        for n in names.iter().filter(|n| is_voice(n)) {
+            let len = std::fs::metadata(dir.join(n))?.len();
+            if len > MAX_VOICE {
+                return Err(too_large_voice(&of, n, len));
+            }
         }
-        names.extend(sidecars(is_file).map(String::from));
         for n in names.iter().filter(|n| SIDECARS.contains(&n.as_str())) {
             let len = std::fs::metadata(dir.join(n))?.len();
             if len > MAX_SMALL {
@@ -464,7 +634,7 @@ impl Store {
                 files.push(entry);
             }
             self.commit(&Manifest {
-                schema: 2,
+                schema: SCHEMA_BUNDLE,
                 name: r.to_string(),
                 source: Source::Local {
                     name: r.name.clone(),
@@ -476,7 +646,8 @@ impl Store {
                 params: Default::default(),
                 vision: None,
                 format: Format::Safetensors,
-                architecture: Some(architecture.clone()),
+                architecture: Some(family.model_type.into()),
+                voices: None,
             })
         }
         .await;
@@ -516,6 +687,32 @@ fn read_small(path: &Path) -> Result<Vec<u8>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_architecture_has_its_family() {
+        let families: Vec<&str> = FAMILIES.iter().map(|f| f.model_type).collect();
+        assert_eq!(families, BUNDLE_ARCHITECTURES);
+    }
+
+    #[test]
+    fn only_one_folder_of_plain_names() {
+        assert_eq!(voice_name("voices/Zoë 2.safetensors"), Some("Zoë 2"));
+        for bad in [
+            "voices/../x.safetensors",
+            "voices/a/x.safetensors",
+            "voices//x.safetensors",
+            "voices/.x.safetensors",
+            "voices/a\\x.safetensors",
+            "voices/x.bin",
+            "other/x.safetensors",
+            "x.safetensors",
+            "/voices/x.safetensors",
+        ] {
+            assert_eq!(voice_name(bad), None, "{bad:?}");
+        }
+        assert!(!url_safe("voices/a?b.safetensors"));
+        assert!(!url_safe("../a.safetensors"));
+    }
 
     #[test]
     fn only_plain_shard_names() {
