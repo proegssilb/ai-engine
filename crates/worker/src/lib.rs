@@ -471,8 +471,9 @@ impl Loaded {
         match &self.kind {
             Kind::Llm(llm) => Ok(llm),
             Kind::Speech(s) => Err(Status::invalid_argument(format!(
-                "{} is a speech-to-text model: it only transcribes audio",
-                s.name
+                "{} is a {} model: it doesn't generate or embed text",
+                s.name,
+                s.bundle().task()
             ))),
         }
     }
@@ -853,7 +854,7 @@ pub struct DryRun {
 /// [`DryRun`] for the engine the config asks for.
 pub fn dry_run(cfg: &Config) -> Result<DryRun, String> {
     match cfg.bundle {
-        Some(Bundle::Whisper) => speech::dry_run(cfg),
+        Some(bundle) => speech::dry_run(cfg, bundle),
         None => match cfg.backend() {
             aie_plan::Backend::Llama => dry_run_llama(cfg),
             aie_plan::Backend::Candle => candle_backend::dry_run_candle(cfg),
@@ -895,7 +896,7 @@ fn dry_run_llama(cfg: &Config) -> Result<DryRun, String> {
 /// serving.
 fn load(cfg: &Config) -> Result<Loaded, String> {
     match cfg.bundle {
-        Some(bundle @ Bundle::Whisper) => speech::load(cfg, bundle),
+        Some(bundle) => speech::load(cfg, bundle),
         None => match cfg.backend() {
             aie_plan::Backend::Llama => load_llama(cfg),
             aie_plan::Backend::Candle => candle_backend::load_candle(cfg),
@@ -1294,7 +1295,7 @@ impl Worker for Service {
         let llm = match &self.0.kind {
             Kind::Llm(llm) => Some(llm),
             Kind::Speech(s) => {
-                st.vision_unavailable = "speech-to-text models don't take pictures".into();
+                st.vision_unavailable = "speech models don't take pictures".into();
                 taking_turns(&mut st, s.turn.available_permits() == 0);
                 None
             }
@@ -1402,6 +1403,15 @@ impl Worker for Service {
         r: Request<pb::EmbedRequest>,
     ) -> Result<Response<Self::EmbedStream>, Status> {
         embed::embed(&self.0, r.into_inner()).await
+    }
+
+    type SpeakStream = speech::SpeakEvents;
+
+    async fn speak(
+        &self,
+        r: Request<pb::SpeakRequest>,
+    ) -> Result<Response<Self::SpeakStream>, Status> {
+        speech::speak(&self.0, r.into_inner()).await
     }
 
     type TranscribeStream = speech::Events;

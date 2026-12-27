@@ -1,0 +1,86 @@
+{
+ "model_type": "gradium_phonon_tts",
+ "architectures": [
+  "GradiumPhononTTSForConditionalGeneration"
+ ],
+ "flow_lm": {
+  "d_model": 16,
+  "num_heads": 2,
+  "num_layers": 2,
+  "dim_feedforward": 32,
+  "max_period": 10000.0,
+  "n_bins": 318,
+  "lut_dim": 16,
+  "flow_dim": 16,
+  "flow_depth": 2,
+  "ldim": 4,
+  "gelu": "erf",
+  "time_rms_norm": "rms"
+ },
+ "mimi": {
+  "channels": 1,
+  "sample_rate": 24000,
+  "frame_rate": 12.5,
+  "dimension": 16,
+  "quantizer_dimension": 4,
+  "quantizer_output_dimension": 16,
+  "n_filters": 2,
+  "n_residual_layers": 1,
+  "ratios": [
+   6,
+   5,
+   4
+  ],
+  "kernel_size": 7,
+  "last_kernel_size": 3,
+  "residual_kernel_size": 3,
+  "dilation_base": 2,
+  "compress": 2,
+  "transformer_d_model": 16,
+  "transformer_num_heads": 2,
+  "transformer_num_layers": 2,
+  "transformer_layer_scale": 0.01,
+  "transformer_context": 20,
+  "transformer_max_period": 10000.0,
+  "transformer_dim_feedforward": 32,
+  "gelu": "erf"
+ },
+ "lsd_decode_steps": 1,
+ "eos_threshold": -0.10987588763237,
+ "temp": 0.7,
+ "conditioners": [
+  {
+   "type": "lut",
+   "name": "num_speakers",
+   "lut": {
+    "n_bins": 31,
+    "dim": 4,
+    "tokenizer": "noop",
+    "possible_values": [
+     "0",
+     "1",
+     "2"
+    ]
+   }
+  },
+  {
+   "type": "continuous",
+   "name": "duration_delta",
+   "continuous": {
+    "dim": 8,
+    "scale_factor": 1000.0,
+    "max_period": 10000.0
+   }
+  }
+ ],
+ "fuser": {
+  "sum": [
+   "num_speakers",
+   "duration_delta"
+  ],
+  "prepend": [
+   "transcript_in_segment",
+   "speaker_wavs"
+  ]
+ }
+}

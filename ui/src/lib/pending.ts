@@ -54,7 +54,7 @@ export interface EditState {
   /** carried over from the saved intent */
   copies?: Copies
   backend?: Backend
-  /** a speech-to-text model: only `layerPct` places it, whole */
+  /** a speech model: only `layerPct` places it, whole */
   speech?: boolean
 }
 

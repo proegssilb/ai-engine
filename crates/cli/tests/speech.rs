@@ -7,19 +7,11 @@
 
 use reqwest::multipart::{Form, Part};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::time::Instant;
 
-struct Daemon(Child, PathBuf);
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = aie_sys::terminate(self.0.id());
-        let _ = self.0.wait();
-        let _ = std::fs::remove_dir_all(&self.1);
-    }
-}
+mod common;
+use common::{Server, intent, parsed, refused};
 
 const MODEL: &str = "local/tiny-whisper:latest";
 
@@ -53,16 +45,13 @@ fn silence(seconds: u32) -> Vec<u8> {
     out
 }
 
-struct Server {
-    c: reqwest::Client,
-    base: String,
+trait Audio {
+    fn form(audio: &[u8], fields: &[(&str, &str)]) -> Form;
+    async fn audio(&self, route: &str, form: Form) -> (u16, String, String);
+    async fn transcribe(&self, audio: &[u8], fields: &[(&str, &str)]) -> (u16, String);
 }
 
-impl Server {
-    fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.base)
-    }
-
+impl Audio for Server {
     fn form(audio: &[u8], fields: &[(&str, &str)]) -> Form {
         let mut form = Form::new().part("file", Part::bytes(audio.to_vec()).file_name("audio.wav"));
         for (k, v) in fields {
@@ -94,46 +83,6 @@ impl Server {
             .await;
         (code, body)
     }
-
-    async fn post(&self, path: &str, body: Value) -> (u16, Value) {
-        let r = self
-            .c
-            .post(self.url(path))
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        let code = r.status().as_u16();
-        (code, r.json().await.unwrap_or(Value::Null))
-    }
-
-    async fn get(&self, path: &str) -> Value {
-        let r = self.c.get(self.url(path)).send().await.unwrap();
-        assert_eq!(r.status().as_u16(), 200, "{path}");
-        r.json().await.unwrap()
-    }
-
-    async fn loaded(&self) -> usize {
-        self.get("/api/ps").await["models"]
-            .as_array()
-            .unwrap()
-            .len()
-    }
-}
-
-fn parsed(body: &str) -> Value {
-    serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {body}"))
-}
-
-/// A refusal in OpenAI's shape, naming `param`.
-#[track_caller]
-fn refused(got: (u16, String), code: u16, param: &str) -> String {
-    assert_eq!(got.0, code, "{}", got.1);
-    let e = &parsed(&got.1)["error"];
-    let keys: Vec<&str> = e.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, ["message", "type", "param", "code"], "{e}");
-    assert_eq!(e["param"], param, "{e}");
-    e["message"].as_str().unwrap().to_string()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -155,40 +104,8 @@ async fn serve_speech_to_text() {
     ] {
         std::fs::copy(goldens.join(f), folder.join(f)).unwrap();
     }
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .unwrap()
-        .port();
-    let s = Server {
-        c: reqwest::Client::builder().no_proxy().build().unwrap(),
-        base: format!("http://127.0.0.1:{port}"),
-    };
-    let child = Command::new(env!("CARGO_BIN_EXE_ai-engine"))
-        .arg("serve")
-        .env("AIE_HOME", &home)
-        .env("AIE_HOST", format!("127.0.0.1:{port}"))
-        .env_remove("AIE_API_KEY")
-        .env_remove("AIE_MANAGEMENT_HOST")
-        .spawn()
-        .unwrap();
-    let _d = Daemon(child, home.clone());
-    for _ in 0..100 {
-        if s.c.get(&s.base).send().await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let cli = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_ai-engine"))
-            .args(args)
-            .env("AIE_HOST", format!("127.0.0.1:{port}"))
-            .env_remove("AIE_API_KEY")
-            .env_remove("AIE_MANAGEMENT_HOST")
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
-        (out.status.success(), text.into_owned())
-    };
+    let (s, _d) = Server::start(&home).await;
+    let cli = |args: &[&str]| s.cli(args);
     let (ok, out) = cli(&["add", folder.to_str().unwrap(), "--name", "tiny-whisper"]);
     assert!(ok, "{out}");
 
@@ -575,15 +492,6 @@ async fn load_and_unload(s: &Server) {
     assert!(m["memory"][0]["model"].as_u64().unwrap() > 0, "{m}");
 }
 
-/// The intent that puts every part of the model on `tier`.
-fn intent(tier: Value, backend: &str) -> Value {
-    json!({
-        "n_ctx": 0, "layers": [{ "tier": tier, "amount": "Rest" }], "subsystems": {},
-        "embeddings": null, "output": null, "expert_cache_bytes": 0, "allow_repack": false,
-        "backend": backend,
-    })
-}
-
 async fn placement(s: &Server, cli: &dyn Fn(&[&str]) -> (bool, String)) {
     let url = format!("/api/aie/placement?model={MODEL}");
     let v = s.get(&url).await;
@@ -595,44 +503,7 @@ async fn placement(s: &Server, cli: &dyn Fn(&[&str]) -> (bool, String)) {
         "{v}"
     );
 
-    let mut split = intent(json!("Ram"), "candle");
-    split["output"] = json!("Disk");
-    let gpu = intent(json!({ "Gpu": 0 }), "candle");
-    let cases = [
-        (split, "split"),
-        (intent(json!("Disk"), "candle"), "disk"),
-        (intent(json!("Ram"), "llama"), "candle"),
-        // this build has no CUDA
-        (gpu, "CUDA"),
-    ];
-    for (bad, want) in cases {
-        // a build with CUDA would take the last one
-        if want == "CUDA" && cfg!(feature = "cuda") {
-            continue;
-        }
-        let edits = json!({ "edits": [{ "model": MODEL, "intent": bad }] });
-        for path in ["/api/aie/placement/check", "/api/aie/placement/apply"] {
-            let (code, v) = s.post(path, edits.clone()).await;
-            assert_eq!(code, 200, "{v}");
-            let check = if v["check"].is_null() {
-                &v
-            } else {
-                &v["check"]
-            };
-            assert_eq!(check["fits"], false, "{v}");
-            let why = check["models"][MODEL]["error"].as_str().unwrap();
-            assert!(why.contains(want), "{want}: {why}");
-        }
-        let r =
-            s.c.put(s.url("/api/aie/placement"))
-                .json(&json!({ "model": MODEL, "intent": bad }))
-                .send()
-                .await
-                .unwrap();
-        assert_eq!(r.status().as_u16(), 400);
-        assert!(r.text().await.unwrap().contains(want));
-    }
-    assert_eq!(s.get(&url).await["intent"], Value::Null);
+    s.refused_placements(MODEL).await;
 
     let edits = json!({ "edits": [{ "model": MODEL, "intent": intent(json!("Ram"), "candle") }] });
     let (code, v) = s.post("/api/aie/placement/apply", edits).await;

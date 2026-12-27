@@ -1,3 +1,5 @@
+//! Speech: text to speech in [`phonon`](Speaker), and speech to text.
+//!
 //! Speech to text: Whisper from a Hugging Face model directory
 //! (`config.json`, `generation_config.json`, `tokenizer.json`, safetensors),
 //! on candle. The behaviour follows openai-whisper's `transcribe`: 30-second
@@ -27,6 +29,7 @@ mod error;
 mod languages;
 mod mel;
 mod model;
+mod phonon;
 mod timing;
 mod tokenizer;
 mod transcribe;
@@ -40,6 +43,10 @@ pub use candle_core::Device;
 pub use engine::{Memory, Transcriber};
 pub use error::{Error, Result};
 pub use languages::{LANGUAGES, language_code, language_name};
+pub use phonon::{
+    DEFAULT_VOICE, MAX_AUDIO_SECONDS, MAX_INPUT_CHARS, SpeakOptions, SpeakTimings, Speaker, Spoken,
+    find_voice, unknown_voice, voice_names,
+};
 pub use weights::{Info, info};
 
 /// What to do with the speech.

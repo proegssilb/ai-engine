@@ -12,7 +12,8 @@ const BETA: f64 = 8.0;
 /// Common pairs of rates need far fewer and are exact.
 const MAX_PHASES: u64 = 1024;
 
-pub(crate) struct Resampler {
+/// Mono samples from one rate to another, a piece at a time.
+pub struct Resampler {
     from: u64,
     to: u64,
     phases: u64,
@@ -30,7 +31,9 @@ pub(crate) struct Resampler {
 }
 
 impl Resampler {
-    pub(crate) fn new(from: u32, to: u32) -> Self {
+    /// Rates are in samples a second, above 0. Equal rates pass the samples
+    /// through.
+    pub fn new(from: u32, to: u32) -> Self {
         let (from, to) = (u64::from(from), u64::from(to));
         let mut this = Self {
             from,
@@ -71,7 +74,8 @@ impl Resampler {
         this
     }
 
-    pub(crate) fn push(&mut self, input: &[f32], output: &mut Vec<f32>) {
+    /// Take more input, and append the output it completes.
+    pub fn push(&mut self, input: &[f32], output: &mut Vec<f32>) {
         self.read += input.len() as u64;
         if self.from == self.to {
             output.extend_from_slice(input);
@@ -82,7 +86,7 @@ impl Resampler {
     }
 
     /// Make the output still owed, taking silence to follow the input.
-    pub(crate) fn finish(mut self, output: &mut Vec<f32>) {
+    pub fn finish(mut self, output: &mut Vec<f32>) {
         if self.from == self.to {
             return;
         }
