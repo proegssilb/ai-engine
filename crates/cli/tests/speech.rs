@@ -547,6 +547,10 @@ async fn load_and_unload(s: &Server) {
     let m = &ps["models"][0];
     assert!(m["size"].as_u64().unwrap() > 0, "{ps}");
     assert_eq!(m["size_vram"], 0);
+    // what its process holds in RAM, with its weights named
+    assert_eq!(m["size"], m["usage"]["ram"], "{ps}");
+    assert_eq!(m["usage"]["host"]["source"], "measured", "{ps}");
+    assert!(m["usage"]["host"]["weights"].as_u64() > Some(0), "{ps}");
     assert_eq!(m["details"]["family"], "whisper");
     let (code, v) = s
         .post("/api/generate", json!({ "model": MODEL, "keep_alive": 0 }))

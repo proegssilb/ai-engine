@@ -312,6 +312,16 @@ async fn serve_load_chat_place() {
         .await
         .unwrap();
     assert_eq!(ps["models"][0]["queued"], 0, "{ps}");
+    // memory is what the process holds, not the size of the weights
+    let m = &ps["models"][0];
+    let (gpu, ram) = (&m["usage"]["gpu"], &m["usage"]["ram"]);
+    assert!(ram.as_u64() > Some(0), "{ps}");
+    assert_eq!(
+        m["size"].as_u64(),
+        gpu.as_u64().zip(ram.as_u64()).map(|(g, r)| g + r),
+        "{ps}"
+    );
+    assert_eq!(m["usage"]["host"]["source"], "measured", "{ps}");
 
     // placement: auto, verified
     let p: Value = c

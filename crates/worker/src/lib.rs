@@ -160,6 +160,23 @@ impl Config {
     }
 }
 
+/// Bytes of weights the load check found in llama.cpp's own host buffers
+/// (`CPU`, `CPU_REPACK`, `CUDA_Host`): process memory. Not counted: the RAM
+/// tier (measured by its pages) and the mapped file (the check gives those as
+/// tiers), and what it saw only through copies or not at all, which it can't
+/// place.
+fn host_weight_bytes(report: &verify::Report, parts: &[aie_anatomy::Part]) -> u64 {
+    let in_host_buffer = |name: &str| {
+        matches!(report.weights.get(name), Some(verify::Where::Buffer(b))
+            if (b.starts_with("CPU") || b.ends_with("_Host")) && b != "CPU_Mapped")
+    };
+    parts
+        .iter()
+        .filter(|p| in_host_buffer(&p.name))
+        .map(|p| p.bytes)
+        .sum()
+}
+
 /// What `ai-engine probe` prints: the devices as llama.cpp sees them, host RAM
 /// and its NUMA nodes. Runs in a short-lived process so the daemon never
 /// initialises CUDA.
@@ -1040,6 +1057,8 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
         .iter()
         .find(|r| r.kind == "host")
         .map(|r| numa::HostAlloc {
+            // not the row's `model`: that counts mapped files too
+            weights: host_weight_bytes(&report, &anatomy.parts),
             kv_cache: r.context,
             compute: r.compute,
         })
@@ -1069,6 +1088,8 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
         memory_json,
         plan_measured,
         unmeasured,
+        // the daemon reads the host parts of a copy's usage from here
+        host_json: serde_json::to_string(&hr).unwrap_or_default(),
         ..Default::default()
     };
     Ok(Loaded {
@@ -2155,6 +2176,35 @@ fn reuses_cache(owner: Option<u64>, key: Option<u64>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn host_buffer_weights_are_those_in_process_memory() {
+        use aie_llama::verify::{Report, Where};
+        let found = [
+            Where::Buffer("CPU".into()),
+            Where::Buffer("CPU_REPACK".into()),
+            Where::Buffer("CUDA_Host".into()),
+            Where::Buffer("CPU_Mapped".into()),
+            Where::Tier(Tier::Ram),
+            Where::Tier(Tier::Disk),
+            Where::Tier(Tier::Gpu(0)),
+            Where::HostViaCopy,
+        ];
+        let part = |i: usize| aie_anatomy::Part {
+            name: format!("t{i}"),
+            subsystem: aie_anatomy::Subsystem::Other,
+            layer: None,
+            ty: aie_gguf::GgmlType::F32,
+            bytes: 1 << i,
+        };
+        // one more part than found: a tensor the check never saw
+        let parts: Vec<_> = (0..=found.len()).map(part).collect();
+        let report = Report {
+            weights: parts.iter().map(|p| p.name.clone()).zip(found).collect(),
+            ..Default::default()
+        };
+        assert_eq!(host_weight_bytes(&report, &parts), 1 + 2 + 4);
+    }
+
     #[test]
     fn a_thinking_budget_leaves_room_to_close() {
         assert_eq!(within(1024, 4096, 24), 1024);

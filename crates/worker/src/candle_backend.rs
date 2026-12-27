@@ -401,6 +401,9 @@ fn memory_rows(
                 context: kv.get(&place).copied().unwrap_or(0)
                     + recurrent.get(&place).copied().unwrap_or(0),
                 compute,
+                context_estimated: false,
+                // temporaries come and go: never a measurement on a GPU
+                compute_estimated: matches!(place, Place::Cuda(_)),
             }
         })
         .collect()
@@ -542,13 +545,13 @@ fn load_vision(
     gpu: Option<usize>,
     rows: &mut [aie_llama::fit::Measured],
     warnings: &mut Vec<String>,
-) -> crate::images::Images {
+) -> (crate::images::Images, u64) {
     use crate::images::Images;
     if let Some(why) = no_vision(cfg, batched) {
-        return Images::unavailable(why);
+        return (Images::unavailable(why), 0);
     }
     let Some(path) = &cfg.candle.vision else {
-        return Images::unavailable("this model has no vision file");
+        return (Images::unavailable("this model has no vision file"), 0);
     };
     let loaded = (|| {
         if model.image_width().is_none() {
@@ -589,13 +592,15 @@ fn load_vision(
                 vision.host_bytes(),
                 vision.scratch_bytes(),
             );
-            Images::new(std::sync::Arc::new(vision), placeholder)
+            let bytes = vision.host_bytes();
+            let images = Images::new(std::sync::Arc::new(vision), placeholder);
+            (images, bytes)
         }
         Err(e) => {
             let why = format!("this model's vision file didn't load: {e}");
             eprintln!("warning: {why}; serving text only");
             warnings.push(format!("{why}; serving text only"));
-            Images::unavailable(why)
+            (Images::unavailable(why), 0)
         }
     }
 }
@@ -772,10 +777,17 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
         disk_scratch,
         aie_candle::gpu::mem_info,
     );
+    // these make their KV pool when a request needs it, not at load
+    if embeds || !batched {
+        for r in &mut rows {
+            r.context_estimated = r.kind == "device";
+        }
+    }
     let chat = ChatMeta::read(header);
     let mut warnings = p.warnings.clone();
-    let images = if embeds {
-        crate::images::Images::unavailable("embedding models don't take pictures")
+    let (images, vision_bytes) = if embeds {
+        let why = "embedding models don't take pictures";
+        (crate::images::Images::unavailable(why), 0)
     } else {
         load_vision(
             cfg,
@@ -787,10 +799,16 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
             &mut warnings,
         )
     };
-    let kv_on_host = rows
-        .iter()
-        .find(|r| r.kind == "host")
-        .map_or(0, |r| r.context);
+    let host_row = rows.iter().find(|r| r.kind == "host");
+    let host_alloc = numa::HostAlloc {
+        // the vision tower's weights are under the row's `compute`, for the
+        // placement check; here they are weights
+        weights: host_row.map_or(0, |r| r.model) + vision_bytes,
+        kv_cache: host_row.map_or(0, |r| r.context),
+        // the buffers that read experts from disk and the expert cache,
+        // as the dry run counts them
+        compute: disk_scratch,
+    };
     let memory_json = serde_json::to_string(&rows).map_err(|e| e.to_string())?;
     let plan_json = serde_json::to_string(&p.plan).map_err(|e| e.to_string())?;
     // what the engine did, in the shape of llama.cpp's placement report: it
@@ -824,6 +842,15 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
         // the engine placed each tensor as the plan says, by construction
         plan_measured: true,
         embeds,
+        // the daemon reads the host parts of a copy's usage from here
+        host_json: serde_json::to_string(&numa::report(
+            &topo,
+            &host,
+            threads as i32,
+            &p.shards.iter().map(|s| s.path.clone()).collect::<Vec<_>>(),
+            host_alloc,
+        ))
+        .unwrap_or_default(),
         ..Default::default()
     };
     Ok(Loaded {
@@ -846,12 +873,7 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
         host,
         topo,
         threads: threads as i32,
-        host_alloc: numa::HostAlloc {
-            kv_cache: kv_on_host,
-            // the buffers that read experts from disk and the expert cache,
-            // as the dry run counts them
-            compute: disk_scratch,
-        },
+        host_alloc,
     })
 }
 

@@ -43,8 +43,20 @@ stage of [docs/vision.md](docs/vision.md)).
 
 - Qwen 4 on the candle backend announces all the n-gram rows of a prompt step
   to the kernel before it reads the first, so the disk fetches them together.
-  It used to wait for each one, which more than halved the reading speed of
+  It used to wait for each one, which nearly halved the reading speed of
   a prompt whose text it hadn't seen.
+- `/api/ps` `size` is now all the memory a model copy holds, GPU and RAM;
+  `size - size_vram` is its RAM share. It used to be the size of the weights,
+  which is now `size_weights`. `size_vram` is the GPU memory of the worker
+  process as nvidia-smi counts it (context and scratch included), not only
+  the weights on GPUs. Without NVML, or when NVML doesn't list the process
+  (as inside some containers), it is estimated, and `usage.source` says so.
+  `ai-engine ps` shows SIZE, GPU and RAM, with `~` on estimates.
+- `/api/ps` and `/api/aie/machine` models have a `usage` object: GPU and RAM
+  per part. The machine view's GPUs have `used`, `used_by_models`,
+  `used_by_others` and `source`, with NVML's totals; `ram` has
+  `used_by_models`. In the RAM history, a model's `ours` is now all of its
+  process's own memory, with a new `other` part.
 - On a machine with several CPU sockets, a candle model with nothing on a GPU
   now runs on the socket with the most free memory instead of the one next to
   GPU 0. So does any model whose GPU's socket the kernel doesn't know, which
