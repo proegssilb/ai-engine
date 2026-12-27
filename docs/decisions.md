@@ -14,6 +14,8 @@ FFI" part of D3 and the timing in D5.
 The kernel library changes from ggml (through llama.cpp's C API) to candle;
 the boundary from D4 stays: own the loader and the memory manager, borrow the
 compute kernels. llama.cpp stays the default until the last phase.
+(Changed for 0.2.0: candle is the default for chat models it supports,
+llama.cpp for the rest.)
 
 **Why:** the llama.cpp boundary is most of the workspace's `unsafe` code,
 which the project can't review well; every placement leak we found was in

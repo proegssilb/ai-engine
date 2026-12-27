@@ -235,7 +235,8 @@ split mode is experimental and doesn't combine with its auto-fit.
 ## Migration phases
 
 Each phase leaves the app working and shippable. llama.cpp stays the default
-until phase 5.
+until phase 5. (Changed for 0.2.0: candle is now the default for the chat
+models it supports, and llama.cpp runs the rest.)
 
 **Phase 0: a real backend seam.** *Done.* The worker used to call
 `aie_llama` directly. Now:

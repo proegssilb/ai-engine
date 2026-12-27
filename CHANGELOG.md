@@ -53,6 +53,27 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Changed
 
+- **A chat model now runs on the candle backend by default wherever candle
+  supports it**, on llama.cpp otherwise. This also moves placements saved by
+  0.1.0, which name no engine. The worker decides before each load: candle
+  takes a model whose files it computes in full (a tensor it would leave out,
+  or a type a GPU can't take, means llama.cpp), then a saved placement if it
+  can run it in the free memory, or else a layout of its own. llama.cpp keeps
+  its automatic fit for the rest, and saved placements that set
+  `expert_cache_bytes`. `ps`, `ai-engine ps` and `place`, the placement API
+  and the web UI say which engine runs a model and why.
+  **To pin llama.cpp**, save a placement with `"backend": "llama"` (the web
+  UI's placement editor has an Engine selector). `"backend": "candle"` pins
+  candle, and now logs a warning where the model wouldn't get it by itself.
+- **candle's KV pool shrinks before a model leaves a GPU.** It holds 4, then
+  2, then 1 context (`n_ctx`), before the model is split over more GPUs or
+  moved to RAM. `max_batch` doesn't change: requests share the pool and wait
+  for room, and each reserves its prompt plus `max_tokens` (the whole context
+  when `max_tokens` isn't set), so with a pool of one context such requests
+  run one at a time. Setting `max_batch` or `kv_tokens` (config or
+  environment) fixes the pool: it is never shrunk.
+- The owned GPU decode path is on by default; `AIE_OWNED_DECODE=0` turns it
+  off.
 - `/api/ps` `size` is now all the memory a model copy holds, GPU and RAM;
   `size - size_vram` is its RAM share. It used to be the size of the weights,
   which is now `size_weights`. `size_vram` is the GPU memory of the worker

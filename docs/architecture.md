@@ -42,7 +42,7 @@ buffer-type code takes down one model, not the control plane (D3).
 | **Hardware inventory** | GPUs (memory, PCIe link), RAM per NUMA node, disks; refreshed live for the UI | NVML or ggml device API; sysfs for NUMA |
 | **Anatomy parser** | Reads GGUF metadata and tensor names; groups tensors into subsystems with sizes; per architecture family | Tensor names already map to subsystems (D2) |
 | **Memory estimator** | Weights per subsystem + KV cache + scratch (compute buffers, op-offload scratch on GPU 0) + expert cache | Cross-check with llama.cpp's own dry run if available |
-| **Placement planner** | Turns intent (sizes per tier) into a concrete plan. Auto-place in the MVP is llama.cpp's own fit (`common_fit_params`), whose output (tensor split + overrides) is already a plan in our format | The fit is in llama.cpp's C++ `common` library, not the C API: call the `llama-fit-params` tool or a few-line C wrapper |
+| **Placement planner** | Turns intent (sizes per tier) into a concrete plan. Auto-place on llama.cpp is its own fit (`common_fit_params`; candle's is `aie_plan::auto`), whose output (tensor split + overrides) is already a plan in our format | The fit is in llama.cpp's C++ `common` library, not the C API: call the `llama-fit-params` tool or a few-line C wrapper |
 | **State store** | Settings and saved placements as files users can edit; model index (and later metrics) in SQLite | Behind one storage interface, so SQLite can be swapped for e.g. PostgreSQL |
 
 ### Worker (one per loaded model)
@@ -189,9 +189,18 @@ Where the first implementation refined the design above:
   refuses the plan if a device would overflow. The measured per-device
   breakdown is in the worker's status. llama.cpp's fit and dry run swap the
   global logger, so the shim's two calls are serialised per process.
+- **Which engine** (`backend` in the intent; absent is automatic) is decided
+  once per load by the worker, the only process with CUDA, in
+  `crates/worker/src/engine.rs`, for the load and the dry run alike. A chat
+  model goes to candle when its headers say candle computes all of it
+  (`aie_candle::support`) and either the saved placement fits or
+  `aie_plan::auto::candle_layout` finds one; llama.cpp is asked nothing about
+  such a model. Otherwise llama.cpp loads it, and the status says why. The
+  layout shrinks candle's KV pool (4, 2, 1 contexts) before moving any of the
+  model off a GPU, unless the user set `max_batch` or `kv_tokens`.
 - **Embedding models** (a pooling type in the GGUF header) always load on
   candle: the daemon, which reads the header and caches the answer, sets the
-  placement's backend. The worker then serves `Embed` (one raw vector per
+  placement's backend if it asks for llama.cpp. The worker then serves `Embed` (one raw vector per
   input, streamed in order) instead of `Generate`; the daemon normalizes.
 - **A model is a GGUF file or a bundle** (a safetensors folder: `config.json`,
   tokenizer and weights), installed by pulling its repo or with `add DIR`.
@@ -267,9 +276,9 @@ an error in the API's own shape. The daemon reports a worker that exited by
 itself on its stderr, and keeps the last 3 logs of each worker
 (`logs/<model>.log.1` to `.3`).
 
-## The owned GPU decode path (spike)
+## The owned GPU decode path
 
-`AIE_OWNED_DECODE=1` runs the decode step of a Qwen 3 MoE model on one GPU
+Unless `AIE_OWNED_DECODE=0`, the engine runs the decode step of a Qwen 3 MoE model on one GPU
 (batch of one sequence, every layer and expert resident) as a fixed list of
 launches into buffers allocated once, recorded into a CUDA graph and replayed
 per token (`crates/candle/src/owned.rs`, launches in `aie_kernels::owned`).
