@@ -752,15 +752,27 @@ async fn list(host: &str) -> Result<(), String> {
 async fn ps(host: &str) -> Result<(), String> {
     let v = call(host, reqwest::Method::GET, "/api/ps", None).await?;
     println!(
-        "{:<55} {:>10} {:>10} {:>7} {:>6}  UNTIL",
-        "NAME", "SIZE", "ON GPU", "CONTEXT", "QUEUED"
+        "{:<55} {:>10} {:>10} {:>10} {:>7} {:>6}  UNTIL",
+        "NAME", "SIZE", "GPU", "RAM", "CONTEXT", "QUEUED"
     );
     for m in v["models"].as_array().into_iter().flatten() {
+        // `~`: not all of it could be measured
+        let mark = if m["usage"]["source"] == "estimated" {
+            "~"
+        } else {
+            ""
+        };
+        let size = |v: &Value| {
+            v.as_u64()
+                .map_or("-".to_string(), |b| format!("{mark}{}", human(b)))
+        };
         println!(
-            "{:<55} {:>10} {:>10} {:>7} {:>6}  {}",
+            "{:<55} {:>10} {:>10} {:>10} {:>7} {:>6}  {}",
             m["name"].as_str().unwrap_or(""),
-            human(m["size"].as_u64().unwrap_or(0)),
-            human(m["size_vram"].as_u64().unwrap_or(0)),
+            size(&m["size"]),
+            size(&m["size_vram"]),
+            // a daemon from before `usage` doesn't say
+            size(&m["usage"]["ram"]),
             m["context_length"].as_u64().unwrap_or(0),
             m["queued"].as_u64().unwrap_or(0),
             m["expires_at"].as_str().unwrap_or("")

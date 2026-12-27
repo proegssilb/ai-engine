@@ -65,6 +65,38 @@ async fn loaded(c: &reqwest::Client, base: &str) -> usize {
     ps["models"].as_array().unwrap().len()
 }
 
+/// A model loaded in RAM: /api/ps and the machine view report what its
+/// process holds, not the size of its weights.
+async fn memory_is_measured(c: &reqwest::Client, base: &str) {
+    let get = |path: &str| {
+        let r = c.get(format!("{base}{path}")).send();
+        async { r.await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let ps = get("/api/ps").await;
+    let m = &ps["models"][0];
+    let u = &m["usage"];
+    let n = |v: &Value| v.as_u64().unwrap_or_else(|| panic!("{ps}"));
+    assert_eq!(n(&m["size"]), n(&u["gpu"]) + n(&u["ram"]), "{ps}");
+    assert_eq!(n(&m["size_vram"]), n(&u["gpu"]), "{ps}");
+    assert!(n(&u["ram"]) > 0 && n(&m["size_weights"]) > 0, "{ps}");
+    let h = &u["host"];
+    assert_eq!(h["source"], "measured", "{ps}");
+    assert_eq!(n(&h["bytes"]), n(&u["ram"]), "{ps}");
+    let parts = ["weights", "context", "compute", "other"];
+    assert_eq!(
+        parts.map(|k| n(&h[k])).iter().sum::<u64>(),
+        n(&u["ram"]),
+        "{ps}"
+    );
+    assert!(n(&h["weights"]) > 0, "{ps}");
+
+    let v = get("/api/aie/machine").await;
+    let held = v["models"][0]["usage"]["ram"].as_u64();
+    assert!(held > Some(0), "{v}");
+    assert_eq!(v["ram"]["used_by_models"].as_u64(), held, "{v}");
+    assert_eq!(v["ram"]["source"], "measured", "{v}");
+}
+
 fn floats(v: &Value) -> Vec<f64> {
     let a = v.as_array().unwrap_or_else(|| panic!("not a vector: {v}"));
     a.iter().map(|x| x.as_f64().unwrap()).collect()
@@ -130,6 +162,7 @@ async fn serve_embeddings() {
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["embeddings"], json!([]), "{v}");
     assert_eq!(loaded(&c, &base).await, 1);
+    memory_is_measured(&c, &base).await;
 
     // a batch, in order, each the same as on its own; an empty string too
     let inputs = json!(["the capital of fibonacci", "experts keep", ""]);

@@ -89,8 +89,9 @@
         // the check's dry run says what the KV cache and scratch would add up to; when the layers
         // don't move they stay as measured now (the dry run reserves more than is resident yet)
         const layersMoved = Object.keys(changed).some((l) => catalog(l, name).edit === 'layers')
-        let extra: Record<string, number> = layersMoved || e.mode === 'auto' ? {} : curExtra
+        let extra: Record<string, number> | undefined
         if (layersMoved || e.mode === 'auto') {
+          extra = {}
           for (const d of check.result!.devices) {
             const by = d.by_model[name]
             if (!by) continue
@@ -99,23 +100,24 @@
             if (by > w) extra[tier] = by - w
           }
         }
-        out[name] = { planned: srv.planned, extra, hostNode: e.hostNode, changed }
+        out[name] = { planned: srv.planned, extra, copyGpus: e.mode === 'custom' ? e.copies?.gpus : undefined, hostNode: e.hostNode, changed }
         continue
       }
       const cur = currentPlanned(name)
       const labels: PlanLabel[] = Object.entries(p.anatomy.subsystems).map(([label, b]) => ({ label, bytes: b, edit: catalog(label, name).edit, outsideLayers: label === 'other' ? (p.anatomy.other_outside_layers ?? 0) : undefined, current: cur[label] ?? {} }))
-      const extra = curExtra
       const planned = localPlan(labels, e.plain())
       // the KV cache follows the layers: shared out over the tiers the layers go to
       const lay = labels.filter((l) => l.edit === 'layers')
       const layTotal = lay.reduce((sum, l) => sum + l.bytes, 0)
-      const kvTotal = Object.values(extra).reduce((a, b) => a + b, 0)
-      let moved = extra
-      if (e.mode === 'custom' && layTotal > 0 && kvTotal > 0) {
+      // (curExtra is over all copies; a plan is for one)
+      const kvTotal = Object.values(curExtra).reduce((a, b) => a + b, 0) / Math.max(1, machine?.models.filter((m) => m.model === name).length ?? 0)
+      const changed = changedOf(planned, cur)
+      let moved: Record<string, number> | undefined
+      if (lay.some((l) => changed[l.label]) && e.mode === 'custom' && layTotal > 0 && kvTotal > 0) {
         moved = {}
         for (const l of lay) for (const [t, b] of Object.entries(planned[l.label] ?? {})) moved[t] = (moved[t] ?? 0) + Math.round((kvTotal * b) / layTotal)
       }
-      out[name] = { planned, extra: moved, hostNode: e.hostNode, changed: changedOf(planned, cur) }
+      out[name] = { planned, extra: moved, copyGpus: e.mode === 'custom' ? e.copies?.gpus : undefined, hostNode: e.hostNode, changed }
     }
     return out
   })
@@ -159,7 +161,10 @@
               const cur: Record<string, number> = {}
               for (const [box, chips] of Object.entries(baseView?.chips ?? {}))
                 for (const c of chips) if (c.model === n && c.kind !== 'runs') cur[tierOfBox(box)] = (cur[tierOfBox(box)] ?? 0) + c.bytes
-              return { name: n, planned: pp.planned, extra: pp.extra, current: cur }
+              const work: Record<string, number> = {}
+              for (const [box, chips] of Object.entries(baseView?.chips ?? {}))
+                for (const c of chips) if (c.model === n && (c.kind === 'kv' || c.kind === 'scratch')) work[tierOfBox(box)] = (work[tierOfBox(box)] ?? 0) + c.bytes
+              return { name: n, planned: pp.planned, extra: pp.extra ?? work, current: cur }
             }),
           ),
         )

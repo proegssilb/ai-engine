@@ -178,6 +178,8 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
         model: 0,
         context: 0,
         compute: 0,
+        context_estimated: false,
+        compute_estimated: false,
     };
     match tier {
         Tier::Gpu(n) => {
@@ -196,6 +198,9 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
                 model: memory.weights_bytes,
                 context: 0,
                 compute: memory.working_bytes,
+                context_estimated: false,
+                // working memory comes and goes with each request
+                compute_estimated: true,
             });
         }
         Tier::Ram | Tier::Disk => {
@@ -260,6 +265,17 @@ pub(crate) fn load(cfg: &Config, bundle: Bundle) -> Result<Loaded, String> {
         Tier::Gpu(_) => "F16",
         Tier::Ram | Tier::Disk => "F32",
     };
+    // the working memory is a guess, so it isn't named
+    let host_alloc = numa::HostAlloc {
+        weights: p
+            .rows
+            .iter()
+            .filter(|r| r.kind == "host")
+            .map(|r| r.model)
+            .sum(),
+        ..Default::default()
+    };
+    let report = numa::report(&topo, &host, threads as i32, &model_files, host_alloc);
     let status = pb::StatusReply {
         model_path: cfg.model.display().to_string(),
         description: format!("{} speech to text, {precision}", bundle.model_type()),
@@ -271,6 +287,8 @@ pub(crate) fn load(cfg: &Config, bundle: Bundle) -> Result<Loaded, String> {
         load_ms,
         plan_json: json(&p.plan)?,
         memory_json: json(&p.rows)?,
+        // the daemon reads the host parts of a copy's usage from here
+        host_json: json(&report)?,
         // the whole model is where the plan says, or the load failed
         plan_measured: true,
         ..Default::default()
@@ -294,7 +312,7 @@ pub(crate) fn load(cfg: &Config, bundle: Bundle) -> Result<Loaded, String> {
         host,
         topo,
         threads: threads as i32,
-        host_alloc: Default::default(),
+        host_alloc,
     })
 }
 
