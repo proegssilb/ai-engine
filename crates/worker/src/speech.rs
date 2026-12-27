@@ -8,8 +8,8 @@
 
 use crate::embed::FailOnPanic;
 use crate::{
-    Config, DryRun, InFlight, Kind, Loaded, Placement, RESTARTS, candle_backend, exit_soon,
-    machine, numa, with_reclaimed,
+    Config, DryRun, InFlight, Kind, Loaded, Placement, RESTARTS, candle_backend, exit_soon, numa,
+    with_reclaimed,
 };
 use aie_anatomy::Anatomy;
 use aie_llama::fit::Measured;
@@ -195,7 +195,12 @@ fn prepare(cfg: &Config, bundle: Bundle) -> Result<Prepared, String> {
     let memory = memory(&cfg.model, bundle, matches!(tier, Tier::Gpu(_)))?;
     // weights and working memory; the audio of a request comes on top
     let need = memory.weights_bytes + memory.working_bytes;
-    let host = machine();
+    // the GPUs aren't listed here: that opens CUDA on every one of them, and
+    // a model in RAM must not take GPU memory
+    let host = aie_plan::fit::Machine {
+        gpus: Vec::new(),
+        ram: crate::ram(),
+    };
     let ram = with_reclaimed(host, &cfg.reclaim).ram;
     let mut rows = Vec::new();
     let mut row = Measured {
