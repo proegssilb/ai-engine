@@ -1230,6 +1230,10 @@ mod tests {
         cfg.max_image_tokens = 0;
         assert!(!has(&crate::Daemon::new(cfg).unwrap()).await, "turned off");
         // llama.cpp takes none
+        intent.backend = aie_plan::Backend::Llama;
+        d.save_intent(&name, Some(&intent)).unwrap();
+        assert!(!has(&d).await);
+        // nothing saved, and a model candle can't run (no config in it)
         d.save_intent(&name, None).unwrap();
         assert!(!has(&d).await);
         std::fs::remove_dir_all(&dir).ok();
