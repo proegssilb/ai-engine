@@ -259,7 +259,7 @@ impl Daemon {
             self.workers
                 .lease_for(&spec, keep, None)
                 .await
-                .map_err(ApiError::internal)
+                .map_err(ApiError::load)
         };
         let mut held = Held::new(lease_one().await?, &self.workers, false);
         let mut answer = call(held.client()).await;

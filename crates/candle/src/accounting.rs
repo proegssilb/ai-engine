@@ -136,11 +136,18 @@ impl Allocated {
             .iter()
             .map(|(p, b)| (*p, b * n_seqs))
             .collect();
-        let per_seq: u64 = self.recurrent_per_seq.values().sum();
-        if per_seq > 0 {
-            *bytes.entry(Place::Cpu).or_insert(0) += MAX_SNAPSHOTS as u64 * per_seq * n_seqs;
+        let snapshots = self.recurrent_snapshot_bytes(n_seqs);
+        if snapshots > 0 {
+            *bytes.entry(Place::Cpu).or_insert(0) += snapshots;
         }
         bytes
+    }
+
+    /// The part of [`recurrent_pool_bytes`](Self::recurrent_pool_bytes) on
+    /// the host that is snapshots, taken only as requests run.
+    pub fn recurrent_snapshot_bytes(&self, n_seqs: u64) -> u64 {
+        let per_seq: u64 = self.recurrent_per_seq.values().sum();
+        MAX_SNAPSHOTS as u64 * per_seq * n_seqs
     }
 
     /// Every place that holds anything. With recurrent state the host does:

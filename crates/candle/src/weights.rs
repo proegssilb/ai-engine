@@ -41,7 +41,9 @@ use std::time::{Duration, Instant};
 #[path = "owned.rs"]
 mod owned;
 #[cfg(feature = "cuda")]
-pub use owned::{owned_decode_steps, owned_graph_replays, set_owned_decode, set_owned_graphs};
+pub use owned::{
+    owned_decode_steps, owned_graph_memory, owned_graph_replays, set_owned_decode, set_owned_graphs,
+};
 
 /// Reads tensors from the model's files, by name, onto the place the
 /// placement gives them, and counts what it allocates.

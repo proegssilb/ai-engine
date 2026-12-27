@@ -557,6 +557,27 @@ impl Manager {
         true
     }
 
+    /// Run `f` while no load is under way or can start; `None`, without
+    /// running it, when one is.
+    async fn unless_loading<T>(&self, f: impl Future<Output = T>) -> Option<T> {
+        let _one = self.loading.try_lock().ok()?;
+        Some(f.await)
+    }
+
+    /// [`crate::usage::measure`], reading the GPUs' bus ids first if that is
+    /// safe now.
+    pub async fn measure(
+        &self,
+        workers: &[Arc<Worker>],
+    ) -> (
+        Vec<crate::usage::Usage>,
+        Option<Vec<crate::usage::GpuReading>>,
+    ) {
+        self.unless_loading(crate::usage::fill_pci(&self.cfg.worker_exe))
+            .await;
+        crate::usage::measure(workers).await
+    }
+
     /// A copy of the model for one request, claimed for it (see `Lease`).
     async fn get_or_load(&self, spec: &LoadSpec) -> Result<Arc<Worker>, String> {
         let copies = spec.copies().count();
@@ -567,6 +588,8 @@ impl Manager {
             return Ok(w);
         }
         let _one = self.loading.lock().await;
+        // while nothing is loading, which a probe could starve
+        crate::usage::fill_pci(&self.cfg.worker_exe).await;
         let live = self.alive(&spec.name).await;
         if live.iter().any(|w| w.n_ctx < spec.n_ctx) {
             // a bigger context was asked for: reload
@@ -794,12 +817,19 @@ impl Manager {
         let deadline = Instant::now() + self.cfg.load_timeout;
         let (client, status) = loop {
             if let Some(code) = child.try_wait().map_err(|e| e.to_string())? {
-                report_exit(&spec.name, copy, pid, code, &log_path);
-                return Err(format!(
-                    "loading {} failed ({code}):\n{}",
-                    spec.name,
-                    tail(&log_path, 12)
-                ));
+                let why = load_failure(
+                    &spec.name,
+                    &code.to_string(),
+                    gpus.as_deref(),
+                    &tail(&log_path, 40),
+                );
+                // a refusal is no crash: say why instead
+                if why.contains(aie_plan::fit::DOESNT_FIT) {
+                    eprintln!("{} {why}", aie_sys::rfc3339(SystemTime::now()));
+                } else {
+                    report_exit(&spec.name, copy, pid, code, &log_path);
+                }
+                return Err(why);
             }
             if Instant::now() > deadline {
                 let _ = child.kill().await;
@@ -843,6 +873,11 @@ impl Manager {
             .entry(spec.name.clone())
             .or_default()
             .push(w.clone());
+        for warning in &w.status.warnings {
+            eprintln!("{}: warning: {warning}", w.name);
+        }
+        let own_rows = spec.bundle.is_some() || spec.backend() == aie_plan::Backend::Candle;
+        tokio::spawn(crate::usage::log_ready(w.clone(), own_rows));
         Ok(w)
     }
 
@@ -1160,6 +1195,30 @@ fn tail(path: &Path, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
+/// What the caller of a failed load is told: the end of the worker's log, or,
+/// where it was refused for lack of memory, only why.
+fn load_failure(name: &str, code: &str, gpus: Option<&[u32]>, log: &str) -> String {
+    let reason = error_reason(log);
+    if !log.contains("error: ") || !reason.contains(aie_plan::fit::DOESNT_FIT) {
+        let last: Vec<&str> = log.lines().collect();
+        let last = last[last.len().saturating_sub(12)..].join("\n");
+        return format!("loading {name} failed ({code}):\n{last}");
+    }
+    // a copy limited to some GPUs numbers them from 0
+    let numbers = match gpus {
+        Some(g) => {
+            let g: Vec<String> = g
+                .iter()
+                .enumerate()
+                .map(|(k, n)| format!("its GPU {k} is GPU {n}"))
+                .collect();
+            format!(" (this copy numbers its GPUs from 0: {})", g.join(", "))
+        }
+        None => String::new(),
+    };
+    format!("loading {name} failed: {reason}{numbers}")
+}
+
 /// The reason from a CLI's stderr, on one line: what follows its last
 /// `error: `, which may span lines (the fit report). For a fit report, only
 /// the devices that don't fit are kept. Callers add the model's name.
@@ -1337,6 +1396,32 @@ mod tests {
             super::error_reason("error: GPU 3 doesn't exist (this machine has 0)\n"),
             "GPU 3 doesn't exist (this machine has 0)"
         );
+    }
+
+    #[tokio::test]
+    async fn nothing_probes_while_a_model_loads() {
+        let m = Manager::new(Config::new(std::env::temp_dir().join("aie-workers-test")));
+        let load = m.loading.lock().await;
+        assert_eq!(m.unless_loading(async { unreachable!() }).await, None::<()>);
+        drop(load);
+        assert_eq!(m.unless_loading(async { 1 }).await, Some(1));
+    }
+
+    #[test]
+    fn a_refused_load_says_only_why() {
+        let log =
+            "warning: x\nerror: this placement doesn't fit: GPU 0 needs 9 MiB and has 1 MiB free\n";
+        let e = load_failure("m", "exit status: 1", None, log);
+        assert_eq!(
+            e,
+            "loading m failed: this placement doesn't fit: GPU 0 needs 9 MiB and has 1 MiB free"
+        );
+        assert_eq!(crate::ApiError::load(e).0, 507);
+        let e = load_failure("m", "exit status: 1", Some(&[2]), log);
+        assert!(e.ends_with("its GPU 0 is GPU 2)"), "{e}");
+        let e = load_failure("m", "signal: 9", None, "a\nb");
+        assert_eq!(e, "loading m failed (signal: 9):\na\nb");
+        assert_eq!(crate::ApiError::load(e).0, 500);
     }
 
     /// A worker that is not running anything real: a child process that

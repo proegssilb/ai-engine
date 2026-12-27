@@ -5,7 +5,7 @@
   import { ModelEdit } from './lib/edit.svelte'
   import { api, bytes, sockets, type ApplyResult, type CheckResult, type Edit, type Machine, type ModelTag, type Placement, type Running } from './lib/api'
   import { demoCatalog, demoMachine, demoPlacements, demoTags, fakeCheck } from './lib/demo'
-  import { localPlan, movePiece, putAll, tierOfBox, type Ctx, type PlanLabel, type Role, type Subject, type Target } from './lib/pending'
+  import { extraFromCheck, localPlan, movePiece, putAll, tierOfBox, type Ctx, type PlanLabel, type Role, type Subject, type Target } from './lib/pending'
   import { anatomyCatalog, buildView, size, type PendingPlan } from './lib/view'
 
   // /ui/?demo renders the mockup's own example from fixtures; &pending preloads two pending edits
@@ -91,14 +91,7 @@
         const layersMoved = Object.keys(changed).some((l) => catalog(l, name).edit === 'layers')
         let extra: Record<string, number> | undefined
         if (layersMoved || e.mode === 'auto') {
-          extra = {}
-          for (const d of check.result!.devices) {
-            const by = d.by_model[name]
-            if (!by) continue
-            const tier = d.name === 'RAM' ? 'ram' : `gpu${d.name.replace(/^CUDA/, '')}`
-            const w = Object.values(srv.planned).reduce((s, t) => s + (t[tier] ?? 0), 0)
-            if (by > w) extra[tier] = by - w
-          }
+          extra = extraFromCheck(check.result!.devices, srv.planned, name)
         }
         out[name] = { planned: srv.planned, extra, copyGpus: e.mode === 'custom' ? e.copies?.gpus : undefined, hostNode: e.hostNode, changed }
         continue
@@ -208,6 +201,8 @@
     return out
   })
   const problems = $derived(check.sig === sig && check.result ? [...check.result.problems, ...Object.entries(check.result.models).flatMap(([n, m]) => (m.error ? [`${n}: ${m.error}`] : []))] : [])
+  /** what fits but may run short later; doesn't stop Apply */
+  const warnings = $derived(check.sig === sig && check.result ? (check.result.warnings ?? []) : [])
 
   async function refresh() {
     if (demo) return
@@ -399,6 +394,9 @@
         <span class="error">Pending edits don't fit: {problems.join('; ')}</span>
       {:else}
         <span class="ok">{dirtyNames.length} pending edit{dirtyNames.length === 1 ? '' : 's'} fit.</span>
+      {/if}
+      {#if check.state !== 'checking' && warnings.length}
+        <span class="warn">{warnings.join('; ')}</span>
       {/if}
     {/if}
     {#if applyResult}

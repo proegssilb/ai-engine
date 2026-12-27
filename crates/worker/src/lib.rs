@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod candle_backend;
+pub use candle_backend::{DeviceNeed, candle_fit};
 pub mod chat;
 mod embed;
 mod images;
@@ -79,10 +80,10 @@ pub struct Config {
     /// How the RAM tier's pinned buffer behaves.
     pub pin: PinOptions,
     pub context: ContextParams,
-    /// Dry runs only: bytes per device (`CUDA0`, `RAM`) that will be free
+    /// Bytes per device (`CUDA0`, `RAM`) that will be free
     /// by the time this placement loads, though they're in use now: what
     /// the copies of this model that are loaded hold, since applying a new
-    /// placement unloads them first. A real load ignores it.
+    /// placement unloads them first. The daemon gives it to dry runs only.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub reclaim: std::collections::BTreeMap<String, u64>,
     /// Settings for the candle engine only.

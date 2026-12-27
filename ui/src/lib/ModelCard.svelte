@@ -9,7 +9,7 @@
   import { dnd } from './dnd.svelte'
   import type { Role, Target } from './pending'
   import { tierOfBox, type ModelEdit } from './edit.svelte'
-  import { short, size, type ModelView, type SubView, type View } from './view'
+  import { size, type ModelView, type SubView, type View } from './view'
 
   let {
     mv,
@@ -171,7 +171,7 @@
     <div class="sub" class:sel>
       <button class="row" onclick={() => onselect(mv.name, s.id)}>
         <span class="nm">{s.label}</span>
-        <span class="amt mono">{#if sel && s.split}{size(s.bytes) + " · split in " + s.dests.length}{:else}{short(s.bytes)}{#if where(s)}{" → " + where(s)}{/if}{/if}</span>
+        <span class="amt mono">{#if sel && s.split}{size(s.bytes) + " · split in " + s.dests.length}{:else}{size(s.bytes)}{#if where(s)}{" → " + where(s)}{/if}{/if}</span>
       </button>
       {#if isSel && s.desc}<p class="desc">{s.desc}</p>{/if}
       {#if isSel && s.contents?.length}

@@ -302,12 +302,16 @@ export interface DeviceCheck {
   available: number
   need: number
   by_model: Record<string, number>
+  /** the CUDA context within each model's by_model figure */
+  runtime: Record<string, number>
   fits: boolean
 }
 
 export interface CheckResult {
   fits: boolean
   problems: string[]
+  /** fits, but may run short later */
+  warnings: string[]
   devices: DeviceCheck[]
   models: Record<string, { planned: Record<string, Record<string, number>>; need: Record<string, number> | null; error: string | null }>
 }

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Machine, MachineModel, Placement, Usage } from './api.ts'
-import { buildView, type PendingPlan, type View } from './view.ts'
+import { amount, buildView, type PendingPlan, type View } from './view.ts'
 
 const M = 1 << 20
 
@@ -149,4 +149,11 @@ test('a part the engine can only guess at is named in the rest', () => {
   assert.equal(chip?.label, 'Scratch + runtime')
   assert.match(chip?.title ?? '', /compute scratch/)
   assert.equal(chip?.bytes, 700 * M)
+})
+
+test('an amount always has its unit', () => {
+  const g = 2 ** 30
+  assert.equal(amount({ bytes: 1.8 * g }), '1.8 GiB')
+  assert.equal(amount({ bytes: 20 * g, whole: 50 * g, piece: true }), '20 of 50 GiB')
+  assert.equal(amount({ bytes: 2 ** 20, whole: 2 * g, piece: true }), '1 MiB of 2 GiB')
 })

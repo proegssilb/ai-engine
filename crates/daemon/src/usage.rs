@@ -447,21 +447,29 @@ pub fn overlay(probe: &mut Value, gpus: Option<&[GpuReading]>) {
     }
 }
 
-/// The probe's bus ids, kept for good once read: they don't change, and a
-/// probe starts a process.
-async fn pci_from_probe(worker_exe: &Path) -> PciMap {
-    static PCI: OnceLock<PciMap> = OnceLock::new();
-    if let Some(m) = PCI.get() {
-        return m.clone();
+/// The probe's bus ids, kept for good once read: they don't change.
+static PCI: OnceLock<PciMap> = OnceLock::new();
+
+/// Read the bus ids, if NVML is there to use them and they aren't known yet.
+/// A probe opens a CUDA context on every GPU, which could fail a load that is
+/// under way: call this only while none can be.
+pub(crate) async fn fill_pci(worker_exe: &Path) {
+    if PCI.get().is_some()
+        || tokio::task::spawn_blocking(read_gpus)
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+    {
+        return;
     }
     let Ok(v) = crate::api::aie::probe(worker_exe).await else {
-        return PciMap::new();
+        return;
     };
     let map = pci_map(&v);
     if !map.is_empty() {
-        let _ = PCI.set(map.clone());
+        let _ = PCI.set(map);
     }
-    map
 }
 
 struct Loaded {
@@ -470,19 +478,72 @@ struct Loaded {
     pid: Option<u32>,
 }
 
+/// A worker's memory rows, with GPUs numbered as the daemon numbers them.
+fn host_rows(w: &Worker) -> Vec<Measured> {
+    let mut rows: Vec<Measured> = serde_json::from_str(&w.status.memory_json).unwrap_or_default();
+    for r in rows.iter_mut().filter(|r| r.kind == "device") {
+        r.name = w.host_device(&r.name);
+    }
+    rows
+}
+
+/// One line with the most a model is predicted to hold per device and what it
+/// was measured to hold. `None` when nothing could be measured.
+///
+/// `ram` is the most the engine may use of host memory. A fresh model measures
+/// below both figures: some GPU memory is only taken by requests, and the
+/// kernel counts a page of RAM once it is touched.
+fn ready_line(name: &str, rows: &[Measured], ram: u64, u: &Usage) -> Option<String> {
+    let cuda_context = aie_plan::fit::Overheads::default().cuda_context;
+    let one = |device: &str, most: u64, measured: u64| {
+        format!(
+            "{device} up to {} MiB, {} MiB in use so far",
+            most >> 20,
+            measured >> 20
+        )
+    };
+    let mut parts = Vec::new();
+    for d in u.devices.iter().filter(|d| d.source == MEASURED) {
+        let mine = rows
+            .iter()
+            .filter(|r| r.kind == "device" && r.name == d.name);
+        let predicted = mine.map(Measured::need).sum::<u64>() + cuda_context;
+        parts.push(one(&d.name, predicted, d.bytes));
+    }
+    if u.host.source == MEASURED {
+        parts.push(one("RAM", ram, u.host.bytes));
+    }
+    (!parts.is_empty()).then(|| format!("{name}: ready; memory: {}", parts.join("; ")))
+}
+
+/// Log how a model that just became ready compares with its prediction.
+/// `own_rows`: the host row counts only the worker's own memory (candle and
+/// speech; llama.cpp's has mapped files in it).
+pub async fn log_ready(w: Arc<Worker>, own_rows: bool) {
+    let rows = host_rows(&w);
+    let ram = if own_rows {
+        let host = rows.iter().filter(|r| r.kind == "host");
+        host.map(Measured::need).sum()
+    } else {
+        let report = serde_json::from_str(&w.status.host_json).unwrap_or(Value::Null);
+        host_parts(&rows, &report).sum()
+    };
+    let (usage, _) = measure(std::slice::from_ref(&w)).await;
+    if let Some(line) = usage
+        .first()
+        .and_then(|u| ready_line(&w.name, &rows, ram, u))
+    {
+        eprintln!("{line}");
+    }
+}
+
 /// Measure every worker given: each one's usage, in order, and the GPUs as
-/// read for it.
-pub async fn measure(
-    workers: &[Arc<Worker>],
-    worker_exe: &Path,
-) -> (Vec<Usage>, Option<Vec<GpuReading>>) {
+/// read for it. Starts no probe (see [`fill_pci`]): until the bus ids are
+/// known, several GPUs can't be told apart and are estimated.
+pub async fn measure(workers: &[Arc<Worker>]) -> (Vec<Usage>, Option<Vec<GpuReading>>) {
     let mut loaded = Vec::new();
     for w in workers {
-        let mut rows: Vec<Measured> =
-            serde_json::from_str(&w.status.memory_json).unwrap_or_default();
-        for r in rows.iter_mut().filter(|r| r.kind == "device") {
-            r.name = w.host_device(&r.name);
-        }
+        let rows = host_rows(w);
         let report = serde_json::from_str(&w.status.host_json).unwrap_or(Value::Null);
         loaded.push(Loaded {
             ram: host_parts(&rows, &report),
@@ -491,18 +552,7 @@ pub async fn measure(
         });
     }
     let gpus = tokio::task::spawn_blocking(read_gpus).await.ok().flatten();
-    let needs_pci = gpus.as_deref().is_some_and(|g| {
-        loaded.iter().any(|l| {
-            l.rows.iter().any(|r| r.kind == "device")
-                || l.pid
-                    .is_some_and(|p| g.iter().any(|g| g.procs.contains_key(&p)))
-        })
-    });
-    let pci = if needs_pci {
-        pci_from_probe(worker_exe).await
-    } else {
-        PciMap::new()
-    };
+    let pci = PCI.get().cloned().unwrap_or_default();
     let usage = loaded
         .into_iter()
         .map(|l| {
@@ -530,6 +580,7 @@ mod tests {
             compute,
             context_estimated: false,
             compute_estimated: false,
+            soft: 0,
         }
     }
 
@@ -787,6 +838,26 @@ mod tests {
             "allocated": { "weights": 100, "kv_cache": 2, "compute": 3 } });
         let p = host_parts(&rows, &report);
         assert_eq!((p.weights, p.context, p.compute), (111, 2, 3));
+    }
+
+    #[test]
+    fn the_ready_line_compares_what_was_measured() {
+        const M: u64 = 1 << 20;
+        let rows = [row("CUDA0", 1000 * M, 200 * M, 100 * M)];
+        let gpus = [gpu("0000:c1:00.0", &[(5, Some(1500 * M))])];
+        let ram = Parts {
+            weights: 10 * M,
+            ..Default::default()
+        };
+        let u = build(&rows, ram, Some(&gpus), &pci(), Some(5), ram_status(8 * M));
+        assert_eq!(
+            ready_line("m", &rows, 10 * M, &u).unwrap(),
+            "m: ready; memory: CUDA0 up to 1600 MiB, 1500 MiB in use so far; \
+             RAM up to 10 MiB, 8 MiB in use so far"
+        );
+        // nothing measured, nothing to compare
+        let u = build(&rows, ram, None, &pci(), Some(5), None);
+        assert_eq!(ready_line("m", &rows, 0, &u), None);
     }
 
     #[test]
