@@ -489,7 +489,11 @@ fn host_rows(w: &Worker) -> Vec<Measured> {
 
 /// One line comparing what a model was predicted to hold with what it was
 /// measured to, per device. `None` when nothing could be measured.
-fn ready_line(name: &str, rows: &[Measured], ram: Parts, u: &Usage) -> Option<String> {
+///
+/// `ram` is the most the engine may use of host memory. The kernel counts a
+/// page once it is touched, so a fresh model measures far below it (its KV
+/// cache is still empty): said as such, not as a difference.
+fn ready_line(name: &str, rows: &[Measured], ram: u64, u: &Usage) -> Option<String> {
     let cuda_context = aie_plan::fit::Overheads::default().cuda_context;
     let one = |device: &str, predicted: u64, measured: u64| {
         let (p, m) = (predicted >> 20, measured >> 20);
@@ -507,16 +511,27 @@ fn ready_line(name: &str, rows: &[Measured], ram: Parts, u: &Usage) -> Option<St
         parts.push(one(&d.name, predicted, d.bytes));
     }
     if u.host.source == MEASURED {
-        parts.push(one("RAM", ram.sum(), u.host.bytes));
+        parts.push(format!(
+            "RAM up to {} MiB, {} MiB in use so far",
+            ram >> 20,
+            u.host.bytes >> 20
+        ));
     }
     (!parts.is_empty()).then(|| format!("{name}: ready; memory: {}", parts.join("; ")))
 }
 
 /// Log how a model that just became ready compares with its prediction.
-pub async fn log_ready(w: Arc<Worker>) {
+/// `own_rows`: the host row counts only the worker's own memory (candle and
+/// speech; llama.cpp's has mapped files in it).
+pub async fn log_ready(w: Arc<Worker>, own_rows: bool) {
     let rows = host_rows(&w);
-    let report = serde_json::from_str(&w.status.host_json).unwrap_or(Value::Null);
-    let ram = host_parts(&rows, &report);
+    let ram = if own_rows {
+        let host = rows.iter().filter(|r| r.kind == "host");
+        host.map(Measured::need).sum()
+    } else {
+        let report = serde_json::from_str(&w.status.host_json).unwrap_or(Value::Null);
+        host_parts(&rows, &report).sum()
+    };
     let (usage, _) = measure(std::slice::from_ref(&w)).await;
     if let Some(line) = usage
         .first()
@@ -840,13 +855,13 @@ mod tests {
         };
         let u = build(&rows, ram, Some(&gpus), &pci(), Some(5), ram_status(8 * M));
         assert_eq!(
-            ready_line("m", &rows, ram, &u).unwrap(),
+            ready_line("m", &rows, 10 * M, &u).unwrap(),
             "m: ready; memory: CUDA0 predicted 1600 MiB, measured 1500 MiB (-100 MiB); \
-             RAM predicted 10 MiB, measured 8 MiB (-2 MiB)"
+             RAM up to 10 MiB, 8 MiB in use so far"
         );
         // nothing measured, nothing to compare
         let u = build(&rows, ram, None, &pci(), Some(5), None);
-        assert_eq!(ready_line("m", &rows, ram, &u), None);
+        assert_eq!(ready_line("m", &rows, 0, &u), None);
     }
 
     #[test]
