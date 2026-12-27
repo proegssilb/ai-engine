@@ -46,28 +46,15 @@ struct Prepared {
     choice: numa::Choice,
 }
 
-/// The NUMA node of each GPU (by index), where the machine says.
-pub(crate) fn gpu_nodes() -> Vec<u32> {
-    let root = Path::new("/");
-    aie_llama::devices()
-        .iter()
-        .filter(|d| d.is_gpu)
-        .map(|d| {
-            d.pci_bus_id
-                .as_deref()
-                .map_or(0, |p| numa::pci_node(root, p))
-        })
-        .collect()
-}
-
-/// The socket for the plan: the one asked for, else next to the GPU holding
-/// the most layers, else the freest.
-fn choose_node(
+/// The socket for the plan: the one asked for, else next to the GPU it uses
+/// most, else the freest.
+pub(crate) fn choose_node(
     topo: &numa::Topology,
     plan: &aie_plan::Plan,
-    gpu_nodes: &[u32],
 ) -> Result<numa::Choice, String> {
-    numa::choose(topo, plan.host_node, gpu_nodes, &plan.layer_home)
+    numa::choose(topo, plan.host_node, numa::main_gpu(plan), |gpu| {
+        numa::pci_node_opt(Path::new("/"), &aie_candle::gpu::pci_address(gpu as usize)?)
+    })
 }
 
 /// The candle engine's place for a tier: RAM is the CPU, `Gpu(n)` is CUDA
@@ -237,7 +224,7 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
     }
     // Refuse a socket that doesn't exist before doing anything expensive.
     let topo = numa::Topology::read(Path::new("/"));
-    let choice = choose_node(&topo, &plan, &gpu_nodes())?;
+    let choice = choose_node(&topo, &plan)?;
     if intent.allow_repack {
         warnings.push("the candle backend ignores allow_repack: it never repacks weights".into());
     }
@@ -579,7 +566,7 @@ fn load_vision(
             row.map_or(0, |r| r.compute)
         };
         vision_fits_ram(
-            crate::machine().ram.free,
+            crate::ram().free,
             to_come("Host"),
             vision_host_bytes(file.len(), gpu),
         )?;
@@ -667,9 +654,11 @@ pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
                 vision_fits_gpu(Some(free), r.need(), VISION_SCRATCH_ESTIMATE).is_ok()
             })
         });
-        let ram = crate::with_reclaimed(crate::machine(), &cfg.reclaim)
-            .ram
-            .free;
+        let host = aie_plan::fit::Machine {
+            gpus: Vec::new(),
+            ram: crate::ram(),
+        };
+        let ram = crate::with_reclaimed(host, &cfg.reclaim).ram.free;
         let model = row("Host").map_or(0, aie_llama::fit::Measured::need);
         let ram_fits = vision_fits_ram(ram, model, vision_host_bytes(bytes, gpu)).is_ok();
         if gpu_fits && ram_fits {
