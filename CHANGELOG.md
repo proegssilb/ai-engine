@@ -88,6 +88,10 @@ stage of [docs/vision.md](docs/vision.md)).
   move it further off the GPUs, it loads without pictures and says so.
 - The owned GPU decode path is on by default; `AIE_OWNED_DECODE=0` turns it
   off.
+- Qwen 4 on the candle backend announces all the n-gram rows of a prompt step
+  to the kernel before it reads the first, so the disk fetches them together.
+  It used to wait for each one, which nearly halved the reading speed of
+  a prompt whose text it hadn't seen.
 - `/api/ps` `size` is now all the memory a model copy holds, GPU and RAM;
   `size - size_vram` is its RAM share. It used to be the size of the weights,
   which is now `size_weights`. `size_vram` is the GPU memory of the worker
