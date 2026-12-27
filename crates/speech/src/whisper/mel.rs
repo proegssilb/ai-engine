@@ -2,11 +2,11 @@
 //! of 400 samples every 160, the power spectrum through librosa's Slaney mel
 //! filterbank, log10, clamped to 8 below the maximum and rescaled.
 
+use super::model::check;
 use crate::error::Result;
-use crate::model::check;
 use realfft::RealFftPlanner;
 
-pub(crate) const SAMPLE_RATE: usize = 16_000;
+pub(crate) const SAMPLE_RATE: usize = crate::SAMPLE_RATE as usize;
 const N_FFT: usize = 400;
 pub(crate) const HOP: usize = 160;
 const BINS: usize = N_FFT / 2 + 1;

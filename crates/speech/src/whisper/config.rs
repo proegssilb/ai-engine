@@ -3,14 +3,12 @@
 
 use crate::error::{Result, model_err};
 use serde_json::Value;
-use std::path::Path;
 
 /// Caps on what a config may claim, so a bad file can't overflow the size
 /// arithmetic or ask for absurd allocations.
 const MAX_DIM: usize = 1 << 16;
 const MAX_LAYERS: usize = 1024;
 const MAX_VOCAB: usize = 1 << 22;
-const MAX_JSON: u64 = 64 << 20;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Config {
@@ -41,27 +39,6 @@ pub(crate) struct Generation {
     pub language_ids: Option<Vec<i64>>,
     /// Token ids forced by `forced_decoder_ids`.
     pub forced_ids: Option<Vec<i64>>,
-}
-
-/// Reads a JSON file of at most [`MAX_JSON`] bytes; `None` if it isn't there.
-pub(crate) fn read_json(path: &Path) -> Result<Option<Value>> {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let len = match std::fs::metadata(path) {
-        Ok(m) => m.len(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return model_err(format!("{name}: {e}")),
-    };
-    if len > MAX_JSON {
-        return model_err(format!("{name} is too large ({len} bytes)"));
-    }
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(e) => return model_err(format!("{name}: {e}")),
-    };
-    match serde_json::from_slice(&bytes) {
-        Ok(v) => Ok(Some(v)),
-        Err(e) => model_err(format!("{name}: {e}")),
-    }
 }
 
 impl Config {

@@ -3,6 +3,7 @@
 //! probability.
 
 use crate::error::{Result, model_err};
+use crate::rng::Rng;
 
 /// What the filters need to know about a model and request.
 pub(crate) struct Rules {
@@ -94,25 +95,6 @@ pub(crate) fn apply_rules(rules: &Rules, sampled: &[u32], logits: &mut [f32]) {
     }
 }
 
-/// splitmix64: small, and the same stream for the same seed everywhere.
-pub(crate) struct Rng(u64);
-
-impl Rng {
-    pub fn new(seed: u64) -> Rng {
-        Rng(seed)
-    }
-
-    /// Uniform in [0, 1).
-    pub(crate) fn uniform(&mut self) -> f64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        (z >> 11) as f64 / (1u64 << 53) as f64
-    }
-}
-
 /// The likeliest token, or a draw from `softmax(logits / temperature)`.
 /// `None` if every token is suppressed.
 pub(crate) fn pick(logits: &[f32], temperature: f32, rng: &mut Rng) -> Option<u32> {
@@ -192,63 +174,4 @@ pub(crate) fn sample(
         tokens,
         avg_logprob,
     })
-}
-
-/// zlib's compression ratio of the text: high for repetitive output.
-pub(crate) fn compression_ratio(text: &str) -> f32 {
-    text.len() as f32 / compressed_len(text.as_bytes()) as f32
-}
-
-/// The size zlib compresses `bytes` to. zlib writes each block with fixed or
-/// its own Huffman codes, whichever is shorter; miniz_oxide does one or the
-/// other, which for a short text is nearly twice the size. So: both.
-fn compressed_len(bytes: &[u8]) -> usize {
-    use miniz_oxide::deflate::core::{
-        CompressionStrategy, CompressorOxide, TDEFLFlush, compress_to_output,
-        create_comp_flags_from_zip_params,
-    };
-    [CompressionStrategy::Default, CompressionStrategy::Fixed]
-        .into_iter()
-        .map(|strategy| {
-            let flags = create_comp_flags_from_zip_params(6, 15, strategy as i32);
-            let mut len = 0;
-            compress_to_output(
-                &mut CompressorOxide::new(flags),
-                bytes,
-                TDEFLFlush::Finish,
-                |out| {
-                    len += out.len();
-                    true
-                },
-            );
-            len
-        })
-        .min()
-        .unwrap_or_default()
-        .max(1)
-}
-
-#[cfg(test)]
-mod compression_tests {
-    /// Against Python's `len(zlib.compress(text))`.
-    #[test]
-    fn texts_compress_to_zlibs_size() {
-        for (text, zlib) in [
-            (" on".repeat(20), 14),
-            (" on".repeat(40), 14),
-            ("Sous-titrage ST' 501 ".repeat(5), 32),
-            (
-                "And so, my fellow Americans, ask not what your country can do for you, \
-                 ask what you can do for your country."
-                    .into(),
-                80,
-            ),
-        ] {
-            assert_eq!(
-                super::compressed_len(text.trim().as_bytes()),
-                zlib,
-                "{text}"
-            );
-        }
-    }
 }

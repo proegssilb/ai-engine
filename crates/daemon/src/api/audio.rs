@@ -480,7 +480,13 @@ async fn collect(
             // the language of the text: English for a translation
             let language = match r.options.translate {
                 true => "english",
-                false => aie_speech::language_name(&done.language).unwrap_or(&done.language),
+                false => done
+                    .language
+                    .as_deref()
+                    .or(r.options.language.as_deref())
+                    .map_or("unknown", |code| {
+                        aie_speech::language_name(code).unwrap_or(code)
+                    }),
             };
             let mut v = json!({
                 "task": if r.options.translate { "translate" } else { "transcribe" },
@@ -502,6 +508,9 @@ async fn collect(
                     .iter()
                     .enumerate()
                     .map(|(id, s)| {
+                        // OpenAI's schema requires no_speech_prob; a segment
+                        // exists only where the model heard words, so 0.0
+                        // when the model has no estimate
                         json!({
                             "id": id,
                             "seek": s.seek,
@@ -512,7 +521,7 @@ async fn collect(
                             "temperature": s.temperature,
                             "avg_logprob": s.avg_logprob,
                             "compression_ratio": s.compression_ratio,
-                            "no_speech_prob": s.no_speech_prob,
+                            "no_speech_prob": s.no_speech_prob.unwrap_or(0.0),
                         })
                     })
                     .collect();
@@ -649,7 +658,7 @@ mod tests {
             }],
         ] {
             let done = Event::Done(TranscriptDone {
-                language: "en".into(),
+                language: Some("en".into()),
                 duration: 60.0,
                 text: "hello".into(),
                 dropped: dropped.clone(),
@@ -665,5 +674,51 @@ mod tests {
                 false => assert_eq!(v["dropped"], json!([{ "start": 30.0, "end": 60.0 }])),
             }
         }
+    }
+
+    /// The verbose_json of one segment from a model, for a request that
+    /// names `named` as its language.
+    async fn verbose(named: Option<&str>, heard: Option<&str>, no_speech: Option<f32>) -> Value {
+        let mut form = Form::default();
+        form.one.insert("model".into(), "m".into());
+        form.one
+            .insert("response_format".into(), "verbose_json".into());
+        if let Some(named) = named {
+            form.one.insert("language".into(), named.into());
+        }
+        let request = check(Route::Transcriptions, &form).ok().unwrap();
+        let events = futures_util::stream::iter([
+            Ok(Event::Segment(TranscriptSegment {
+                text: "hello".into(),
+                no_speech_prob: no_speech,
+                ..Default::default()
+            })),
+            Ok(Event::Done(TranscriptDone {
+                language: heard.map(String::from),
+                duration: 1.0,
+                text: "hello".into(),
+                dropped: Vec::new(),
+            })),
+        ]);
+        let response = collect(&request, events).await.ok().unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn verbose_json_says_unknown_for_a_language_nobody_named() {
+        assert_eq!(verbose(None, None, None).await["language"], "unknown");
+        assert_eq!(verbose(Some("de"), None, None).await["language"], "german");
+        assert_eq!(verbose(None, Some("fr"), None).await["language"], "french");
+    }
+
+    #[tokio::test]
+    async fn verbose_json_has_a_no_speech_prob_without_an_estimate() {
+        let v = verbose(None, None, None).await;
+        assert_eq!(v["segments"][0]["no_speech_prob"], 0.0);
+        let v = verbose(None, None, Some(0.5)).await;
+        assert_eq!(v["segments"][0]["no_speech_prob"], 0.5);
     }
 }

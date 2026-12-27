@@ -1,7 +1,7 @@
 //! The network, as openai-whisper's `model.py` computes it, on the Hugging
 //! Face checkpoint's tensor names.
 
-use crate::config::Config;
+use super::config::Config;
 use crate::error::{Error, Result, model_err};
 use crate::weights::Weights;
 use candle_core::{DType, Device, Tensor};

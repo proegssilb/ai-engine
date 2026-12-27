@@ -33,7 +33,7 @@ fn real_model_hears_the_phrase() {
     let out = t
         .transcribe(&samples, &options, &|| false, &mut |s| println!("{s:?}"))
         .unwrap();
-    println!("{} {:?}\n{:?}", out.language, out.timings, out.text);
+    println!("{:?} {:?}\n{:?}", out.language, out.timings, out.text);
     let plain = |s: &str| {
         s.to_lowercase()
             .chars()

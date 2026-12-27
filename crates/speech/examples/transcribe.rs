@@ -103,7 +103,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out = transcriber.transcribe(&samples, &options, &|| false, &mut |s| {
         println!(
             "[{:8.2} -> {:8.2}] (t={}, logprob {:.2}, no speech {:.2}){}",
-            s.start, s.end, s.temperature, s.avg_logprob, s.no_speech_prob, s.text
+            s.start,
+            s.end,
+            s.temperature,
+            s.avg_logprob,
+            s.no_speech_prob.unwrap_or(0.0),
+            s.text
         );
         for w in &s.words {
             println!(
@@ -114,7 +119,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     let total = started.elapsed();
 
-    println!("\nlanguage: {}\ntext: {}", out.language, out.text);
+    println!(
+        "\nlanguage: {}\ntext: {}",
+        out.language.unwrap_or("unknown"),
+        out.text
+    );
     println!("dropped windows: {}", out.dropped_windows.len());
     if verbose {
         for d in &out.dropped_windows {
@@ -136,7 +145,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t = out.timings;
     println!(
         "load {load:.2?}, mel {:.2?}, encode {:.2?}, decode {:.2?}, word times {:.2?}, total {total:.2?}",
-        t.mel, t.encode, t.decode, t.align
+        t.features, t.encode, t.decode, t.align
     );
     Ok(())
 }
