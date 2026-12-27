@@ -64,6 +64,8 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Fixed
 
+- The automatic choice of CPU socket skips sockets the process may not use
+  (`taskset`, a cpuset). Choosing one made the load fail.
 - The candle backend no longer opens a CUDA context on GPUs a model doesn't
   use (280 MiB each on a V100). A model in RAM takes no GPU memory.
 - A reply almost stopped (one token per 1024 prompt tokens, under one a second
