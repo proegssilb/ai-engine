@@ -4,7 +4,7 @@ use aie_anatomy::{Anatomy, Subsystem};
 use aie_gguf::Gguf;
 use aie_plan::fit::{self, Capacity, Machine, Overheads};
 use aie_plan::llama::{self, BufDest};
-use aie_plan::{Amount, Intent, PlanError, Share, Tier, plan};
+use aie_plan::{Amount, Engine, Intent, PlanError, Share, Tier, plan};
 use std::collections::BTreeMap;
 
 const GIB: u64 = 1 << 30;
@@ -51,7 +51,7 @@ fn assert_round_trip(a: &Anatomy, intent: &Intent, gpus: u32) -> llama::Settings
 }
 
 fn experts_split(gpu: f64, ram: f64) -> Intent {
-    let mut i = Intent::all_on(Tier::Gpu(0), 4096);
+    let mut i = Intent::all_on(Tier::Gpu(0), 4096).resolved(Engine::Llama);
     i.layers = vec![
         Share::new(Tier::Gpu(0), Amount::Fraction(0.5)),
         Share::all(Tier::Gpu(1)),
@@ -70,7 +70,11 @@ fn experts_split(gpu: f64, ram: f64) -> Intent {
 #[test]
 fn all_on_one_gpu_needs_no_rules() {
     let a = moe();
-    let s = assert_round_trip(&a, &Intent::all_on(Tier::Gpu(0), 4096), 2);
+    let s = assert_round_trip(
+        &a,
+        &Intent::all_on(Tier::Gpu(0), 4096).resolved(Engine::Llama),
+        2,
+    );
     assert_eq!(s.n_gpu_layers, 49);
     assert_eq!(s.tensor_split, vec![49.0, 0.0]);
     // only the embeddings stay on the CPU (mapped), which is llama.cpp's default
@@ -80,7 +84,7 @@ fn all_on_one_gpu_needs_no_rules() {
 #[test]
 fn even_split_across_two_gpus() {
     let a = moe();
-    let mut i = Intent::all_on(Tier::Gpu(0), 4096);
+    let mut i = Intent::all_on(Tier::Gpu(0), 4096).resolved(Engine::Llama);
     i.layers = vec![
         Share::new(Tier::Gpu(0), Amount::Fraction(0.5)),
         Share::new(Tier::Gpu(1), Amount::Fraction(0.5)),
@@ -137,7 +141,7 @@ fn experts_ten_eighty_ten() {
 #[test]
 fn ram_homed_layers_go_first_and_are_pinned() {
     let a = moe();
-    let mut i = Intent::all_on(Tier::Gpu(0), 4096);
+    let mut i = Intent::all_on(Tier::Gpu(0), 4096).resolved(Engine::Llama);
     i.layers = vec![
         Share::new(Tier::Gpu(0), Amount::Fraction(0.75)),
         Share::all(Tier::Ram),
@@ -159,7 +163,7 @@ fn ram_homed_layers_go_first_and_are_pinned() {
 #[test]
 fn dense_model_ffn_split() {
     let a = model("qwen3-8b-q4_k_m.header.gguf");
-    let mut i = Intent::all_on(Tier::Gpu(0), 8192);
+    let mut i = Intent::all_on(Tier::Gpu(0), 8192).resolved(Engine::Llama);
     i.subsystems.insert(
         Subsystem::DenseFfn,
         vec![
@@ -191,14 +195,14 @@ fn bytes_amounts() {
 #[test]
 fn errors() {
     let a = moe();
-    let mut i = Intent::all_on(Tier::Disk, 4096);
+    let mut i = Intent::all_on(Tier::Disk, 4096).resolved(Engine::Llama);
     assert_eq!(plan(&a, &i, 1), Err(PlanError::LayersOnDisk));
-    i = Intent::all_on(Tier::Gpu(2), 4096);
+    i = Intent::all_on(Tier::Gpu(2), 4096).resolved(Engine::Llama);
     assert_eq!(
         plan(&a, &i, 2),
         Err(PlanError::NoSuchGpu { index: 2, gpus: 2 })
     );
-    i = Intent::all_on(Tier::Gpu(0), 4096);
+    i = Intent::all_on(Tier::Gpu(0), 4096).resolved(Engine::Llama);
     i.layers = vec![Share::new(Tier::Gpu(0), Amount::Fraction(0.5))];
     assert!(matches!(plan(&a, &i, 1), Err(PlanError::Uncovered { .. })));
     i = experts_split(0.7, 0.7);
@@ -215,14 +219,14 @@ fn errors() {
         plan(&a, &i, 2),
         Err(PlanError::MoreThanOneRest(_))
     ));
-    i = Intent::all_on(Tier::Gpu(0), 4096);
+    i = Intent::all_on(Tier::Gpu(0), 4096).resolved(Engine::Llama);
     i.subsystems
         .insert(Subsystem::Embeddings, vec![Share::all(Tier::Ram)]);
     assert_eq!(
         plan(&a, &i, 1),
         Err(PlanError::NotPerLayer(Subsystem::Embeddings))
     );
-    i = Intent::all_on(Tier::Gpu(0), 4096);
+    i = Intent::all_on(Tier::Gpu(0), 4096).resolved(Engine::Llama);
     i.layers = vec![Share::new(Tier::Gpu(0), Amount::Fraction(1.5))];
     assert_eq!(plan(&a, &i, 1), Err(PlanError::BadFraction(1.5)));
 }
@@ -234,7 +238,12 @@ fn fit_check() {
     let o = Overheads::default();
 
     // all on one 32 GB GPU: 17.6 GiB of weights + KV fits
-    let p = plan(&a, &Intent::all_on(Tier::Gpu(0), 4096), 2).unwrap();
+    let p = plan(
+        &a,
+        &Intent::all_on(Tier::Gpu(0), 4096).resolved(Engine::Llama),
+        2,
+    )
+    .unwrap();
     let r = fit::check(&a, &p, &m, &o);
     assert!(r.fits(), "{r}");
     let g0 = &r.devices[0];
@@ -276,7 +285,7 @@ fn expert_cache_only_when_some_layer_is_all_host() {
     let s = llama::compile(&a, &p, 2).unwrap();
     assert_eq!(s.moe_cache_size, 4 * GIB);
 
-    let mut all_gpu = Intent::all_on(Tier::Gpu(0), 4096);
+    let mut all_gpu = Intent::all_on(Tier::Gpu(0), 4096).resolved(Engine::Llama);
     all_gpu.expert_cache_bytes = 4 * GIB;
     let p = plan(&a, &all_gpu, 2).unwrap();
     assert!(!fit::expert_cache_active(&a, &p));
