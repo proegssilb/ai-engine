@@ -8,7 +8,7 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ## [Unreleased]
 
-## [0.2.0] - unreleased
+## [0.2.0] - 2026-12-27
 
 This release adds a second backend, candle, written in Rust beside llama.cpp,
 and makes it the default for the chat models it supports. It batches requests,
