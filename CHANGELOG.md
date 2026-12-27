@@ -18,8 +18,9 @@ stage of [docs/vision.md](docs/vision.md)).
 - The placement check counts a CUDA context per GPU (`runtime` per device),
   frees what loaded copies measurably hold, uses NVML's free memory, and
   returns `warnings` (#163).
-- The daemon logs predicted and measured memory per device when a model is
-  ready.
+- When a model is ready, the daemon logs the most memory it may use per
+  device, what it holds so far, and any warnings. A load refused for lack of
+  memory is logged with its reason.
 - The estimate of a CUDA context is 300 MiB, down from 400 (280 measured on a
   V100).
 - Speech to text: Whisper models from their safetensors repos, behind

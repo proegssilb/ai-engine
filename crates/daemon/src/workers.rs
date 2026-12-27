@@ -830,13 +830,19 @@ impl Manager {
         let deadline = Instant::now() + self.cfg.load_timeout;
         let (client, status) = loop {
             if let Some(code) = child.try_wait().map_err(|e| e.to_string())? {
-                report_exit(&spec.name, copy, pid, code, &log_path);
-                return Err(load_failure(
+                let why = load_failure(
                     &spec.name,
                     &code.to_string(),
                     gpus.as_deref(),
                     &tail(&log_path, 40),
-                ));
+                );
+                // a refusal is no crash: say why instead
+                if why.contains(aie_plan::fit::DOESNT_FIT) {
+                    eprintln!("{} {why}", aie_sys::rfc3339(SystemTime::now()));
+                } else {
+                    report_exit(&spec.name, copy, pid, code, &log_path);
+                }
+                return Err(why);
             }
             if Instant::now() > deadline {
                 let _ = child.kill().await;
@@ -880,6 +886,9 @@ impl Manager {
             .entry(spec.name.clone())
             .or_default()
             .push(w.clone());
+        for warning in &w.status.warnings {
+            eprintln!("{}: warning: {warning}", w.name);
+        }
         let own_rows = spec.bundle.is_some() || spec.backend() == aie_plan::Backend::Candle;
         tokio::spawn(crate::usage::log_ready(w.clone(), own_rows));
         Ok(w)

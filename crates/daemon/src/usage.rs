@@ -487,19 +487,19 @@ fn host_rows(w: &Worker) -> Vec<Measured> {
     rows
 }
 
-/// One line comparing what a model was predicted to hold with what it was
-/// measured to, per device. `None` when nothing could be measured.
+/// One line with the most a model is predicted to hold per device and what it
+/// was measured to hold. `None` when nothing could be measured.
 ///
-/// `ram` is the most the engine may use of host memory. The kernel counts a
-/// page once it is touched, so a fresh model measures far below it (its KV
-/// cache is still empty): said as such, not as a difference.
+/// `ram` is the most the engine may use of host memory. A fresh model measures
+/// below both figures: some GPU memory is only taken by requests, and the
+/// kernel counts a page of RAM once it is touched.
 fn ready_line(name: &str, rows: &[Measured], ram: u64, u: &Usage) -> Option<String> {
     let cuda_context = aie_plan::fit::Overheads::default().cuda_context;
-    let one = |device: &str, predicted: u64, measured: u64| {
-        let (p, m) = (predicted >> 20, measured >> 20);
+    let one = |device: &str, most: u64, measured: u64| {
         format!(
-            "{device} predicted {p} MiB, measured {m} MiB ({:+} MiB)",
-            m as i64 - p as i64
+            "{device} up to {} MiB, {} MiB in use so far",
+            most >> 20,
+            measured >> 20
         )
     };
     let mut parts = Vec::new();
@@ -511,11 +511,7 @@ fn ready_line(name: &str, rows: &[Measured], ram: u64, u: &Usage) -> Option<Stri
         parts.push(one(&d.name, predicted, d.bytes));
     }
     if u.host.source == MEASURED {
-        parts.push(format!(
-            "RAM up to {} MiB, {} MiB in use so far",
-            ram >> 20,
-            u.host.bytes >> 20
-        ));
+        parts.push(one("RAM", ram, u.host.bytes));
     }
     (!parts.is_empty()).then(|| format!("{name}: ready; memory: {}", parts.join("; ")))
 }
@@ -856,7 +852,7 @@ mod tests {
         let u = build(&rows, ram, Some(&gpus), &pci(), Some(5), ram_status(8 * M));
         assert_eq!(
             ready_line("m", &rows, 10 * M, &u).unwrap(),
-            "m: ready; memory: CUDA0 predicted 1600 MiB, measured 1500 MiB (-100 MiB); \
+            "m: ready; memory: CUDA0 up to 1600 MiB, 1500 MiB in use so far; \
              RAM up to 10 MiB, 8 MiB in use so far"
         );
         // nothing measured, nothing to compare

@@ -461,8 +461,8 @@ A load that can't fit is refused before anything is allocated (HTTP 507),
 with the device, the MiB needed for weights and KV cache, the MiB free and
 what to change. Only memory that will certainly be needed refuses; where the
 memory that may never be needed (scratch, caches) might not fit, the model loads
-with a warning. When a model is ready, the daemon logs what it was predicted
-to hold on each device and what it measurably does.
+with a warning, which the daemon also logs. When a model is ready, the daemon
+logs the most it may hold on each device and what it holds so far.
 
 ### A separate management address
 

@@ -264,11 +264,6 @@ export function size(b: number): string {
   return `${Math.round(b / 1024)} KiB`
 }
 
-/** [`size`] without the unit when it is GiB (the box or card says GiB already, as in the mockup). */
-export function short(b: number): string {
-  return b >= GiB ? gib(b) : size(b)
-}
-
 /** Binary sizes up to TiB, for disk boxes (one unit family: GiB, TiB). */
 export function bigsize(b: number): string {
   return b >= 2 ** 40 ? `${(b / 2 ** 40).toFixed(1)} TiB` : size(b)
@@ -296,16 +291,16 @@ export function binCapacity(b: number): string {
   return b >= GiB ? `${+(b / GiB).toFixed(b >= 10 * GiB ? 0 : 1)} GiB` : `${(b / MiB).toFixed(0)} MiB`
 }
 
-/** The amount on a chip: "5.0" (GiB), "154 MiB", or "20 of 50" for a piece of a split. */
+/** The amount on a chip: "5.0 GiB", "154 MiB", or "20 of 50 GiB" for a piece of a split. */
 export function amount(c: Pick<Chip, 'bytes' | 'whole' | 'piece'>): string {
   const trim = (v: string) => (v.endsWith('.0') ? v.slice(0, -2) : v)
   if (c.piece && c.whole) {
-    if (c.whole >= GiB) return `${c.bytes >= GiB ? trim(gib(c.bytes)) : size(c.bytes)} of ${trim(gib(c.whole))}${c.bytes >= GiB ? '' : ' GiB'}`
+    if (c.whole >= GiB) return `${c.bytes >= GiB ? trim(gib(c.bytes)) : size(c.bytes)} of ${trim(gib(c.whole))} GiB`
     // both in MiB: say the unit once
     if (c.bytes >= MiB && c.whole >= MiB) return `${Math.round(c.bytes / MiB)} of ${size(c.whole)}`
     return `${size(c.bytes)} of ${size(c.whole)}`
   }
-  return short(c.bytes)
+  return size(c.bytes)
 }
 
 /** Box height: one step per doubling of capacity. */
