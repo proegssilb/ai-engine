@@ -181,7 +181,7 @@ pub(crate) enum Role {
 pub(crate) fn role(cfg: &Config, name: &str) -> Option<Role> {
     match name {
         "token_embd.weight" | "output.weight" => return Some(Role::Matrix),
-        "output_norm.weight" => return Some(Role::Norm),
+        "output_norm.weight" => return (cfg.arch != Arch::Qwen4Exp).then_some(Role::Norm),
         "rope_freqs.weight" => return (cfg.arch == Arch::Llama).then_some(Role::HostTable),
         _ => {}
     }
@@ -213,6 +213,77 @@ pub(crate) fn role(cfg: &Config, name: &str) -> Option<Role> {
     }
 }
 
+/// Every per-layer tensor name (without `blk.<n>.`) some model loads;
+/// [`role`] says which of them a given layer does.
+const BLOCK_TENSORS: &[&str] = &[
+    "attn_norm.weight",
+    "attn_q.weight",
+    "attn_k.weight",
+    "attn_v.weight",
+    "attn_output.weight",
+    "attn_q_norm.weight",
+    "attn_k_norm.weight",
+    "post_attention_norm.weight",
+    "post_ffw_norm.weight",
+    "ffn_norm.weight",
+    "ffn_gate.weight",
+    "ffn_up.weight",
+    "ffn_down.weight",
+    "ffn_gate_inp.weight",
+    "ffn_gate_exps.weight",
+    "ffn_up_exps.weight",
+    "ffn_down_exps.weight",
+    "ffn_gate_inp_shexp.weight",
+    "ffn_gate_shexp.weight",
+    "ffn_up_shexp.weight",
+    "ffn_down_shexp.weight",
+    "attn_qkv_gate.weight",
+    "ssm_conv1d.weight",
+    "ssm_beta_alpha.weight",
+    "ssm_a",
+    "ssm_dt.bias",
+    "ssm_norm.weight",
+    "ssm_out.weight",
+    "indexer.q_proj.weight",
+    "indexer.k_proj.weight",
+    "indexer.q_norm.weight",
+    "indexer.k_norm.weight",
+    "hc_attn_norm.weight",
+    "hc_attn_down_inject.weight",
+    "hc_attn_up.weight",
+    "hc_ffn_norm.weight",
+    "hc_ffn_down_inject.weight",
+    "hc_ffn_up.weight",
+    "ple_key.weight",
+    "ple_value.weight",
+    "ple_conv1d.weight",
+    "ple_norm_conv.weight",
+    "ple_norm_key.weight",
+    "ple_norm_query.weight",
+];
+
+/// The tensors a model of this config can't load without: [`role`]'s, less
+/// the optional `output.weight` and `rope_freqs.weight`.
+pub(crate) fn required_tensors(cfg: &Config) -> impl Iterator<Item = String> + '_ {
+    let top = [
+        "token_embd.weight",
+        "output_norm.weight",
+        "output_hc_norm.weight",
+        "output_hc_down.weight",
+        "output_hc_up.weight",
+        "per_layer_token_embd.weight",
+    ];
+    top.into_iter()
+        .map(str::to_string)
+        // lazy, so a file that claims a billion layers costs nothing
+        .chain((0..cfg.n_layer).flat_map(|il| {
+            BLOCK_TENSORS
+                .iter()
+                .map(move |base| format!("blk.{il}.{base}"))
+        }))
+        .filter(|name| role(cfg, name).is_some())
+}
+
 /// [`role`] for `qwen4exp`. The multi-token-prediction layers (`blk.<n>` from
 /// `cfg.n_layer` on) are not loaded yet.
 fn qwen4_role(cfg: &Config, name: &str) -> Option<Role> {
@@ -230,8 +301,15 @@ fn qwen4_role(cfg: &Config, name: &str) -> Option<Role> {
     if layer >= cfg.n_layer {
         return None;
     }
-    // PLE tensors only count in the layers the file lists
-    if base.starts_with("ple_") && !cfg.qwen4.as_ref().is_some_and(|q| q.is_ple(layer)) {
+    // PLE tensors only count in the layers the file lists, and each mixer's
+    // only in the layers of its kind
+    let q = cfg.qwen4.as_ref()?;
+    if base.starts_with("ple_") && !q.is_ple(layer) {
+        return None;
+    }
+    let delta_net = base.starts_with("ssm_") || base == "attn_qkv_gate.weight";
+    let qsa = base.starts_with("indexer.") || (base.starts_with("attn_") && !delta_net);
+    if (delta_net && !q.recurrent[layer]) || (qsa && q.recurrent[layer]) {
         return None;
     }
     match base {

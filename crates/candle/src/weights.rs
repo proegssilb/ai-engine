@@ -104,10 +104,20 @@ fn dims_of(info: &TensorInfo) -> Vec<usize> {
     info.dims.iter().rev().map(|&d| d as usize).collect()
 }
 
-/// candle's name for the type of `info`, if it has one. IQ4_NL is handled
-/// apart, and only for the embeddings and the n-gram table.
-fn candle_type(info: &TensorInfo) -> Result<GgmlDType> {
-    Ok(match info.ty.0 {
+/// How the loader reads a tensor's type.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LoadType {
+    Candle(GgmlDType),
+    /// candle lacks it: decoded here, and only for the tables whose rows are
+    /// read.
+    Iq4Nl,
+}
+
+/// The one table of the tensor types the loader takes, for the tensor `name`
+/// of type `ty`; `None` if it can't load it. [`support`](crate::support())
+/// asks this too.
+pub(crate) fn load_type(name: &str, ty: GgmlType) -> Option<LoadType> {
+    Some(LoadType::Candle(match ty.0 {
         0 => GgmlDType::F32,
         1 => GgmlDType::F16,
         2 => GgmlDType::Q4_0,
@@ -123,13 +133,85 @@ fn candle_type(info: &TensorInfo) -> Result<GgmlDType> {
         14 => GgmlDType::Q6K,
         15 => GgmlDType::Q8K,
         30 => GgmlDType::BF16,
+        _ if ty == GgmlType::IQ4_NL
+            && matches!(name, "token_embd.weight" | "per_layer_token_embd.weight") =>
+        {
+            return Some(LoadType::Iq4Nl);
+        }
+        _ => return None,
+    }))
+}
+
+/// Whether experts of this type run on a GPU: candle's `moe_gemm_gguf`, which
+/// takes what our kernels don't, reads these only.
+pub(crate) fn gpu_expert_type(dtype: GgmlDType) -> bool {
+    matches!(
+        dtype,
+        GgmlDType::Q8_0
+            | GgmlDType::Q2K
+            | GgmlDType::Q3K
+            | GgmlDType::Q4K
+            | GgmlDType::Q5K
+            | GgmlDType::Q6K
+    )
+}
+
+/// candle's name for the type of `info`, if it has one. IQ4_NL is handled
+/// apart, and only for the embeddings and the n-gram table.
+fn candle_type(info: &TensorInfo) -> Result<GgmlDType> {
+    match load_type(&info.name, info.ty) {
+        Some(LoadType::Candle(d)) => Ok(d),
         _ => bail!(
             "tensor {:?} is {}: this engine cannot run that type here (IQ4_NL is \
              supported for token_embd.weight and per_layer_token_embd.weight only)",
             info.name,
             info.ty
         ),
-    })
+    }
+}
+
+/// Why the loader refuses a model that has the tensor `name`, if it does:
+/// things this engine would silently get wrong. `embeds` is
+/// [`aie_gguf::embeds`].
+pub(crate) fn refused_tensor(cfg: &Config, embeds: bool, name: &str) -> Option<String> {
+    let why = if name.starts_with("rope_factors_") {
+        "LongRoPE isn't supported"
+    // (qwen4exp has a bias of its own, `ssm_dt.bias`, and a merged
+    // `attn_qkv_gate`: only those are let through)
+    } else if (name.ends_with(".bias") || name.contains("attn_qkv") || name.contains("ffn_gate_up"))
+        && !(cfg.arch == Arch::Qwen4Exp && qwen4_reads_fused(name))
+    {
+        "biases and fused weights aren't supported"
+    // llama.cpp multiplies the n-gram embeddings by it
+    } else if cfg.arch == Arch::Qwen4Exp && name == "per_layer_token_embd.scale" {
+        "a scaled n-gram table isn't supported"
+    // llama.cpp applies these to the pooled embedding
+    } else if embeds && matches!(name, "dense_2.weight" | "dense_3.weight") {
+        "dense layers after pooling aren't supported"
+    } else {
+        return None;
+    };
+    Some(format!("tensor {name:?}: {why}"))
+}
+
+/// Tensor name -> index of the file that has it.
+pub(crate) fn tensor_index(shards: &[Shard]) -> std::result::Result<HashMap<&str, usize>, String> {
+    let mut index = HashMap::new();
+    for (i, shard) in shards.iter().enumerate() {
+        // aie-gguf checks names within one file; the same tensor in two
+        // files would silently load from whichever came last.
+        for t in &shard.gguf.tensors {
+            if let Some(j) = index.insert(t.name.as_str(), i) {
+                return Err(format!(
+                    "tensor {:?} is in both {} and {}",
+                    t.name,
+                    shards[j].path.display(),
+                    shard.path.display()
+                ));
+            }
+        }
+    }
+    Ok(index)
 }
 
 /// The layer in `blk.<n>.…` (0 for any other name).
@@ -165,21 +247,9 @@ fn stack_sizes(
 
 impl<'a> Loader<'a> {
     fn open(shards: &'a [Shard], placement: &'a Placement, devices: &'a Devices) -> Result<Self> {
-        let mut index = HashMap::new();
+        let index = tensor_index(shards).map_err(Error::msg)?;
         let mut files = Vec::with_capacity(shards.len());
-        for (i, shard) in shards.iter().enumerate() {
-            // aie-gguf checks names within one file; the same tensor in two
-            // files would silently load from whichever came last.
-            for t in &shard.gguf.tensors {
-                if let Some(j) = index.insert(t.name.as_str(), i) {
-                    bail!(
-                        "tensor {:?} is in both {} and {}",
-                        t.name,
-                        shards[j].path.display(),
-                        shard.path.display()
-                    );
-                }
-            }
+        for shard in shards {
             let file = File::open(&shard.path)
                 .map_err(|e| Error::msg(format!("{}: {e}", shard.path.display())))?;
             files.push(Arc::new(file));
@@ -268,7 +338,7 @@ impl<'a> Loader<'a> {
     /// decoded to F16 now. Counts nothing.
     fn embeddings(&mut self, name: &str, place: Place) -> Result<QTensor> {
         let (i, info) = self.entry(name)?;
-        if info.ty != GgmlType::IQ4_NL {
+        if !matches!(load_type(name, info.ty), Some(LoadType::Iq4Nl)) {
             return self.read_at(name, place);
         }
         let device = self.devices.get(place)?;
@@ -359,17 +429,7 @@ impl<'a> Loader<'a> {
         for (place, ids) in by_place {
             let device = self.devices.get(place)?;
             // the fused kernel reads these block types only
-            if device.is_cuda()
-                && !matches!(
-                    stack.dtype,
-                    GgmlDType::Q8_0
-                        | GgmlDType::Q2K
-                        | GgmlDType::Q3K
-                        | GgmlDType::Q4K
-                        | GgmlDType::Q5K
-                        | GgmlDType::Q6K
-                )
-            {
+            if device.is_cuda() && !gpu_expert_type(stack.dtype) {
                 bail!(
                     "{name:?} is {:?}: experts on a GPU need Q8_0 or a K-quant",
                     stack.dtype
@@ -554,10 +614,9 @@ impl<'a> Loader<'a> {
         if (n_rows as u64) < min_rows {
             bail!("{path}: tensor {name:?} has {n_rows} rows, its heads address {min_rows}");
         }
-        let dtype = if info.ty == GgmlType::IQ4_NL {
-            RowType::Iq4Nl
-        } else {
-            RowType::Candle(candle_type(info)?)
+        let dtype = match load_type(name, info.ty) {
+            Some(LoadType::Iq4Nl) => RowType::Iq4Nl,
+            _ => RowType::Candle(candle_type(info)?),
         };
         let (offset, bytes) = self.byte_range(i, info)?;
         let label = format!("{path}: {name}");
@@ -1276,22 +1335,11 @@ impl Weights {
             Some(u) => DiskCache::with_usage(disk.ram_cache_bytes, u.clone()),
             None => DiskCache::new(disk.ram_cache_bytes),
         });
-        // Things this engine would silently get wrong: refuse them.
+        // the config says nothing of `embeds`: the first file's keys do
+        let embeds = shards.first().is_some_and(|s| aie_gguf::embeds(&s.gguf));
         for t in shards.iter().flat_map(|s| &s.gguf.tensors) {
-            if t.name.starts_with("rope_factors_") {
-                bail!("tensor {:?}: LongRoPE isn't supported", t.name);
-            }
-            // (qwen4exp has a bias of its own, `ssm_dt.bias`, and a merged
-            // `attn_qkv_gate`: only those are let through)
-            if (t.name.ends_with(".bias")
-                || t.name.contains("attn_qkv")
-                || t.name.contains("ffn_gate_up"))
-                && !(cfg.arch == Arch::Qwen4Exp && qwen4_reads_fused(&t.name))
-            {
-                bail!(
-                    "tensor {:?}: biases and fused weights aren't supported",
-                    t.name
-                );
+            if let Some(why) = refused_tensor(&cfg, embeds, &t.name) {
+                bail!("{why}");
             }
         }
         let c = &cfg;

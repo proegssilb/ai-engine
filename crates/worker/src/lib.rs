@@ -27,6 +27,15 @@ pub fn embedding_support(header: &aie_gguf::Gguf) -> Result<(), String> {
     aie_candle::Config::from_gguf(header).map(drop)
 }
 
+pub use aie_candle::ExpertsOn;
+
+/// Whether the candle engine can run the model in these files (as
+/// [`aie_gguf::open_shards`] gives them) for chat, and if not, why. Reads
+/// their headers only.
+pub fn chat_support(shards: &[aie_gguf::Shard], experts: ExpertsOn) -> Result<(), String> {
+    aie_candle::support(shards, experts)
+}
+
 use aie_backend::{PenaltyScope, Sampling};
 pub use aie_backend::{Stop, Utf8Stream};
 pub use aie_llama::ContextParams;
