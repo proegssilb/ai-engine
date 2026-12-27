@@ -1,32 +1,28 @@
 //! Whether this engine can run a model, asked of its files' headers before
 //! anything is loaded.
 
-use crate::accounting::{required_tensors, role};
-use crate::config::Config;
-use crate::weights::{LoadType, gpu_expert_type, load_type, refused_tensor, tensor_index};
+use crate::accounting::{Role, required_tensors, role};
+use crate::config::{Arch, Config};
+use crate::weights::{
+    LoadType, cuda_matrix_type, gpu_expert_type, load_type, refused_tensor, tensor_index,
+};
 use aie_gguf::{Shard, TensorInfo};
 use aie_tokenizer::Tokenizer;
 
-/// Where the routed experts of a mixture-of-experts model are going to be
-/// computed: a GPU takes fewer tensor types than the CPU does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExpertsOn {
-    /// All of them on the CPU.
-    Cpu,
-    /// Any of them on a GPU.
-    Gpu,
-}
-
 /// `Ok` if the model in `shards` (all of its files, as
-/// [`aie_gguf::open_shards`] gives them) can be loaded, else why not, in a
-/// sentence for the user.
+/// [`aie_gguf::open_shards`] gives them) can be loaded and computes what the
+/// file describes, else why not, in a sentence for the user.
 ///
 /// Reads no tensor data. It asks what [`Model::load`](crate::Model::load)
 /// asks of the headers, with the same code where there is some: the config,
 /// the tokenizer (built and thrown away), the tensors the loader refuses,
-/// their types and that none is missing. **Not** checked: tensor shapes, and
-/// what depends on the placement or the devices.
-pub fn support(shards: &[Shard], experts: ExpertsOn) -> Result<(), String> {
+/// their types and that none is missing. It is **stricter** than the loader
+/// in one way: a tensor the loader would pass over without a word makes the
+/// model unsupported, unless it is known to be harmless ([`harmless`]),
+/// because a model with such a tensor may compute something else here.
+/// **Not** checked: tensor shapes, and what depends on the placement or the
+/// devices (for the types a GPU takes, [`gpu_support`]).
+pub fn support(shards: &[Shard]) -> Result<(), String> {
     let header = &shards.first().ok_or("the model has no files")?.gguf;
     let cfg = Config::from_gguf(header)?;
     let index = tensor_index(shards)?;
@@ -45,27 +41,20 @@ pub fn support(shards: &[Shard], experts: ExpertsOn) -> Result<(), String> {
         }
         required.push(name);
     }
-    let optional = ["output.weight", "rope_freqs.weight"]
-        .map(String::from)
-        .into_iter()
-        .filter(|n| role(&cfg, n).is_some())
-        .collect::<Vec<_>>();
-    for t in required.iter().chain(&optional).filter_map(|n| find(n)) {
-        let ty = || t.ty.to_string().to_uppercase();
-        let Some(loaded) = load_type(&t.name, t.ty) else {
+    for t in shards.iter().flat_map(|s| &s.gguf.tensors) {
+        if role(&cfg, &t.name).is_none() {
+            if harmless(&cfg, &t.name) {
+                continue;
+            }
             return Err(format!(
-                "the tensor type {} isn't supported (tensor {:?})",
-                ty(),
+                "the file has a tensor this engine would leave out ({:?})",
                 t.name
             ));
-        };
-        if experts == ExpertsOn::Gpu
-            && t.name.ends_with("_exps.weight")
-            && matches!(loaded, LoadType::Candle(d) if !gpu_expert_type(d))
-        {
+        }
+        if load_type(&t.name, t.ty).is_none() {
             return Err(format!(
-                "the tensor type {} isn't supported for experts on a GPU (tensor {:?})",
-                ty(),
+                "the tensor type {} isn't supported (tensor {:?})",
+                t.ty.to_string().to_uppercase(),
                 t.name
             ));
         }
@@ -76,4 +65,63 @@ pub fn support(shards: &[Shard], experts: ExpertsOn) -> Result<(), String> {
         .and_then(|t| t.dims.get(1).copied())
         .ok_or("token_embd.weight isn't a matrix")?;
     crate::check_vocab(tokenizer.n_vocab(), rows as usize)
+}
+
+/// The tensors the loader doesn't read that change nothing it computes.
+///
+/// `rope_freqs.weight` needs no entry: the loader applies it where llama.cpp
+/// does (the `llama` architecture), and anywhere else it is not known to be
+/// harmless.
+fn harmless(cfg: &Config, name: &str) -> bool {
+    // The multi-token-prediction blocks of `qwen4exp` (`blk.<n>` past the
+    // model's own layers, `nextn.*` among them): a drafting head for
+    // speculative decoding. llama.cpp leaves them out of generation too.
+    let mtp = cfg.qwen4.as_ref().map_or(0, |q| q.n_mtp_layers);
+    cfg.arch == Arch::Qwen4Exp
+        && name
+            .strip_prefix("blk.")
+            .and_then(|rest| rest.split_once('.'))
+            .and_then(|(layer, _)| layer.parse::<usize>().ok())
+            .is_some_and(|l| l >= cfg.n_layer && l < cfg.n_layer + mtp)
+}
+
+/// `Ok` if the GPU can compute with every tensor `on_gpu` says will be on
+/// one, else why not. `on_gpu` is asked by tensor name, `output.weight` also
+/// for a tied model's output head (which is the embedding matrix). Only for
+/// models [`support`] accepts.
+pub fn gpu_support(shards: &[Shard], on_gpu: impl Fn(&str) -> bool) -> Result<(), String> {
+    let header = &shards.first().ok_or("the model has no files")?.gguf;
+    let cfg = Config::from_gguf(header)?;
+    let tied = !shards
+        .iter()
+        .any(|s| s.gguf.tensor("output.weight").is_some());
+    for t in shards.iter().flat_map(|s| &s.gguf.tensors) {
+        // the embeddings are read on the host; as a tied head they are not
+        let name = match t.name.as_str() {
+            "token_embd.weight" if tied => "output.weight",
+            "token_embd.weight" => continue,
+            name => name,
+        };
+        // norms, routers and tables are read into f32
+        let expert = name.ends_with("_exps.weight");
+        if !matches!(role(&cfg, &t.name), Some(Role::Matrix)) || !on_gpu(name) {
+            continue;
+        }
+        let ok = match load_type(&t.name, t.ty) {
+            Some(LoadType::Candle(d)) if expert => gpu_expert_type(d),
+            Some(LoadType::Candle(d)) => cuda_matrix_type(d),
+            // loaded as F16
+            Some(LoadType::Iq4Nl) => true,
+            None => false,
+        };
+        if !ok {
+            return Err(format!(
+                "the tensor type {} isn't supported {} a GPU (tensor {:?})",
+                t.ty.to_string().to_uppercase(),
+                if expert { "for experts on" } else { "on" },
+                t.name
+            ));
+        }
+    }
+    Ok(())
 }

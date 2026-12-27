@@ -17,7 +17,7 @@
 //! kernels' grid, strides and `max_len`) is the bucket's, a multiple of 256
 //! keys, one graph per bucket.
 //!
-//! Active only when `AIE_OWNED_DECODE=1`, on one GPU with every layer and
+//! Active unless `AIE_OWNED_DECODE=0`, on one GPU with every layer and
 //! expert resident, for a sequence adding one token, and for
 //! a Qwen 3 MoE or `qwen4exp` model (the latter's parts are in
 //! `owned_qwen4.rs`: recurrent state, sparse attention, PLE); every other
@@ -80,7 +80,7 @@ pub fn set_owned_graphs(on: Option<bool>) {
     GRAPHS.set(on);
 }
 
-/// `AIE_OWNED_DECODE=1` (read once), or what [`set_owned_decode`] says.
+/// `AIE_OWNED_DECODE` (read once), or what [`set_owned_decode`] says.
 static ASKED: Switch = Switch::new();
 
 /// Decode steps run on the owned path so far, in this process.
@@ -98,10 +98,10 @@ pub fn set_owned_decode(on: Option<bool>) {
     ASKED.set(on);
 }
 
-/// Whether the owned path is asked for: `AIE_OWNED_DECODE=1` (read once)
-/// unless [`set_owned_decode`] says otherwise.
+/// Whether the owned path is asked for: yes unless `AIE_OWNED_DECODE=0`
+/// (read once), or what [`set_owned_decode`] says.
 fn asked() -> bool {
-    ASKED.get(|| std::env::var("AIE_OWNED_DECODE").is_ok_and(|v| v.trim() == "1"))
+    ASKED.get(|| std::env::var("AIE_OWNED_DECODE").map_or(true, |v| v.trim() != "0"))
 }
 
 /// GPU memory the owned path's graphs may come to hold (0 when it isn't asked

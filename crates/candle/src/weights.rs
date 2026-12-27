@@ -144,6 +144,14 @@ pub(crate) fn load_type(name: &str, ty: GgmlType) -> Option<LoadType> {
     }))
 }
 
+/// Whether candle's CUDA code multiplies by a matrix of this type: the
+/// float types (as plain tensors), and the quantized types its
+/// `quantized/cuda.rs` has a `mul_mat` kernel for, which leaves out Q8_1 and
+/// Q8K.
+pub(crate) fn cuda_matrix_type(dtype: GgmlDType) -> bool {
+    !matches!(dtype, GgmlDType::Q8_1 | GgmlDType::Q8K)
+}
+
 /// Whether experts of this type run on a GPU: candle's `moe_gemm_gguf`, which
 /// takes what our kernels don't, reads these only.
 pub(crate) fn gpu_expert_type(dtype: GgmlDType) -> bool {
@@ -767,7 +775,7 @@ pub struct Weights {
     expert_cache: Arc<DiskCache>,
     /// Which experts the router picked, for the cache and the profile.
     usage: Option<Arc<Usage>>,
-    /// The owned GPU decode path (`AIE_OWNED_DECODE=1`).
+    /// The owned GPU decode path (on unless `AIE_OWNED_DECODE=0`).
     #[cfg(feature = "cuda")]
     owned: owned::Owned,
 }

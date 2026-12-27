@@ -5,7 +5,7 @@ mod common;
 #[path = "common/goldens.rs"]
 mod goldens;
 
-use aie_candle::{ExpertsOn, LoadOptions, Model, support};
+use aie_candle::{LoadOptions, Model, gpu_support, support};
 use aie_gguf::{GgmlType, Gguf, Value, write::Writer};
 use common::{Kind, Remove, Tweak, serial, tiny_with};
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ fn both(path: &Path) -> (Result<(), String>, Result<(), String>) {
     let loaded = Model::load(path, &LoadOptions::with_threads(2))
         .map(drop)
         .map_err(|e| e.to_string());
-    (support(&shards, ExpertsOn::Cpu), loaded)
+    (support(&shards), loaded)
 }
 
 #[track_caller]
@@ -179,12 +179,86 @@ fn refusals_name_their_reason() {
         },
         &["no tensor \"blk.2.ffn_up.weight\""],
     );
-    // a tensor nothing reads is left alone, whatever it is
-    let extra = Change {
-        add: Some("blk.0.something_else.weight"),
+}
+
+/// The loader passes over a tensor it doesn't read; `support` refuses the
+/// model for it, since it may then compute something else.
+#[test]
+fn a_tensor_the_loader_would_leave_out_is_unsupported() {
+    let _serial = serial();
+    let Some(path) = tiny_with(Kind::Qwen3, "qwen2", &Tweak::default()) else {
+        return;
+    };
+    let source = Remove(path);
+    for extra in ["blk.0.something_else.weight", "rope_freqs.weight"] {
+        let add = Change {
+            add: Some(extra),
+            ..Default::default()
+        };
+        let (s, l) = both(&rewritten(&source.0, "extra", &add).0);
+        assert_eq!(l, Ok(()), "{extra}");
+        let why = s.expect_err(extra);
+        assert!(why.contains(extra) && why.contains("leave out"), "{why}");
+    }
+}
+
+/// A block past the model's own is harmless only as a `qwen4exp` drafting
+/// head, which the file declares.
+#[test]
+fn a_declared_drafting_block_may_be_left_out() {
+    let _serial = serial();
+    let source = qwen4();
+    let g = Gguf::open_header(&source).unwrap();
+    // one more entry in a per-layer array, for the drafting block
+    let longer = |k: &'static str| {
+        let Value::Array(ty, a) = &g.metadata[k] else {
+            panic!("{k} is not an array")
+        };
+        let mut a = a.clone();
+        a.push(a[0].clone());
+        (k, Value::Array(*ty, a))
+    };
+    let mtp = [
+        ("qwen4exp.block_count", Value::U32(5)),
+        ("qwen4exp.nextn_predict_layers", Value::U32(1)),
+        longer("qwen4exp.attention.recurrent_layers"),
+        longer("qwen4exp.attention.compress_ratios"),
+    ];
+    let head = Change {
+        kv: &mtp,
+        add: Some("blk.4.nextn.eh_proj.weight"),
         ..Default::default()
     };
-    passes("unread tensor", &rewritten(&source.0, "extra", &extra).0);
+    passes("drafting head", &rewritten(&source, "mtp", &head).0);
+    let past = Change {
+        add: Some("blk.4.nextn.eh_proj.weight"),
+        ..Default::default()
+    };
+    let shards = aie_gguf::open_shards(&rewritten(&source, "no-mtp", &past).0, false).unwrap();
+    let why = support(&shards).unwrap_err();
+    assert!(why.contains("leave out"), "{why}");
+}
+
+/// candle's CUDA code has no kernel for these; the CPU does.
+#[test]
+fn some_types_are_refused_on_a_gpu() {
+    let _serial = serial();
+    let Some(path) = tiny_with(Kind::Qwen3, "qwen2", &Tweak::default()) else {
+        return;
+    };
+    let source = Remove(path);
+    for ty in [GgmlType(9), GgmlType(15)] {
+        let change = Change {
+            retype: Some(("blk.1.attn_k.weight", ty)),
+            ..Default::default()
+        };
+        let file = rewritten(&source.0, "q8", &change);
+        let shards = aie_gguf::open_shards(&file.0, false).unwrap();
+        assert_eq!(support(&shards), Ok(()), "{ty}");
+        assert_eq!(gpu_support(&shards, |_| false), Ok(()), "{ty}");
+        let why = gpu_support(&shards, |n| n.contains("attn_k")).unwrap_err();
+        assert!(why.contains("on a GPU") && why.contains("attn_k"), "{why}");
+    }
 }
 
 #[test]
@@ -265,7 +339,11 @@ fn expert_types_depend_on_where_the_experts_run() {
     let path = Remove(path);
     // the tiny model's experts are F32
     let shards = aie_gguf::open_shards(&path.0, false).unwrap();
-    assert_eq!(support(&shards, ExpertsOn::Cpu), Ok(()));
-    let why = support(&shards, ExpertsOn::Gpu).unwrap_err();
+    assert_eq!(support(&shards), Ok(()));
+    assert_eq!(
+        gpu_support(&shards, |n| !n.ends_with("_exps.weight")),
+        Ok(())
+    );
+    let why = gpu_support(&shards, |_| true).unwrap_err();
     assert!(why.contains("F32") && why.contains("on a GPU"), "{why}");
 }
