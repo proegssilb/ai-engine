@@ -320,6 +320,19 @@ the reports (`"stream": false` for just that).
 In the web UI, "Verify files" on a model's card does the same: it reports
 first, and offers a re-download button when there is something to download.
 
+### Memory usage
+
+`ai-engine ps` shows what each loaded model copy holds: SIZE (in all), GPU
+and RAM. GPU memory is what NVML reports for the worker process (the number
+`nvidia-smi` shows). RAM is the process's own memory (`RssAnon`, `RssShmem`
+and huge pages); mapped model files are listed apart
+(`usage.host.mapped_files`), since the system can drop them. A `~` means an
+estimate, made from what the engine says it allocated, because NVML isn't
+available or doesn't list the process (as inside some containers).
+
+In `/api/ps`, `size` is GPU plus RAM, `size_vram` the GPU part and
+`size_weights` the size of the weights in the files.
+
 ### A separate management address
 
 By default everything, the web UI included, is on one address (`listen`).
@@ -528,7 +541,7 @@ busy). Against the MVP list in [features.md](docs/features.md):
 | Models | pull by Hugging Face shorthand and from OCI registries (verified, resumable, split models); local GGUF files; list, verify and repair, remove; several stores, one per disk, chosen at pull (`--store`) | registry credentials (v1) |
 | Serving | ollama and OpenAI APIs with streaming; several models at once; keep-alive; one request at a time per model copy, with optional copies per model (#17); image input for models with a vision file, candle backend (#62); text embeddings, candle backend (#54) | image input on llama.cpp; audio and video |
 | Placement | anatomy; auto-place (llama.cpp's fit); intents by share per tier; fit check by our estimate, then llama.cpp's dry run before loading; apply on reload; every load verified weight by weight; web UI with machine view and placement editor (`/ui/`) | KV cache placement (v1) |
-| Monitoring | per model: requests, tokens, prompt and generation speed, disk-tier residency (`/api/aie/stats`, UI); per device: free memory and what each model holds (`/api/aie/machine`); the machine view's RAM bar shows the last minute of host memory (ours, free, other, disk cache; blurred by how much each border moved), per NUMA node on multi-socket machines (verified on a one-node machine only); placement panel shows per-device weights/KV/scratch, expert cache split and disk-tier residency | Prometheus (v1) |
+| Monitoring | per model: requests, tokens, prompt and generation speed, disk-tier residency (`/api/aie/stats`, UI); per device: used and free memory, and what each model holds as measured by NVML and the kernel (`/api/ps`, `ai-engine ps`, `/api/aie/machine`; see "Memory usage"); the machine view's RAM bar shows the last minute of host memory (ours, free, other, disk cache; blurred by how much each border moved), per NUMA node on multi-socket machines (verified on a one-node machine only); placement panel shows per-device weights/KV/scratch, expert cache split and disk-tier residency | Prometheus (v1) |
 
 Release tooling: tagging `vX.Y.Z` (matching the workspace version in
 `Cargo.toml` and a `CHANGELOG.md` section) runs `.github/workflows/release.yml`,

@@ -12,6 +12,7 @@ pub mod embeddings;
 pub mod memory;
 pub mod sampling;
 pub mod stores;
+pub mod usage;
 pub mod workers;
 
 pub use aie_sys::rfc3339;

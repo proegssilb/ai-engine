@@ -1000,6 +1000,8 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
         .iter()
         .find(|r| r.kind == "host")
         .map(|r| numa::HostAlloc {
+            // llama.cpp's host "model" counts mapped files too: not named
+            weights: 0,
             kv_cache: r.context,
             compute: r.compute,
         })
@@ -1029,6 +1031,8 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
         memory_json,
         plan_measured,
         unmeasured,
+        // the daemon reads the host parts of a copy's usage from here
+        host_json: serde_json::to_string(&hr).unwrap_or_default(),
         ..Default::default()
     };
     Ok(Loaded {

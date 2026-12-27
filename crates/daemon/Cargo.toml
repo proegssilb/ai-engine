@@ -17,6 +17,7 @@ aie-worker = { path = "../worker" }
 axum = "0.8"
 base64 = "0.22"
 futures-util = "0.3"
+nvml-wrapper = "0.13"
 aie-sys = { path = "../sys" }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"

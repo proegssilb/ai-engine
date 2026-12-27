@@ -13,7 +13,11 @@ export interface ModelTag {
 export interface Running {
   name: string
   size: number
+  /** bytes held on GPUs, all processes of this copy (usage.gpu) */
   size_vram: number
+  /** bytes of weights in the model's files (what `size` was before `usage`); older daemons omit it */
+  size_weights?: number
+  usage?: Usage
   context_length: number
   expires_at: string
 }
@@ -27,6 +31,39 @@ export interface Device {
   pci_bus_id?: string | null
   /** the PCI device's NUMA node; null/absent when the kernel doesn't say */
   numa_node?: number | null
+  /** what the device reports in use (older daemons: total - free) */
+  used?: number
+  /** of `used`: held by the loaded models */
+  used_by_models?: number
+  /** of `used`: everything else (other programs, the driver) */
+  used_by_others?: number
+  /** "estimated" when the driver didn't say */
+  source?: Source
+}
+
+export type Source = 'measured' | 'estimated'
+
+/** One device's (or host RAM's) share of a model copy's memory: weights + context + compute + other == bytes. */
+export interface UsageParts {
+  bytes: number
+  source: Source
+  weights: number
+  context: number
+  compute: number
+  /** CUDA context, allocator, graphs, runtime */
+  other: number
+}
+
+/** What one loaded model copy holds, measured from outside its process. */
+export interface Usage {
+  /** sum over devices */
+  gpu: number
+  /** the process's own memory (mapped files not counted) */
+  ram: number
+  source: Source
+  /** named as the daemon numbers devices: CUDA0, ... */
+  devices: (UsageParts & { name: string })[]
+  host: UsageParts & { mapped_files?: number; swapped?: number }
 }
 
 /** Latest value plus the min and max over the daemon's 60 s window (bytes). */
@@ -52,6 +89,8 @@ export interface MemBox {
     weights: Spread
     kv: Spread
     scratch: Spread
+    /** the rest of our own memory: ours = weights + kv + scratch + other */
+    other?: Spread
     disk_tier_bytes: number
     disk_tier_resident: Spread
   }[]
@@ -101,7 +140,7 @@ export interface DiskInfo {
 
 export interface Machine {
   devices: Device[]
-  ram: { total: number; available: number }
+  ram: { total: number; available: number; used_by_models?: number; source?: Source }
   numa: { node: number; total: number; free: number; cpus: string }[]
   disk: DiskInfo
   disks: DiskInfo[]
@@ -113,6 +152,10 @@ export interface Machine {
 
 export interface MachineModel {
   model: string
+  /** which copy, when several are served side by side: one entry each */
+  copy?: number
+  /** absent from older daemons */
+  usage?: Usage | null
   bytes_by_tier: Record<string, number>
   /** subsystem label -> tier key (gpu0, ram, disk) -> bytes */
   planned?: Record<string, Record<string, number>>

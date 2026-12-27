@@ -96,7 +96,9 @@
             if (!by) continue
             const tier = d.name === 'RAM' ? 'ram' : `gpu${d.name.replace(/^CUDA/, '')}`
             const w = Object.values(srv.planned).reduce((s, t) => s + (t[tier] ?? 0), 0)
-            if (by > w) extra[tier] = by - w
+            // the check is for one copy; each loaded copy holds as much
+            const copies = Math.max(1, machine?.models.filter((m) => m.model === name).length ?? 0)
+            if (by > w) extra[tier] = (by - w) * copies
           }
         }
         out[name] = { planned: srv.planned, extra, hostNode: e.hostNode, changed }

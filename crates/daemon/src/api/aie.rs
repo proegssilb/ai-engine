@@ -115,64 +115,6 @@ pub async fn stats(st: State) -> Json<Value> {
     Json(Value::Object(out))
 }
 
-/// Bytes of weights on GPUs, as the load check measured them; per the
-/// worker's plan only for weights the check never saw.
-pub fn gpu_bytes(w: &Worker) -> u64 {
-    let Ok(a) = anatomy(&w.model_path) else {
-        return 0;
-    };
-    status_gpu_bytes(&a, &w.status)
-}
-
-/// [`gpu_bytes`] from a worker's status, as it reports it.
-fn status_gpu_bytes(a: &Anatomy, status: &aie_proto::worker::StatusReply) -> u64 {
-    let plan = serde_json::from_str::<Plan>(&status.plan_json).ok();
-    let report = serde_json::from_str::<Value>(&status.placement_json).ok();
-    weights_on_gpus(a, plan.as_ref(), report.as_ref())
-}
-
-/// See [`gpu_bytes`]. A weight the check found on a tier counts as
-/// measured, and so does one seen only through copies (host memory); one in
-/// a buffer outside the tiers, or not seen, counts per the plan.
-fn weights_on_gpus(a: &Anatomy, plan: Option<&Plan>, report: Option<&Value>) -> u64 {
-    let measured = report
-        .and_then(|r| r.get("weights"))
-        .and_then(Value::as_object);
-    // what the plan puts on GPUs (experts placed one by one count per expert)
-    let planned_gpu = |p: &aie_anatomy::Part| -> u64 {
-        plan.map_or(0, |pl| {
-            pl.part_bytes(p)
-                .into_iter()
-                .filter(|(t, _)| matches!(t, Tier::Gpu(_)))
-                .map(|(_, b)| b)
-                .sum()
-        })
-    };
-    a.parts
-        .iter()
-        .map(|p| {
-            let seen = measured.and_then(|m| m.get(&p.name));
-            let on_gpu = |yes: bool| if yes { p.bytes } else { 0 };
-            match seen.and_then(|w| w.get("Tier")) {
-                Some(t) => on_gpu(
-                    serde_json::from_value::<Tier>(t.clone())
-                        .is_ok_and(|t| matches!(t, Tier::Gpu(_))),
-                ),
-                None if seen.is_some_and(|w| w == "HostViaCopy") => 0,
-                // a host buffer of llama.cpp's (CPU_REPACK, CUDA_Host) isn't VRAM
-                None if seen
-                    .and_then(|w| w.get("Buffer"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|b| b.starts_with("CPU") || b.ends_with("_Host")) =>
-                {
-                    0
-                }
-                None => planned_gpu(p),
-            }
-        })
-        .sum()
-}
-
 /// Bytes of the "other" subsystem that belong to no layer.
 fn other_outside_layers(a: &Anatomy) -> u64 {
     a.parts
@@ -774,7 +716,7 @@ fn disk(path: &std::path::Path) -> Option<(u64, u64)> {
     Some((d.free, d.total))
 }
 
-async fn probe(exe: &std::path::Path) -> Result<Value, ApiError> {
+pub(crate) async fn probe(exe: &std::path::Path) -> Result<Value, ApiError> {
     static CACHE: std::sync::Mutex<Option<(std::time::Instant, Value)>> =
         std::sync::Mutex::new(None);
     if let Some((t, v)) = CACHE.lock().unwrap().as_ref()
@@ -815,8 +757,34 @@ pub async fn machine(st: State) -> Result<Json<Value>, ApiError> {
             .collect();
     v["disk"] = disks[0].clone();
     v["disks"] = json!(disks);
+    let workers = st.0.workers.list().await;
+    // measured for every copy, also those the list below has to skip
+    let (usage, gpus) = crate::usage::measure(&workers, &st.0.cfg.worker_exe).await;
+    crate::usage::overlay(&mut v, gpus.as_deref());
+    for d in v["devices"].as_array_mut().into_iter().flatten() {
+        if d["gpu"] != true {
+            continue;
+        }
+        let mine: u64 = usage
+            .iter()
+            .flat_map(|u| &u.devices)
+            .filter(|u| d["name"] == u.name.as_str())
+            .map(|u| u.bytes)
+            .sum();
+        d["used_by_models"] = json!(mine);
+        d["used_by_others"] = json!(d["used"].as_u64().unwrap_or(0).saturating_sub(mine));
+    }
+    v["ram"]["used_by_models"] = json!(usage.iter().map(|u| u.ram).sum::<u64>());
+    let estimated = usage
+        .iter()
+        .any(|u| u.host.source == crate::usage::ESTIMATED);
+    v["ram"]["source"] = json!(if estimated {
+        crate::usage::ESTIMATED
+    } else {
+        crate::usage::MEASURED
+    });
     let mut models = Vec::new();
-    for w in st.0.workers.list().await {
+    for (w, usage) in workers.into_iter().zip(usage) {
         let Ok(plan) = serde_json::from_str::<Plan>(&w.status.plan_json) else {
             continue;
         };
@@ -850,6 +818,7 @@ pub async fn machine(st: State) -> Result<Json<Value>, ApiError> {
         models.push(json!({
             "model": w.name,
             "copy": w.copy,
+            "usage": usage,
             "bytes_by_tier": by,
             "planned": planned_by_subsystem(&a, &plan),
             // what the live context allocated per device and on the host
@@ -982,8 +951,6 @@ mod tests {
         }
         assert_eq!(summed, tiers);
         assert_eq!(summed.values().sum::<u64>(), 150);
-        // the planned GPU bytes count the experts there, not the whole stack
-        assert_eq!(weights_on_gpus(&a, Some(&p), None), 10 + 50);
     }
 
     #[test]
@@ -1073,54 +1040,5 @@ mod tests {
         let mut on_disk = plan.clone();
         on_disk.tensors.insert("c".into(), Tier::Disk);
         assert_eq!(misplaced_detail(&a, &on_disk, &report).len(), 1);
-    }
-
-    #[test]
-    fn gpu_bytes_follow_what_was_measured() {
-        let a = anatomy();
-        // the plan puts a on disk and b and c on GPU 0 ...
-        let plan = Plan {
-            layer_home: vec![Tier::Ram],
-            tensors: [
-                ("a".to_string(), Tier::Disk),
-                ("b".to_string(), Tier::Gpu(0)),
-                ("c".to_string(), Tier::Gpu(0)),
-            ]
-            .into(),
-            n_ctx: 1,
-            expert_cache_bytes: 0,
-            expert_ram_cache_bytes: 0,
-            allow_repack: false,
-            host_node: None,
-            expert_tiers: Default::default(),
-        };
-        // ... the check found a on GPU 1, b in a buffer outside the tiers
-        // (so the plan's GPU 0 stands), and c only through copies (host)
-        let report = json!({ "weights": {
-            "a": { "Tier": { "Gpu": 1 } },
-            "b": { "Buffer": "CUDA_Split" },
-            "c": "HostViaCopy",
-        }});
-        // through the worker's status, as `gpu_bytes` reads it
-        let status = aie_proto::worker::StatusReply {
-            plan_json: serde_json::to_string(&plan).unwrap(),
-            placement_json: report.to_string(),
-            ..Default::default()
-        };
-        assert_eq!(status_gpu_bytes(&a, &status), 10 + 20);
-        // b in a host buffer instead: host memory, whatever the plan says
-        let host = json!({ "weights": {
-            "a": { "Tier": { "Gpu": 1 } },
-            "b": { "Buffer": "CUDA_Host" },
-            "c": "HostViaCopy",
-        }});
-        assert_eq!(weights_on_gpus(&a, Some(&plan), Some(&host)), 10);
-        // with no report, the plan is all there is
-        let status = aie_proto::worker::StatusReply {
-            placement_json: String::new(),
-            ..status
-        };
-        assert_eq!(status_gpu_bytes(&a, &status), 20 + 40);
-        assert_eq!(weights_on_gpus(&a, None, None), 0);
     }
 }
