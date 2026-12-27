@@ -3,7 +3,7 @@
 
 use super::config::Config;
 use super::encoder::Source;
-use crate::error::{Result, check};
+use crate::error::{Result, check, model_err};
 use candle_core::{DType, Device, Tensor};
 use candle_nn::ops::sigmoid;
 use candle_nn::{Linear, Module};
@@ -173,6 +173,9 @@ impl Decoder {
             let joined = (projected.narrow(0, frame, 1)? + &state.output)?.relu()?;
             let logits: Vec<f32> = self.joint.forward(&joined)?.flatten_all()?.to_vec1()?;
             tap(&logits);
+            if logits.iter().any(|v| !v.is_finite()) {
+                return model_err("the model's output isn't a number");
+            }
             let (tokens, durations) = logits.split_at(self.vocab);
             let id = argmax(tokens);
             let duration = argmax(durations).min(self.durations - 1);
