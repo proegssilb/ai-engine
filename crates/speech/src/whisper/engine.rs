@@ -3,11 +3,11 @@
 use super::config::{Config, Generation};
 use super::decode::{Rules, log_softmax, sample};
 use super::mel::{HOP, Mel, SAMPLE_RATE};
-use super::model::{KeyValue, Model, SelfCache, check, weights_bytes};
+use super::model::{KeyValue, Model, SelfCache, weights_bytes};
 use super::timing::{self, Timing};
 use super::tokenizer::Tokenizer;
 use super::transcribe::{self, Decoded, FALLBACK, Plan, Window};
-use crate::error::{Error, Result, model_err};
+use crate::error::{Error, Result, check, model_err};
 use crate::languages::{language_code, language_name};
 use crate::listen::is_silent;
 use crate::rng::Rng;

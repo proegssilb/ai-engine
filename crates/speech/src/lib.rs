@@ -6,8 +6,10 @@
 mod error;
 mod languages;
 mod listen;
+mod parakeet;
 mod phonon;
 mod rng;
+mod slaney;
 mod weights;
 mod whisper;
 

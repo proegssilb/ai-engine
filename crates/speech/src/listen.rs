@@ -1,6 +1,7 @@
 //! Speech to text, whatever the model: 16 kHz mono samples in, segments out.
 
 use crate::error::Result;
+use crate::parakeet::{self, Parakeet};
 use crate::weights::Memory;
 use crate::whisper::Transcriber;
 use crate::{Options, Segment, Transcript};
@@ -33,12 +34,14 @@ pub trait SpeechToText: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Listener {
     Whisper,
+    Parakeet,
 }
 
 impl Listener {
     pub fn from_model_type(model_type: &str) -> Option<Listener> {
         match model_type {
             "whisper" => Some(Listener::Whisper),
+            "parakeet_tdt" => Some(Listener::Parakeet),
             _ => None,
         }
     }
@@ -46,6 +49,7 @@ impl Listener {
     pub fn model_type(self) -> &'static str {
         match self {
             Listener::Whisper => "whisper",
+            Listener::Parakeet => "parakeet_tdt",
         }
     }
 
@@ -54,19 +58,32 @@ impl Listener {
     pub fn memory(self, dir: &Path, on_gpu: bool) -> Result<Memory> {
         match self {
             Listener::Whisper => Transcriber::memory(dir, on_gpu),
+            Listener::Parakeet => Parakeet::memory(dir, on_gpu),
         }
     }
 
-    /// Whether its weights are F16 on a GPU; else F32, as they are in RAM.
+    /// Whether its weights are F16 on a GPU (Parakeet's small decoder stays
+    /// F32 there); else F32, as they are in RAM.
     pub fn f16_on_gpu(self) -> bool {
         match self {
-            Listener::Whisper => true,
+            Listener::Whisper | Listener::Parakeet => true,
+        }
+    }
+
+    /// The first of `options` that no model of the family can follow, by the
+    /// request field's name, and why: known before a model is loaded. A
+    /// family whose models differ says so in [`SpeechToText::check`] alone.
+    pub fn refusal(self, options: &Options) -> Option<(&'static str, String)> {
+        match self {
+            Listener::Whisper => None,
+            Listener::Parakeet => parakeet::refusal(options),
         }
     }
 
     pub fn load(self, dir: &Path, device: &Device) -> Result<Box<dyn SpeechToText>> {
         Ok(match self {
             Listener::Whisper => Box::new(Transcriber::load(dir, device)?),
+            Listener::Parakeet => Box::new(Parakeet::load(dir, device)?),
         })
     }
 }

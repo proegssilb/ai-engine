@@ -3,10 +3,9 @@
 //! earlier windows as the prompt of the next.
 
 use super::mel::{HOP, SAMPLE_RATE};
-use super::model::check;
 use super::timing::{self, Timing};
 use super::tokenizer::Tokenizer;
-use crate::error::Result;
+use crate::error::{Result, check};
 use crate::listen::compression_ratio;
 use crate::{DroppedWindow, RejectedAttempt, Segment};
 
