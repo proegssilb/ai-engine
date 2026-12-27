@@ -206,7 +206,10 @@ mod tests {
     }
 
     fn tempfile_in_target() -> std::fs::File {
-        let p = std::env::temp_dir().join(format!("aie-sys-fadvise-{}", std::process::id()));
+        // tests run side by side in one process: a file each
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("aie-sys-fadvise-{}-{n}", std::process::id()));
         let f = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
