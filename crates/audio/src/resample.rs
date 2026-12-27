@@ -7,7 +7,8 @@ use rubato::{Fft, FixedSync, Resampler as _};
 /// the block, the closer the filter cuts to half that rate.
 const BLOCK: u64 = 1024;
 
-pub(crate) struct Resampler {
+/// Mono samples from one rate to another, a piece at a time.
+pub struct Resampler {
     from: u64,
     to: u64,
     /// `None` if the rates are equal.
@@ -24,9 +25,10 @@ pub(crate) struct Resampler {
 }
 
 impl Resampler {
-    /// The memory and the time to set up grow with `from / gcd(from, to)`,
+    /// Rates are in samples a second, above 0. Equal rates pass the samples
+    /// through. The memory and the time to set up grow with `from / gcd(from, to)`,
     /// so both rates must be in a bounded range.
-    pub(crate) fn new(from: u32, to: u32) -> Self {
+    pub fn new(from: u32, to: u32) -> Self {
         let (from, to) = (u64::from(from), u64::from(to));
         let fft = (from != to).then(|| {
             // A block holds a whole number of the shortest run of input that
@@ -61,7 +63,7 @@ impl Resampler {
         }
     }
 
-    pub(crate) fn push(&mut self, input: &[f32], output: &mut Vec<f32>) {
+    pub fn push(&mut self, input: &[f32], output: &mut Vec<f32>) {
         self.read += input.len() as u64;
         if self.fft.is_none() {
             output.extend_from_slice(input);
@@ -72,7 +74,7 @@ impl Resampler {
     }
 
     /// Make the output still owed, taking silence to follow the input.
-    pub(crate) fn finish(mut self, output: &mut Vec<f32>) {
+    pub fn finish(mut self, output: &mut Vec<f32>) {
         let Some(fft) = &self.fft else {
             return;
         };

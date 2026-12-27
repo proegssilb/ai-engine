@@ -667,6 +667,11 @@ pub struct HostReport {
     /// counted only as far as measured resident on that node), and the rest
     /// of the worker's host allocations.
     pub kv_cache_by_node: BTreeMap<u32, u64>,
+    /// Weights in those buffers that the worker can name (candle's RAM and
+    /// vision weights; the RAM tier is counted apart).
+    pub weights_by_node: BTreeMap<u32, u64>,
+    /// What was allocated, unclamped by what was resident when measured.
+    pub allocated: HostAlloc,
     pub compute_by_node: BTreeMap<u32, u64>,
     pub other_buffers_by_node: BTreeMap<u32, u64>,
     pub problems: Vec<String>,
@@ -691,14 +696,16 @@ pub struct Policy {
     pub error: Option<String>,
 }
 
-/// What llama.cpp's breakdown of the live context says it allocated on the host.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What the engine says it allocated on the host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct HostAlloc {
+    /// Not the RAM tier's, which is measured by its pages.
+    pub weights: u64,
     pub kv_cache: u64,
     pub compute: u64,
 }
 
-/// Per node: the KV cache, the compute scratch and everything else, out of the
+/// Per node: weights, KV cache, compute scratch and everything else, out of the
 /// measured host buffers. They were allocated on the chosen node, so only that
 /// node's measurement is told apart (and never beyond what was measured there,
 /// pages count once touched); what other nodes hold is "other", not guessed.
@@ -706,20 +713,22 @@ pub fn attribute(
     buffers: &BTreeMap<u32, u64>,
     node: u32,
     alloc: HostAlloc,
-) -> [BTreeMap<u32, u64>; 3] {
-    let (mut kv, mut cp, mut other) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+) -> [BTreeMap<u32, u64>; 4] {
+    let [mut wt, mut kv, mut cp, mut other] = <[BTreeMap<u32, u64>; 4]>::default();
     for (&n, &measured) in buffers {
-        let (k, c) = if n == node {
-            let k = alloc.kv_cache.min(measured);
-            (k, alloc.compute.min(measured - k))
+        let (w, k, c) = if n == node {
+            let w = alloc.weights.min(measured);
+            let k = alloc.kv_cache.min(measured - w);
+            (w, k, alloc.compute.min(measured - w - k))
         } else {
-            (0, 0)
+            (0, 0, 0)
         };
+        wt.insert(n, w);
         kv.insert(n, k);
         cp.insert(n, c);
-        other.insert(n, measured - k - c);
+        other.insert(n, measured - w - k - c);
     }
-    [kv, cp, other]
+    [wt, kv, cp, other]
 }
 
 /// Measure now. `threads` is what llama.cpp was told to use.
@@ -786,7 +795,7 @@ pub fn report(
         buffers_by_node: &buffers,
         errors: &errors,
     });
-    let [kv, cp, other] = attribute(&buffers, a.node, alloc);
+    let [weights, kv, cp, other] = attribute(&buffers, a.node, alloc);
     HostReport {
         node: a.node,
         auto: a.auto,
@@ -810,6 +819,8 @@ pub fn report(
         memory_by_node: memory,
         file_cache_by_node: split.file,
         kv_cache_by_node: kv,
+        weights_by_node: weights,
+        allocated: alloc,
         compute_by_node: cp,
         other_buffers_by_node: other,
         host_buffers_by_node: buffers,
@@ -1298,17 +1309,25 @@ mod tests {
     fn attributes_host_buffers_to_kv_scratch_and_rest() {
         let bufs: BTreeMap<u32, u64> = [(0, 100), (1, 1000)].into();
         let alloc = HostAlloc {
+            weights: 0,
             kv_cache: 300,
             compute: 200,
         };
         // only the chosen node's buffers are told apart: 300 + 200 fit, 500 are "other"
-        let [kv, cp, other] = attribute(&bufs, 1, alloc);
+        let [_, kv, cp, other] = attribute(&bufs, 1, alloc);
         assert_eq!((kv[&1], cp[&1], other[&1]), (300, 200, 500));
         assert_eq!((kv[&0], cp[&0], other[&0]), (0, 0, 100));
         // less measured than allocated: counted only as far as measured
         let bufs: BTreeMap<u32, u64> = [(0, 250)].into();
-        let [kv, cp, other] = attribute(&bufs, 0, alloc);
+        let [_, kv, cp, other] = attribute(&bufs, 0, alloc);
         assert_eq!((kv[&0], cp[&0], other[&0]), (250, 0, 0));
+        // weights come first
+        let alloc = HostAlloc {
+            weights: 100,
+            ..alloc
+        };
+        let [wt, kv, cp, other] = attribute(&bufs, 0, alloc);
+        assert_eq!((wt[&0], kv[&0], cp[&0], other[&0]), (100, 150, 0, 0));
     }
 
     #[test]

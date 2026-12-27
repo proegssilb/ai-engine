@@ -10,6 +10,28 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
+- Text to speech: Gradium Phonon (English) behind OpenAI's
+  `/v1/audio/speech` (`mp3`, `opus`, `flac`, `wav`, `pcm`, streamed, or as
+  `sse` events) and `GET /v1/audio/voices`. `pull
+  hf.co/gradium/phonon-31m-en --voices hf.co/gradium/phonon-voices` installs
+  it. `/api/show` lists the `speech` capability and `voices`. In RAM, or
+  whole on one GPU. No `speed`, `instructions`, `aac` or custom voices. One
+  request's audio is at most 15 minutes, and at most 32 are answered at
+  once. See the README.
+- `THIRD-PARTY-NOTICES.md`, shipped in release tarballs.
+- A candle model that can't fit is refused before anything is allocated, with
+  the device, the MiB needed and free and what to change (HTTP 507). Estimated
+  memory that may never be needed (scratch, the expert cache, disk read
+  buffers, state snapshots, pictures, an embedding model's pool) only warns
+  (#163).
+- The placement check counts a CUDA context per GPU (`runtime` per device),
+  frees what loaded copies measurably hold, uses NVML's free memory, and
+  returns `warnings` (#163).
+- When a model is ready, the daemon logs the most memory it may use per
+  device, what it holds so far, and any warnings. A load refused for lack of
+  memory is logged with its reason.
+- The estimate of a CUDA context is 300 MiB, down from 400 (280 measured on a
+  V100).
 - Speech to text: Whisper models from their safetensors repos, behind
   OpenAI's `/v1/audio/transcriptions` and `/v1/audio/translations` (`json`,
   `text`, `srt`, `vtt`, `verbose_json` with word and segment times,
@@ -41,6 +63,22 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Changed
 
+- Qwen 4 on the candle backend announces all the n-gram rows of a prompt step
+  to the kernel before it reads the first, so the disk fetches them together.
+  It used to wait for each one, which nearly halved the reading speed of
+  a prompt whose text it hadn't seen.
+- `/api/ps` `size` is now all the memory a model copy holds, GPU and RAM;
+  `size - size_vram` is its RAM share. It used to be the size of the weights,
+  which is now `size_weights`. `size_vram` is the GPU memory of the worker
+  process as nvidia-smi counts it (context and scratch included), not only
+  the weights on GPUs. Without NVML, or when NVML doesn't list the process
+  (as inside some containers), it is estimated, and `usage.source` says so.
+  `ai-engine ps` shows SIZE, GPU and RAM, with `~` on estimates.
+- `/api/ps` and `/api/aie/machine` models have a `usage` object: GPU and RAM
+  per part. The machine view's GPUs have `used`, `used_by_models`,
+  `used_by_others` and `source`, with NVML's totals; `ram` has
+  `used_by_models`. In the RAM history, a model's `ours` is now all of its
+  process's own memory, with a new `other` part.
 - On a machine with several CPU sockets, a candle model with nothing on a GPU
   now runs on the socket with the most free memory instead of the one next to
   GPU 0. So does any model whose GPU's socket the kernel doesn't know, which
@@ -50,6 +88,8 @@ stage of [docs/vision.md](docs/vision.md)).
   includes ollama's `repeat_penalty` 1.1, which used to be accepted and have
   no effect, and penalties in a model's registry params or GGUF keys, which
   used to be ignored.
+- The CUDA release builds need the CUDA 12 cuRAND library too, beside the
+  runtime and cuBLAS: candle uses it. Building them also takes NVRTC.
 
 ### Fixed
 

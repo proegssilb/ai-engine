@@ -13,6 +13,7 @@ pub mod memory;
 pub mod sampling;
 pub mod speech;
 pub mod stores;
+pub mod usage;
 pub mod workers;
 
 pub use aie_sys::rfc3339;
@@ -75,6 +76,17 @@ impl ApiError {
     }
     pub fn internal(m: impl Into<String>) -> Self {
         ApiError(500, m.into(), None)
+    }
+    /// Why a model didn't load: 507 (Insufficient Storage) where it doesn't
+    /// fit the memory there is, else 500.
+    pub fn load(m: impl Into<String>) -> Self {
+        let m = m.into();
+        let code = if m.contains(aie_plan::fit::DOESNT_FIT) {
+            507
+        } else {
+            500
+        };
+        ApiError(code, m, None)
     }
     pub fn context_length_exceeded(m: impl Into<String>) -> Self {
         ApiError(400, m.into(), Some(CONTEXT_LENGTH_EXCEEDED))
@@ -450,8 +462,8 @@ impl Daemon {
     /// Embedding and speech models have no text to generate: said before
     /// one is loaded.
     async fn refuse_non_llm(&self, r: &Resolved) -> Result<(), ApiError> {
-        if speech::bundle(r)?.is_some() {
-            return Err(speech::no_text(&r.name));
+        if let Some(bundle) = speech::bundle(r)? {
+            return Err(speech::no_text(&r.name, bundle));
         }
         if self.embedders.load(&r.path).await.is_some() {
             return Err(ApiError::bad_request(format!(
@@ -477,7 +489,7 @@ impl Daemon {
             .workers
             .lease_for(&spec, Some(self.cfg.keep_alive), session)
             .await
-            .map_err(ApiError::internal)?;
+            .map_err(ApiError::load)?;
         let reply = lease
             .client()
             .tokenize(TokenizeRequest {
@@ -516,7 +528,7 @@ impl Daemon {
             self.workers
                 .lease_for(&spec, o.keep_alive, o.session.as_deref())
                 .await
-                .map_err(ApiError::internal)
+                .map_err(ApiError::load)
         };
         let mut lease = lease_one().await?;
         let req = GenerateRequest {
@@ -597,8 +609,8 @@ impl Daemon {
     ) -> Result<Embedded, ApiError> {
         let t0 = std::time::Instant::now();
         let r = self.resolve(model)?;
-        if speech::bundle(&r)?.is_some() {
-            return Err(speech::no_text(&r.name));
+        if let Some(bundle) = speech::bundle(&r)? {
+            return Err(speech::no_text(&r.name, bundle));
         }
         if self.embedders.load(&r.path).await.is_none() {
             return Err(ApiError::bad_request(format!(
@@ -622,7 +634,7 @@ impl Daemon {
             self.workers
                 .lease_for(&spec, o.keep_alive, None)
                 .await
-                .map_err(ApiError::internal)
+                .map_err(ApiError::load)
         };
         let mut lease = lease_one().await?;
         out.load = t0.elapsed();

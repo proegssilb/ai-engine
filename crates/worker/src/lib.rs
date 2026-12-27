@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod candle_backend;
+pub use candle_backend::{DeviceNeed, candle_fit};
 pub mod chat;
 mod embed;
 mod images;
@@ -79,10 +80,10 @@ pub struct Config {
     /// How the RAM tier's pinned buffer behaves.
     pub pin: PinOptions,
     pub context: ContextParams,
-    /// Dry runs only: bytes per device (`CUDA0`, `RAM`) that will be free
+    /// Bytes per device (`CUDA0`, `RAM`) that will be free
     /// by the time this placement loads, though they're in use now: what
     /// the copies of this model that are loaded hold, since applying a new
-    /// placement unloads them first. A real load ignores it.
+    /// placement unloads them first. The daemon gives it to dry runs only.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub reclaim: std::collections::BTreeMap<String, u64>,
     /// Settings for the candle engine only.
@@ -158,6 +159,23 @@ impl Config {
             Placement::Auto { .. } | Placement::Planned { .. } => aie_plan::Backend::Llama,
         }
     }
+}
+
+/// Bytes of weights the load check found in llama.cpp's own host buffers
+/// (`CPU`, `CPU_REPACK`, `CUDA_Host`): process memory. Not counted: the RAM
+/// tier (measured by its pages) and the mapped file (the check gives those as
+/// tiers), and what it saw only through copies or not at all, which it can't
+/// place.
+fn host_weight_bytes(report: &verify::Report, parts: &[aie_anatomy::Part]) -> u64 {
+    let in_host_buffer = |name: &str| {
+        matches!(report.weights.get(name), Some(verify::Where::Buffer(b))
+            if (b.starts_with("CPU") || b.ends_with("_Host")) && b != "CPU_Mapped")
+    };
+    parts
+        .iter()
+        .filter(|p| in_host_buffer(&p.name))
+        .map(|p| p.bytes)
+        .sum()
 }
 
 /// What `ai-engine probe` prints: the devices as llama.cpp sees them, host RAM
@@ -453,8 +471,9 @@ impl Loaded {
         match &self.kind {
             Kind::Llm(llm) => Ok(llm),
             Kind::Speech(s) => Err(Status::invalid_argument(format!(
-                "{} is a speech-to-text model: it only transcribes audio",
-                s.name
+                "{} is a {} model: it doesn't generate or embed text",
+                s.name,
+                s.bundle().task()
             ))),
         }
     }
@@ -835,7 +854,7 @@ pub struct DryRun {
 /// [`DryRun`] for the engine the config asks for.
 pub fn dry_run(cfg: &Config) -> Result<DryRun, String> {
     match cfg.bundle {
-        Some(Bundle::Whisper) => speech::dry_run(cfg),
+        Some(bundle) => speech::dry_run(cfg, bundle),
         None => match cfg.backend() {
             aie_plan::Backend::Llama => dry_run_llama(cfg),
             aie_plan::Backend::Candle => candle_backend::dry_run_candle(cfg),
@@ -877,7 +896,7 @@ fn dry_run_llama(cfg: &Config) -> Result<DryRun, String> {
 /// serving.
 fn load(cfg: &Config) -> Result<Loaded, String> {
     match cfg.bundle {
-        Some(bundle @ Bundle::Whisper) => speech::load(cfg, bundle),
+        Some(bundle) => speech::load(cfg, bundle),
         None => match cfg.backend() {
             aie_plan::Backend::Llama => load_llama(cfg),
             aie_plan::Backend::Candle => candle_backend::load_candle(cfg),
@@ -1040,6 +1059,8 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
         .iter()
         .find(|r| r.kind == "host")
         .map(|r| numa::HostAlloc {
+            // not the row's `model`: that counts mapped files too
+            weights: host_weight_bytes(&report, &anatomy.parts),
             kv_cache: r.context,
             compute: r.compute,
         })
@@ -1069,6 +1090,8 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
         memory_json,
         plan_measured,
         unmeasured,
+        // the daemon reads the host parts of a copy's usage from here
+        host_json: serde_json::to_string(&hr).unwrap_or_default(),
         ..Default::default()
     };
     Ok(Loaded {
@@ -1272,7 +1295,7 @@ impl Worker for Service {
         let llm = match &self.0.kind {
             Kind::Llm(llm) => Some(llm),
             Kind::Speech(s) => {
-                st.vision_unavailable = "speech-to-text models don't take pictures".into();
+                st.vision_unavailable = "speech models don't take pictures".into();
                 taking_turns(&mut st, s.turn.available_permits() == 0);
                 None
             }
@@ -1380,6 +1403,15 @@ impl Worker for Service {
         r: Request<pb::EmbedRequest>,
     ) -> Result<Response<Self::EmbedStream>, Status> {
         embed::embed(&self.0, r.into_inner()).await
+    }
+
+    type SpeakStream = speech::SpeakEvents;
+
+    async fn speak(
+        &self,
+        r: Request<pb::SpeakRequest>,
+    ) -> Result<Response<Self::SpeakStream>, Status> {
+        speech::speak(&self.0, r.into_inner()).await
     }
 
     type TranscribeStream = speech::Events;
@@ -2155,6 +2187,35 @@ fn reuses_cache(owner: Option<u64>, key: Option<u64>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn host_buffer_weights_are_those_in_process_memory() {
+        use aie_llama::verify::{Report, Where};
+        let found = [
+            Where::Buffer("CPU".into()),
+            Where::Buffer("CPU_REPACK".into()),
+            Where::Buffer("CUDA_Host".into()),
+            Where::Buffer("CPU_Mapped".into()),
+            Where::Tier(Tier::Ram),
+            Where::Tier(Tier::Disk),
+            Where::Tier(Tier::Gpu(0)),
+            Where::HostViaCopy,
+        ];
+        let part = |i: usize| aie_anatomy::Part {
+            name: format!("t{i}"),
+            subsystem: aie_anatomy::Subsystem::Other,
+            layer: None,
+            ty: aie_gguf::GgmlType::F32,
+            bytes: 1 << i,
+        };
+        // one more part than found: a tensor the check never saw
+        let parts: Vec<_> = (0..=found.len()).map(part).collect();
+        let report = Report {
+            weights: parts.iter().map(|p| p.name.clone()).zip(found).collect(),
+            ..Default::default()
+        };
+        assert_eq!(host_weight_bytes(&report, &parts), 1 + 2 + 4);
+    }
+
     #[test]
     fn a_thinking_budget_leaves_room_to_close() {
         assert_eq!(within(1024, 4096, 24), 1024);

@@ -44,6 +44,11 @@ enum Cmd {
         /// Which store (disk) to put it in, by root path; default the first.
         #[arg(long)]
         store: Option<String>,
+        /// Also install the voices of a voices repo (hf.co/OWNER/REPO) into
+        /// this text-to-speech model. If the model is installed, only the
+        /// voices are added.
+        #[arg(long)]
+        voices: Option<String>,
     },
     /// Add a model that's already on this machine to the store, as
     /// local/NAME[:TAG]: a GGUF file, or a folder with a safetensors model
@@ -186,8 +191,13 @@ fn main() {
                     .map_err(|e| format!("{}: {e}", config.display()))?;
                 aie_worker::run(cfg, &socket).await
             }
-            Cmd::Pull { model, store } => {
-                let body = json!({ "model": model, "stream": true, "store": store });
+            Cmd::Pull {
+                model,
+                store,
+                voices,
+            } => {
+                let body =
+                    json!({ "model": model, "stream": true, "store": store, "voices": voices });
                 progress_call(&mgmt, "/api/pull", body).await.map(drop)
             }
             Cmd::Add {
@@ -752,15 +762,27 @@ async fn list(host: &str) -> Result<(), String> {
 async fn ps(host: &str) -> Result<(), String> {
     let v = call(host, reqwest::Method::GET, "/api/ps", None).await?;
     println!(
-        "{:<55} {:>10} {:>10} {:>7} {:>6}  UNTIL",
-        "NAME", "SIZE", "ON GPU", "CONTEXT", "QUEUED"
+        "{:<55} {:>10} {:>10} {:>10} {:>7} {:>6}  UNTIL",
+        "NAME", "SIZE", "GPU", "RAM", "CONTEXT", "QUEUED"
     );
     for m in v["models"].as_array().into_iter().flatten() {
+        // `~`: not all of it could be measured
+        let mark = if m["usage"]["source"] == "estimated" {
+            "~"
+        } else {
+            ""
+        };
+        let size = |v: &Value| {
+            v.as_u64()
+                .map_or("-".to_string(), |b| format!("{mark}{}", human(b)))
+        };
         println!(
-            "{:<55} {:>10} {:>10} {:>7} {:>6}  {}",
+            "{:<55} {:>10} {:>10} {:>10} {:>7} {:>6}  {}",
             m["name"].as_str().unwrap_or(""),
-            human(m["size"].as_u64().unwrap_or(0)),
-            human(m["size_vram"].as_u64().unwrap_or(0)),
+            size(&m["size"]),
+            size(&m["size_vram"]),
+            // a daemon from before `usage` doesn't say
+            size(&m["usage"]["ram"]),
             m["context_length"].as_u64().unwrap_or(0),
             m["queued"].as_u64().unwrap_or(0),
             m["expires_at"].as_str().unwrap_or("")
@@ -812,14 +834,14 @@ async fn place(
     )
     .await?;
     let a = &v["anatomy"];
-    // a speech-to-text model is one piece, with no layers to show
+    // a speech model is one piece, with no layers to show
     let speech = a["speech"] == true;
     println!(
         "{}  ({}, {})",
         v["model"].as_str().unwrap_or(""),
         a["architecture"].as_str().unwrap_or(""),
         if speech {
-            "speech to text".to_string()
+            a["task"].as_str().unwrap_or("speech").to_string()
         } else if a["moe"].is_null() {
             format!("{} layers", a["layers"])
         } else {

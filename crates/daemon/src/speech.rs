@@ -1,12 +1,12 @@
-//! Speech to text in the daemon: which models do it, how they load, the
-//! limits on what an upload may take, and the call to the worker.
+//! Speech in the daemon: which models do it, how they load, the limits on
+//! what a request may take, and the calls to the worker.
 
 use crate::workers::{LoadSpec, Sharing};
 use crate::{ApiError, Daemon, Held, Resolved};
 use aie_plan::{Intent, Tier};
 use aie_proto::worker::{
-    TranscribeEvent, TranscribeOptions, TranscribeRequest, transcribe_event::Event,
-    transcribe_request::Part,
+    SpeakEvent, SpeakRequest, TranscribeEvent, TranscribeOptions, TranscribeRequest, speak_event,
+    transcribe_event::Event, transcribe_request::Part, worker_client::WorkerClient,
 };
 use aie_store::Format;
 use aie_worker::{Bundle, Placement};
@@ -38,6 +38,12 @@ pub const MAX_SECONDS: u32 = aie_worker::speech::MAX_AUDIO_SECONDS;
 /// wait; requests past it wait here.
 const AUDIO_BUDGET: u32 = 2 * MAX_SECONDS * aie_worker::speech::SAMPLE_RATE;
 
+/// Speech requests answered at once. Each can hold audio its client hasn't
+/// read (all of it: at most `aie_speech::MAX_AUDIO_SECONDS`, 86 MB), so this
+/// bounds what slow readers cost. One past it is told the server is busy; one
+/// whose client reads nothing for a while is given up.
+pub const MAX_SPEECHES: usize = 32;
+
 /// Samples in one message to a worker (4 bytes each).
 const CHUNK: usize = 256 << 10;
 
@@ -46,6 +52,7 @@ const MAX_CONFIG: u64 = 1 << 20;
 
 /// The memory budgets of audio requests.
 pub struct Limits {
+    speeches: Arc<Semaphore>,
     upload: Arc<Semaphore>,
     decode: Arc<Semaphore>,
     audio: Arc<Semaphore>,
@@ -54,6 +61,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Limits {
         Limits {
+            speeches: Arc::new(Semaphore::new(MAX_SPEECHES)),
             upload: Arc::new(Semaphore::new(UPLOAD_BUDGET / UPLOAD_UNIT)),
             decode: Arc::new(Semaphore::new(DECODERS)),
             audio: Arc::new(Semaphore::new(AUDIO_BUDGET as usize)),
@@ -188,12 +196,24 @@ fn model_type(dir: &Path) -> Option<String> {
 }
 
 /// What a request for text makes of a speech model.
-pub fn no_text(name: &str) -> ApiError {
+pub fn no_text(name: &str, bundle: Bundle) -> ApiError {
+    let (kind, instead) = match bundle.speaks() {
+        true => ("text-to-speech", "send text to /v1/audio/speech"),
+        false => ("speech-to-text", "send audio to /v1/audio/transcriptions"),
+    };
     ApiError::bad_request(format!(
-        "{name} is a speech-to-text model: it can't generate or embed text; send audio to \
-         /v1/audio/transcriptions"
+        "{name} is a {kind} model: it can't generate or embed text; {instead}"
     ))
 }
+
+/// The names of a text-to-speech model's voices, from its files alone: the
+/// model isn't loaded.
+pub fn voices(r: &Resolved) -> Result<Vec<String>, ApiError> {
+    aie_speech::voice_names(&r.path).map_err(|e| ApiError::internal(format!("{}: {e}", r.name)))
+}
+
+/// The error for speech whose worker went away.
+const SPEECH_CUT_OFF: &str = "the model process stopped before the text was spoken; try again";
 
 impl Daemon {
     /// How a speech model loads: as its saved placement says, else whole in
@@ -222,6 +242,41 @@ impl Daemon {
         })
     }
 
+    /// Load (if needed) a speech model and make one call to it. The worker
+    /// stays leased while the returned [`Held`] lives.
+    async fn call_speech<T, F>(
+        &self,
+        r: &Resolved,
+        bundle: Bundle,
+        call: impl Fn(WorkerClient<tonic::transport::Channel>) -> F,
+    ) -> Result<(tonic::Streaming<T>, Held), ApiError>
+    where
+        F: Future<Output = Result<tonic::Response<tonic::Streaming<T>>, tonic::Status>>,
+    {
+        let spec = self.speech_spec(r, bundle, self.saved_intent(&r.name)?)?;
+        let keep = Some(self.cfg.keep_alive);
+        let lease_one = async || {
+            self.workers
+                .lease_for(&spec, keep, None)
+                .await
+                .map_err(ApiError::load)
+        };
+        let mut held = Held::new(lease_one().await?, &self.workers, false);
+        let mut answer = call(held.client()).await;
+        if let Err(s) = &answer
+            && held.is_ending(s).await
+        {
+            // as in `generate`: the worker was on its way out, and nothing
+            // has been answered
+            held = Held::new(lease_one().await?, &self.workers, false);
+            answer = call(held.client()).await;
+        }
+        match answer {
+            Ok(s) => Ok((s.into_inner(), held)),
+            Err(s) => Err(ApiError::from_worker(&s)),
+        }
+    }
+
     /// Load (if needed) a speech model and transcribe `audio`. The stream
     /// ends with `done` or an error; dropping it cancels the request.
     pub async fn transcribe(
@@ -231,19 +286,10 @@ impl Daemon {
         options: TranscribeOptions,
         audio: Audio,
     ) -> Result<impl Stream<Item = Result<Event, ApiError>> + Send + 'static, ApiError> {
-        let spec = self.speech_spec(r, bundle, self.saved_intent(&r.name)?)?;
-        let keep = Some(self.cfg.keep_alive);
-        let lease_one = async || {
-            self.workers
-                .lease_for(&spec, keep, None)
-                .await
-                .map_err(ApiError::internal)
-        };
         let options = TranscribeOptions {
             total_samples: audio.samples.len() as u64,
             ..options
         };
-        let mut held = Held::new(lease_one().await?, &self.workers, false);
         let request = |samples: Arc<Vec<f32>>| {
             let first = TranscribeRequest {
                 part: Some(Part::Options(options.clone())),
@@ -259,27 +305,90 @@ impl Daemon {
             });
             tokio_stream::iter(std::iter::once(first).chain(chunks))
         };
-        let mut answer = held
-            .client()
-            .transcribe(request(audio.samples.clone()))
-            .await;
-        if let Err(s) = &answer
-            && held.is_ending(s).await
-        {
-            // as in `generate`: the worker was on its way out, and nothing
-            // has been answered
-            held = Held::new(lease_one().await?, &self.workers, false);
-            answer = held
-                .client()
-                .transcribe(request(audio.samples.clone()))
-                .await;
-        }
-        let inner = match answer {
-            Ok(s) => s.into_inner(),
-            Err(s) => return Err(ApiError::from_worker(&s)),
-        };
+        let (inner, held) = self
+            .call_speech(r, bundle, |mut client| {
+                let parts = request(audio.samples.clone());
+                async move { client.transcribe(parts).await }
+            })
+            .await?;
         Ok(events(inner, held, audio))
     }
+
+    /// Load (if needed) a text-to-speech model and speak a text. The stream
+    /// ends with `done` or an error; dropping it cancels the request.
+    pub async fn speak(
+        &self,
+        r: &Resolved,
+        bundle: Bundle,
+        request: SpeakRequest,
+    ) -> Result<impl Stream<Item = Result<speak_event::Event, ApiError>> + Send + use<>, ApiError>
+    {
+        let permit = self
+            .audio
+            .speeches
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                ApiError(
+                    503,
+                    "too many speech requests at once; try again".into(),
+                    None,
+                )
+            })?;
+        let (inner, held) = self
+            .call_speech(r, bundle, |mut client| {
+                let request = request.clone();
+                async move { client.speak(request).await }
+            })
+            .await?;
+        Ok(spoken(inner, held, permit))
+    }
+}
+
+/// A `Speak` call's events. They are taken from the worker as they come,
+/// however slowly the client reads: audio left in the connection to the
+/// worker would hold up its other requests'. The worker is released when the
+/// speech has been made.
+fn spoken(
+    mut inner: tonic::Streaming<SpeakEvent>,
+    held: Held,
+    permit: OwnedSemaphorePermit,
+) -> impl Stream<Item = Result<speak_event::Event, ApiError>> + Send {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        // taken back in the order: the call (which cancels it), then the lease
+        let held = held;
+        loop {
+            let next = tokio::select! {
+                next = inner.message() => next,
+                _ = tx.closed() => break,
+            };
+            let (event, last) = match next {
+                Ok(Some(SpeakEvent {
+                    event: Some(audio @ speak_event::Event::Audio(_)),
+                })) => (Ok(audio), false),
+                Ok(Some(SpeakEvent {
+                    event: Some(done @ speak_event::Event::Done(_)),
+                })) => (Ok(done), true),
+                Ok(_) => (Err(ApiError::internal(SPEECH_CUT_OFF)), true),
+                // the connection broke
+                Err(s) if std::error::Error::source(&s).is_some() => {
+                    (Err(ApiError::internal(SPEECH_CUT_OFF)), true)
+                }
+                Err(s) => (Err(ApiError::from_worker(&s)), true),
+            };
+            if tx.send(event).is_err() || last {
+                break;
+            }
+        }
+        drop(inner);
+        drop(held);
+    });
+    // the request's place is taken until the client has had its audio
+    tokio_stream::wrappers::UnboundedReceiverStream::new(rx).map(move |event| {
+        let _ = &permit;
+        event
+    })
 }
 
 /// The error for a transcription whose worker went away.

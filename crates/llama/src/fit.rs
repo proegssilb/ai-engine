@@ -58,6 +58,16 @@ pub struct Measured {
     pub model: u64,
     pub context: u64,
     pub compute: u64,
+    /// The figure is a guess, or is only allocated once used: what the device
+    /// holds of it now isn't known.
+    #[serde(default)]
+    pub context_estimated: bool,
+    #[serde(default)]
+    pub compute_estimated: bool,
+    /// The bytes of [`need`](Self::need) that may never be needed: a check
+    /// only warns about them.
+    #[serde(default)]
+    pub soft: u64,
 }
 
 impl Measured {
@@ -132,6 +142,9 @@ fn convert(rows: &[MemRow]) -> Vec<Measured> {
             model: r.model,
             context: r.context,
             compute: r.compute,
+            context_estimated: false,
+            compute_estimated: false,
+            soft: 0,
         })
         .collect()
 }
