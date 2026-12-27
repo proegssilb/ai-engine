@@ -23,12 +23,14 @@ export class ModelEdit implements EditState {
   backend = $state<Backend | undefined>(undefined)
   embeddings = $state<string | null>(null)
   output = $state<string | null>(null)
+  speech = $state(false)
   /** edited since the saved placement was loaded: refreshes keep their hands off */
   dirty = $state(false)
 
   /** Take the saved placement, or what the model is placed as now. */
   seed(p: Placement, gpus: number, mv: ModelView | undefined) {
     if (this.dirty) return
+    this.speech = !!p.anatomy.speech
     const lt = layerTiers(gpus)
     const bt = bulkTiers(gpus)
     const bulkLabel = p.anatomy.moe ? 'routed experts' : 'dense ffn'
@@ -75,7 +77,8 @@ export class ModelEdit implements EditState {
       out[big] = Math.round((out[big] + 100 - sum) * 10) / 10
       return out
     }
-    const home = gpus > 0 ? 'gpu0' : 'ram'
+    // a speech model loads into RAM unless placed elsewhere
+    const home = gpus > 0 && !this.speech ? 'gpu0' : 'ram'
     const dflt = (keys: string[]): Pct => Object.fromEntries(keys.map((k) => [k, k === home ? 100 : 0]))
     this.layerPct = from('core', lt) ?? dflt(lt)
     this.bulkPct = from('bulk', bt) ?? dflt(bt)
@@ -100,6 +103,7 @@ export class ModelEdit implements EditState {
       bulkPct: { ...this.bulkPct },
       embeddings: this.embeddings,
       output: this.output,
+      speech: this.speech,
     }
   }
 }

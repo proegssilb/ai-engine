@@ -10,6 +10,13 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
+- Speech to text: Whisper models from their safetensors repos, behind
+  OpenAI's `/v1/audio/transcriptions` and `/v1/audio/translations` (`json`,
+  `text`, `srt`, `vtt`, `verbose_json` with word and segment times,
+  `stream`). `pull hf.co/openai/whisper-large-v3-turbo` installs one, and
+  `add DIR` takes a model folder already on disk. They run in RAM, or whole
+  on one GPU. No speaker labels, `include`, `keywords` or `server_vad`.
+  `/api/show` lists the `audio` capability. See the README.
 - The web UI has "Verify files" on each installed model: progress, a report of
   what is missing, damaged or extra with sizes, and a button to re-download
   when there is something to download.

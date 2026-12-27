@@ -1,0 +1,19 @@
+[package]
+name = "aie-audio"
+description = "Speech recordings for a transcription model: decode, mix to mono, resample"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# No `opt-simd`: that feature is where symphonia's FFT dependency and its
+# `unsafe` come from.
+symphonia = { version = "0.6.1", default-features = false, features = [
+    "wav", "pcm", "mp3", "isomp4", "aac", "ogg", "vorbis", "flac", "mkv", "id3v1", "id3v2",
+] }
+# symphonia has no Opus decoder of its own yet. This one forbids `unsafe`.
+symphonia-opus = "0.1.3"

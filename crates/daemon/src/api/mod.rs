@@ -2,6 +2,7 @@
 
 pub mod aie;
 pub mod anthropic;
+pub mod audio;
 pub mod auth;
 pub mod chat;
 pub mod embeddings;
@@ -86,6 +87,14 @@ fn inference_routes() -> Router<Arc<Daemon>> {
                 .route("/v1/messages", post(anthropic::messages))
                 .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
                 .layer(DefaultBodyLimit::max(MAX_BODY)),
+        )
+        // audio uploads, with a limit of their own: the file, and room for
+        // the other fields
+        .merge(
+            Router::new()
+                .route("/v1/audio/transcriptions", post(audio::transcriptions))
+                .route("/v1/audio/translations", post(audio::translations))
+                .layer(DefaultBodyLimit::max(crate::speech::MAX_UPLOAD + (1 << 20))),
         )
 }
 

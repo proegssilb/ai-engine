@@ -16,7 +16,9 @@ pub mod profile;
 /// llama.cpp's dry-run memory row, for callers of [`dry_run`].
 pub use aie_llama::fit::Measured;
 pub mod ram_tier;
+pub mod speech;
 pub mod stop;
+pub use speech::Bundle;
 
 /// Whether an embedding model with this header can be run, and if not, why.
 /// The candle engine's own checks, for the daemon to make before it asks for
@@ -86,6 +88,10 @@ pub struct Config {
     /// Settings for the candle engine only.
     #[serde(default)]
     pub candle: CandleSettings,
+    /// Set when `model` is a safetensors bundle's directory, to its family;
+    /// otherwise it is a GGUF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<Bundle>,
 }
 
 pub use aie_candle::{
@@ -408,15 +414,10 @@ impl Serving {
 }
 
 struct Loaded {
-    /// How requests are run: one at a time or batched.
-    serving: Serving,
-    /// Requests in the queue path, waiting or running (the batcher counts
-    /// its own).
+    /// What the model is, and what serving it takes.
+    kind: Kind,
+    /// Requests waiting or running (the batcher counts its own for Status).
     in_flight: std::sync::atomic::AtomicUsize,
-    model: Arc<dyn aie_backend::Model>,
-    /// The same model as the candle engine's type, for what only it reports
-    /// (the hot-expert cache's counters); `None` on llama.cpp.
-    candle: Option<Arc<aie_candle::Model>>,
     status: pb::StatusReply,
     /// File ranges (offset, length) of weights on the disk tier, per file
     /// of the model.
@@ -430,6 +431,22 @@ struct Loaded {
     threads: i32,
     /// What llama.cpp allocated on the host for this context (KV cache, scratch).
     host_alloc: numa::HostAlloc,
+}
+
+/// A language or embedding model (a GGUF), or a speech model (a bundle).
+enum Kind {
+    Llm(Arc<Llm>),
+    Speech(Arc<speech::Speech>),
+}
+
+/// What serving a GGUF model takes.
+struct Llm {
+    /// How requests are run: one at a time or batched.
+    serving: Serving,
+    model: Arc<dyn aie_backend::Model>,
+    /// The same model as the candle engine's type, for what only it reports
+    /// (the hot-expert cache's counters); `None` on llama.cpp.
+    candle: Option<Arc<aie_candle::Model>>,
     /// Chat templates and BOS, read from the file's metadata.
     chat: ChatMeta,
     /// The vocabulary as structured output's token mask needs it, built on
@@ -445,6 +462,19 @@ struct Loaded {
     /// The vision tower and its cache of encoded pictures, or why pictures
     /// can't be taken.
     images: images::Images,
+}
+
+impl Loaded {
+    /// The GGUF model, or why a request for one can't have this model.
+    fn llm(&self) -> Result<&Arc<Llm>, Status> {
+        match &self.kind {
+            Kind::Llm(llm) => Ok(llm),
+            Kind::Speech(s) => Err(Status::invalid_argument(format!(
+                "{} is a speech-to-text model: it only transcribes audio",
+                s.name
+            ))),
+        }
+    }
 }
 
 /// What the serving path needs from a GGUF's metadata to render chats.
@@ -646,7 +676,11 @@ impl RequestStream {
     fn on_token(&mut self, t: aie_backend::Token) -> bool {
         // a chat's tags (<think>, <tool_call>) can be special
         // tokens: show those, and no other special token
-        let model = &self.loaded.model;
+        // only a GGUF model makes a request stream
+        let Ok(llm) = self.loaded.llm() else {
+            return false;
+        };
+        let model = &llm.model;
         let mut piece = model.piece(t, false);
         if self.chat.is_some() && piece.is_empty() {
             let special = model.piece(t, true);
@@ -817,9 +851,12 @@ pub struct DryRun {
 
 /// [`DryRun`] for the engine the config asks for.
 pub fn dry_run(cfg: &Config) -> Result<DryRun, String> {
-    match cfg.backend() {
-        aie_plan::Backend::Llama => dry_run_llama(cfg),
-        aie_plan::Backend::Candle => candle_backend::dry_run_candle(cfg),
+    match cfg.bundle {
+        Some(Bundle::Whisper) => speech::dry_run(cfg),
+        None => match cfg.backend() {
+            aie_plan::Backend::Llama => dry_run_llama(cfg),
+            aie_plan::Backend::Candle => candle_backend::dry_run_candle(cfg),
+        },
     }
 }
 
@@ -856,9 +893,12 @@ fn dry_run_llama(cfg: &Config) -> Result<DryRun, String> {
 /// Load the model with the engine the config asks for. Blocking; run before
 /// serving.
 fn load(cfg: &Config) -> Result<Loaded, String> {
-    match cfg.backend() {
-        aie_plan::Backend::Llama => load_llama(cfg),
-        aie_plan::Backend::Candle => candle_backend::load_candle(cfg),
+    match cfg.bundle {
+        Some(bundle @ Bundle::Whisper) => speech::load(cfg, bundle),
+        None => match cfg.backend() {
+            aie_plan::Backend::Llama => load_llama(cfg),
+            aie_plan::Backend::Candle => candle_backend::load_candle(cfg),
+        },
     }
 }
 
@@ -1053,10 +1093,23 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
         ..Default::default()
     };
     Ok(Loaded {
-        serving: Serving::queue(ctx),
+        kind: Kind::Llm(Arc::new(Llm {
+            serving: Serving::queue(ctx),
+            candle: None,
+            chat: ChatMeta {
+                tokenizer: aie_tokenizer::Tokenizer::from_gguf(meta).ok(),
+                ..ChatMeta::read(meta)
+            },
+            model,
+            vocab: Default::default(),
+            penalties_warned: std::sync::Once::new(),
+            think_close: Default::default(),
+            budget_warned: std::sync::Once::new(),
+            images: images::Images::unavailable(
+                "images need the candle backend: set \"backend\": \"candle\" in this model's placement",
+            ),
+        })),
         in_flight: Default::default(),
-        candle: None,
-        model,
         status,
         disk_ranges,
         model_files,
@@ -1065,21 +1118,10 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
         topo,
         threads,
         host_alloc,
-        chat: ChatMeta {
-            tokenizer: aie_tokenizer::Tokenizer::from_gguf(meta).ok(),
-            ..ChatMeta::read(meta)
-        },
-        vocab: Default::default(),
-        penalties_warned: std::sync::Once::new(),
-        think_close: Default::default(),
-        budget_warned: std::sync::Once::new(),
-        images: images::Images::unavailable(
-            "images need the candle backend: set \"backend\": \"candle\" in this model's placement",
-        ),
     })
 }
 
-impl Loaded {
+impl Llm {
     /// A prompt's tokens. `breaks` are a rendered chat's
     /// ([`chat::Rendered::breaks`]): with none, the whole text is read with
     /// its special tokens, which a raw prompt's sender writes on purpose.
@@ -1165,7 +1207,7 @@ fn penalty_scope(s: Option<pb::PenaltyScope>, unset: PenaltyScope) -> PenaltySco
     }
 }
 
-impl Loaded {
+impl Llm {
     /// What the backend can do with a request's penalties. llama.cpp applies
     /// none: it refuses those the request asked for, apart from the
     /// `repeat_penalty` of 1.1 that clients send unasked, and ignores a
@@ -1230,12 +1272,8 @@ impl Worker for Service {
         _: Request<pb::StatusRequest>,
     ) -> Result<Response<pb::StatusReply>, Status> {
         let mut st = self.0.status.clone();
-        match self.0.images.check() {
-            Ok(()) => st.vision = true,
-            Err(e) => st.vision_unavailable = e.message().to_string(),
-        }
         {
-            let s = self.0.stats.lock().unwrap();
+            let s = self.0.stats.lock().unwrap_or_else(|e| e.into_inner());
             st.requests = s.requests;
             st.prompt_tokens = s.prompt_tokens;
             st.cached_tokens = s.cached_tokens;
@@ -1245,31 +1283,47 @@ impl Worker for Service {
             st.last_prefill_tps = s.last_prefill_tps;
             st.last_decode_tps = s.last_decode_tps;
         }
-        match &self.0.serving {
-            Serving::Embed(e) => {
-                // one group is computed at a time
-                let n = self.0.in_flight.load(Ordering::SeqCst) as u32;
-                st.max_batch = 1;
-                st.active_requests = u32::from(e.turn.available_permits() == 0);
-                st.queued_requests = n.saturating_sub(st.active_requests);
+        // one at a time, by turns: the running one and those that wait
+        let taking_turns = |st: &mut pb::StatusReply, running: bool| {
+            let n = self.0.in_flight.load(Ordering::SeqCst) as u32;
+            st.max_batch = 1;
+            st.active_requests = u32::from(running);
+            st.queued_requests = n.saturating_sub(st.active_requests);
+        };
+        let llm = match &self.0.kind {
+            Kind::Llm(llm) => Some(llm),
+            Kind::Speech(s) => {
+                st.vision_unavailable = "speech-to-text models don't take pictures".into();
+                taking_turns(&mut st, s.turn.available_permits() == 0);
+                None
             }
-            Serving::Queue { .. } => {
-                // one at a time: the first in flight runs, the rest wait
-                let n = self.0.in_flight.load(Ordering::SeqCst) as u32;
-                st.max_batch = 1;
-                st.active_requests = n.min(1);
-                st.queued_requests = n.saturating_sub(1);
+        };
+        if let Some(llm) = llm {
+            match llm.images.check() {
+                Ok(()) => st.vision = true,
+                Err(e) => st.vision_unavailable = e.message().to_string(),
             }
-            Serving::Batch(e) => {
-                let s = e.stats();
-                st.max_batch = e.max_batch() as u32;
-                st.active_requests = s.active as u32;
-                st.queued_requests = s.queued as u32;
-                st.kv_blocks_total = s.kv_blocks_total as u64;
-                st.kv_blocks_free = s.kv_blocks_free as u64;
+            match &llm.serving {
+                Serving::Embed(e) => {
+                    // one group is computed at a time
+                    taking_turns(&mut st, e.turn.available_permits() == 0);
+                }
+                Serving::Queue { .. } => {
+                    // one at a time: the first in flight runs, the rest wait
+                    let n = self.0.in_flight.load(Ordering::SeqCst);
+                    taking_turns(&mut st, n > 0);
+                }
+                Serving::Batch(e) => {
+                    let s = e.stats();
+                    st.max_batch = e.max_batch() as u32;
+                    st.active_requests = s.active as u32;
+                    st.queued_requests = s.queued as u32;
+                    st.kv_blocks_total = s.kv_blocks_total as u64;
+                    st.kv_blocks_free = s.kv_blocks_free as u64;
+                }
             }
         }
-        if let Some(m) = &self.0.candle {
+        if let Some(m) = llm.and_then(|l| l.candle.as_ref()) {
             let c = m.expert_cache_stats();
             st.expert_cache_budget = c.budget;
             st.expert_cache_resident = c.resident_bytes;
@@ -1303,8 +1357,9 @@ impl Worker for Service {
     ) -> Result<Response<pb::RoutingProfileReply>, Status> {
         let profile_json = self
             .0
-            .candle
-            .as_ref()
+            .llm()
+            .ok()
+            .and_then(|l| l.candle.as_ref())
             .and_then(|m| m.routing_usage())
             .and_then(|u| profile::from_usage(&u))
             .and_then(|p| serde_json::to_string(&p).ok())
@@ -1318,21 +1373,22 @@ impl Worker for Service {
     ) -> Result<Response<pb::TokenizeReply>, Status> {
         let req = r.into_inner();
         let chat = req.chat_json.is_some();
+        let llm = self.0.llm()?;
         let (text, breaks, pictures) = match req.chat_json {
             // rendered and tokenized as `generate` would
             Some(j) => {
-                let (r, _, pictures) = self.render_chat_json(&j).await?;
+                let (r, _, pictures) = llm.render_chat_json(&j).await?;
                 (r.prompt, r.breaks, pictures)
             }
             None => (req.text, Vec::new(), Vec::new()),
         };
-        let mut tokens = self.0.tokenize_prompt(&text, &breaks)?;
+        let mut tokens = llm.tokenize_prompt(&text, &breaks)?;
         if chat {
-            dedupe_bos(&mut tokens, self.0.chat.bos);
+            dedupe_bos(&mut tokens, llm.chat.bos);
         }
         // the pictures are counted, not encoded; a count may pass the context
         if !pictures.is_empty() {
-            let images = &self.0.images;
+            let images = &llm.images;
             tokens = images.layout(tokens, pictures, u32::MAX).await?.tokens;
         }
         Ok(Response::new(pb::TokenizeReply { tokens }))
@@ -1347,6 +1403,15 @@ impl Worker for Service {
         embed::embed(&self.0, r.into_inner()).await
     }
 
+    type TranscribeStream = speech::Events;
+
+    async fn transcribe(
+        &self,
+        r: Request<tonic::Streaming<pb::TranscribeRequest>>,
+    ) -> Result<Response<Self::TranscribeStream>, Status> {
+        speech::transcribe(&self.0, r.into_inner()).await
+    }
+
     type GenerateStream = ReceiverStream<Result<pb::GenerateEvent, Status>>;
 
     async fn generate(
@@ -1354,7 +1419,8 @@ impl Worker for Service {
         r: Request<pb::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
         let req = r.into_inner();
-        if let Serving::Embed(e) = &self.0.serving {
+        let llm = self.0.llm()?;
+        if let Serving::Embed(e) = &llm.serving {
             return Err(e.cannot_generate());
         }
         let mut chat: Option<ChatStream> = None;
@@ -1378,8 +1444,7 @@ impl Worker for Service {
                     .into_iter()
                     .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
                     .collect();
-                let t = self
-                    .0
+                let t = llm
                     .chat
                     .template
                     .clone()
@@ -1393,7 +1458,7 @@ impl Worker for Service {
                 (r.prompt, r.breaks)
             }
             Some(Input::ChatJson(j)) => {
-                let (r, chat_req, found) = self.render_chat_json(&j).await?;
+                let (r, chat_req, found) = llm.render_chat_json(&j).await?;
                 pictures = found;
                 // building the grammar walks every tool's schema
                 let ((grammar, one_call), r) = tokio::task::spawn_blocking(move || {
@@ -1411,11 +1476,11 @@ impl Worker for Service {
             }
             None => return Err(Status::invalid_argument("no prompt or chat given")),
         };
-        let mut prompt = self.0.tokenize_prompt(&text, &breaks)?;
+        let mut prompt = llm.tokenize_prompt(&text, &breaks)?;
         // A template that writes `{{ bos_token }}` (Llama 3, Gemma, Mistral)
         // plus the tokenizer adding the model's BOS gives two: keep one.
         if chat.is_some() {
-            dedupe_bos(&mut prompt, self.0.chat.bos);
+            dedupe_bos(&mut prompt, llm.chat.bos);
         }
         // Each picture's place becomes one token per patch of it. Encoding
         // is left until the request is known to fit.
@@ -1423,7 +1488,7 @@ impl Worker for Service {
             true => None,
             false => {
                 let taken = std::mem::take(&mut prompt);
-                let images = &self.0.images;
+                let images = &llm.images;
                 let n_ctx = self.0.status.n_ctx;
                 let mut layout = images.layout(taken, pictures, n_ctx).await?;
                 prompt = std::mem::take(&mut layout.tokens);
@@ -1443,12 +1508,11 @@ impl Worker for Service {
         };
         let requested = req.sampling.as_ref().is_some_and(|s| s.penalties_requested);
         let mut sampling = sampling(req.sampling);
-        self.0.penalties(&mut sampling, requested)?;
+        llm.penalties(&mut sampling, requested)?;
         // a raw prompt's reply isn't read for reasoning, so has no cap
         let budget = match req.thinking_budget {
             Some(n)
-                if chat.is_some()
-                    && self.0.can_budget(&shape, req.thinking_budget_requested)? =>
+                if chat.is_some() && llm.can_budget(&shape, req.thinking_budget_requested)? =>
             {
                 shape.think_tags.map(|tags| (tags, n))
             }
@@ -1457,13 +1521,11 @@ impl Worker for Service {
         let start = shape.start;
         // a forced call leaves no answer for a JSON schema to hold
         let constraint = match (calls, &req.json_schema) {
-            (Grammar::Forced(calls), _) => {
-                Some(constraint(&self.0, Holds::Calls(calls), shape).await?)
+            (Grammar::Forced(calls), _) => Some(constraint(llm, Holds::Calls(calls), shape).await?),
+            (Grammar::Strict(calls), s) if llm.candle.is_some() => {
+                Some(constraint(llm, Holds::Strict(s.as_deref(), calls), shape).await?)
             }
-            (Grammar::Strict(calls), s) if self.0.candle.is_some() => {
-                Some(constraint(&self.0, Holds::Strict(s.as_deref(), calls), shape).await?)
-            }
-            (_, Some(s)) => Some(constraint(&self.0, Holds::Json(s), shape).await?),
+            (_, Some(s)) => Some(constraint(llm, Holds::Json(s), shape).await?),
             (Grammar::Strict(_), None) => {
                 eprintln!("warning: strict tools aren't enforced on the llama.cpp backend");
                 None
@@ -1473,7 +1535,7 @@ impl Worker for Service {
         let mut forced = None;
         let constraint = match budget {
             Some((tags, n)) => {
-                let b = budgeted(&self.0, constraint, start, tags, (n, max)).await?;
+                let b = budgeted(llm, constraint, start, tags, (n, max)).await?;
                 forced = Some(b.forced());
                 Some(Box::new(b) as Box<dyn aie_backend::Constraint>)
             }
@@ -1497,7 +1559,7 @@ impl Worker for Service {
         // known before anything is generated, for a stream's first event
         let prompt_tokens = job.prompt.len() as u64;
         let events = match layout {
-            Some(layout) => self.serve_after_encoding(layout, job),
+            Some(layout) => self.serve_after_encoding(llm, layout, job),
             None => self.serve(job)?,
         };
         let mut response = Response::new(events);
@@ -1511,7 +1573,7 @@ impl Worker for Service {
 impl Service {
     /// Run a request whose pictures, if any, are encoded.
     fn serve(&self, job: Job) -> Result<Events, Status> {
-        match &self.0.serving {
+        match &self.0.llm()?.serving {
             Serving::Queue { ctx, cache_owner } => Ok(self.serve_queued(ctx, cache_owner, job)),
             Serving::Batch(engine) => self.serve_batched(engine, job),
             Serving::Embed(e) => Err(e.cannot_generate()),
@@ -1523,14 +1585,15 @@ impl Service {
     /// gets its response's headers, and the daemon's keep-alives, meanwhile.
     /// What goes wrong from here on is the stream's error. A client that
     /// hangs up stops the encoding before the next picture.
-    fn serve_after_encoding(&self, layout: images::Layout, mut job: Job) -> Events {
+    fn serve_after_encoding(&self, llm: &Arc<Llm>, layout: images::Layout, mut job: Job) -> Events {
         let (tx, rx) = mpsc::channel(64);
         let service = self.clone();
+        let llm = llm.clone();
         // counted from now, so that an exit waits for it
         let counted = InFlight::new(&self.0);
         tokio::spawn(async move {
             let encoded = tokio::select! {
-                e = service.0.images.encode(layout) => e,
+                e = llm.images.encode(layout) => e,
                 _ = tx.closed() => return,
             };
             let served = encoded.and_then(|images| {
@@ -1560,7 +1623,9 @@ impl Service {
         });
         ReceiverStream::new(rx)
     }
+}
 
+impl Llm {
     /// Render a `chat_json` request with the template it calls for. Also the
     /// request, and its pictures' data, taken out of it before rendering.
     async fn render_chat_json(
@@ -1571,14 +1636,13 @@ impl Service {
             .map_err(|e| Status::invalid_argument(format!("chat request: {e}")))?;
         let pictures = images::take(&mut v).map_err(Status::invalid_argument)?;
         if !pictures.is_empty() {
-            self.0.images.check()?;
+            self.images.check()?;
         }
         let offers_tools =
             v["tools"].as_array().is_some_and(|t| !t.is_empty()) && v["tool_choice"] != "none";
-        let t = match &self.0.chat.tool_template {
+        let t = match &self.chat.tool_template {
             Some(t) if offers_tools => t.clone(),
             _ => self
-                .0
                 .chat
                 .template
                 .clone()
@@ -1693,17 +1757,16 @@ enum Holds<'a> {
 
 /// The model's tokens as constraints need them, read on first use.
 async fn vocab(
-    loaded: &Arc<Loaded>,
+    llm: &Arc<Llm>,
     candle: Arc<aie_candle::Model>,
 ) -> Result<Arc<aie_constrain::Vocab>, Status> {
-    let loaded = loaded.clone();
+    let llm = llm.clone();
     tokio::task::spawn_blocking(move || {
-        loaded
-            .vocab
+        llm.vocab
             .get_or_init(|| {
                 Arc::new(aie_constrain::Vocab::new(
                     candle.tokenizer().n_vocab(),
-                    |t, special| loaded.model.piece(t, special),
+                    |t, special| llm.model.piece(t, special),
                     |t| candle.is_eog(t),
                 ))
             })
@@ -1716,20 +1779,20 @@ async fn vocab(
 /// `inner` with the reasoning held to `budget` tokens, of a reply of at most
 /// `max`: a budget that ends inside it leaves room to close the reasoning.
 async fn budgeted(
-    loaded: &Arc<Loaded>,
+    llm: &Arc<Llm>,
     inner: Option<Box<dyn aie_backend::Constraint>>,
     start: aie_constrain::Start,
     tags: chat::ThinkTags,
     (budget, max): (u32, usize),
 ) -> Result<aie_constrain::ThinkingBudget, Status> {
-    let candle = loaded
+    let candle = llm
         .candle
         .clone()
         .ok_or_else(|| Status::internal("a thinking budget needs the candle backend"))?;
-    let vocab = vocab(loaded, candle).await?;
+    let vocab = vocab(llm, candle).await?;
     let own_line = tags == chat::ThinkTags::OwnLine;
-    let close = loaded.think_close[usize::from(own_line)].get_or_init(|| {
-        let tokenize = |s: &str| loaded.model.tokenize(s, false).ok();
+    let close = llm.think_close[usize::from(own_line)].get_or_init(|| {
+        let tokenize = |s: &str| llm.model.tokenize(s, false).ok();
         aie_constrain::ThinkClose::new(&vocab, own_line, tokenize).map(Arc::new)
     });
     let close = close
@@ -1753,11 +1816,11 @@ fn within(budget: u32, max: usize, close: usize) -> u32 {
 
 /// The token mask that holds a request's answer.
 async fn constraint(
-    loaded: &Arc<Loaded>,
+    llm: &Arc<Llm>,
     holds: Holds<'_>,
     shape: Shape,
 ) -> Result<Box<dyn aie_backend::Constraint>, Status> {
-    let Some(candle) = loaded.candle.clone() else {
+    let Some(candle) = llm.candle.clone() else {
         return Err(Status::invalid_argument(match holds {
             Holds::Json(_) | Holds::Strict(..) => {
                 "structured output (format / response_format) is not supported on this \
@@ -1775,7 +1838,7 @@ async fn constraint(
         Holds::Json(s) | Holds::Strict(Some(s), _) => Some(parse(s)?),
         _ => None,
     };
-    let vocab = vocab(loaded, candle).await?;
+    let vocab = vocab(llm, candle).await?;
     use aie_constrain::TokenConstraint;
     let Shape { start, tools, .. } = shape;
     Ok(Box::new(match (holds, answer) {
@@ -2163,6 +2226,7 @@ mod tests {
             context: Default::default(),
             reclaim: Default::default(),
             candle: Default::default(),
+            bundle: None,
         };
         let mut intent = Intent::all_on(Tier::Ram, 128);
         assert_eq!(

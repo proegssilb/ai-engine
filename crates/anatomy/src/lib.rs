@@ -52,10 +52,12 @@ pub enum Subsystem {
     Wiring,
     /// Anything else (rope tables, unknown tensors).
     Other,
+    /// A whole speech model, which is placed as one piece.
+    Speech,
 }
 
 impl Subsystem {
-    pub const ALL: [Subsystem; 10] = [
+    pub const ALL: [Subsystem; 11] = [
         Subsystem::Embeddings,
         Subsystem::Attention,
         Subsystem::Norms,
@@ -66,6 +68,7 @@ impl Subsystem {
         Subsystem::OutputHead,
         Subsystem::Wiring,
         Subsystem::Other,
+        Subsystem::Speech,
     ];
 
     pub fn label(self) -> &'static str {
@@ -80,6 +83,7 @@ impl Subsystem {
             Subsystem::OutputHead => "output head",
             Subsystem::Wiring => "layer wiring",
             Subsystem::Other => "other",
+            Subsystem::Speech => "speech model",
         }
     }
 }
@@ -247,6 +251,32 @@ pub struct Anatomy {
 }
 
 impl Anatomy {
+    /// The name of the one part of [`Anatomy::whole`].
+    pub const WHOLE: &str = "model";
+
+    /// A model that is placed as one piece (speech to text): `bytes` of
+    /// weights, and no layers or cache the planner could tell apart.
+    pub fn whole(architecture: &str, ty: GgmlType, bytes: u64) -> Anatomy {
+        Anatomy {
+            architecture: architecture.to_string(),
+            layers: 0,
+            embedding_len: None,
+            context_train: None,
+            moe: None,
+            kv: None,
+            kv_heads_by_layer: Vec::new(),
+            recurrent: None,
+            indexer_kv_len: 0,
+            parts: vec![Part {
+                name: Self::WHOLE.to_string(),
+                subsystem: Subsystem::Speech,
+                layer: None,
+                ty,
+                bytes,
+            }],
+        }
+    }
+
     pub fn from_gguf(g: &Gguf) -> Result<Anatomy, Error> {
         Self::from_split(&[g])
     }

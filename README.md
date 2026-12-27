@@ -57,6 +57,7 @@ target/release/ai-engine serve &                    # API on 127.0.0.1:11435, da
 target/release/ai-engine pull hf.co/Qwen/Qwen3-8B-GGUF:Q4_K_M
 target/release/ai-engine pull registry.example.com/team/model:q4   # or any OCI registry
 target/release/ai-engine add ~/models/Model-Q4_K_M.gguf --name mymodel   # a GGUF already on disk, as local/mymodel:latest
+target/release/ai-engine add ~/models/whisper-tiny --name whisper   # a safetensors model folder (Whisper only)
 curl -s localhost:11435/api/chat -d '{"model":"hf.co/Qwen/Qwen3-8B-GGUF","messages":[{"role":"user","content":"Hi"}]}'
 target/release/ai-engine run hf.co/Qwen/Qwen3-8B-GGUF "Hi"   # one reply; without a prompt, a chat (Ctrl-D or /bye to leave)
 target/release/ai-engine place hf.co/Qwen/Qwen3-8B-GGUF   # where every weight really is
@@ -284,6 +285,97 @@ curl http://127.0.0.1:11435/v1/embeddings -d '{
   of an architecture the candle engine runs (qwen3, llama, gemma3, ...).
   Others are refused before loading.
 
+### Speech to text
+
+Whisper models, from their ordinary Hugging Face safetensors repos, behind
+OpenAI's two audio routes:
+
+```sh
+ai-engine pull hf.co/openai/whisper-large-v3-turbo
+curl http://127.0.0.1:11435/v1/audio/transcriptions \
+  -F model=hf.co/openai/whisper-large-v3-turbo \
+  -F file=@meeting.mp3 \
+  -F response_format=verbose_json \
+  -F 'timestamp_granularities[]=word' -F 'timestamp_granularities[]=segment'
+```
+
+A safetensors model folder already on disk (`config.json`, `tokenizer.json`,
+`model.safetensors` or its index and shards) is added with
+`ai-engine add DIR --name NAME`, as `local/NAME`. Such a folder is called a
+bundle. Whisper is the only `model_type` taken. A repo's bundle has one tag,
+`latest`; `verify`, `rm` and `ls` work as for other models.
+
+**Speed and memory.** The model runs in RAM unless its placement puts it on a
+GPU (builds with the `cuda` feature). Measured for transcription without word
+times, model loading excluded:
+
+| Model | Hardware | 11 s of speech | 210 s of speech |
+|---|---|---|---|
+| whisper-large-v3-turbo | V100 | 0.3 s | 3.2 s |
+| whisper-large-v3-turbo | Ryzen 5800X, CPU | 20 s (*) | 115 s |
+| whisper-small | Ryzen 5800X, CPU | 2.5 s | 66 s |
+
+(*) Measured when a short clip was still encoded twice; about half is expected
+now. Turbo takes about 2.5 GB of GPU memory. On the CPU expect a long wait for long
+recordings, and consider a smaller model or a GPU. Through the server, with
+the model loaded on the V100, the 11 s clip comes back in 0.22 s with turbo
+and 0.15 s with whisper-small.
+
+A model is placed whole: `ai-engine place MODEL --set intent.json` or the web
+UI, all of it in RAM or all of it on one GPU. Splits, the disk tier and the llama.cpp
+backend are refused. `keep_alive` and unloading work as for other models. One
+request at a time is computed per model copy; others wait their turn, and a
+request whose client hangs up is stopped.
+
+**Requests** are `multipart/form-data` with `file` and `model`:
+
+- Audio: WAV, MP3, M4A/MP4 (AAC), Ogg (Vorbis or Opus), FLAC and WebM/MKV
+  (Opus or Vorbis); up to 128 MiB (OpenAI: 25 MB) and 2 hours.
+- `response_format`: `json` (default), `text`, `srt`, `vtt`, `verbose_json`.
+- `timestamp_granularities[]`: `segment`, `word` (with `verbose_json`).
+- `stream=true` (with `json` or `text`): server-sent events, a
+  `transcript.text.delta` per segment, then `transcript.text.done`. An error
+  after the stream began arrives as an `{"error": ...}` event.
+- `language` (a code such as `de` or `pt-BR`, or an English name; detected
+  when absent), or `languages[]` with one entry. `prompt`. `temperature`, 0 to
+  1: at 0 (default) decoding is greedy, and retried warmer for stretches that
+  come out badly (repetitive or improbable), as openai-whisper does. A value
+  above 0 is used alone and its result kept.
+- A stretch that comes out badly at every temperature is **left out** of the
+  transcript (openai-whisper keeps the last try). The server's log names its
+  times, and a `verbose_json` response lists them in `dropped`
+  (`[{"start", "end"}]`, in seconds; absent when nothing was left out). A
+  stretch of near silence (every half second of it below -70 dBFS) is not
+  given to the model.
+- `chunking_strategy=auto` is accepted and changes nothing.
+- `/v1/audio/translations` (speech in any language to English text) takes
+  `file`, `model`, `prompt`, `response_format`, `temperature` and `language`
+  (the language spoken). It needs a model trained to translate, which
+  large-v3-turbo is not: it answers in the language spoken, and its files
+  don't say so, so the server can't refuse.
+
+**Not supported.** These are refused with a 400 that names the field, as is any
+field not listed above:
+
+- `response_format=diarized_json`, `known_speaker_names[]`,
+  `known_speaker_references[]` (no speaker labels)
+- `include[]` (so no log probabilities, apart from `avg_logprob` in
+  `verbose_json`)
+- `keywords[]`
+- `chunking_strategy` other than `auto` (no `server_vad`)
+- `to_language` (translation is into English only)
+- on translations: `stream=true`, `timestamp_granularities[]`,
+  `chunking_strategy`, `languages[]`
+- more than one entry in `languages[]`, and script subtags (`zh-Hant`)
+
+Also different from OpenAI: `json` answers and stream events carry no `usage`
+(`verbose_json` has the audio's duration), the stream has no `[DONE]` line,
+and `text` answers end without a newline. There is no realtime or
+text-to-speech API, and no Ollama-style audio input to chat. Speech models
+only transcribe: chat, completion, messages and embedding requests for one
+are refused, as is audio for any other model. `/api/show` lists the `audio`
+capability.
+
 ### Verifying a model
 
 ```sh
@@ -347,6 +439,7 @@ the management port separately:
 | `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions` | yes | yes |
 | `POST /v1/messages`, `POST /v1/messages/count_tokens` | yes | yes |
 | `POST /api/embed`, `POST /api/embeddings`, `POST /v1/embeddings` | yes | yes |
+| `POST /v1/audio/transcriptions`, `POST /v1/audio/translations` | yes | yes |
 | `POST /api/pull`, `DELETE /api/delete` | no | yes |
 | everything under `/api/aie/` (add, verify, placement, machine, stats) | no | yes |
 | the web UI, `/ui/` | no | yes |
@@ -538,8 +631,8 @@ busy). Against the MVP list in [features.md](docs/features.md):
 | Area | Done | Not yet |
 |---|---|---|
 | Install | one binary (daemon, worker, CLI); config file; CUDA build (links; GPU run pending); systemd unit (`contrib/systemd`); portable CPU builds (x86-64 v2/v3/v4, `AIE_CPU_TARGET`); `tools/release.sh` and `install.sh` (see below for what is verified) | CUDA release builds not yet run on a GPU; v4 build compiled but not run (no AVX-512 here) |
-| Models | pull by Hugging Face shorthand and from OCI registries (verified, resumable, split models); local GGUF files; list, verify and repair, remove; several stores, one per disk, chosen at pull (`--store`) | registry credentials (v1) |
-| Serving | ollama and OpenAI APIs with streaming; several models at once; keep-alive; one request at a time per model copy, with optional copies per model (#17); image input for models with a vision file, candle backend (#62); text embeddings, candle backend (#54) | image input on llama.cpp; audio and video |
+| Models | pull by Hugging Face shorthand and from OCI registries (verified, resumable, split models); local GGUF files; Whisper safetensors folders (pulled or added); list, verify and repair, remove; several stores, one per disk, chosen at pull (`--store`) | registry credentials (v1) |
+| Serving | ollama and OpenAI APIs with streaming; several models at once; keep-alive; one request at a time per model copy, with optional copies per model (#17); image input for models with a vision file, candle backend (#62); text embeddings, candle backend (#54); speech to text with Whisper | image input on llama.cpp; speech output, realtime audio and audio input to chat; video |
 | Placement | anatomy; auto-place (llama.cpp's fit); intents by share per tier; fit check by our estimate, then llama.cpp's dry run before loading; apply on reload; every load verified weight by weight; web UI with machine view and placement editor (`/ui/`) | KV cache placement (v1) |
 | Monitoring | per model: requests, tokens, prompt and generation speed, disk-tier residency (`/api/aie/stats`, UI); per device: used and free memory, and what each model holds as measured by NVML and the kernel (`/api/ps`, `ai-engine ps`, `/api/aie/machine`; see "Memory usage"); the machine view's RAM bar shows the last minute of host memory (ours, free, other, disk cache; blurred by how much each border moved), per NUMA node on multi-socket machines (verified on a one-node machine only); placement panel shows per-device weights/KV/scratch, expert cache split and disk-tier residency | Prometheus (v1) |
 
@@ -562,8 +655,10 @@ themselves there, so CI doesn't exercise inference.
 crates/
   gguf/        GGUF header reader (cross-checked against llama.cpp's)
   anatomy/     model -> subsystems with sizes
+  audio/       decode uploaded recordings to 16 kHz mono samples
+  speech/      Whisper on candle
   plan/        intent -> plan -> fit check -> llama.cpp settings
-  store/       model store: Hugging Face pulls into content-addressed blobs
+  store/       model store: Hugging Face pulls into content-addressed blobs, safetensors bundles
   llama/       llama.cpp backend: static build, placement, verification, generation
   proto/       daemon <-> worker gRPC protocol
   worker/      one process per loaded model

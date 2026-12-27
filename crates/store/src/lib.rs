@@ -1,4 +1,5 @@
-//! The model store: pulls GGUF models into content-addressed blobs.
+//! The model store: pulls GGUF models and safetensors bundles into
+//! content-addressed blobs.
 //!
 //! Layout under a store root (one root per disk; where a model's blobs live is
 //! its disk tier):
@@ -13,16 +14,20 @@
 //!
 //! The symlink folder exists because llama.cpp finds the parts of a split
 //! model by file name (`-00001-of-00003.gguf`), and blobs are named by hash.
+//! A safetensors bundle (see [`BUNDLE_ARCHITECTURES`]) is the same: its
+//! folder holds `config.json`, the tokenizer files and the weights.
 //!
 //! One pull of a given blob at a time: the daemon serialises pulls.
 
 #![forbid(unsafe_code)]
 
+mod bundle;
 pub mod hf;
 pub mod oci;
 mod reference;
 mod verify;
 
+pub use bundle::{BUNDLE_ARCHITECTURES, BUNDLE_TAG};
 pub use oci::OciRef;
 pub use reference::{HfRef, LocalRef, ModelRef, ParseError};
 pub use verify::{Finding, Problem, Report, VerifyOptions};
@@ -190,25 +195,123 @@ pub struct FileEntry {
     pub size: u64,
 }
 
+/// What a model's files are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Format {
+    #[default]
+    Gguf,
+    /// A bundle: `config.json`, tokenizer files and safetensors weights.
+    Safetensors,
+}
+
+/// The newest manifest schema read: 1 is GGUF, 2 a safetensors bundle.
+const SCHEMA: u32 = 2;
+
 /// What a reference resolved to.
+///
+/// A GGUF model's manifest is schema 1. A bundle's is schema 2 and lists its
+/// files as `bundle_files`, not `files`: versions before bundles don't look
+/// at `schema`, and this way they refuse the manifest rather than take its
+/// files for GGUF (they also refuse to collect garbage beside it, so its
+/// blobs are safe from them).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Stored", into = "Stored")]
 pub struct Manifest {
     pub schema: u32,
     /// The reference as users write it, e.g. `hf.co/Qwen/Qwen3-30B-A3B-GGUF:Q4_K_M`.
     pub name: String,
     pub source: Source,
-    /// Model files; split parts in order.
+    /// Model files; split parts in order. For a bundle, every file, weights
+    /// first.
     pub files: Vec<FileEntry>,
     /// Seconds since the epoch.
     pub pulled_at: u64,
     /// The model's default options from its registry (ollama's params
     /// layer), such as `temperature` and `top_k`. Empty when it has none.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub params: std::collections::BTreeMap<String, serde_json::Value>,
     /// The vision file (`mmproj` GGUF) of a model that takes pictures. Not
     /// part of the model's weights files; absent in older manifests.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision: Option<FileEntry>,
+    /// Absent in manifests of GGUF models.
+    pub format: Format,
+    /// A bundle's `model_type` from `config.json`; `None` for GGUF, whose
+    /// header names its architecture.
+    pub architecture: Option<String>,
+}
+
+/// [`Manifest`] as written; the order of the fields is the file's.
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    schema: u32,
+    name: String,
+    source: Source,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<Vec<FileEntry>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bundle_files: Option<Vec<FileEntry>>,
+    pulled_at: u64,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    params: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vision: Option<FileEntry>,
+    #[serde(default, skip_serializing_if = "is_gguf")]
+    format: Format,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    architecture: Option<String>,
+}
+
+fn is_gguf(f: &Format) -> bool {
+    *f == Format::Gguf
+}
+
+impl TryFrom<Stored> for Manifest {
+    type Error = String;
+
+    fn try_from(s: Stored) -> Result<Manifest, String> {
+        if s.schema > SCHEMA {
+            return Err(format!(
+                "manifest schema {} needs a newer ai-engine",
+                s.schema
+            ));
+        }
+        let (files, field) = match s.format {
+            Format::Gguf => (s.files, "files"),
+            Format::Safetensors => (s.bundle_files, "bundle_files"),
+        };
+        Ok(Manifest {
+            schema: s.schema,
+            name: s.name,
+            source: s.source,
+            files: files.ok_or_else(|| format!("missing field `{field}`"))?,
+            pulled_at: s.pulled_at,
+            params: s.params,
+            vision: s.vision,
+            format: s.format,
+            architecture: s.architecture,
+        })
+    }
+}
+
+impl From<Manifest> for Stored {
+    fn from(m: Manifest) -> Stored {
+        let (files, bundle_files) = match m.format {
+            Format::Gguf => (Some(m.files), None),
+            Format::Safetensors => (None, Some(m.files)),
+        };
+        Stored {
+            schema: m.schema,
+            name: m.name,
+            source: m.source,
+            files,
+            bundle_files,
+            pulled_at: m.pulled_at,
+            params: m.params,
+            vision: m.vision,
+            format: m.format,
+            architecture: m.architecture,
+        }
+    }
 }
 
 impl Manifest {
@@ -227,10 +330,28 @@ impl Manifest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
     pub manifest: Manifest,
-    /// The file to hand llama.cpp (the first split part).
+    /// GGUF: the file to hand llama.cpp (the first split part). A bundle:
+    /// its folder, holding `config.json` and the other files under their own
+    /// names ([`Model::bundle_dir`]).
     pub path: PathBuf,
     /// The vision file, if the model has one and it is there.
     pub vision: Option<PathBuf>,
+}
+
+impl Model {
+    pub fn format(&self) -> Format {
+        self.manifest.format
+    }
+
+    /// A bundle's `model_type`.
+    pub fn architecture(&self) -> Option<&str> {
+        self.manifest.architecture.as_deref()
+    }
+
+    /// The folder of a safetensors bundle; `None` for GGUF.
+    pub fn bundle_dir(&self) -> Option<&Path> {
+        (self.format() == Format::Safetensors).then_some(self.path.as_path())
+    }
 }
 
 /// Download progress for one file.
@@ -278,6 +399,10 @@ impl Store {
     }
 
     /// Resolve a reference against the Hub and download what's missing.
+    ///
+    /// A repo with no GGUF model but with safetensors is pulled as a bundle,
+    /// if its `model_type` is one of [`BUNDLE_ARCHITECTURES`]; its one tag is
+    /// [`BUNDLE_TAG`].
     pub async fn pull(
         &self,
         hub: &hf::Hub,
@@ -286,6 +411,9 @@ impl Store {
     ) -> Result<Model, Error> {
         let revision = hub.revision(&r.repo, "main").await?;
         let files = hub.files(&r.repo, &revision).await?;
+        if !files.iter().any(|f| hf::is_model_gguf(&f.path)) && bundle::has_safetensors(&files) {
+            return self.pull_bundle(hub, r, &revision, &files, progress).await;
+        }
         // the tag the files are chosen by is the one they're stored under,
         // so it is never empty (an empty one would name the repo's folder,
         // which holds every other tag)
@@ -341,10 +469,9 @@ impl Store {
             files: entries,
             params: Default::default(),
             vision,
-            pulled_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
+            format: Format::Gguf,
+            architecture: None,
+            pulled_at: now(),
         };
         self.commit(&manifest)
     }
@@ -427,10 +554,9 @@ impl Store {
             files: entries,
             params,
             vision,
-            pulled_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
+            format: Format::Gguf,
+            architecture: None,
+            pulled_at: now(),
         };
         self.commit(&manifest)
     }
@@ -534,8 +660,11 @@ impl Store {
         Ok(())
     }
 
-    /// Add a GGUF that's already on this machine, every part of a split
-    /// model included, under `local/NAME:TAG`. Each file is hashed (so the
+    /// Add a model that's already on this machine, under `local/NAME:TAG`:
+    /// a GGUF file, or a folder holding a safetensors bundle (the files a
+    /// pull takes, under the same rules).
+    ///
+    /// Every part of a split GGUF is included. Each file is hashed (so the
     /// blobs stay content-addressed and shared with pulls of the same file),
     /// then hard-linked into the blobs when `mode` allows and the file is on
     /// the store's filesystem, or copied. A hard link shares the file:
@@ -570,6 +699,15 @@ impl Store {
         // siblings), then each part is read through its real path.
         let first = std::path::absolute(first)
             .map_err(|e| Error::NotFound(format!("{}: {e}", first.display())))?;
+        if first.is_dir() {
+            if let Some(v) = vision {
+                return Err(Error::Invalid(format!(
+                    "{}: a vision file goes with a GGUF, not with a folder",
+                    v.display()
+                )));
+            }
+            return self.add_bundle(&first, &r, mode, progress).await;
+        }
         let shards = {
             let f = first.clone();
             tokio::task::spawn_blocking(move || aie_gguf::open_shards(&f, true))
@@ -675,13 +813,12 @@ impl Store {
                 origin: first.display().to_string(),
             },
             files,
-            pulled_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
+            pulled_at: now(),
             // a local file has no generation_config.json to read
             params: Default::default(),
             vision,
+            format: Format::Gguf,
+            architecture: None,
         };
         let model = match self.commit(&m) {
             Ok(model) => model,
@@ -877,7 +1014,10 @@ impl Store {
             .first()
             .ok_or_else(|| Error::Manifest(format!("{} has no files", manifest.name)))?;
         let dir = self.model_dir(&ns, &tag);
-        let path = dir.join(first.path.rsplit('/').next().unwrap());
+        let path = match manifest.format {
+            Format::Gguf => dir.join(first.path.rsplit('/').next().unwrap()),
+            Format::Safetensors => dir.clone(),
+        };
         // a model without its vision file still answers text
         let vision = manifest
             .vision
@@ -1153,6 +1293,14 @@ async fn copy_hashed(
         )));
     }
     Ok((hex(&hasher.finalize()), done))
+}
+
+/// Seconds since the epoch.
+pub(crate) fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub(crate) fn hex(b: &[u8]) -> String {

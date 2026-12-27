@@ -2,17 +2,20 @@
 //!
 //! A Hugging Face model is compared with the files its repo has at the commit
 //! it was pulled at (the manifest's `revision`): the weight parts of its tag,
-//! and the vision file a pull of that commit takes. Every installed blob is
-//! checked for presence, size and SHA-256. Other models have nothing to be
+//! and the vision file a pull of that commit takes; for a safetensors bundle,
+//! the files a pull of that commit takes, whatever else the repo has by now
+//! or had then. Every installed blob is checked for presence, size and
+//! SHA-256. Other models have nothing to be
 //! compared with here, so only their blobs are checked.
 //!
 //! Callers serialise this with pulls, adds and removals.
 
 use crate::{
-    Error, FileEntry, Manifest, ModelRef, Progress, Source, Store, hash_file, hf, ref_key,
-    vision_name,
+    Error, FileEntry, Format, Manifest, ModelRef, Progress, Source, Store, bundle, hash_file, hf,
+    ref_key, vision_name,
 };
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -110,6 +113,10 @@ struct Expected {
     /// Every file of the commit, to tell a choice made differently from a
     /// file that isn't there.
     all: Vec<hf::RepoFile>,
+    /// Bundle files not stored with LFS, by name, with their git blob id.
+    /// Their SHA-256 in `files` is the manifest's, or empty when that can't
+    /// be the commit's file.
+    git: HashMap<String, hf::RepoFile>,
 }
 
 fn base(path: &str) -> &str {
@@ -134,7 +141,7 @@ fn entry(f: &hf::RepoFile) -> Result<FileEntry, String> {
 }
 
 /// 64 lowercase hex digits, as blobs are named.
-fn is_sha256(s: &str) -> bool {
+pub(crate) fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -155,10 +162,94 @@ fn expected(files: Vec<hf::RepoFile>, tag: &str, notes: &mut Vec<String>) -> Exp
         files: weights,
         vision,
         all: files,
+        git: HashMap::new(),
     }
 }
 
 impl Store {
+    /// The files a pull of this commit takes for a bundle. Errors are notes:
+    /// the files are then unknown.
+    async fn expected_bundle(
+        &self,
+        hub: &hf::Hub,
+        commit: (&str, &str),
+        m: &Manifest,
+        all: Vec<hf::RepoFile>,
+        quick: bool,
+        notes: &mut Vec<String>,
+    ) -> Expected {
+        let mut git = HashMap::new();
+        let files = self
+            .bundle_files(hub, commit, m, &all, quick, &mut git)
+            .await
+            .map_err(|e| notes.push(format!("can't tell which files it should have: {e}")))
+            .ok();
+        Expected {
+            files,
+            vision: None,
+            all,
+            git,
+        }
+    }
+
+    async fn bundle_files(
+        &self,
+        hub: &hf::Hub,
+        (repo, revision): (&str, &str),
+        m: &Manifest,
+        all: &[hf::RepoFile],
+        quick: bool,
+        git: &mut HashMap<String, hf::RepoFile>,
+    ) -> Result<Vec<FileEntry>, Error> {
+        let find = |n: &str| all.iter().find(|f| f.path == n);
+        let have = |n: &str| m.files.iter().find(|f| f.path == n);
+        let mut names = Vec::new();
+        if find(bundle::WEIGHTS).is_some() {
+            names.push(bundle::WEIGHTS.to_string());
+        } else if let Some(f) = find(bundle::INDEX) {
+            let data = self
+                .small_file(hub, repo, revision, f, have(bundle::INDEX))
+                .await?;
+            names = bundle::shards(&data, repo)?;
+            names.push(bundle::INDEX.into());
+        }
+        if names.is_empty() {
+            return Err(Error::NotFound("no weights at this commit".into()));
+        }
+        names.extend(bundle::sidecars(|n| find(n).is_some()).map(String::from));
+        let mut out = Vec::new();
+        for n in &names {
+            let f = find(n).ok_or_else(|| Error::NotFound(format!("{n}: not at this commit")))?;
+            if f.sha256.is_some() {
+                out.push(entry(f).map_err(Error::Manifest)?);
+                continue;
+            }
+            let Some(oid) = f.oid.as_ref().filter(|_| f.size <= bundle::MAX_SMALL) else {
+                return Err(Error::Manifest(format!("{n}: no hash, can't verify it")));
+            };
+            // the recorded SHA-256 stands unless the installed file is
+            // intact and yet not the commit's
+            let mut sha256 = String::new();
+            if let Some(h) = have(n).filter(|h| h.size == f.size) {
+                let other = !quick
+                    && self
+                        .small_blob(h)
+                        .await
+                        .is_some_and(|data| bundle::git_blob_id(&data) != *oid);
+                if !other {
+                    sha256 = h.sha256.clone();
+                }
+            }
+            git.insert(n.clone(), f.clone());
+            out.push(FileEntry {
+                path: n.clone(),
+                sha256,
+                size: f.size,
+            });
+        }
+        Ok(out)
+    }
+
     /// The manifest of an installed model, complete or not.
     pub fn manifest(&self, r: &ModelRef) -> Result<Option<Manifest>, Error> {
         let Some((ns, tag)) = ref_key(r) else {
@@ -243,7 +334,22 @@ impl Store {
         let mut want = None;
         if let Some((repo, tag, revision)) = &source {
             match hub.files(repo, revision).await {
-                Ok(files) => want = Some(expected(files, tag, &mut report.notes)),
+                Ok(files) => {
+                    want = Some(match m.format {
+                        Format::Gguf => expected(files, tag, &mut report.notes),
+                        Format::Safetensors => {
+                            self.expected_bundle(
+                                hub,
+                                (repo, revision),
+                                &m,
+                                files,
+                                opts.quick,
+                                &mut report.notes,
+                            )
+                            .await
+                        }
+                    })
+                }
                 Err(e) => {
                     report.complete = false;
                     no_download = Some(match &e {
@@ -272,7 +378,9 @@ impl Store {
         let at_commit = |f: &FileEntry| {
             want.as_ref().is_some_and(|w| {
                 w.all.iter().any(|r| {
-                    r.path == f.path && r.size == f.size && r.sha256.as_ref() == Some(&f.sha256)
+                    r.path == f.path
+                        && r.size == f.size
+                        && (r.sha256.as_ref() == Some(&f.sha256) || w.git.contains_key(&f.path))
                 })
             })
         };
@@ -290,6 +398,9 @@ impl Store {
             .map(|f| (f, false))
             .chain(vision.map(|f| (f, true)))
             .collect();
+
+        // bundle files that are downloaded by git blob id
+        let by_git = |path: &str| want.as_ref().and_then(|w| w.git.get(path));
 
         for (file, vision) in listed {
             let had = if vision {
@@ -318,8 +429,9 @@ impl Store {
                 if !stored {
                     // only what the commit lists can be downloaded
                     let why = no_download.clone().or_else(|| {
-                        (!(at_commit(&file) && is_sha256(&file.sha256)))
-                            .then(|| "the commit it was pulled at doesn't have this file".into())
+                        (!(at_commit(&file)
+                            && (is_sha256(&file.sha256) || by_git(&file.path).is_some())))
+                        .then(|| "the commit it was pulled at doesn't have this file".into())
                     });
                     match why {
                         Some(why) => report.findings[i].unavailable = Some(why),
@@ -404,7 +516,15 @@ impl Store {
                 let Some((repo, _, revision)) = &source else {
                     continue;
                 };
-                if let Err(e) = self.restore(hub, repo, revision, &w.file, progress).await {
+                let got = match by_git(&w.file.path) {
+                    Some(f) => match bundle::download_small(hub, repo, revision, f).await {
+                        // the SHA-256 of what the commit has is the one to keep
+                        Ok(data) => self.store_bytes(&data).await.map(|sha| w.file.sha256 = sha),
+                        Err(e) => Err(e),
+                    },
+                    None => self.restore(hub, repo, revision, &w.file, progress).await,
+                };
+                if let Err(e) = got {
                     report.findings[i].error = Some(e.to_string());
                     continue;
                 }

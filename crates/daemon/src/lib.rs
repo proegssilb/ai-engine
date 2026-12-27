@@ -11,6 +11,7 @@ pub mod config;
 pub mod embeddings;
 pub mod memory;
 pub mod sampling;
+pub mod speech;
 pub mod stores;
 pub mod usage;
 pub mod workers;
@@ -50,6 +51,8 @@ pub struct Daemon {
     pub defaults: sampling::Cache,
     /// Which models are embedding models.
     pub embedders: embeddings::Cache,
+    /// What audio uploads may take.
+    pub audio: speech::Limits,
 }
 
 /// An API error: HTTP status, message, and a machine-readable code for the
@@ -174,6 +177,7 @@ impl Daemon {
             verifying: Default::default(),
             defaults: Default::default(),
             embedders: Default::default(),
+            audio: Default::default(),
         }))
     }
 
@@ -191,7 +195,11 @@ impl Daemon {
                 }
                 Ok(Resolved {
                     name: p.display().to_string(),
-                    vision: aie_store::vision_beside(&p),
+                    // a model folder has no vision file of its own
+                    vision: match p.is_dir() {
+                        true => None,
+                        false => aie_store::vision_beside(&p),
+                    },
                     path: p,
                     manifest: None,
                 })
@@ -401,6 +409,10 @@ impl Daemon {
         // The request's context wins; else the one saved with the placement
         // (set in the UI); else the config's default.
         let saved = self.saved_intent(&r.name)?;
+        if let Some(bundle) = speech::bundle(r)? {
+            // no context to size
+            return self.speech_spec(r, bundle, saved);
+        }
         let n_ctx = n_ctx
             .or_else(|| {
                 saved
@@ -432,11 +444,16 @@ impl Daemon {
             placement,
             n_ctx,
             sharing: self.sharing(r),
+            bundle: None,
         })
     }
 
-    /// An embedding model has no text to generate: said before it's loaded.
-    async fn refuse_embedder(&self, r: &Resolved) -> Result<(), ApiError> {
+    /// Embedding and speech models have no text to generate: said before
+    /// one is loaded.
+    async fn refuse_non_llm(&self, r: &Resolved) -> Result<(), ApiError> {
+        if speech::bundle(r)?.is_some() {
+            return Err(speech::no_text(&r.name));
+        }
         if self.embedders.load(&r.path).await.is_some() {
             return Err(ApiError::bad_request(format!(
                 "{} is an embedding model: it can't generate text",
@@ -455,7 +472,7 @@ impl Daemon {
         session: Option<&str>,
     ) -> Result<usize, ApiError> {
         let r = self.resolve(model)?;
-        self.refuse_embedder(&r).await?;
+        self.refuse_non_llm(&r).await?;
         let spec = self.load_spec(&r, None)?;
         let lease = self
             .workers
@@ -488,7 +505,7 @@ impl Daemon {
         ApiError,
     > {
         let r = self.resolve(model)?;
-        self.refuse_embedder(&r).await?;
+        self.refuse_non_llm(&r).await?;
         let mut defaults = self.defaults.get(&r).await;
         defaults.config = self.configured(&r);
         let sampling = defaults.apply(&o.sampling);
@@ -581,6 +598,9 @@ impl Daemon {
     ) -> Result<Embedded, ApiError> {
         let t0 = std::time::Instant::now();
         let r = self.resolve(model)?;
+        if speech::bundle(&r)?.is_some() {
+            return Err(speech::no_text(&r.name));
+        }
         if self.embedders.load(&r.path).await.is_none() {
             return Err(ApiError::bad_request(format!(
                 "{} isn't an embedding model: use one whose GGUF names a pooling type",

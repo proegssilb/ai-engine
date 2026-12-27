@@ -546,8 +546,38 @@ pub async fn generate(
     run(st, r.model, input, o, r.stream.unwrap_or(true), wrap).await
 }
 
+fn parameter_size(params: u64) -> String {
+    if params >= 1_000_000_000 {
+        format!("{:.1}B", params as f64 / 1e9)
+    } else {
+        format!("{:.0}M", params as f64 / 1e6)
+    }
+}
+
+/// `details` of a safetensors bundle, and its parameter count (0 if its
+/// weights can't be read; the reason goes to the daemon's log).
+fn bundle_details(dir: &std::path::Path) -> (Value, u64) {
+    let family = std::fs::read(dir.join("config.json"))
+        .ok()
+        .and_then(|c| serde_json::from_slice::<Value>(&c).ok())
+        .and_then(|c| c["model_type"].as_str().map(String::from))
+        .unwrap_or_default();
+    let info = aie_speech::info(dir);
+    if let Err(e) = &info {
+        eprintln!("details of {}: {e}", dir.display());
+    }
+    let (params, dtype) = info.map_or((0, String::new()), |i| (i.parameters, i.dtype));
+    let details = json!({ "format": "safetensors", "family": family, "families": [family],
+        "parameter_size": parameter_size(params), "quantization_level": dtype });
+    (details, params)
+}
+
 /// ollama's `details` for a model, from its GGUF header.
 pub fn details(path: &std::path::Path) -> Value {
+    // a safetensors bundle's model is a folder
+    if path.is_dir() {
+        return bundle_details(path).0;
+    }
     // Every file of a split model: the later ones hold tensors too. A model
     // that can't be read whole gets no details rather than partial ones;
     // the reason goes to the daemon's log (loading it would fail the same way).
@@ -583,11 +613,7 @@ pub fn details(path: &std::path::Path) -> Value {
         .map(|ft| file_type_name(ft).unwrap_or("unknown").to_string())
         .or_else(|| by_type.into_iter().max_by_key(|(_, b)| *b).map(|(t, _)| t))
         .unwrap_or_default();
-    let size = if params >= 1_000_000_000 {
-        format!("{:.1}B", params as f64 / 1e9)
-    } else {
-        format!("{:.0}M", params as f64 / 1e6)
-    };
+    let size = parameter_size(params);
     let arch = g.architecture().unwrap_or("").to_string();
     json!({ "format": "gguf", "family": arch, "families": [arch], "parameter_size": size, "quantization_level": quant })
 }
@@ -625,6 +651,30 @@ pub struct ModelReq {
 
 pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, ApiError> {
     let res = st.0.resolve(&r.model)?;
+    // when it was pulled, else when the file was last written
+    let modified = res
+        .manifest
+        .as_ref()
+        .map(|m| SystemTime::UNIX_EPOCH + Duration::from_secs(m.pulled_at))
+        .or_else(|| std::fs::metadata(&res.path).ok()?.modified().ok())
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    if let Some(bundle) = crate::speech::bundle(&res)? {
+        let (details, params) = bundle_details(&res.path);
+        return Ok(Json(json!({
+            "modelfile": "",
+            "parameters": "",
+            "template": "",
+            "details": details,
+            "model_info": {
+                "general.architecture": bundle.model_type(),
+                "general.parameter_count": params,
+            },
+            // ollama's word for models that take audio, its transcription
+            // models among them; not "completion": there is no chat
+            "capabilities": ["audio"],
+            "modified_at": rfc3339(modified),
+        })));
+    }
     let g =
         aie_gguf::Gguf::open_header(&res.path).map_err(|e| ApiError::internal(e.to_string()))?;
     let mut info = serde_json::Map::new();
@@ -648,13 +698,6 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
         .get_str("tokenizer.chat_template")
         .unwrap_or("")
         .to_string();
-    // when it was pulled, else when the file was last written
-    let modified = res
-        .manifest
-        .as_ref()
-        .map(|m| SystemTime::UNIX_EPOCH + Duration::from_secs(m.pulled_at))
-        .or_else(|| std::fs::metadata(&res.path).ok()?.modified().ok())
-        .unwrap_or(SystemTime::UNIX_EPOCH);
     // an embedding model serves nothing else, whatever its template says
     let capabilities = if aie_gguf::embeds(&g) {
         vec!["embedding"]
@@ -1342,6 +1385,8 @@ mod tests {
                 files: Vec::new(),
                 pulled_at: 0,
                 params: Default::default(),
+                format: Default::default(),
+                architecture: None,
                 vision: vision.map(|sha| aie_store::FileEntry {
                     path: "mmproj.gguf".into(),
                     sha256: sha.into(),

@@ -158,6 +158,8 @@ pub struct LoadSpec {
     pub placement: Placement,
     pub n_ctx: u32,
     pub sharing: Sharing,
+    /// Set when `path` is a safetensors bundle's directory.
+    pub bundle: Option<aie_worker::Bundle>,
 }
 
 /// How a candle model shares its time while it reads one request's prompt and
@@ -613,6 +615,7 @@ impl Manager {
             aie_plan::Backend::Candle => self.candle_threads() as i32,
         };
         aie_worker::Config {
+            bundle: spec.bundle,
             reclaim: Default::default(),
             model: spec.path.clone(),
             placement: spec.placement.clone(),
@@ -640,7 +643,10 @@ impl Manager {
                     .unwrap_or(aie_worker::DEFAULT_REPLY_SHARE),
                 // the worker reads it when it plans; a missing or unfitting
                 // file is ignored there
-                routing_profile: self.profile_path(&spec.path),
+                routing_profile: match spec.bundle {
+                    None => self.profile_path(&spec.path),
+                    Some(_) => None,
+                },
                 vision: spec.vision.clone(),
                 max_image_tokens: self.cfg.max_image_tokens,
                 model_name: spec.name.clone(),
@@ -1206,6 +1212,7 @@ mod tests {
             },
             n_ctx: 512,
             sharing: Sharing::default(),
+            bundle: None,
         };
         let mut cfg = Config::new(home.clone());
         let on = Manager::new(cfg.clone()).worker_config(&spec);
@@ -1423,6 +1430,7 @@ mod tests {
             },
             n_ctx: 0,
             sharing: Sharing::default(),
+            bundle: None,
         };
         let got = m.claim_copy(&spec, 1).await.unwrap();
         assert_eq!((got.copy, got.queued()), (1, 1));
