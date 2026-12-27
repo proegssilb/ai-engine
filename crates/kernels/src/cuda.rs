@@ -2674,7 +2674,8 @@ pub(crate) fn fattn_device_ok(device: &Device) -> bool {
 /// Query head groups the kernel takes (`n_head / n_kv` a multiple of this)
 /// and head sizes.
 pub(crate) fn fattn_supported(n_head: usize, n_kv: usize, dim: usize) -> bool {
-    n_kv > 0 && n_head.is_multiple_of(FATTN_COLS2 * n_kv) && fattn_shared_bytes(dim).is_some()
+    const { assert!(FATTN_COLS2 == 8) };
+    crate::prefill_attention_shape(n_head, n_kv, dim)
 }
 
 /// `cuda/prefill_attention.cu`. The caller ([`crate::prefill_attention`])

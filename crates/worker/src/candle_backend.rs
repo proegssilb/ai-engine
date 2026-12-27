@@ -115,6 +115,18 @@ impl Gpus {
     fn mem(&self, n: usize) -> Option<(u64, u64)> {
         self.get(n).map(|g| (g.free, g.total))
     }
+
+    /// Whether every GPU that runs layers takes the flash-attention kernels;
+    /// false when none does run any.
+    fn flash_attention(&self, placement: &aie_candle::Placement, n_layer: usize) -> bool {
+        let mut gpus = (0..n_layer)
+            .filter_map(|il| match placement.home(il) {
+                Place::Cuda(n) => Some(n),
+                Place::Cpu => None,
+            })
+            .peekable();
+        gpus.peek().is_some() && gpus.all(|n| self.get(n).is_some_and(|g| g.flash_attention))
+    }
 }
 
 /// The candle engine's place for a tier: RAM is the CPU, `Gpu(n)` is CUDA
@@ -306,6 +318,7 @@ fn kv_and_scratch(
     model: &aie_candle::Config,
     vocab: u64,
     chunk: usize,
+    flash_gpu: bool,
 ) -> (u64, u64) {
     let n_ctx = u64::from(ctx.n_ctx);
     let n_ctx = if embeds {
@@ -313,7 +326,7 @@ fn kv_and_scratch(
     } else {
         n_ctx
     };
-    let scratch = aie_candle::scratch_bytes(model, n_ctx, chunk);
+    let scratch = aie_candle::scratch_bytes(model, n_ctx, chunk, flash_gpu);
     if embeds || !batched {
         return (n_ctx, scratch);
     }
@@ -323,6 +336,10 @@ fn kv_and_scratch(
     } else {
         n_ctx.saturating_mul(slots)
     };
+    // a step is a prefill piece or a group of decoding rows at its largest
+    let scratch = scratch.max(aie_candle::decode_scratch_bytes(
+        model, n_ctx, tokens, slots, flash_gpu,
+    ));
     (
         tokens,
         scratch.saturating_add(slots.saturating_mul(vocab).saturating_mul(4)),
@@ -712,6 +729,7 @@ fn predicted_rows(cfg: &Config, p: &Prepared, gpus: &Gpus) -> Result<Predicted, 
         p.model_cfg,
         vocab_size(p.shards),
         chunk,
+        gpus.flash_attention(&p.placement, p.model_cfg.n_layer),
     );
     let mut rows = memory_rows(
         &predicted,
@@ -1201,6 +1219,7 @@ fn load_candle_into(cfg: &Config, ram: aie_plan::fit::Capacity) -> Result<Loaded
         p.model_cfg,
         vocab_size(p.shards),
         chunk,
+        gpus.flash_attention(&p.placement, p.model_cfg.n_layer),
     );
     let serving = if embeds {
         let name = match cfg.candle.model_name.as_str() {

@@ -62,6 +62,8 @@ pub struct Gpu {
     pub total: u64,
     /// As [`pci_address`] writes it.
     pub pci_address: Option<String>,
+    /// [`aie_kernels::flash_attention_device`].
+    pub flash_attention: bool,
 }
 
 /// [`mem_info`] and [`pci_address`] of CUDA device `ordinal` from one context,
@@ -78,6 +80,7 @@ pub fn probe(ordinal: usize) -> Option<Gpu> {
             free: free as u64,
             total: total as u64,
             pci_address: pci_of(ctx),
+            flash_attention: aie_kernels::flash_attention_device(&device),
         })
     }
     #[cfg(not(feature = "cuda"))]

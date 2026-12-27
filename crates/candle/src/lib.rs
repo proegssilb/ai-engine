@@ -96,7 +96,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub use accounting::{
-    Allocated, disk_scratch_bytes, expert_cache_bytes, kv_per_token, predict, scratch_bytes,
+    Allocated, decode_scratch_bytes, disk_scratch_bytes, expert_cache_bytes, kv_per_token, predict,
+    scratch_bytes,
 };
 pub use batch::{
     BatchOptions, Batcher, DEFAULT_REPLY_SHARE, DEFAULT_SHARED_CHUNK, MAX_REPLY_SHARE,

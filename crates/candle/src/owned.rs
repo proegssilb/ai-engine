@@ -45,7 +45,7 @@ use crate::fused::FusedMoe;
 use crate::kv::{BlockPool, SeqKv};
 use crate::owned_steps::{self, Op, Planned, Resid, StepKind};
 use crate::owned_util::{BUCKET, CaptureBackoff, GRAPHS_CAPTURED, GRAPHS_EVICTED, GRAPHS_LIVE};
-use crate::owned_util::{GRAPH_BYTES, Lru, Switch, check_slots, graph_cap};
+use crate::owned_util::{GRAPH_BYTES, Lru, Switch, check_slots, graph_cap, owned_max_keys};
 use aie_kernels::owned::{self, AttnPlan, AttnScratch, Graph, MoeScratch};
 use candle_core::cuda::cudarc::driver::CudaSlice;
 use candle_core::cuda::{CudaDevice, WrapErr};
@@ -55,12 +55,6 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-
-/// Keys per bucket (the attention kernels' padding).
-/// The longest context the buffers are made for unless `AIE_OWNED_MAX_CTX`
-/// says otherwise (for `qwen4exp`: unless the model's file or that says
-/// otherwise); longer sequences run on candle's path.
-const DEFAULT_MAX_CTX: usize = 32 * 1024;
 
 /// Whether steps are recorded into graphs and replayed (a test turns it off
 /// to run the same launches directly).
@@ -410,12 +404,7 @@ impl Arena {
         // (Qwen 4's sparse attention reads no more keys the longer the
         // context gets, so only small buffers grow with it)
         let model_ctx = c.qwen4.as_ref().and_then(|q| q.context_length);
-        let max_keys = std::env::var("AIE_OWNED_MAX_CTX")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .or(model_ctx)
-            .unwrap_or(DEFAULT_MAX_CTX)
-            .max(1);
+        let max_keys = owned_max_keys(model_ctx);
         let max_pad = max_keys.next_multiple_of(BUCKET);
         // the most keys the attention reads
         let attend_pad = plan
