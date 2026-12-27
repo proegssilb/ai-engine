@@ -1,79 +1,69 @@
-//! Resampling with a Kaiser-windowed sinc, fed a piece at a time.
+//! Resampling with rubato's FFT resampler, fed a piece at a time.
 
-use std::f64::consts::PI;
+use rubato::audioadapter_buffers::direct::InterleavedSlice;
+use rubato::{Fft, FixedSync, Resampler as _};
 
-/// Zero crossings of the sinc on each side of its centre.
-const ZEROS: f64 = 32.0;
-/// The filter's cutoff, as a part of the lower of the two Nyquist rates.
-const CUTOFF: f64 = 0.92;
-/// Shape of the window: about 80 dB of stopband.
-const BETA: f64 = 8.0;
-/// The most positions between two input samples the filter is worked out for.
-/// Common pairs of rates need far fewer and are exact.
-const MAX_PHASES: u64 = 1024;
+/// The fewest samples a block has at the lower of the two rates. The longer
+/// the block, the closer the filter cuts to half that rate.
+const BLOCK: u64 = 1024;
 
 pub(crate) struct Resampler {
     from: u64,
     to: u64,
-    phases: u64,
-    /// Input samples the filter reaches on each side.
-    half: usize,
-    /// `phases` filters of `2 * half` taps; empty if the rates are equal.
-    taps: Vec<f32>,
-    /// Input not yet done with, starting at input sample `start` (which counts
-    /// `half` zeros put before the first).
+    /// `None` if the rates are equal.
+    fft: Option<Fft<f32>>,
+    /// Input not yet a whole block.
     pending: Vec<f32>,
-    start: u64,
+    /// One block of output.
+    block: Vec<f32>,
+    /// Output samples still to drop: the filter's delay.
+    skip: usize,
     /// Input samples given, and output samples made.
     read: u64,
     made: u64,
 }
 
 impl Resampler {
+    /// The memory and the time to set up grow with `from / gcd(from, to)`,
+    /// so both rates must be in a bounded range.
     pub(crate) fn new(from: u32, to: u32) -> Self {
         let (from, to) = (u64::from(from), u64::from(to));
-        let mut this = Self {
+        let fft = (from != to).then(|| {
+            // A block holds a whole number of the shortest run of input that
+            // makes a whole number of output samples; an even number of them,
+            // so that the delay (half a block) is a whole number of samples.
+            let run = from / gcd(from, to);
+            let wanted = BLOCK * from.max(to).div_ceil(to);
+            let size = wanted.div_ceil(2 * run) * 2 * run;
+            Fft::new_custom(
+                from as usize,
+                to as usize,
+                size as usize,
+                1,
+                1,
+                rubato::WindowFunction::BlackmanHarris2,
+                FixedSync::Both,
+            )
+            .expect("rates and block size are not zero")
+        });
+        let (block, skip) = fft
+            .as_ref()
+            .map_or((0, 0), |fft| (fft.output_frames_next(), fft.output_delay()));
+        Self {
             from,
             to,
-            phases: (to / gcd(from, to)).min(MAX_PHASES),
-            half: 0,
-            taps: Vec::new(),
+            fft,
             pending: Vec::new(),
-            start: 0,
+            block: vec![0.0; block],
+            skip,
             read: 0,
             made: 0,
-        };
-        if from == to {
-            return this;
         }
-        // cycles per input sample
-        let cutoff = 0.5 * CUTOFF * (to as f64 / from as f64).min(1.0);
-        let reach = ZEROS / (2.0 * cutoff);
-        this.half = reach.ceil() as usize;
-        this.pending = vec![0.0; this.half];
-        for phase in 0..this.phases {
-            let offset = phase as f64 / this.phases as f64;
-            let first = this.taps.len();
-            for k in 0..2 * this.half {
-                let x = k as f64 - (this.half as f64 - 1.0) - offset;
-                let r = x / reach;
-                let tap = if r.abs() >= 1.0 {
-                    0.0
-                } else {
-                    sinc(2.0 * cutoff * x) * bessel(BETA * (1.0 - r * r).sqrt())
-                };
-                this.taps.push(tap as f32);
-            }
-            // a steady level comes out as it went in
-            let sum: f32 = this.taps[first..].iter().sum();
-            this.taps[first..].iter_mut().for_each(|t| *t /= sum);
-        }
-        this
     }
 
     pub(crate) fn push(&mut self, input: &[f32], output: &mut Vec<f32>) {
         self.read += input.len() as u64;
-        if self.from == self.to {
+        if self.fft.is_none() {
             output.extend_from_slice(input);
             return;
         }
@@ -83,43 +73,41 @@ impl Resampler {
 
     /// Make the output still owed, taking silence to follow the input.
     pub(crate) fn finish(mut self, output: &mut Vec<f32>) {
-        if self.from == self.to {
+        let Some(fft) = &self.fft else {
             return;
+        };
+        let size = fft.input_frames_next();
+        // output sample k is at time k / to, so it is owed if k / to < read / from
+        let owed = (u128::from(self.read) * u128::from(self.to)).div_ceil(u128::from(self.from));
+        while u128::from(self.made) < owed {
+            self.pending.resize(size, 0.0);
+            self.run(output);
         }
-        self.pending.resize(self.pending.len() + self.half + 1, 0.0);
-        self.run(output);
+        // the last block ran past the end of the input
+        output.truncate(output.len() - (u128::from(self.made) - owed) as usize);
     }
 
+    /// Resample the whole blocks in `pending`.
     fn run(&mut self, output: &mut Vec<f32>) {
-        let width = 2 * self.half;
-        loop {
-            // output sample `made` falls at input position made * from / to
-            let position = u128::from(self.made) * u128::from(self.from);
-            let mut index = (position / u128::from(self.to)) as u64;
-            if index >= self.read {
-                break;
-            }
-            let rest = (position % u128::from(self.to)) as u64;
-            let mut phase = (rest * self.phases + self.to / 2) / self.to;
-            if phase == self.phases {
-                (index, phase) = (index + 1, 0);
-            }
-            // the zeros before the input shift it by `half`; the filter
-            // starts `half - 1` before the position
-            let first = (index + 1 - self.start) as usize;
-            let Some(window) = self.pending.get(first..first + width) else {
-                break;
-            };
-            let filter = &self.taps[phase as usize * width..][..width];
-            output.push(window.iter().zip(filter).map(|(a, b)| a * b).sum());
-            self.made += 1;
+        let Some(fft) = &mut self.fft else {
+            return;
+        };
+        let size = fft.input_frames_next();
+        let mut used = 0;
+        for chunk in self.pending.chunks_exact(size) {
+            let input = InterleavedSlice::new(chunk, 1, size).expect("one channel of `size`");
+            let frames = self.block.len();
+            let mut out = InterleavedSlice::new_mut(&mut self.block, 1, frames)
+                .expect("one channel of `frames`");
+            fft.process_into_buffer(&input, &mut out, None)
+                .expect("buffers of the sizes the resampler asks for");
+            let skipped = self.skip.min(frames);
+            self.skip -= skipped;
+            output.extend_from_slice(&self.block[skipped..]);
+            self.made += (frames - skipped) as u64;
+            used += size;
         }
-        // drop what no later output reaches back to
-        let next = u128::from(self.made) * u128::from(self.from) / u128::from(self.to);
-        let done = (next as u64 + 1).saturating_sub(self.start) as usize;
-        let done = done.min(self.pending.len());
-        self.pending.drain(..done);
-        self.start += done as u64;
+        self.pending.drain(..used);
     }
 }
 
@@ -127,23 +115,38 @@ fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
-fn sinc(x: f64) -> f64 {
-    if x == 0.0 {
-        1.0
-    } else {
-        (PI * x).sin() / (PI * x)
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// The modified Bessel function of the first kind, order zero.
-fn bessel(x: f64) -> f64 {
-    let (mut sum, mut term) = (1.0, 1.0);
-    for k in 1..50 {
-        term *= (x / (2.0 * f64::from(k))).powi(2);
-        sum += term;
-        if term < sum * 1e-12 {
-            break;
+    fn run(from: u32, to: u32, input: &[f32], pieces: usize) -> Vec<f32> {
+        let mut resampler = Resampler::new(from, to);
+        let mut output = Vec::new();
+        for piece in input.chunks(pieces) {
+            resampler.push(piece, &mut output);
+        }
+        resampler.finish(&mut output);
+        output
+    }
+
+    #[test]
+    fn length_and_timing_do_not_depend_on_the_pieces() {
+        for (from, to) in [(44_100, 16_000), (16_000, 44_100), (47_999, 16_000)] {
+            let tone = |rate: u32, i: usize| {
+                (std::f64::consts::TAU * 440.0 * i as f64 / f64::from(rate)).sin() as f32 * 0.5
+            };
+            let input: Vec<f32> = (0..50_001).map(|i| tone(from, i)).collect();
+            let whole = run(from, to, &input, input.len());
+            let owed = (input.len() as u64 * u64::from(to)).div_ceil(u64::from(from));
+            assert_eq!(whole.len() as u64, owed, "{from} {to}");
+            // no delay: sample k is the tone at time k / to. The ends are left
+            // out, where a sharp filter rings.
+            for (k, &sample) in whole.iter().enumerate().take(whole.len() - 2000).skip(2000) {
+                assert!((sample - tone(to, k)).abs() < 1e-4, "{from} {to} at {k}");
+            }
+            for pieces in [1, 7, 1152, 20_000] {
+                assert_eq!(run(from, to, &input, pieces), whole, "{from} {to} {pieces}");
+            }
         }
     }
-    sum
 }
