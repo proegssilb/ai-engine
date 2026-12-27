@@ -222,11 +222,26 @@ pub fn main_gpu(plan: &Plan) -> Option<u32> {
 /// `gpu_node(i)` looks up GPU i's node. It can be expensive (CUDA only
 /// answers with a context open on the GPU), so it is called only for `gpu`,
 /// and not at all on a machine with one socket.
+///
+/// The automatic choice skips sockets none of whose CPUs this process may use
+/// (`taskset`, a cpuset): a model can't run there.
 pub fn choose(
     topo: &Topology,
     requested: Option<u32>,
     gpu: Option<u32>,
     gpu_node: impl FnOnce(u32) -> Option<u32>,
+) -> Result<Choice, String> {
+    choose_allowed(topo, requested, gpu, gpu_node, &affinity_of(0))
+}
+
+/// [`choose`] for a process that may use the CPUs `allowed` (empty: unknown,
+/// so any).
+fn choose_allowed(
+    topo: &Topology,
+    requested: Option<u32>,
+    gpu: Option<u32>,
+    gpu_node: impl FnOnce(u32) -> Option<u32>,
+    allowed: &[u32],
 ) -> Result<Choice, String> {
     let sockets = topo.sockets();
     if let Some(n) = requested {
@@ -260,9 +275,10 @@ pub fn choose(
             reason: "the only socket".into(),
         });
     }
+    let may_run = |s: &Node| allowed.is_empty() || s.cpus.iter().any(|c| allowed.contains(c));
     if let Some(g) = gpu
         && let Some(node) = gpu_node(g)
-        && sockets.iter().any(|s| s.id == node)
+        && sockets.iter().any(|s| s.id == node && may_run(s))
     {
         return Ok(Choice {
             node,
@@ -272,7 +288,7 @@ pub fn choose(
     }
     let freest = sockets
         .iter()
-        .max_by_key(|s| (s.free, std::cmp::Reverse(s.id)))
+        .max_by_key(|s| (may_run(s), s.free, std::cmp::Reverse(s.id)))
         .map_or(0, |s| s.id);
     Ok(Choice {
         node: freest,
@@ -828,6 +844,17 @@ mod tests {
     use std::fs;
 
     /// A fake machine: two sockets, GPUs on PCI addresses with numa_node files.
+    /// [`super::choose`] on a fake machine, whose CPUs have nothing to do with
+    /// the ones this test process may use.
+    fn choose(
+        topo: &Topology,
+        requested: Option<u32>,
+        gpu: Option<u32>,
+        gpu_node: impl FnOnce(u32) -> Option<u32>,
+    ) -> Result<Choice, String> {
+        choose_allowed(topo, requested, gpu, gpu_node, &[])
+    }
+
     fn fake(root: &Path, nodes: &[(u32, &str, u64, u64)], pci: &[(&str, &str)]) {
         for (id, cpus, total_kib, free_kib) in nodes {
             let d = root.join(format!("sys/devices/system/node/node{id}"));
@@ -979,6 +1006,26 @@ mod tests {
             assert_eq!(c.node, 1);
             assert_eq!(c.reason, "the socket with the most free memory");
         }
+    }
+
+    #[test]
+    fn auto_skips_a_socket_the_process_may_not_run_on() {
+        let (_d, t) = two_sockets();
+        let auto = |gpu, node, allowed: &[u32]| {
+            choose_allowed(&t, None, gpu, |_| Some(node), allowed)
+                .unwrap()
+                .node
+        };
+        for id in [0, 1] {
+            let only = &t.node(id).unwrap().cpus[..1];
+            // by free memory, and with the GPU on the other socket
+            assert_eq!(auto(None, id, only), id);
+            assert_eq!(auto(Some(0), 1 - id, only), id);
+        }
+        // a socket asked for by number is still taken, and refused when applied
+        let zero = &t.node(0).unwrap().cpus;
+        let asked = choose_allowed(&t, Some(1), None, |_| None, zero);
+        assert_eq!(asked.unwrap().node, 1);
     }
 
     #[test]
