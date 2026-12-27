@@ -193,6 +193,17 @@ Where the first implementation refined the design above:
   candle: the daemon, which reads the header and caches the answer, sets the
   placement's backend. The worker then serves `Embed` (one raw vector per
   input, streamed in order) instead of `Generate`; the daemon normalizes.
+- **A model is a GGUF file or a bundle** (a safetensors folder: `config.json`,
+  tokenizer and weights), installed by pulling its repo or with `add DIR`.
+  The manifest says which (`format`, and `architecture` for a bundle), and the
+  daemon and worker dispatch on that, never on the name. Whisper is the only
+  bundle architecture.
+- **Speech to text** runs in the same one-worker-per-model process, without
+  llama.cpp: the daemon decodes the upload (`aie-audio`, safe Rust, bounded
+  threads and memory, before a model is loaded) and streams 16 kHz samples to
+  the worker's `Transcribe`, which answers segment by segment (`aie-speech`,
+  Whisper on candle). A bundle is placed whole, in RAM or on one GPU; its
+  memory rows come from the speech crate's own figures.
 - **The shim has two functions:** the fit and the dry run, both from
   llama.cpp's `common` library.
 

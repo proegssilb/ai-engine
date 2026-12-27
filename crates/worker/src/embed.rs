@@ -32,7 +32,7 @@ pub(crate) struct Embedder {
 }
 
 /// Sets the flag if it is dropped by a panic.
-struct FailOnPanic<'a>(&'a AtomicBool);
+pub(crate) struct FailOnPanic<'a>(pub(crate) &'a AtomicBool);
 
 impl Drop for FailOnPanic<'_> {
     fn drop(&mut self) {
@@ -147,7 +147,7 @@ pub(crate) async fn embed(
     loaded: &Arc<Loaded>,
     req: pb::EmbedRequest,
 ) -> Result<Response<ReceiverStream<Result<pb::Embedding, Status>>>, Status> {
-    let Serving::Embed(embedder) = &loaded.serving else {
+    let Serving::Embed(embedder) = &loaded.llm()?.serving else {
         return Err(Status::invalid_argument(
             "this model isn't an embedding model (its GGUF names no pooling type)",
         ));

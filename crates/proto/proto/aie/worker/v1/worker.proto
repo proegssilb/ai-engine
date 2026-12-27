@@ -15,6 +15,11 @@ service Worker {
   // One embedding per input, in the inputs' order. Every input is checked
   // before the first is answered. Dropping the stream cancels the rest.
   rpc Embed(EmbedRequest) returns (stream Embedding);
+  // Speech to text, for a speech model (a safetensors bundle). The request
+  // is its options, then the audio in chunks: recordings can be far larger
+  // than one message may be. Segments follow as they are recognised, then
+  // one `done`. Dropping the stream cancels.
+  rpc Transcribe(stream TranscribeRequest) returns (stream TranscribeEvent);
   // The candle engine's routing profile so far (which experts the router
   // picked, decayed counts), for the daemon to keep per model. Empty on
   // llama.cpp and on models without routed experts.
@@ -261,4 +266,72 @@ message Embedding {
   repeated float values = 1;
   // How many tokens were read.
   uint32 prompt_tokens = 2;
+}
+
+message TranscribeRequest {
+  oneof part {
+    // The first message.
+    TranscribeOptions options = 1;
+    // Then the audio: mono 16 kHz, f32 little-endian, in any number of
+    // pieces of whole samples.
+    bytes samples = 2;
+  }
+}
+
+message TranscribeOptions {
+  // Into English.
+  bool translate = 1;
+  // A code or English name; unset: detected.
+  optional string language = 2;
+  optional string prompt = 3;
+  // Unset or 0: greedy, raised while a window's result is poor.
+  optional float temperature = 4;
+  bool word_times = 5;
+  // How many samples follow; a stream that gives another number is refused.
+  uint64 total_samples = 6;
+}
+
+message TranscriptWord {
+  string word = 1;
+  double start = 2;
+  double end = 3;
+  float probability = 4;
+}
+
+message TranscriptSegment {
+  uint32 id = 1;
+  uint32 seek = 2;
+  double start = 3;
+  double end = 4;
+  string text = 5;
+  repeated uint32 tokens = 6;
+  float temperature = 7;
+  float avg_logprob = 8;
+  float compression_ratio = 9;
+  float no_speech_prob = 10;
+  repeated TranscriptWord words = 11;
+}
+
+message TranscriptDone {
+  // The language's code, given or detected (the speech's, also when
+  // translating).
+  string language = 1;
+  // Seconds of audio.
+  double duration = 2;
+  string text = 3;
+  // Stretches left out of the transcript: no decoding of them was usable.
+  repeated DroppedRange dropped = 4;
+}
+
+// Seconds from the recording's start.
+message DroppedRange {
+  double start = 1;
+  double end = 2;
+}
+
+message TranscribeEvent {
+  oneof event {
+    TranscriptSegment segment = 1;
+    TranscriptDone done = 2;
+  }
 }

@@ -54,6 +54,8 @@ export interface EditState {
   /** carried over from the saved intent */
   copies?: Copies
   backend?: Backend
+  /** a speech-to-text model: only `layerPct` places it, whole */
+  speech?: boolean
 }
 
 export function newState(): EditState {
@@ -118,6 +120,21 @@ export const pctOk = (pct: Pct, keys: string[]) => Math.abs(keys.reduce((s, k) =
 /** The intent these edits mean: null for automatic (llama.cpp's own fit). Throws when a split doesn't make 100%. */
 export function toIntent(st: EditState, ctx: Ctx): Intent | null {
   if (st.mode !== 'custom') return null
+  if (st.speech) {
+    // one piece on the candle engine; the daemon refuses anything split
+    return {
+      n_ctx: 0,
+      layers: toShares(st.layerPct, layerTiers(ctx.gpus)),
+      subsystems: {},
+      embeddings: null,
+      output: null,
+      expert_cache_bytes: 0,
+      allow_repack: false,
+      host_node: ctx.sockets > 1 ? st.hostNode : null,
+      ...(st.copies ? { copies: st.copies } : {}),
+      backend: 'candle',
+    }
+  }
   const lt = layerTiers(ctx.gpus)
   const bt = bulkTiers(ctx.gpus)
   if (!pctOk(st.layerPct, lt) || !pctOk(st.bulkPct, bt)) throw new Error('Each split has to add up to 100%.')

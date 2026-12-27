@@ -104,6 +104,8 @@ export interface ModelView {
   /** the disk box its model file is on: where its disk tier can be */
   storeBox: string | null
   moe: boolean
+  /** speech to text: one piece, placed whole in RAM or on one GPU */
+  speech: boolean
   subs: SubView[]
   /** verified placement: every weight where planned, N misplaced, measured (automatic placement, nothing planned to check against), or not loaded */
   status: { kind: 'verified' | 'misplaced' | 'measured' | 'not loaded'; text: string }
@@ -192,6 +194,14 @@ export const anatomyCatalog: Catalog = (label) => {
         desc: 'The dense feed-forward blocks, the biggest part of every layer. Split them by share between GPUs, RAM and disk.',
         role: 'bulk',
         edit: 'bulk',
+      }
+    case 'speech model':
+      return {
+        id: 'core',
+        label: 'Speech model',
+        desc: 'Turns audio into text. It is placed as one piece: in RAM, or on one GPU.',
+        role: 'core',
+        edit: 'layers',
       }
     case 'embeddings':
       return { id: 'embeddings', label: 'Embeddings', desc: 'Turns tokens into vectors: a lookup, never computed.', role: 'other', edit: 'embeddings' }
@@ -571,7 +581,7 @@ export function buildView(input: ViewInput): View {
 
     const desc = tag.details.summary ?? [
       tag.details.family,
-      moe ? 'sparse experts' : p ? 'dense' : '',
+      p?.anatomy.speech ? 'speech to text' : moe ? 'sparse experts' : p ? 'dense' : '',
       tag.details.quantization_level,
     ]
       .filter(Boolean)
@@ -587,6 +597,7 @@ export function buildView(input: ViewInput): View {
       pending: !!pend,
       storeBox: disks.length ? `disk${diskIndex}` : null,
       moe,
+      speech: !!p?.anatomy.speech,
       subs,
       status: !ld
         ? { kind: 'not loaded', text: 'not loaded' }

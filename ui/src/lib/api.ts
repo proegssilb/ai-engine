@@ -143,6 +143,8 @@ export interface Placement {
   anatomy: {
     architecture: string
     supported: boolean
+    /** speech to text: one piece, in RAM or on one GPU */
+    speech?: boolean
     layers: number
     moe: { experts: number; experts_used: number } | null
     /** KV cache shape; `layers` counts only layers with attention K/V */

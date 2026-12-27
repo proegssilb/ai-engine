@@ -74,7 +74,8 @@
   const diskBox = $derived(Object.keys(view.boxes).find((k) => view.boxes[k].kind === 'disk') ?? 'disk0')
   const tierName = (t: string) => (t === 'ram' ? view.name(ramBox) : t === 'disk' ? view.name(diskBox) : view.name(t))
   const word = (s: SubView) => (t: string) => (s.role === 'bulk' && mv.moe ? (t.startsWith('gpu') ? 'hot' : t === 'ram' ? 'warm' : 'cold') : '')
-  const editable = (s: SubView) => (s.role === 'core' || s.role === 'bulk')
+  // a speech model can't be split: it moves whole, by "Put all on" or by dragging
+  const editable = (s: SubView) => !mv.speech && (s.role === 'core' || s.role === 'bulk')
 
   function touched() {
     edit.mode = 'custom'
@@ -115,13 +116,13 @@
   {/if}
   {#if isSel}
     <details class="controls" open={openEdit || edit.dirty}>
-      <summary>Placement: {edit.mode === 'auto' ? 'automatic' : 'custom split'} · context {edit.nCtx}</summary>
+      <summary>Placement: {edit.mode === 'auto' ? 'automatic' : mv.speech ? 'chosen' : 'custom split'}{mv.speech ? '' : ` · context ${edit.nCtx}`}</summary>
       <div class="modes">
         <label><input type="radio" bind:group={edit.mode} value="auto" onchange={() => (edit.dirty = true)} /> Automatic</label>
-        <label><input type="radio" bind:group={edit.mode} value="custom" onchange={() => (edit.dirty = true)} /> Custom split</label>
+        <label><input type="radio" bind:group={edit.mode} value="custom" onchange={() => (edit.dirty = true)} /> {mv.speech ? 'RAM or one GPU' : 'Custom split'}</label>
       </div>
       <div class="row">
-        <label>Context <input type="number" min="512" step="512" bind:value={edit.nCtx} oninput={touched} /> tokens</label>
+        {#if !mv.speech}<label>Context <input type="number" min="512" step="512" bind:value={edit.nCtx} oninput={touched} /> tokens</label>{/if}
         {#if mv.moe && edit.backend === 'candle'}
           <label title="Host RAM the engine keeps recently used disk experts in. Cold experts are read from the model file when the router picks them.">Hot-expert cache <input type="number" min="0" step="0.5" bind:value={edit.ramCacheGiB} oninput={touched} /> GiB in RAM</label>
         {:else if mv.moe}
@@ -149,7 +150,7 @@
         >
           <option value="">choose…</option>
           {#each gpuKeys as k (k)}<option value={k}>{view.name(k)}</option>{/each}
-          {#if gpus > 1}<option value="gpus">All GPUs</option>{/if}
+          {#if gpus > 1 && !mv.speech}<option value="gpus">All GPUs</option>{/if}
           {#each ramBoxes as k (k)}<option value={k}>{view.name(k)}</option>{/each}
         </select>
       </label>

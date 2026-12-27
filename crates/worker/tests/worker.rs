@@ -79,6 +79,7 @@ async fn serves_a_model_over_a_unix_socket() {
     let mut pin = LoadOptions::cpu().pin;
     pin.mlock = false;
     let cfg = Config {
+        bundle: None,
         reclaim: Default::default(),
         candle: Default::default(),
         model: path,
@@ -177,6 +178,7 @@ async fn auto_placement_is_llama_cpp_fit_and_checked() {
         return;
     };
     let cfg = Config {
+        bundle: None,
         reclaim: Default::default(),
         candle: Default::default(),
         model: path,

@@ -22,8 +22,20 @@ pub struct ModelQuery {
 }
 
 /// The anatomy of the model whose first (or only) file is `path`, with every
-/// file of a split model read (issue #8).
-fn anatomy(path: &std::path::Path) -> Result<Anatomy, ApiError> {
+/// file of a split model read (issue #8). A speech model (`path` is its
+/// folder) is one piece, whose size depends on whether it is `on_gpu`.
+fn anatomy(path: &std::path::Path, on_gpu: bool) -> Result<Anatomy, ApiError> {
+    if path.is_dir() {
+        let r = crate::Resolved {
+            name: path.display().to_string(),
+            path: path.to_path_buf(),
+            manifest: None,
+            vision: None,
+        };
+        let bundle =
+            crate::speech::bundle(&r)?.ok_or_else(|| ApiError::internal("not a model folder"))?;
+        return aie_worker::speech::anatomy(path, bundle, on_gpu).map_err(ApiError::internal);
+    }
     let shards =
         aie_gguf::open_shards(path, false).map_err(|e| ApiError::internal(e.to_string()))?;
     Anatomy::from_shards(&shards).map_err(|e| ApiError::internal(e.to_string()))
@@ -115,10 +127,22 @@ pub async fn stats(st: State) -> Json<Value> {
     Json(Value::Object(out))
 }
 
+/// Whether a placement is a speech model's on a GPU.
+fn speech_on_gpu(i: Option<&Intent>) -> bool {
+    i.is_some_and(|i| matches!(aie_worker::speech::placement_tier(i), Ok(Tier::Gpu(_))))
+}
+
+/// [`anatomy`] of a running copy's model, as it is loaded.
+fn worker_anatomy(w: &Worker) -> Result<Anatomy, ApiError> {
+    let on_gpu = serde_json::from_str::<Plan>(&w.status.plan_json)
+        .is_ok_and(|p| p.layer_home.iter().any(|t| matches!(t, Tier::Gpu(_))));
+    anatomy(&w.model_path, on_gpu)
+}
+
 /// Bytes of weights on GPUs, as the load check measured them; per the
 /// worker's plan only for weights the check never saw.
 pub fn gpu_bytes(w: &Worker) -> u64 {
-    let Ok(a) = anatomy(&w.model_path) else {
+    let Ok(a) = worker_anatomy(w) else {
         return 0;
     };
     status_gpu_bytes(&a, &w.status)
@@ -405,7 +429,12 @@ pub async fn get_placement(
     Query(q): Query<ModelQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let r = st.0.resolve(&q.model)?;
-    let a = anatomy(&r.path)?;
+    let speech = crate::speech::bundle(&r)?.is_some();
+    let saved = st.0.saved_intent(&r.name)?;
+    let a = match st.0.workers.get(&r.name).await.filter(|_| speech) {
+        Some(w) => worker_anatomy(&w)?,
+        None => anatomy(&r.path, speech_on_gpu(saved.as_ref()))?,
+    };
     let subsystems: BTreeMap<String, u64> = a
         .subsystem_bytes()
         .into_iter()
@@ -415,7 +444,9 @@ pub async fn get_placement(
         "model": r.name,
         "anatomy": {
             "architecture": a.architecture,
-            "supported": a.is_supported(),
+            "supported": speech || a.is_supported(),
+            // a speech-to-text model: one piece, in RAM or on one GPU
+            "speech": speech,
             "layers": a.layers,
             "moe": a.moe,
             "kv": a.kv,
@@ -432,10 +463,16 @@ pub async fn get_placement(
         "loaded": Value::Null,
     });
     // A saved placement that isn't loaded: where it would put each subsystem.
-    if let Some(i) = st.0.saved_intent(&r.name)?
+    if let Some(i) = saved
         && st.0.workers.get(&r.name).await.is_none()
-        && let i = st.0.effective_intent(&r.path, i)
-        && let Ok(plan) = aie_plan::plan(&a, &i, intent_gpus(&i))
+        && let Some(plan) = if speech {
+            aie_worker::speech::placement_tier(&i)
+                .ok()
+                .map(|t| aie_worker::speech::plan(t, i.host_node))
+        } else {
+            let i = st.0.effective_intent(&r.path, i);
+            aie_plan::plan(&a, &i, intent_gpus(&i)).ok()
+        }
     {
         out["intended"] = json!(planned_by_subsystem(&a, &plan));
         out["intended_expert_tiers"] = expert_tier_counts(&a, &plan);
@@ -510,10 +547,15 @@ pub async fn put_placement(st: State, Body(r): Body<PutReq>) -> Result<Json<Valu
         // Plan it against the model now so obvious mistakes fail here, not at
         // load. The GPU count isn't known in the daemon (no CUDA here), so
         // allow as many GPUs as the intent mentions.
-        let a = anatomy(&res.path)?;
         let gpus = intent_gpus(i);
         let i = &st.0.effective_intent(&res.path, i.clone());
-        aie_plan::plan(&a, i, gpus).map_err(|e| ApiError::bad_request(e.to_string()))?;
+        if crate::speech::bundle(&res)?.is_some() {
+            aie_worker::speech::usable_tier(i)
+                .map_err(|e| ApiError::bad_request(format!("{}: {e}", res.name)))?;
+        } else {
+            let a = anatomy(&res.path, false)?;
+            aie_plan::plan(&a, i, gpus).map_err(|e| ApiError::bad_request(e.to_string()))?;
+        }
         i.copies.check(gpus).map_err(ApiError::bad_request)?;
         // The socket must exist here (the daemon reads the same sysfs the workers do).
         let topo = aie_worker::numa::Topology::read(std::path::Path::new("/"));
@@ -573,7 +615,14 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
             }
         };
         p.name = r.name.clone();
-        let a = match anatomy(&r.path) {
+        let bundle = match crate::speech::bundle(&r) {
+            Ok(b) => b,
+            Err(err) => {
+                p.need = Err(err.1);
+                return p;
+            }
+        };
+        let a = match anatomy(&r.path, speech_on_gpu(e.intent.as_ref())) {
             Ok(a) => a,
             Err(err) => {
                 p.need = Err(err.1);
@@ -583,7 +632,9 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
         // what unloading it frees: every copy's memory
         let running = st.0.workers.copies(&r.name).await;
         for w in &running {
-            if let Some(u) = host_usage(&a, w) {
+            // a speech model's size differs between a GPU and RAM
+            let loaded_as = bundle.and_then(|_| worker_anatomy(w).ok());
+            if let Some(u) = host_usage(loaded_as.as_ref().unwrap_or(&a), w) {
                 let total = p.loaded.get_or_insert_with(Default::default);
                 for (dev, b) in u {
                     *total.entry(dev).or_default() += b;
@@ -595,7 +646,10 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
         // checked and dry-run as it would load; saved as it was sent
         let intent = e.intent.clone().map(|i| st.0.effective_intent(&r.path, i));
         if let Some(i) = &intent {
-            if let Err(err) = aie_plan::plan(&a, i, intent_gpus(i)) {
+            // a speech model's placement is checked by `speech_spec` below
+            if bundle.is_none()
+                && let Err(err) = aie_plan::plan(&a, i, intent_gpus(i))
+            {
                 p.need = Err(err.to_string());
                 return p;
             }
@@ -609,28 +663,40 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
                 return p;
             }
         }
-        let n_ctx = match &intent {
-            Some(i) => u32::try_from(i.n_ctx).unwrap_or(u32::MAX),
-            None => w.map_or(st.0.cfg.n_ctx, |w| w.n_ctx),
-        };
-        let n_ctx = match st.0.embedders.get(&r.path) {
-            Some(m) => {
-                if let Some(why) = &m.unsupported {
-                    p.need = Err(format!("{}: {why}", r.name));
+        let spec = match bundle {
+            Some(bundle) => match st.0.speech_spec(&r, bundle, intent) {
+                Ok(spec) => spec,
+                Err(err) => {
+                    p.need = Err(err.1);
                     return p;
                 }
-                m.cap(n_ctx)
+            },
+            None => {
+                let n_ctx = match &intent {
+                    Some(i) => u32::try_from(i.n_ctx).unwrap_or(u32::MAX),
+                    None => w.map_or(st.0.cfg.n_ctx, |w| w.n_ctx),
+                };
+                let n_ctx = match st.0.embedders.get(&r.path) {
+                    Some(m) => {
+                        if let Some(why) = &m.unsupported {
+                            p.need = Err(format!("{}: {why}", r.name));
+                            return p;
+                        }
+                        m.cap(n_ctx)
+                    }
+                    None => n_ctx,
+                };
+                let placement = st.0.placement_for(&r.path, intent, n_ctx);
+                crate::workers::LoadSpec {
+                    name: r.name.clone(),
+                    path: r.path.clone(),
+                    vision: r.vision.clone(),
+                    placement,
+                    n_ctx,
+                    sharing: st.0.sharing(&r),
+                    bundle: None,
+                }
             }
-            None => n_ctx,
-        };
-        let placement = st.0.placement_for(&r.path, intent, n_ctx);
-        let spec = crate::workers::LoadSpec {
-            name: r.name.clone(),
-            path: r.path.clone(),
-            vision: r.vision.clone(),
-            placement,
-            n_ctx,
-            sharing: st.0.sharing(&r),
         };
         match st
             .0
@@ -822,7 +888,7 @@ pub async fn machine(st: State) -> Result<Json<Value>, ApiError> {
         };
         // a copy limited to some GPUs numbers them from 0; show the daemon's numbers
         let plan = w.host_plan(plan);
-        let Ok(a) = anatomy(&w.model_path) else {
+        let Ok(a) = worker_anatomy(&w) else {
             continue;
         };
         let mut memory =
