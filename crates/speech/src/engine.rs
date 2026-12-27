@@ -20,18 +20,21 @@ const MAX_INITIAL_TIMESTAMP: f64 = 1.0;
 /// Seconds between two timestamp tokens.
 const TIMESTAMP_STEP: f64 = 0.02;
 /// The mean square of a window at -70 dBFS RMS: below it there is nothing to
-/// hear, and the model is not run.
+/// hear.
 const SILENCE_MEAN_SQUARE: f64 = 1e-7;
+/// The samples judged at a time: half a second. The model is not run on a
+/// window only if every such block of it is silent, as one mean over 30 s
+/// would lose a short quiet word.
+const SILENCE_BLOCK: usize = SAMPLE_RATE / 2;
 
 /// Whether `window` of `samples` is digital silence or near it.
 fn is_silent(samples: &[f32], window: Window) -> bool {
     let from = (window.seek * HOP).min(samples.len());
     let to = ((window.seek + window.size) * HOP).min(samples.len());
-    let energy: f64 = samples[from..to]
-        .iter()
-        .map(|&s| f64::from(s).powi(2))
-        .sum();
-    energy <= SILENCE_MEAN_SQUARE * (to - from) as f64
+    samples[from..to].chunks(SILENCE_BLOCK).all(|block| {
+        let energy: f64 = block.iter().map(|&s| f64::from(s).powi(2)).sum();
+        energy <= SILENCE_MEAN_SQUARE * block.len() as f64
+    })
 }
 
 /// What a model needs, for placement. Read from the configs and safetensors
@@ -562,16 +565,17 @@ impl transcribe::Engine for Run<'_> {
             .collect();
 
         let all_rows = tokens.len();
-        let mut heads = Vec::with_capacity(t.alignment_heads.len());
-        for &(layer, head) in &t.alignment_heads {
+        // copied to the host one at a time: all of them together can be
+        // hundreds of megabytes
+        let heads = t.alignment_heads.iter().map(|&(layer, head)| {
             let Some(s) = scores.get(layer) else {
                 return model_err("alignment head outside the decoder");
             };
-            heads.push(s.get(0)?.get(head)?.flatten_all()?.to_vec1::<f32>()?);
-        }
+            Ok(s.get(0)?.get(head)?.flatten_all()?.to_vec1::<f32>()?)
+        });
         // normalised over every token; DTW then takes the rows from
         // <|notimestamps|> to the last text token
-        let matrix = timing::attention_matrix(&heads, all_rows, model.cfg.audio_ctx, frames);
+        let matrix = timing::attention_matrix(heads, all_rows, model.cfg.audio_ctx, frames)?;
         let matrix = &matrix[start * frames..(start + rows) * frames];
         let words = timing::align_words(
             tokenizer,
@@ -590,5 +594,27 @@ impl transcribe::Engine for Run<'_> {
 impl Transcriber {
     pub(crate) fn parts(&self) -> (&Model, &Tokenizer) {
         (&self.model, &self.tokenizer)
+    }
+}
+
+#[cfg(test)]
+mod silence_tests {
+    use super::*;
+
+    #[test]
+    fn a_short_quiet_word_is_not_silence() {
+        let window = Window {
+            seek: 0,
+            size: 3000,
+        };
+        let mut samples = vec![0.0f32; 30 * SAMPLE_RATE];
+        assert!(is_silent(&samples, window));
+        // half a second at -55 dBFS: under -70 dBFS as a mean over 30 s
+        samples[SAMPLE_RATE..][..SILENCE_BLOCK].fill(0.00178);
+        assert!(!is_silent(&samples, window));
+        // and across two blocks
+        samples.fill(0.0);
+        samples[SAMPLE_RATE + SILENCE_BLOCK / 2..][..SILENCE_BLOCK].fill(0.00178);
+        assert!(!is_silent(&samples, window));
     }
 }

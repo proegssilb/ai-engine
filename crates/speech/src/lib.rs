@@ -9,7 +9,8 @@
 //!   for is dropped (see [`Transcript::dropped_windows`]) and the previous
 //!   text is no longer the prompt; openai-whisper keeps the last attempt,
 //!   which is often made-up text. A temperature asked for alone is kept.
-//! - A window that is digital silence or near it (RMS below -70 dBFS) is
+//! - A window that is digital silence or near it (every half second of it has
+//!   an RMS below -70 dBFS) is
 //!   skipped without running the model. The language is detected from the
 //!   first window that is not, and is `en` if there is none; a window shorter
 //!   than 30 seconds is heard there as it is decoded, padded with zeros

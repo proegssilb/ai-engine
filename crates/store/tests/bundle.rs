@@ -239,6 +239,7 @@ async fn pulls_the_shards_the_index_names() {
     let index = br#"{"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors","c":"model-00001-of-00002.safetensors"}}"#;
     let (hub, repo) = serve(&[
         ("config.json", CONFIG),
+        ("tokenizer.json", TOKENIZER),
         (INDEX, index),
         ("model-00001-of-00002.safetensors", &[1; 100]),
         ("model-00002-of-00002.safetensors", &[2; 100]),
@@ -256,10 +257,11 @@ async fn pulls_the_shards_the_index_names() {
             "config.json",
             "model-00001-of-00002.safetensors",
             "model-00002-of-00002.safetensors",
-            INDEX
+            INDEX,
+            "tokenizer.json"
         ]
     );
-    assert_eq!(m.manifest.files.len(), 4);
+    assert_eq!(m.manifest.files.len(), 5);
     let shard = m.path.join("model-00002-of-00002.safetensors");
     assert_eq!(std::fs::read(shard).unwrap(), [2; 100]);
     assert!(verify(&store, &hub, "hf.co/o/r:latest", false).await.ok());
@@ -284,6 +286,40 @@ async fn an_unsupported_model_downloads_no_weights() {
     assert!(store.list().unwrap().is_empty());
     assert_eq!(
         std::fs::read_dir(d.0.join("blobs/sha256")).unwrap().count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_bundle_without_tokenizer_json_downloads_no_weights() {
+    let d = dir("no-tokenizer");
+    let store = Store::open(d.0.join("store")).unwrap();
+    let files: Files = &[
+        ("config.json", CONFIG),
+        ("vocab.json", b"{}"),
+        ("model.safetensors", WEIGHTS),
+    ];
+    let (hub, repo) = serve(files).await;
+    let err = store
+        .pull(&hub, &hf("hf.co/o/r"), &mut |_| {})
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no tokenizer.json"), "{err}");
+    assert_eq!(repo.take(), ["config.json"]);
+
+    let src = d.0.join("src");
+    folder(&src, files);
+    let r = LocalRef::new("w", None).unwrap();
+    let err = store
+        .add(&src, &r, AddMode::Copy, &mut |_| {})
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no tokenizer.json"), "{err}");
+    assert!(store.list().unwrap().is_empty());
+    assert_eq!(
+        std::fs::read_dir(d.0.join("store/blobs/sha256"))
+            .unwrap()
+            .count(),
         0
     );
 }

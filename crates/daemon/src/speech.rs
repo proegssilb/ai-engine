@@ -164,11 +164,15 @@ pub fn bundle(r: &Resolved) -> Result<Option<Bundle>, ApiError> {
         .and_then(Bundle::from_model_type)
         .map(Some)
         .ok_or_else(|| {
-            ApiError::bad_request(format!(
-                "{}: this server can't run a model folder of model_type {:?}",
-                r.name,
-                model_type.unwrap_or_default()
-            ))
+            ApiError::bad_request(match &r.manifest {
+                Some(_) => format!(
+                    "{}: this server can't run a model folder of model_type {:?}",
+                    r.name,
+                    model_type.unwrap_or_default()
+                ),
+                // any folder can be named, so nothing of its files is told
+                None => format!("{}: not a model folder this server runs", r.name),
+            })
         })
 }
 
@@ -329,6 +333,23 @@ mod tests {
         assert_eq!(b.push(&limits, &[0]).unwrap_err().0, 503);
         drop((a, b));
         assert_eq!(limits.upload.available_permits(), 2);
+    }
+
+    #[test]
+    fn a_folder_named_by_path_is_not_quoted() {
+        let dir = std::env::temp_dir().join(format!("aie-daemon-{}-bundle", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"private-thing"}"#).unwrap();
+        let e = bundle(&Resolved {
+            name: "some/folder".into(),
+            path: dir.clone(),
+            manifest: None,
+            vision: None,
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        let e = e.err().unwrap();
+        assert_eq!(e.0, 400);
+        assert_eq!(e.1, "some/folder: not a model folder this server runs");
     }
 
     #[tokio::test]

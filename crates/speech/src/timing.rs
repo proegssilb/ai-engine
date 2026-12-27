@@ -1,6 +1,7 @@
 //! Word times from cross-attention and dynamic time warping, as
 //! openai-whisper's `timing.py`.
 
+use crate::error::Result;
 use crate::tokenizer::Tokenizer;
 use crate::{Segment, Word};
 
@@ -97,16 +98,20 @@ pub(crate) fn dtw(x: &[f64], rows: usize, cols: usize) -> Vec<(isize, isize)> {
 /// The matrix DTW aligns: from each alignment head's cross-attention scores
 /// (`rows` tokens by `stride` positions), a softmax over the first `frames`
 /// positions, normalised down each column, median filtered and averaged.
-pub(crate) fn attention_matrix(
-    heads: &[Vec<f32>],
+/// `heads` is taken one at a time, and each is dropped before the next.
+pub(crate) fn attention_matrix<H: AsRef<[f32]>>(
+    heads: impl IntoIterator<Item = Result<H>>,
     rows: usize,
     stride: usize,
     frames: usize,
-) -> Vec<f32> {
+) -> Result<Vec<f32>> {
     let mut matrix = vec![0f32; rows * frames];
     let mut w = vec![0f32; rows * frames];
+    let mut count = 0;
     for head in heads {
-        for (out, scores) in w.chunks_mut(frames).zip(head.chunks(stride)) {
+        let head = head?;
+        count += 1;
+        for (out, scores) in w.chunks_mut(frames).zip(head.as_ref().chunks(stride)) {
             let scores = &scores[..frames];
             let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             for (o, s) in out.iter_mut().zip(scores) {
@@ -133,9 +138,9 @@ pub(crate) fn attention_matrix(
             }
         }
     }
-    let n = heads.len().max(1) as f32;
+    let n = count.max(1) as f32;
     matrix.iter_mut().for_each(|v| *v /= n);
-    matrix
+    Ok(matrix)
 }
 
 /// Python's `str.strip()`, which also takes the four ASCII separators.
@@ -358,5 +363,42 @@ pub(crate) fn add_words(
             last_speech = segment.end;
         }
         segment.words = words;
+    }
+}
+
+#[cfg(test)]
+mod head_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// A head that counts how many of its kind are alive.
+    struct Head<'a>(Vec<f32>, &'a Cell<usize>);
+
+    impl AsRef<[f32]> for Head<'_> {
+        fn as_ref(&self) -> &[f32] {
+            &self.0
+        }
+    }
+
+    impl Drop for Head<'_> {
+        fn drop(&mut self) {
+            self.1.set(self.1.get() - 1);
+        }
+    }
+
+    #[test]
+    fn one_head_is_held_at_a_time() {
+        let alive = Cell::new(0);
+        let scores: Vec<f32> = (0..3 * 10).map(|i| (i % 7) as f32).collect();
+        let heads = (0..4).map(|_| {
+            assert_eq!(alive.get(), 0);
+            alive.set(1);
+            Ok(Head(scores.clone(), &alive))
+        });
+        let four = attention_matrix(heads, 3, 10, 8).unwrap();
+        // the mean of equal heads is one of them
+        let one = attention_matrix([Ok(&scores)], 3, 10, 8).unwrap();
+        assert_eq!(four.len(), 24);
+        assert!(four.iter().zip(&one).all(|(a, b)| (a - b).abs() < 1e-6));
     }
 }

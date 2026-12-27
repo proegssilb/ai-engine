@@ -15,7 +15,7 @@ use aie_anatomy::Anatomy;
 use aie_llama::fit::Measured;
 use aie_plan::{Amount, Backend, Intent, Plan, Tier};
 use aie_proto::worker::{self as pb, transcribe_event::Event, transcribe_request::Part};
-use aie_speech::{Device, Memory, Options, Segment, Task, Transcriber};
+use aie_speech::{Device, Memory, Options, Segment, Task, Transcriber, Transcript};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -413,6 +413,22 @@ fn segment(s: &Segment) -> pb::TranscribeEvent {
     }
 }
 
+fn done(t: Transcript) -> pb::TranscriptDone {
+    pb::TranscriptDone {
+        language: t.language.to_string(),
+        duration: t.duration,
+        text: t.text,
+        dropped: t
+            .dropped_windows
+            .iter()
+            .map(|w| pb::DroppedRange {
+                start: w.start,
+                end: w.end,
+            })
+            .collect(),
+    }
+}
+
 /// Events are never waited for: a client that reads slowly must not keep
 /// the model from the next one.
 pub(crate) type Events = UnboundedReceiverStream<Result<pb::TranscribeEvent, Status>>;
@@ -490,11 +506,7 @@ async fn run(
             s.requests += 1;
             s.decode_ns += took.as_nanos() as u64;
             Ok(pb::TranscribeEvent {
-                event: Some(Event::Done(pb::TranscriptDone {
-                    language: t.language.to_string(),
-                    duration: t.duration,
-                    text: t.text,
-                })),
+                event: Some(Event::Done(done(t))),
             })
         }
         // the client has gone
@@ -548,6 +560,29 @@ mod tests {
         assert!(e.contains("unplaced"), "{e}");
         let e = placement_tier(&Intent::all_on(Tier::Ram, 0)).unwrap_err();
         assert!(e.contains("candle"), "{e}");
+    }
+
+    #[test]
+    fn dropped_windows_are_sent_on() {
+        let sent = done(Transcript {
+            language: "en",
+            duration: 60.0,
+            text: "a".into(),
+            segments: Vec::new(),
+            timings: Default::default(),
+            dropped_windows: vec![aie_speech::DroppedWindow {
+                start: 30.0,
+                end: 60.0,
+                attempts: Vec::new(),
+            }],
+        });
+        assert_eq!(
+            sent.dropped,
+            [pb::DroppedRange {
+                start: 30.0,
+                end: 60.0
+            }]
+        );
     }
 
     #[test]

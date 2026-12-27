@@ -57,7 +57,8 @@ pub fn info(dir: &Path) -> Result<Info> {
             .iter()
             .fold(1u64, |n, &d| n.saturating_mul(d as u64));
         parameters = parameters.saturating_add(n);
-        *by_dtype.entry(&e.dtype).or_default() += n;
+        let count: &mut u64 = by_dtype.entry(&e.dtype).or_default();
+        *count = count.saturating_add(n);
     }
     let dtype = by_dtype
         .into_iter()
@@ -286,4 +287,29 @@ fn read_header(path: &Path) -> Result<Vec<(String, Entry)>> {
         out.push((name, entry));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod info_tests {
+    use super::*;
+
+    /// Types this crate doesn't read have no size check, so their shapes can
+    /// say anything.
+    #[test]
+    fn huge_shapes_do_not_overflow() {
+        let dir = std::env::temp_dir().join(format!("aie-speech-{}-huge", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = format!(
+            r#"{{"dtype":"I64","shape":[{}],"data_offsets":[0,0]}}"#,
+            u64::MAX
+        );
+        let header = format!(r#"{{"a":{entry},"b":{entry}}}"#);
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend(header.bytes());
+        std::fs::write(dir.join(SINGLE), file).unwrap();
+        let got = info(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let got = got.unwrap();
+        assert_eq!((got.parameters, got.dtype.as_str()), (u64::MAX, "I64"));
+    }
 }

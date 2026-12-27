@@ -304,6 +304,8 @@ fn run(bytes: Vec<u8>, target_rate: u32, max_seconds: f64) -> Result<Vec<f32>, A
     let mut mono: Vec<f32> = Vec::new();
     let (mut packets, mut packet_bytes, mut resets) = (0usize, 0usize, 0usize);
     let mut broken = None;
+    // why a later link of a chained file was not taken
+    let mut refused = None;
 
     loop {
         let packet = match format.next_packet() {
@@ -311,7 +313,14 @@ fn run(bytes: Vec<u8>, target_rate: u32, max_seconds: f64) -> Result<Vec<f32>, A
             Ok(None) => break,
             Err(Error::ResetRequired) if resets < MAX_RESETS => {
                 resets += 1;
-                track = open_track(format.as_ref(), &codecs)?;
+                match open_track(format.as_ref(), &codecs) {
+                    Ok(next) => track = next,
+                    // keep what was read, as for a broken file
+                    Err(error) => {
+                        refused = Some(error);
+                        break;
+                    }
+                }
                 continue;
             }
             // the file is cut off or broken from here on: keep what was read
@@ -377,9 +386,10 @@ fn run(bytes: Vec<u8>, target_rate: u32, max_seconds: f64) -> Result<Vec<f32>, A
     if !output.samples.is_empty() {
         return Ok(output.samples);
     }
-    Err(match broken {
-        Some(error) => AudioError::Malformed(error.to_string()),
-        None => AudioError::Empty,
+    Err(match (refused, broken) {
+        (Some(error), _) => error,
+        (None, Some(error)) => AudioError::Malformed(error.to_string()),
+        (None, None) => AudioError::Empty,
     })
 }
 

@@ -3,8 +3,8 @@
 //! that was dropped could change the transcript.
 
 use super::State;
+use crate::ApiError;
 use crate::speech::{self, MAX_UPLOAD, Upload};
-use crate::{ApiError, Daemon};
 use aie_proto::worker::{TranscribeOptions, TranscriptSegment, transcribe_event::Event};
 use axum::Json;
 use axum::extract::multipart::{Field, Multipart, MultipartError, MultipartRejection};
@@ -24,6 +24,9 @@ const MAX_VALUES: usize = 8;
 
 /// The longest an upload may send nothing.
 const UPLOAD_IDLE: Duration = Duration::from_secs(60);
+
+/// The longest a whole upload may take, however steadily it comes.
+const UPLOAD_DEADLINE: Duration = Duration::from_secs(15 * 60);
 
 /// An error and the request field it is about.
 struct Refusal(ApiError, Option<String>);
@@ -148,7 +151,7 @@ fn unsupported(route: Route, name: &str) -> Refusal {
 
 /// Read one field into `form`.
 async fn take(
-    d: &Daemon,
+    limits: &speech::Limits,
     route: Route,
     field: &mut Field<'_>,
     form: &mut Form,
@@ -176,7 +179,7 @@ async fn take(
                 if size > MAX_UPLOAD {
                     return Err(too_large());
                 }
-                upload.push(&d.audio, &c)?;
+                upload.push(limits, &c)?;
             }
             form.file = Some(upload);
         }
@@ -213,7 +216,7 @@ async fn take(
 
 /// The whole form. A field that is refused doesn't stop the reading: a
 /// client still sending would miss the answer.
-async fn read(d: &Daemon, route: Route, mut body: Multipart) -> Result<Form, Refusal> {
+async fn read(limits: &speech::Limits, route: Route, mut body: Multipart) -> Result<Form, Refusal> {
     let mut form = Form::default();
     let mut refused: Option<Refusal> = None;
     loop {
@@ -224,7 +227,7 @@ async fn read(d: &Daemon, route: Route, mut body: Multipart) -> Result<Form, Ref
             break;
         };
         if refused.is_none()
-            && let Err(e) = take(d, route, &mut field, &mut form).await
+            && let Err(e) = take(limits, route, &mut field, &mut form).await
         {
             // nothing more is kept
             form = Form::default();
@@ -238,6 +241,18 @@ async fn read(d: &Daemon, route: Route, mut body: Multipart) -> Result<Form, Ref
         Some(e) => Err(e),
         None => Ok(form),
     }
+}
+
+/// [`read`], given up on after `deadline`.
+async fn read_within(
+    deadline: Duration,
+    limits: &speech::Limits,
+    route: Route,
+    body: Multipart,
+) -> Result<Form, Refusal> {
+    tokio::time::timeout(deadline, read(limits, route, body))
+        .await
+        .unwrap_or_else(|_| Err(ApiError(408, "the upload took too long".into(), None).into()))
 }
 
 /// A request with every field checked.
@@ -363,7 +378,7 @@ fn check(route: Route, form: &Form) -> Result<Request, Refusal> {
 async fn serve(st: State, route: Route, body: Posted) -> Result<Response, Refusal> {
     let body = body.map_err(|e| ApiError(e.status().as_u16(), e.body_text(), None))?;
     let d = &st.0;
-    let mut form = read(d, route, body).await?;
+    let mut form = read_within(UPLOAD_DEADLINE, &d.audio, route, body).await?;
     let r = check(route, &form)?;
     // the model first: nothing is decoded for one that can't transcribe, and
     // nothing is loaded for audio that can't be decoded
@@ -502,6 +517,14 @@ async fn collect(
                     .collect();
                 v["segments"] = segments.into();
             }
+            // stretches of speech that are not in the transcript
+            if !done.dropped.is_empty() {
+                v["dropped"] = done
+                    .dropped
+                    .iter()
+                    .map(|r| json!({ "start": r.start, "end": r.end }))
+                    .collect();
+            }
             Json(v).into_response()
         }
     })
@@ -545,6 +568,7 @@ fn stream(events: impl Stream<Item = Result<Event, ApiError>> + Send + 'static) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aie_proto::worker::{DroppedRange, TranscriptDone};
 
     #[test]
     fn cues_are_formatted_as_subtitles_want() {
@@ -574,5 +598,71 @@ mod tests {
         assert_eq!(language("es_419"), Some("es"));
         assert_eq!(language("zh-Hant"), None);
         assert_eq!(language("xx"), None);
+    }
+
+    /// An upload that never stalls, but never ends either.
+    #[tokio::test]
+    async fn a_trickled_upload_meets_the_deadline() {
+        use axum::extract::FromRequest;
+        let head = "--x\r\nContent-Disposition: form-data; name=\"file\"; \
+                    filename=\"a.wav\"\r\n\r\n";
+        let pieces = futures_util::stream::unfold(Some(head), |head| async move {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            Some((
+                Ok::<_, std::io::Error>(head.unwrap_or("a").to_string()),
+                None,
+            ))
+        });
+        let request = axum::http::Request::builder()
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=x")
+            .body(axum::body::Body::from_stream(pieces))
+            .unwrap();
+        let body = Multipart::from_request(request, &()).await.unwrap();
+        let limits = speech::Limits::default();
+        let read = read_within(
+            Duration::from_millis(100),
+            &limits,
+            Route::Transcriptions,
+            body,
+        );
+        let refused = tokio::time::timeout(Duration::from_secs(30), read)
+            .await
+            .expect("the deadline did not end the upload")
+            .err()
+            .unwrap();
+        assert_eq!(refused.0.0, 408, "{}", refused.0.1);
+    }
+
+    #[tokio::test]
+    async fn verbose_json_names_dropped_stretches_only_when_there_are_any() {
+        let mut form = Form::default();
+        form.one.insert("model".into(), "m".into());
+        form.one
+            .insert("response_format".into(), "verbose_json".into());
+        let request = check(Route::Transcriptions, &form).ok().unwrap();
+        for dropped in [
+            Vec::new(),
+            vec![DroppedRange {
+                start: 30.0,
+                end: 60.0,
+            }],
+        ] {
+            let done = Event::Done(TranscriptDone {
+                language: "en".into(),
+                duration: 60.0,
+                text: "hello".into(),
+                dropped: dropped.clone(),
+            });
+            let events = futures_util::stream::iter([Ok(done)]);
+            let response = collect(&request, events).await.ok().unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            match dropped.is_empty() {
+                true => assert!(v.get("dropped").is_none(), "{v}"),
+                false => assert_eq!(v["dropped"], json!([{ "start": 30.0, "end": 60.0 }])),
+            }
+        }
     }
 }

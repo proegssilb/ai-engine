@@ -319,6 +319,14 @@ message TranscriptDone {
   // Seconds of audio.
   double duration = 2;
   string text = 3;
+  // Stretches left out of the transcript: no decoding of them was usable.
+  repeated DroppedRange dropped = 4;
+}
+
+// Seconds from the recording's start.
+message DroppedRange {
+  double start = 1;
+  double end = 2;
 }
 
 message TranscribeEvent {

@@ -28,6 +28,8 @@ pub const BUNDLE_ARCHITECTURES: &[&str] = &["whisper"];
 pub const BUNDLE_TAG: &str = "latest";
 
 const CONFIG: &str = "config.json";
+/// Every bundle needs it: the engine reads no other form of a tokenizer.
+const TOKENIZER: &str = "tokenizer.json";
 pub(crate) const WEIGHTS: &str = "model.safetensors";
 pub(crate) const INDEX: &str = "model.safetensors.index.json";
 
@@ -82,6 +84,12 @@ fn architecture(config: &[u8], of: &str) -> Result<String, Error> {
             "{of}: config.json has no model_type (supported: {supported})"
         ))),
     }
+}
+
+fn no_tokenizer(of: &str) -> Error {
+    Error::Invalid(format!(
+        "{of}: no {TOKENIZER}, which the model needs (vocab.json and merges.txt alone won't do)"
+    ))
 }
 
 /// The shard names a `model.safetensors.index.json` gives, sorted.
@@ -298,6 +306,9 @@ impl Store {
             names.push(INDEX.into());
             index = Some(data);
         }
+        if find(TOKENIZER).is_none() {
+            return Err(no_tokenizer(&of));
+        }
         names.extend(sidecars(|n| find(n).is_some()).map(String::from));
         // every file is known to be downloadable before the first one is
         let chosen = names
@@ -408,6 +419,9 @@ impl Store {
             return Err(Error::Invalid(format!(
                 "{of}: neither {WEIGHTS} nor {INDEX} is there"
             )));
+        }
+        if !is_file(TOKENIZER) {
+            return Err(no_tokenizer(&of));
         }
         names.extend(sidecars(is_file).map(String::from));
         for n in names.iter().filter(|n| SIDECARS.contains(&n.as_str())) {

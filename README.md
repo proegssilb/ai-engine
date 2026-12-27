@@ -340,9 +340,11 @@ request whose client hangs up is stopped.
   come out badly (repetitive or improbable), as openai-whisper does. A value
   above 0 is used alone and its result kept.
 - A stretch that comes out badly at every temperature is **left out** of the
-  transcript (openai-whisper keeps the last try); the server's log names its
-  times, the response doesn't. A stretch of near silence (below -70 dBFS) is
-  not given to the model.
+  transcript (openai-whisper keeps the last try). The server's log names its
+  times, and a `verbose_json` response lists them in `dropped`
+  (`[{"start", "end"}]`, in seconds; absent when nothing was left out). A
+  stretch of near silence (every half second of it below -70 dBFS) is not
+  given to the model.
 - `chunking_strategy=auto` is accepted and changes nothing.
 - `/v1/audio/translations` (speech in any language to English text) takes
   `file`, `model`, `prompt`, `response_format`, `temperature` and `language`

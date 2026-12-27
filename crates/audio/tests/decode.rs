@@ -343,3 +343,50 @@ fn random_damage() {
         }
     }
 }
+
+/// `ogg` under another serial number and, with `rate`, another Vorbis sample
+/// rate, its pages' checksums made right again.
+fn relink(ogg: &[u8], serial: u32, rate: u32) -> Vec<u8> {
+    fn crc(page: &[u8]) -> u32 {
+        page.iter().fold(0, |crc, &b| {
+            (0..8).fold(crc ^ (u32::from(b) << 24), |c, _| {
+                (c << 1) ^ if c >> 31 == 1 { 0x04c1_1db7 } else { 0 }
+            })
+        })
+    }
+    let mut out = ogg.to_vec();
+    let mut at = 0;
+    while at < out.len() {
+        let segments = usize::from(out[at + 26]);
+        let body: usize = out[at + 27..at + 27 + segments]
+            .iter()
+            .map(|&n| usize::from(n))
+            .sum();
+        let data = at + 27 + segments;
+        let page = &mut out[at..data + body];
+        if page[27 + segments..].starts_with(b"\x01vorbis") {
+            let field = 27 + segments + 12;
+            page[field..field + 4].copy_from_slice(&rate.to_le_bytes());
+        }
+        page[14..18].copy_from_slice(&serial.to_le_bytes());
+        page[22..26].fill(0);
+        let sum = crc(page);
+        page[22..26].copy_from_slice(&sum.to_le_bytes());
+        at = data + body;
+    }
+    out
+}
+
+#[test]
+fn a_chained_stream_keeps_what_came_before_a_refused_link() {
+    let first = include_bytes!("fixtures/tone.ogg");
+    let alone = decode(first.to_vec(), TARGET, 10.0).unwrap();
+    // the second link's rate is one that is refused
+    let mut chain = first.to_vec();
+    chain.extend(relink(first, 7, 500));
+    let out = decode(chain, TARGET, 10.0).unwrap();
+    assert!(out.len().abs_diff(alone.len()) <= 100, "{}", out.len());
+    // with nothing before it, the refusal is the answer
+    let refused = decode(relink(first, 7, 500), TARGET, 10.0).unwrap_err();
+    assert!(matches!(refused, AudioError::Unsupported(_)), "{refused}");
+}
