@@ -34,7 +34,9 @@ pub(super) fn features(
     let frames = frames(samples.len());
     // each filter's first bin and its weights from there
     let filters: Vec<(usize, Vec<f32>)> = slaney::filters(bins, N_FFT)
-        .chunks_exact(BINS)
+        .as_chunks::<BINS>()
+        .0
+        .iter()
         .map(|row| {
             let first = row.iter().position(|&w| w != 0.0).unwrap_or(0);
             let last = row.iter().rposition(|&w| w != 0.0).map_or(0, |i| i + 1);

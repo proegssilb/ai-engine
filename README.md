@@ -337,8 +337,8 @@ curl http://127.0.0.1:11435/v1/embeddings -d '{
 
 ### Speech to text
 
-Whisper models, from their ordinary Hugging Face safetensors repos, behind
-OpenAI's two audio routes:
+Whisper and [Parakeet](#parakeet) models, from their ordinary Hugging Face
+safetensors repos, behind OpenAI's two audio routes:
 
 ```sh
 ai-engine pull hf.co/openai/whisper-large-v3-turbo
@@ -352,8 +352,8 @@ curl http://127.0.0.1:11435/v1/audio/transcriptions \
 A safetensors model folder already on disk (`config.json`, `tokenizer.json`,
 `model.safetensors` or its index and shards) is added with
 `ai-engine add DIR --name NAME`, as `local/NAME`. Such a folder is called a
-bundle. Two `model_type`s are taken: `whisper`, and `gradium_phonon_tts`
-([text to speech](#text-to-speech)). A repo's bundle has one tag,
+bundle. Three `model_type`s are taken: `whisper`, `parakeet_tdt`, and
+`gradium_phonon_tts` ([text to speech](#text-to-speech)). A repo's bundle has one tag,
 `latest`; `verify`, `rm` and `ls` work as for other models.
 
 **Speed and memory.** The model runs in RAM unless its placement puts it on a
@@ -378,7 +378,8 @@ backend are refused. `keep_alive` and unloading work as for other models. One
 request at a time is computed per model copy; others wait their turn, and a
 request whose client hangs up is stopped.
 
-**Requests** are `multipart/form-data` with `file` and `model`:
+**Requests** are `multipart/form-data` with `file` and `model`. This is what
+Whisper takes; [Parakeet](#parakeet) takes less.
 
 - Audio: WAV, MP3, M4A/MP4 (AAC), Ogg (Vorbis or Opus), FLAC and WebM/MKV
   (Opus or Vorbis); up to 128 MiB (OpenAI: 25 MB) and 2 hours.
@@ -426,6 +427,45 @@ Ollama-style audio input to chat. A speech-to-text model only transcribes:
 chat, completion, messages, embedding and speech requests for one are
 refused, as is audio for any other model. `/api/show` lists the `audio`
 capability.
+
+#### Parakeet
+
+NVIDIA's [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3)
+is licensed CC-BY-4.0, so credit NVIDIA if you pass on the model. It knows 25
+European languages: Bulgarian, Croatian, Czech, Danish, Dutch, English,
+Estonian, Finnish, French, German, Greek, Hungarian, Italian, Latvian,
+Lithuanian, Maltese, Polish, Portuguese, Romanian, Russian, Slovak, Slovenian,
+Spanish, Swedish and Ukrainian.
+
+```sh
+ai-engine pull hf.co/nvidia/parakeet-tdt-0.6b-v3
+curl http://127.0.0.1:11435/v1/audio/transcriptions \
+  -F model=hf.co/nvidia/parakeet-tdt-0.6b-v3 \
+  -F file=@meeting.mp3
+```
+
+The repo also holds a GGUF and a `.nemo` file. A pull without a tag takes the
+safetensors bundle and neither of those.
+
+The routes, audio formats, response formats, segment and word times,
+streaming and placement are as for Whisper. On a GPU the encoder runs in F16
+and the small decoder in F32. These differ:
+
+- There is no translation: `/v1/audio/translations` is refused.
+- `prompt` is refused, as the model takes no text before the audio.
+- `temperature` above 0 is refused, as decoding is always greedy. 0 is fine.
+- The model finds the language itself and can't be told. `language` may name
+  one of the 25, and is then only reported back. Any other is refused.
+- The model doesn't say which language it heard. So `verbose_json` has
+  `"language": "unknown"` unless the request named one.
+- The model has no estimate that there is no speech. `no_speech_prob` is
+  always 0.0, because OpenAI's schema requires a number.
+- Nothing is retried or left out as Whisper does, so there is no `dropped`.
+- Audio up to 2 minutes is heard in one piece. Longer audio is heard in
+  windows of 100 s, with 10 s of context on each side. The decoder carries on
+  from window to window, so no word is cut at an edge.
+
+Each refusal is a 400 that names the field (`model` for translations).
 
 ### Text to speech
 
@@ -766,8 +806,8 @@ models on V100s with both backends. Against the MVP list in [features.md](docs/f
 | Area | Done | Not yet |
 |---|---|---|
 | Install | one binary (daemon, worker, CLI); config file; CUDA build; systemd unit (`contrib/systemd`); portable CPU builds (x86-64 v2/v3/v4, `AIE_CPU_TARGET`); `tools/release.sh` and `install.sh` (see below for what is verified) | CUDA release builds not yet run on a GPU; v4 build compiled but not run (no AVX-512 here) |
-| Models | pull by Hugging Face shorthand and from OCI registries (verified, resumable, split models); local GGUF files; Whisper and Phonon safetensors folders (pulled or added); list, verify and repair, remove; several stores, one per disk, chosen at pull (`--store`) | registry credentials (v1) |
-| Serving | ollama and OpenAI APIs with streaming; several models at once; keep-alive; one request at a time per model copy on llama.cpp, continuous batching on candle, with optional copies per model (#17); image input for models with a vision file, candle backend (#62); text embeddings, candle backend (#54); speech to text with Whisper; English text to speech with Phonon | image input on llama.cpp; realtime audio and audio input to chat; video |
+| Models | pull by Hugging Face shorthand and from OCI registries (verified, resumable, split models); local GGUF files; Whisper, Parakeet and Phonon safetensors folders (pulled or added); list, verify and repair, remove; several stores, one per disk, chosen at pull (`--store`) | registry credentials (v1) |
+| Serving | ollama and OpenAI APIs with streaming; several models at once; keep-alive; one request at a time per model copy on llama.cpp, continuous batching on candle, with optional copies per model (#17); image input for models with a vision file, candle backend (#62); text embeddings, candle backend (#54); speech to text with Whisper and Parakeet; English text to speech with Phonon | image input on llama.cpp; realtime audio and audio input to chat; video |
 | Placement | anatomy; auto-place (candle's layout, or llama.cpp's fit); intents by share per tier; fit check by our estimate, then llama.cpp's dry run before loading; apply on reload; every load verified weight by weight; web UI with machine view and placement editor (`/ui/`) | KV cache placement (v1) |
 | Monitoring | per model: requests, tokens, prompt and generation speed, disk-tier residency (`/api/aie/stats`, UI); per device: used and free memory, and what each model holds as measured by NVML and the kernel (`/api/ps`, `ai-engine ps`, `/api/aie/machine`; see "Memory usage"); the machine view's RAM bar shows the last minute of host memory (ours, free, other, disk cache; blurred by how much each border moved), per NUMA node on multi-socket machines (verified on a one-node machine only); placement panel shows per-device weights/KV/scratch, expert cache split and disk-tier residency | Prometheus (v1) |
 
@@ -791,7 +831,7 @@ crates/
   gguf/        GGUF header reader (cross-checked against llama.cpp's)
   anatomy/     model -> subsystems with sizes
   audio/       decode uploaded recordings; encode spoken audio
-  speech/      Whisper and Phonon on candle
+  speech/      Whisper, Parakeet and Phonon on candle
   plan/        intent -> plan -> fit check -> llama.cpp settings
   store/       model store: Hugging Face pulls into content-addressed blobs, safetensors bundles
   llama/       llama.cpp backend: static build, placement, verification, generation

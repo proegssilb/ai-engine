@@ -210,13 +210,16 @@ Where the first implementation refined the design above:
   tokenizer and weights), installed by pulling its repo or with `add DIR`.
   The manifest says which (`format`, and `architecture` for a bundle), and the
   daemon and worker dispatch on that, never on the name. The bundle
-  architectures are `whisper` and `gradium_phonon_tts`.
+  architectures are `whisper`, `parakeet_tdt` and `gradium_phonon_tts`.
 - **Speech to text** runs in the same one-worker-per-model process, without
   llama.cpp: the daemon decodes the upload (`aie-audio`, safe Rust, bounded
   threads and memory, before a model is loaded) and streams 16 kHz samples to
   the worker's `Transcribe`, which answers segment by segment (`aie-speech`,
-  Whisper on candle). A bundle is placed whole, in RAM or on one GPU; its
-  memory rows come from the speech crate's own figures.
+  on candle). The daemon, the messages and the worker see one interface,
+  `SpeechToText`: 16 kHz samples in, segments out. Whisper and Parakeet
+  implement it, and only the `Listener` table names them by `model_type`. A
+  bundle is placed whole, in RAM or on one GPU; its memory rows come from the
+  speech crate's own figures.
 - **Text to speech** is the same kind of worker: `Speak` streams 32-bit float
   samples as the model makes them, then one `done` with the token and frame
   counts. One request computes at a time. The daemon takes the samples as they

@@ -233,6 +233,40 @@ async fn pulls_a_bundle_as_latest() {
     );
 }
 
+/// As nvidia/parakeet-tdt-0.6b-v3 is laid out: the bundle beside a GGUF and
+/// a NeMo archive.
+#[tokio::test]
+async fn an_untagged_pull_takes_the_bundle_beside_a_gguf() {
+    let d = dir("beside-gguf");
+    let (hub, repo) = serve(&[
+        ("config.json", br#"{"model_type":"parakeet_tdt"}"#),
+        ("tokenizer.json", TOKENIZER),
+        ("processor_config.json", br#"{"decoder_type":"tdt"}"#),
+        ("model.safetensors", WEIGHTS),
+        ("parakeet-tdt-0.6b-v3-q8_0.gguf", b"no"),
+        ("parakeet-tdt-0.6b-v3.nemo", b"no"),
+    ])
+    .await;
+    let store = Store::open(&d.0).unwrap();
+    let m = store
+        .pull(&hub, &hf("hf.co/o/r"), &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(m.manifest.name, "hf.co/o/r:latest");
+    assert_eq!(m.format(), Format::Safetensors);
+    assert_eq!(m.architecture(), Some("parakeet_tdt"));
+    let bundle = [
+        "config.json",
+        "model.safetensors",
+        "processor_config.json",
+        "tokenizer.json",
+    ];
+    assert_eq!(repo.take(), bundle);
+    let mut held: Vec<&str> = m.manifest.files.iter().map(|f| f.path.as_str()).collect();
+    held.sort_unstable();
+    assert_eq!(held, bundle);
+}
+
 #[tokio::test]
 async fn pulls_the_shards_the_index_names() {
     let d = dir("shards");

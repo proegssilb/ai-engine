@@ -1,6 +1,6 @@
 [package]
 name = "aie-speech"
-description = "Speech to text (Whisper) and text to speech (Phonon) from Hugging Face safetensors on candle, on the CPU and (with `cuda`) on NVIDIA GPUs"
+description = "Speech to text (Whisper, Parakeet) and text to speech (Phonon) from Hugging Face safetensors on candle, on the CPU and (with `cuda`) on NVIDIA GPUs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

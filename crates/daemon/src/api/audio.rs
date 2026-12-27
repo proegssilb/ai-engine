@@ -6,6 +6,8 @@ use super::State;
 use crate::ApiError;
 use crate::speech::{self, MAX_UPLOAD, Upload};
 use aie_proto::worker::{TranscribeOptions, TranscriptSegment, transcribe_event::Event};
+use aie_worker::Bundle;
+use aie_worker::speech::options;
 use axum::Json;
 use axum::extract::multipart::{Field, Multipart, MultipartError, MultipartRejection};
 use axum::http::{StatusCode, header};
@@ -393,6 +395,17 @@ async fn serve(st: State, route: Route, body: Posted) -> Result<Response, Refusa
                 format!("{} isn't a speech-to-text model", model.name),
             )
         })?;
+    // what its family never does is refused here, by the field's name; the
+    // worker checks what depends on the model itself
+    if let Bundle::Listen(family) = bundle
+        && let Some((field, why)) = family.refusal(&options(r.options.clone()))
+    {
+        let field = match field {
+            "language" if !form.languages.is_empty() => "languages",
+            field => field,
+        };
+        return Err(refuse(field, format!("{}: {why}", model.name)));
+    }
     let saved = d.saved_intent(&model.name)?;
     d.speech_spec(&model, bundle, saved).map_err(about_model)?;
     let upload = form

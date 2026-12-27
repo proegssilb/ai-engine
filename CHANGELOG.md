@@ -8,6 +8,15 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ## [Unreleased]
 
+### Added
+
+- Speech to text with NVIDIA Parakeet TDT (`parakeet_tdt` safetensors
+  bundles, such as `hf.co/nvidia/parakeet-tdt-0.6b-v3`: 25 European
+  languages, CC-BY-4.0), on the same audio routes as Whisper, with segment and
+  word times. It can't translate, takes no prompt or temperature above 0, and
+  doesn't say which language it heard, so `verbose_json` then has
+  `"language": "unknown"`. See the README.
+
 ## [0.2.0] - 2026-12-27
 
 This release adds a second backend, candle, written in Rust beside llama.cpp,

@@ -468,7 +468,8 @@ async fn receive(
     Ok((options, samples))
 }
 
-fn options(o: pb::TranscribeOptions) -> Options {
+/// A request's options, as the models take them.
+pub fn options(o: pb::TranscribeOptions) -> Options {
     Options {
         task: match o.translate {
             true => Task::Translate,

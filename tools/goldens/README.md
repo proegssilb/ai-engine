@@ -148,3 +148,14 @@ transformers' cached prefill-plus-decode logits are compared with an uncached
 run of the whole sequence while dumping (they agree to 2e-6), and the Rust
 tests check the fixture's shape and the GGUF metadata against the `config.*`
 entries. See `crates/candle/tests/goldens.rs`.
+
+## Speech models
+
+The goldens of `crates/speech` are apart from the above. Each script has its
+own wrapper, which makes the Python environment it needs.
+
+| Script | Writes |
+|---|---|
+| `regenerate_whisper.sh` | `fixtures/goldens/whisper/` |
+| `regenerate_parakeet.sh` | `fixtures/goldens/parakeet/`: a tiny random `ParakeetForTDT` and transformers' features, layer outputs, tokens, durations and timestamps |
+| `regenerate_phonon.sh` | the Phonon goldens |

@@ -25,7 +25,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 /// The `model_type`s (`config.json`) a safetensors bundle can have.
-pub const BUNDLE_ARCHITECTURES: &[&str] = &["whisper", "gradium_phonon_tts"];
+pub const BUNDLE_ARCHITECTURES: &[&str] = &["whisper", "parakeet_tdt", "gradium_phonon_tts"];
 
 /// What a bundle of one `model_type` is made of, beside its weights.
 pub(crate) struct Family {
@@ -40,6 +40,11 @@ pub(crate) struct Family {
 const FAMILIES: &[Family] = &[
     Family {
         model_type: "whisper",
+        required: &[TOKENIZER],
+        voices: false,
+    },
+    Family {
+        model_type: "parakeet_tdt",
         required: &[TOKENIZER],
         voices: false,
     },
@@ -73,6 +78,7 @@ const SIDECARS: &[&str] = &[
     CONFIG,
     "generation_config.json",
     "preprocessor_config.json",
+    "processor_config.json",
     "tokenizer.json",
     "tokenizer_config.json",
     "vocab.json",
@@ -89,7 +95,8 @@ pub(crate) const MAX_SMALL: u64 = 32 << 20;
 /// More shards than any model has.
 const MAX_SHARDS: usize = 1000;
 
-/// Whether a repo without GGUF files has weights a bundle might be made of.
+/// Whether a repo has weights a bundle might be made of (it may hold GGUF
+/// files too).
 pub(crate) fn has_safetensors(files: &[hf::RepoFile]) -> bool {
     files
         .iter()
