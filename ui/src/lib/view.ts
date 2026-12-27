@@ -104,7 +104,7 @@ export interface ModelView {
   /** the disk box its model file is on: where its disk tier can be */
   storeBox: string | null
   moe: boolean
-  /** speech to text: one piece, placed whole in RAM or on one GPU */
+  /** a speech model: one piece, placed whole in RAM or on one GPU */
   speech: boolean
   subs: SubView[]
   /** verified placement: every weight where planned, N misplaced, measured (automatic placement, nothing planned to check against), or not loaded */
@@ -199,7 +199,7 @@ export const anatomyCatalog: Catalog = (label) => {
       return {
         id: 'core',
         label: 'Speech model',
-        desc: 'Turns audio into text. It is placed as one piece: in RAM, or on one GPU.',
+        desc: 'Turns audio into text, or text into audio. It is placed as one piece: in RAM, or on one GPU.',
         role: 'core',
         edit: 'layers',
       }
@@ -581,7 +581,7 @@ export function buildView(input: ViewInput): View {
 
     const desc = tag.details.summary ?? [
       tag.details.family,
-      p?.anatomy.speech ? 'speech to text' : moe ? 'sparse experts' : p ? 'dense' : '',
+      p?.anatomy.speech ? (p.anatomy.task ?? 'speech') : moe ? 'sparse experts' : p ? 'dense' : '',
       tag.details.quantization_level,
     ]
       .filter(Boolean)

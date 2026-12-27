@@ -10,6 +10,14 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
+- Text to speech: Gradium Phonon (English) behind OpenAI's
+  `/v1/audio/speech` (`mp3`, `opus`, `flac`, `wav`, `pcm`, streamed, or as
+  `sse` events) and `GET /v1/audio/voices`. `pull
+  hf.co/gradium/phonon-31m-en --voices hf.co/gradium/phonon-voices` installs
+  it. `/api/show` lists the `speech` capability and `voices`. In RAM, or
+  whole on one GPU. No `speed`, `instructions`, `aac` or custom voices. See
+  the README.
+- `THIRD-PARTY-NOTICES.md`, shipped in release tarballs.
 - Speech to text: Whisper models from their safetensors repos, behind
   OpenAI's `/v1/audio/transcriptions` and `/v1/audio/translations` (`json`,
   `text`, `srt`, `vtt`, `verbose_json` with word and segment times,

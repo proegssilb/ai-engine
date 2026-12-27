@@ -12,7 +12,7 @@ mod resample;
 mod vorbis;
 
 pub use encode::{EncodeError, Encoder, Format, pcm16, wav_header};
-use resample::Resampler;
+pub use resample::Resampler;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use symphonia::core::codecs::CodecParameters;

@@ -35,6 +35,7 @@ dependencies = [
 name = "ai-engine"
 version = "0.1.0"
 dependencies = [
+ "aie-audio",
  "aie-backend",
  "aie-candle",
  "aie-daemon",
@@ -44,6 +45,7 @@ dependencies = [
  "aie-sys",
  "aie-tokenizer",
  "aie-worker",
+ "base64 0.22.1",
  "clap",
  "reqwest",
  "serde_json",

@@ -450,8 +450,8 @@ impl Daemon {
     /// Embedding and speech models have no text to generate: said before
     /// one is loaded.
     async fn refuse_non_llm(&self, r: &Resolved) -> Result<(), ApiError> {
-        if speech::bundle(r)?.is_some() {
-            return Err(speech::no_text(&r.name));
+        if let Some(bundle) = speech::bundle(r)? {
+            return Err(speech::no_text(&r.name, bundle));
         }
         if self.embedders.load(&r.path).await.is_some() {
             return Err(ApiError::bad_request(format!(
@@ -597,8 +597,8 @@ impl Daemon {
     ) -> Result<Embedded, ApiError> {
         let t0 = std::time::Instant::now();
         let r = self.resolve(model)?;
-        if speech::bundle(&r)?.is_some() {
-            return Err(speech::no_text(&r.name));
+        if let Some(bundle) = speech::bundle(&r)? {
+            return Err(speech::no_text(&r.name, bundle));
         }
         if self.embedders.load(&r.path).await.is_none() {
             return Err(ApiError::bad_request(format!(

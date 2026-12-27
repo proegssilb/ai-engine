@@ -822,14 +822,14 @@ async fn place(
     )
     .await?;
     let a = &v["anatomy"];
-    // a speech-to-text model is one piece, with no layers to show
+    // a speech model is one piece, with no layers to show
     let speech = a["speech"] == true;
     println!(
         "{}  ({}, {})",
         v["model"].as_str().unwrap_or(""),
         a["architecture"].as_str().unwrap_or(""),
         if speech {
-            "speech to text".to_string()
+            a["task"].as_str().unwrap_or("speech").to_string()
         } else if a["moe"].is_null() {
             format!("{} layers", a["layers"])
         } else {

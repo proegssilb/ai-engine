@@ -663,7 +663,7 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
         .unwrap_or(SystemTime::UNIX_EPOCH);
     if let Some(bundle) = crate::speech::bundle(&res)? {
         let (details, params) = bundle_details(&res.path);
-        return Ok(Json(json!({
+        let mut shown = json!({
             "modelfile": "",
             "parameters": "",
             "template": "",
@@ -676,7 +676,12 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
             // models among them; not "completion": there is no chat
             "capabilities": ["audio"],
             "modified_at": rfc3339(modified),
-        })));
+        });
+        if bundle.speaks() {
+            shown["capabilities"] = json!(["speech"]);
+            shown["voices"] = json!(crate::speech::voices(&res)?);
+        }
+        return Ok(Json(shown));
     }
     let g =
         aie_gguf::Gguf::open_header(&res.path).map_err(|e| ApiError::internal(e.to_string()))?;

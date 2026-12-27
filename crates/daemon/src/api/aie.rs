@@ -429,7 +429,8 @@ pub async fn get_placement(
     Query(q): Query<ModelQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let r = st.0.resolve(&q.model)?;
-    let speech = crate::speech::bundle(&r)?.is_some();
+    let bundle = crate::speech::bundle(&r)?;
+    let speech = bundle.is_some();
     let saved = st.0.saved_intent(&r.name)?;
     let a = match st.0.workers.get(&r.name).await.filter(|_| speech) {
         Some(w) => worker_anatomy(&w)?,
@@ -445,8 +446,9 @@ pub async fn get_placement(
         "anatomy": {
             "architecture": a.architecture,
             "supported": speech || a.is_supported(),
-            // a speech-to-text model: one piece, in RAM or on one GPU
+            // a speech model: one piece, in RAM or on one GPU
             "speech": speech,
+            "task": bundle.map(|b| b.task()),
             "layers": a.layers,
             "moe": a.moe,
             "kv": a.kv,

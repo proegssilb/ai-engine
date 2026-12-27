@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use text::{Unigram, fold_name, prepare};
 
 /// The voice in `default-voice.safetensors`.
-const DEFAULT_VOICE: &str = "default";
+pub const DEFAULT_VOICE: &str = "default";
 /// The longest voice prompt taken (two minutes at 12.5 frames a second).
 const MAX_VOICE_FRAMES: usize = 1500;
 const MAX_VOICES: usize = 4096;
@@ -169,6 +169,35 @@ fn voice_files(dir: &Path, speaker_dim: usize) -> Result<Vec<Voice>> {
         .collect()
 }
 
+/// The names [`Speaker::voices`] of the model in `dir` would have, from the
+/// configs and safetensors headers alone.
+pub fn voice_names(dir: &Path) -> Result<Vec<String>> {
+    let speaker_dim = Flow::speaker_dim(&Weights::open(dir)?)?;
+    Ok(voice_files(dir, speaker_dim)?
+        .into_iter()
+        .map(|v| v.name)
+        .collect())
+}
+
+/// Which of `names` a request's voice means: the same name, else the first
+/// that is the same but for case and accents.
+pub fn find_voice<'a>(names: impl Iterator<Item = &'a str> + Clone, name: &str) -> Option<&'a str> {
+    let folded = fold_name(name);
+    names
+        .clone()
+        .find(|v| *v == name)
+        .or_else(|| names.clone().find(|v| fold_name(v) == folded))
+}
+
+/// The refusal of a voice that isn't among `names`.
+pub fn unknown_voice<'a>(names: impl Iterator<Item = &'a str>, name: &str) -> String {
+    let shown: String = name.chars().take(80).collect();
+    format!(
+        "voice {shown:?} not found; available voices: {}",
+        names.collect::<Vec<_>>().join(", ")
+    )
+}
+
 fn tokenizer(dir: &Path, cfg: &Config) -> Result<Unigram> {
     let Some(json) = crate::config::read_json(&dir.join("tokenizer.json"))? else {
         return model_err("tokenizer.json is missing");
@@ -293,18 +322,11 @@ impl Speaker {
 
     fn voice(&self, name: Option<&str>) -> Result<&Voice> {
         let name = name.filter(|n| !n.is_empty()).unwrap_or(DEFAULT_VOICE);
-        let folded = fold_name(name);
-        self.voices
-            .iter()
-            .find(|v| v.name == name)
-            .or_else(|| self.voices.iter().find(|v| fold_name(&v.name) == folded))
-            .ok_or_else(|| {
-                let shown: String = name.chars().take(80).collect();
-                Error::Request(format!(
-                    "voice {shown:?} not found; available voices: {}",
-                    self.voices().join(", ")
-                ))
-            })
+        let names = self.voices.iter().map(|v| v.name.as_str());
+        let found = find_voice(names.clone(), name);
+        found
+            .and_then(|found| self.voices.iter().find(|v| v.name == found))
+            .ok_or_else(|| Error::Request(unknown_voice(names, name)))
     }
 
     /// The voice and the groups of sentences of a request.
