@@ -59,8 +59,8 @@ stage of [docs/vision.md](docs/vision.md)).
   includes ollama's `repeat_penalty` 1.1, which used to be accepted and have
   no effect, and penalties in a model's registry params or GGUF keys, which
   used to be ignored.
-- The CUDA release builds need the CUDA 12 cuRAND and NVRTC libraries too,
-  beside the runtime and cuBLAS: candle's CUDA bindings link them.
+- The CUDA release builds need the CUDA 12 cuRAND library too, beside the
+  runtime and cuBLAS: candle uses it. Building them also takes NVRTC.
 
 ### Fixed
 
