@@ -1409,7 +1409,12 @@ mod tests {
         }
 
         // quantized matvec (the activations are rounded to q8_1 either way)
-        for dtype in [GgmlDType::Q8_0, GgmlDType::Q4K, GgmlDType::Q6K] {
+        for dtype in [
+            GgmlDType::Q8_0,
+            GgmlDType::Q4K,
+            GgmlDType::Q5K,
+            GgmlDType::Q6K,
+        ] {
             let m = Tensor::from_vec(noise(rows * cols, 6), (rows, cols), &device).unwrap();
             let q = QTensor::quantize(&m, dtype).unwrap();
             let mut xq = dev.alloc_zeros::<u8>(q8_1_bytes(cols)).unwrap();
