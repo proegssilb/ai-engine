@@ -54,6 +54,33 @@ pub fn mem_info(ordinal: usize) -> Option<(u64, u64)> {
     }
 }
 
+/// The PCI address of CUDA device `ordinal`, as Linux names it in sysfs
+/// (`0000:c1:00.0`); `None` without the `cuda` feature, or when there is no
+/// such device. It opens a context on the GPU, like [`mem_info`] but with no
+/// stream, so ask only about a GPU the model uses.
+pub fn pci_address(ordinal: usize) -> Option<String> {
+    #[cfg(feature = "cuda")]
+    {
+        use candle_core::cuda_backend::cudarc::driver::{CudaContext, sys::CUdevice_attribute};
+        let ctx = CudaContext::new(ordinal).ok()?;
+        let domain = ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID);
+        let bus = ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_PCI_BUS_ID);
+        let device = ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID);
+        Some(format_pci(domain.ok()?, bus.ok()?, device.ok()?))
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = ordinal;
+        None
+    }
+}
+
+/// CUDA reports no PCI function; a GPU's is 0.
+#[cfg(any(feature = "cuda", test))]
+fn format_pci(domain: i32, bus: i32, device: i32) -> String {
+    format!("{domain:04x}:{bus:02x}:{device:02x}.0")
+}
+
 /// How often to log GPU memory: `AIE_GPU_MEM_LOG=<seconds>`; `None` when
 /// unset, 0 or not a number.
 pub fn memory_log_interval() -> Option<Duration> {
@@ -109,6 +136,12 @@ fn format_report(ordinal: usize, free: u64, total: u64, graphs: [u64; 3]) -> Str
 #[cfg(test)]
 mod tests {
     #[test]
+    fn pci_addresses_are_written_as_in_sysfs() {
+        assert_eq!(super::format_pci(0, 0xc1, 0), "0000:c1:00.0");
+        assert_eq!(super::format_pci(0x10000, 1, 31), "10000:01:1f.0");
+    }
+
+    #[test]
     #[cfg(not(feature = "cuda"))]
     fn there_are_no_gpus_without_cuda() {
         assert_eq!(super::device_count(), 0);
@@ -140,6 +173,9 @@ mod tests {
         for i in 0..super::device_count() {
             let (free, total) = super::mem_info(i).expect("device in range");
             assert!(0 < free && free <= total, "GPU {i}: {free} of {total}");
+            let pci = super::pci_address(i).expect("device in range");
+            let sysfs = std::path::Path::new("/sys/bus/pci/devices").join(&pci);
+            assert!(sysfs.exists(), "GPU {i}: no {}", sysfs.display());
         }
     }
 }

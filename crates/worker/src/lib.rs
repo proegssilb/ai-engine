@@ -193,6 +193,12 @@ pub fn machine() -> aie_plan::fit::Machine {
             free: d.free,
         })
         .collect();
+    aie_plan::fit::Machine { gpus, ram: ram() }
+}
+
+/// Host RAM from /proc/meminfo. Asks no GPU, unlike [`machine`], which opens
+/// a CUDA context on each.
+fn ram() -> aie_plan::fit::Capacity {
     let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let kib = |key: &str| {
         meminfo
@@ -203,13 +209,10 @@ pub fn machine() -> aie_plan::fit::Machine {
             .unwrap_or(0)
             * 1024
     };
-    aie_plan::fit::Machine {
-        gpus,
-        ram: aie_plan::fit::Capacity {
-            name: "RAM".into(),
-            total: kib("MemTotal:"),
-            free: kib("MemAvailable:"),
-        },
+    aie_plan::fit::Capacity {
+        name: "RAM".into(),
+        total: kib("MemTotal:"),
+        free: kib("MemAvailable:"),
     }
 }
 
@@ -815,7 +818,7 @@ fn dry_run_llama(cfg: &Config) -> Result<DryRun, String> {
         Placement::Planned { plan, .. } => plan.host_node,
         Placement::Auto { .. } => None,
     };
-    numa::choose(&topo, requested, &[], &[])?;
+    numa::choose(&topo, requested, None, |_| None)?;
     // Checked against what will be free once this model's loaded copies
     // are unloaded to apply it, not against now: they hold memory the new
     // placement will reuse (the daemon says how much, in `reclaim`).
@@ -872,21 +875,19 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
         Placement::Planned { plan, .. } => plan.host_node,
         Placement::Auto { .. } => None,
     };
-    numa::choose(&topo, requested, &[], &[])?;
+    numa::choose(&topo, requested, None, |_| None)?;
     let (plan, settings) = decide(cfg, &anatomy, machine())?;
 
     // Pin the host side to one socket before llama.cpp allocates or starts
-    // threads: next to the GPU holding the layers, unless chosen.
-    let gpu_nodes: Vec<u32> = aie_llama::devices()
-        .iter()
-        .filter(|d| d.is_gpu)
-        .map(|d| {
-            d.pci_bus_id
-                .as_deref()
-                .map_or(0, |p| numa::pci_node(root, p))
-        })
-        .collect();
-    let choice = numa::choose(&topo, plan.host_node, &gpu_nodes, &plan.layer_home)?;
+    // threads: next to the GPU the model uses most, unless chosen. With
+    // everything in RAM that's still GPU 0 where llama.cpp copies weights to
+    // it to read large prompts.
+    let gpu = numa::main_gpu(&plan).or(settings.op_offload.then_some(0));
+    let choice = numa::choose(&topo, plan.host_node, gpu, |gpu| {
+        let devices = aie_llama::devices();
+        let gpu = devices.iter().filter(|d| d.is_gpu).nth(gpu as usize)?;
+        numa::pci_node_opt(root, gpu.pci_bus_id.as_deref()?)
+    })?;
     let host = numa::apply(&topo, &choice)?;
     let mut context = cfg.context.clone();
     if context.threads <= 0 {
