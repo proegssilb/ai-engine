@@ -29,6 +29,7 @@ mod error;
 mod languages;
 mod mel;
 mod model;
+mod parakeet;
 mod phonon;
 mod timing;
 mod tokenizer;
