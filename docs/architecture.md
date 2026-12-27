@@ -180,7 +180,8 @@ Where the first implementation refined the design above:
   not under `AIE_HOME`: Unix socket paths max out at about 108 bytes.
 - **llama.cpp links statically, in dependency order**, through
   `rustc-link-lib` (link arguments don't reach dependent crates). The CUDA
-  runtime and cuBLAS stay dynamic.
+  runtime and cuBLAS stay dynamic, as do cuRAND and NVRTC, which candle's
+  CUDA bindings link.
 - **Machine view without CUDA in the daemon:** a short-lived `ai-engine probe`
   subprocess reports devices as JSON (cached a few seconds).
 - **Memory: estimate, then dry run.** The worker checks an intent with our
