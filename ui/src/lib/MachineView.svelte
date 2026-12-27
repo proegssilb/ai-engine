@@ -46,9 +46,10 @@
   const ours = (b: HwBox) => chipsOf(b).reduce((s, c) => s + c.bytes, 0)
   const isSel = (c: Chip) => !!selected && selected.model === c.model && selected.sub !== null && selected.sub === c.sub
   // header: used / capacity. Devices and disks: what the device reports (the same number
-  // their bar draws); RAM: our models' own memory. "~" marks an estimate.
+  // their bar draws); RAM: our models and everything else that can't be dropped, so
+  // not the disk cache. "~" marks an estimate.
   const used = (b: HwBox) => projected[b.key] ?? (b.kind === 'gpu' ? (b.deviceUsed ?? 0) : Math.max(b.deviceUsed ?? 0, ours(b)))
-  const headText = (b: HwBox) => (b.estimated ? '~' : '') + pair(b.kind === 'ram' ? ours(b) : used(b), b.total)
+  const headText = (b: HwBox) => (b.estimated ? '~' : '') + pair(b.kind === 'ram' ? ours(b) + (memBox(b.node)?.segments.other.latest ?? 0) : used(b), b.total)
   // linear usage bar: our pieces in model colours, then whatever else the device reports used
   function segs(b: HwBox) {
     const T = Math.max(b.total, 1)

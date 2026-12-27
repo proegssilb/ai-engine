@@ -379,6 +379,7 @@ fn memory_rows(
     // recurrent state of every sequence that can be alive, and the snapshots
     // of it in host memory (none for most models)
     let recurrent = a.recurrent_pool_bytes(n_seqs);
+    let snapshots = a.recurrent_snapshot_bytes(n_seqs);
     a.places()
         .into_iter()
         .map(|place| {
@@ -392,6 +393,9 @@ fn memory_rows(
                     if kv.contains_key(&place) { scratch } else { 0 },
                 ),
             };
+            // a GPU's scratch is an estimate; the host's disk read buffers
+            // are a passing upper bound and the expert cache a budget
+            let soft = compute + if place == Place::Cpu { snapshots } else { 0 };
             aie_llama::fit::Measured {
                 name,
                 kind: kind.into(),
@@ -404,6 +408,7 @@ fn memory_rows(
                 context_estimated: false,
                 // temporaries come and go: never a measurement on a GPU
                 compute_estimated: matches!(place, Place::Cuda(_)),
+                soft,
             }
         })
         .collect()
@@ -454,12 +459,31 @@ fn add_vision(rows: &mut [aie_llama::fit::Measured], gpu: Option<usize>, host: u
         let name = format!("CUDA{n}");
         rows.iter().position(|r| r.name == name)
     });
+    // all of it soft: a model is never refused for pictures
     if let Some(d) = device {
         rows[d].compute += scratch;
+        rows[d].soft += scratch;
     }
     if let Some(row) = rows.iter_mut().find(|r| r.kind == "host") {
-        row.compute += host + if device.is_none() { scratch } else { 0 };
+        let bytes = host + if device.is_none() { scratch } else { 0 };
+        row.compute += bytes;
+        row.soft += bytes;
     }
+}
+
+/// An embedding model's pool is made for each request, at the size of its
+/// tokens: none of its context is certain to be needed.
+fn soften_embedder(rows: &mut [aie_llama::fit::Measured]) {
+    for r in rows {
+        r.soft = r.context + r.compute;
+    }
+}
+
+/// Whether the owned decode path can run here: as [`aie_candle`] requires,
+/// every layer and the output (`out_norm`, the last norm) on one GPU.
+fn one_gpu_decodes(placement: &aie_candle::Placement, n_layer: usize, out_norm: &str) -> bool {
+    let out = placement.of(out_norm);
+    matches!(out, Place::Cuda(_)) && (0..n_layer).all(|il| placement.home(il) == out)
 }
 
 /// The GPU that will encode pictures: that of the first layer on one, in
@@ -605,9 +629,16 @@ fn load_vision(
     }
 }
 
-/// Plan and memory for a placement, without loading the weights.
-pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
-    let p = prepare(cfg)?;
+/// The memory a load will take, row by row, worked out from the files'
+/// headers: what both the dry run and the check before a load use. Pictures
+/// aren't in it.
+struct Predicted {
+    rows: Vec<aie_llama::fit::Measured>,
+    batched: bool,
+    embeds: bool,
+}
+
+fn predicted_rows(cfg: &Config, p: &Prepared) -> Result<Predicted, String> {
     let predicted = aie_candle::predict(&p.model_cfg, &p.shards, &p.placement);
     // the same choice as `load_candle` makes, from the model code the load
     // would pick (no options force one)
@@ -630,14 +661,165 @@ pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
         vocab_size(&p.shards),
         chunk,
     );
-    let mut measured = memory_rows(
+    let mut rows = memory_rows(
         &predicted,
         kv,
         state_seqs(&context, batched),
         scratch,
-        host_scratch(&p, &predicted, context.n_ctx.into(), chunk),
+        host_scratch(p, &predicted, context.n_ctx.into(), chunk),
         aie_candle::gpu::mem_info,
     );
+    if embeds {
+        soften_embedder(&mut rows);
+    }
+    // the owned decode path's graphs fill with use
+    let out_norm = match header.tensor("output_hc_norm.weight") {
+        Some(_) => "output_hc_norm.weight",
+        None => "output_norm.weight",
+    };
+    let shared = !embeds && one_gpu_decodes(&p.placement, p.model_cfg.n_layer, out_norm);
+    if shared {
+        for r in rows.iter_mut().filter(|r| r.kind == "device") {
+            let graphs = aie_candle::owned_graph_memory();
+            r.compute += graphs;
+            r.soft += graphs;
+        }
+    }
+    Ok(Predicted {
+        rows,
+        batched,
+        embeds,
+    })
+}
+
+/// What a candle load needs on one device, and whether it can be allowed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceNeed {
+    /// `CUDA0`, or `RAM`.
+    pub name: String,
+    pub weights: u64,
+    /// The KV cache and state, for all of `max_batch` or `kv_tokens`.
+    pub kv_cache: u64,
+    /// What may be needed on top ([`aie_llama::fit::Measured::soft`]). It
+    /// never refuses a load.
+    pub estimated: u64,
+    /// `None` where it isn't known. On a GPU this process's CUDA context is
+    /// open already, so it is not in `free` and is not counted in the need.
+    pub free: Option<u64>,
+    pub verdict: aie_plan::fit::Verdict,
+}
+
+impl DeviceNeed {
+    pub fn firm(&self) -> u64 {
+        self.weights + self.kv_cache
+    }
+
+    /// How much is missing, when it is refused.
+    pub fn shortfall(&self) -> u64 {
+        self.free.map_or(0, |f| self.firm().saturating_sub(f))
+    }
+
+    fn device(&self) -> String {
+        match self.name.strip_prefix("CUDA") {
+            Some(n) => format!("GPU {n}"),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// What the candle load that `cfg` describes needs per device, against what
+/// is free now, from the files' headers alone: nothing is loaded. An error is
+/// a placement candle can't run, not one that doesn't fit. Opens a CUDA
+/// context on the GPUs it uses, so call it in a worker, not in the daemon.
+pub fn candle_fit(cfg: &Config) -> Result<Vec<DeviceNeed>, String> {
+    let p = predicted_rows(cfg, &prepare(cfg)?)?;
+    Ok(needs(&p.rows, crate::ram(), &cfg.reclaim))
+}
+
+/// See [`DeviceNeed`]. An unbatched chat model's KV cache is firm though its
+/// pool is only made at the first request: it will be needed
+/// ([`aie_plan::fit::verdict`]).
+fn needs(
+    rows: &[aie_llama::fit::Measured],
+    ram: aie_plan::fit::Capacity,
+    reclaim: &BTreeMap<String, u64>,
+) -> Vec<DeviceNeed> {
+    rows.iter()
+        .map(|r| {
+            let host = r.kind == "host";
+            let (name, total, free) = match host {
+                true => ("RAM", ram.total, ram.free),
+                false => (r.name.as_str(), r.total, r.free),
+            };
+            let free = (total > 0).then(|| {
+                let back = reclaim.get(name).copied().unwrap_or(0);
+                free.saturating_add(back).min(total.max(free))
+            });
+            let firm = r.need().saturating_sub(r.soft);
+            DeviceNeed {
+                name: name.to_string(),
+                weights: r.model,
+                kv_cache: firm.saturating_sub(r.model),
+                estimated: r.soft,
+                free,
+                verdict: aie_plan::fit::verdict(firm, r.soft, free),
+            }
+        })
+        .collect()
+}
+
+/// Refuse a load that can't fit, before anything is allocated; else the
+/// warnings about what may not fit later.
+fn check_memory(needs: &[DeviceNeed]) -> Result<Vec<String>, String> {
+    use aie_plan::fit::Verdict;
+    let mib = |b: u64| b.div_ceil(1 << 20);
+    let mut refused = Vec::new();
+    let mut warnings = Vec::new();
+    for n in needs {
+        let device = n.device();
+        let free = n.free.unwrap_or(0) >> 20;
+        match n.verdict {
+            Verdict::Fits => {}
+            Verdict::Tight => {
+                let what = match n.name.as_str() {
+                    "RAM" => "may run out of memory later",
+                    _ => "may run out of GPU memory while serving requests",
+                };
+                warnings.push(format!(
+                    "{what}: {device} needs {} MiB and up to {} MiB more, and has {free} MiB free",
+                    mib(n.firm()),
+                    mib(n.estimated)
+                ));
+            }
+            Verdict::Refused => {
+                refused.push(format!(
+                    "{device} needs {} MiB (weights {} MiB, KV cache {} MiB) and has {free} MiB free",
+                    mib(n.firm()),
+                    mib(n.weights),
+                    mib(n.kv_cache)
+                ));
+            }
+        }
+    }
+    if !refused.is_empty() {
+        return Err(format!(
+            "{}: {}. Use a smaller context (n_ctx), fewer kv_tokens or a \
+             smaller max_batch, or move layers to another device",
+            aie_plan::fit::DOESNT_FIT,
+            refused.join("; ")
+        ));
+    }
+    Ok(warnings)
+}
+
+/// Plan and memory for a placement, without loading the weights.
+pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
+    let p = prepare(cfg)?;
+    let Predicted {
+        rows: mut measured,
+        batched,
+        embeds,
+    } = predicted_rows(cfg, &p)?;
     // Counted only where it fits, in host memory and on the GPU, after the
     // model's own need: a model that fits without pictures must not be refused
     // for them (it then loads without).
@@ -678,8 +860,15 @@ pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
 
 /// Load the model with candle. Blocking; run before serving.
 pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
+    load_candle_into(cfg, crate::ram())
+}
+
+/// [`load_candle`] on a host with this much memory.
+fn load_candle_into(cfg: &Config, ram: aie_plan::fit::Capacity) -> Result<Loaded, String> {
     let p = prepare(cfg)?;
-    for w in &p.warnings {
+    let predicted = predicted_rows(cfg, &p)?;
+    let tight = check_memory(&needs(&predicted.rows, ram, &cfg.reclaim))?;
+    for w in p.warnings.iter().chain(&tight) {
         eprintln!("warning: {w}");
     }
     // Pin before the engine loads or starts its pool: first touch then puts
@@ -777,6 +966,9 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
         disk_scratch,
         aie_candle::gpu::mem_info,
     );
+    if embeds {
+        soften_embedder(&mut rows);
+    }
     // these make their KV pool when a request needs it, not at load
     if embeds || !batched {
         for r in &mut rows {
@@ -785,6 +977,7 @@ pub(crate) fn load_candle(cfg: &Config) -> Result<Loaded, String> {
     }
     let chat = ChatMeta::read(header);
     let mut warnings = p.warnings.clone();
+    warnings.extend(tight);
     let (images, vision_bytes) = if embeds {
         let why = "embedding models don't take pictures";
         (crate::images::Images::unavailable(why), 0)
@@ -1156,6 +1349,151 @@ mod tests {
         assert_eq!(state_seqs(&ctx, false), 1);
         let rows = memory_rows(&a, 16, 1, 0, 0, |_| None);
         assert_eq!((rows[0].context, rows[1].context), (4000, 128 + 1000));
+    }
+
+    #[test]
+    fn only_the_firm_need_refuses_a_load() {
+        const M: u64 = 1 << 20;
+        let ram = |free| aie_plan::fit::Capacity {
+            name: "RAM".into(),
+            total: 1000 * M,
+            free,
+        };
+        let mut a = aie_candle::Allocated::default();
+        a.add_weights(Place::Cpu, 100 * M);
+        a.add_weights(Place::Cuda(0), 400 * M);
+        a.add_weights(Place::Cuda(1), 500 * M);
+        let gpus = |free: [u64; 2]| {
+            memory_rows(&a, 16, 1, 200 * M, 0, move |n| {
+                Some((free[n] * M, 1000 * M))
+            })
+        };
+        // no layer has a KV cache here, so no scratch either: give them some
+        let with_scratch = |free| {
+            let mut rows = gpus(free);
+            for r in rows.iter_mut().filter(|r| r.kind == "device") {
+                r.compute = 200 * M;
+                r.soft = r.compute;
+            }
+            rows
+        };
+        let none = BTreeMap::new();
+        let check = |rows: &[_], free, reclaim| check_memory(&needs(rows, ram(free), reclaim));
+        assert_eq!(
+            check(&with_scratch([600, 700]), 100 * M, &none),
+            Ok(Vec::new())
+        );
+        // the estimate doesn't fit: a warning, one per GPU
+        let w = check(&with_scratch([400, 500]), 100 * M, &none).unwrap();
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(
+            w[0].starts_with("may run out of GPU memory while serving requests: GPU 0"),
+            "{w:?}"
+        );
+        // the weights don't fit: refused, naming every device that is short
+        let e = check(&with_scratch([399, 499]), 99 * M, &none).unwrap_err();
+        for part in [
+            "GPU 0 needs 400 MiB (weights 400 MiB, KV cache 0 MiB) and has 399 MiB free",
+            "GPU 1 needs 500 MiB",
+            "RAM needs 100 MiB (weights 100 MiB",
+            "kv_tokens",
+            "max_batch",
+        ] {
+            assert!(e.contains(part), "{part}: {e}");
+        }
+        // what is reclaimed counts as free
+        let reclaim = [
+            ("CUDA0".to_string(), M),
+            ("CUDA1".into(), M),
+            ("RAM".into(), M),
+        ]
+        .into();
+        assert!(check(&with_scratch([399, 499]), 99 * M, &reclaim).is_ok());
+        // unknown totals never refuse
+        let rows = memory_rows(&a, 16, 1, 0, 0, |_| None);
+        let unknown = aie_plan::fit::Capacity {
+            name: "RAM".into(),
+            total: 0,
+            free: 0,
+        };
+        assert_eq!(check_memory(&needs(&rows, unknown, &none)), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn what_may_never_be_needed_in_ram_only_warns() {
+        let mut a = aie_candle::Allocated::default();
+        a.add_weights(Place::Cpu, 100 << 20);
+        a.recurrent_per_seq.insert(Place::Cpu, 1 << 20);
+        // the host row's buffers: disk reads and the expert cache
+        let mut rows = memory_rows(&a, 16, 1, 0, 60 << 20, |_| None);
+        // and pictures
+        add_vision(&mut rows, None, 30 << 20, 10 << 20);
+        let snapshots = a.recurrent_snapshot_bytes(1);
+        assert!(snapshots > 0);
+        assert_eq!(rows[0].soft, snapshots + (100 << 20));
+        // the live state stays firm
+        assert_eq!(rows[0].need() - rows[0].soft, 101 << 20);
+        let ram = |free: u64| aie_plan::fit::Capacity {
+            name: "RAM".into(),
+            total: 1 << 30,
+            free: free << 20,
+        };
+        let check = |free| check_memory(&needs(&rows, ram(free), &BTreeMap::new()));
+        assert_eq!(check(500), Ok(Vec::new()));
+        assert!(check(101).unwrap()[0].contains("may run out of memory later"));
+        assert!(check(100).is_err());
+    }
+
+    #[test]
+    fn an_embedding_context_only_warns_and_an_unbatched_one_refuses() {
+        let mut a = aie_candle::Allocated::default();
+        a.add_weights(Place::Cuda(0), 100);
+        a.kv_per_token.insert(Place::Cuda(0), 8);
+        let rows = |free| memory_rows(&a, 16, 1, 7, 0, move |_| Some((free, 1000)));
+        let ram = aie_plan::fit::Capacity {
+            name: "RAM".into(),
+            total: 0,
+            free: 0,
+        };
+        let check = |rows: &[_]| check_memory(&needs(rows, ram.clone(), &BTreeMap::new()));
+        // room for the weights, not the pool: a chat model needs the pool
+        assert!(check(&rows(150)).is_err());
+        let mut embedder = rows(150);
+        soften_embedder(&mut embedder);
+        assert_eq!(check(&embedder).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn decode_graphs_need_every_layer_and_the_output_on_one_gpu() {
+        let out = "output_norm.weight";
+        // embeddings are always in RAM
+        let mut p = aie_candle::Placement::single(Place::Cuda(0));
+        p.by_tensor.insert("token_embd.weight".into(), Place::Cpu);
+        assert!(one_gpu_decodes(&p, 2, out));
+        p.layer_home = vec![Place::Cuda(0), Place::Cuda(1)];
+        assert!(!one_gpu_decodes(&p, 2, out));
+        p.layer_home = vec![Place::Cuda(0); 2];
+        p.by_tensor.insert(out.into(), Place::Cpu);
+        assert!(!one_gpu_decodes(&p, 2, out));
+    }
+
+    /// Before anything is allocated: the check comes before the engine's load.
+    #[test]
+    fn a_load_too_big_for_the_memory_is_refused() {
+        let goldens = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/goldens");
+        let ram = aie_plan::fit::Capacity {
+            name: "RAM".into(),
+            total: 1 << 30,
+            free: 1,
+        };
+        let refused = load_candle_into(&tiny_config(goldens.join("tiny-qwen3.gguf")), ram);
+        let Err(e) = refused else {
+            panic!("it loaded");
+        };
+        assert!(
+            e.starts_with("this placement doesn't fit: RAM needs"),
+            "{e}"
+        );
     }
 
     #[test]

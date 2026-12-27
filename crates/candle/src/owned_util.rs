@@ -76,6 +76,8 @@ pub(crate) static GRAPHS_EVICTED: AtomicU64 = AtomicU64::new(0);
 /// tokens of a generation), so few are needed. Measured on Qwen4 on a V100:
 /// roughly 30 MiB per graph, so 8 graphs hold about 240 MiB.
 pub(crate) const DEFAULT_MAX_GRAPHS: usize = 8;
+/// What one graph holds, by that measurement.
+pub(crate) const GRAPH_BYTES: u64 = 30 << 20;
 
 /// How many graphs to keep: `asked` (`AIE_OWNED_MAX_GRAPHS`, at least 1) or
 /// [`DEFAULT_MAX_GRAPHS`], and no more than there can be (`possible`).

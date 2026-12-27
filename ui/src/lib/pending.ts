@@ -287,3 +287,25 @@ export function localPlan(labels: PlanLabel[], st: EditState): Record<string, Re
   }
   return out
 }
+
+/**
+ * A model's KV cache and scratch per tier, from the check: what it needs on a
+ * device beyond the weights planned there and the CUDA context (`runtime`,
+ * which the boxes already show as measured).
+ */
+export function extraFromCheck(
+  devices: { name: string; by_model: Record<string, number>; runtime?: Record<string, number> }[],
+  planned: Record<string, Record<string, number>>,
+  model: string,
+): Record<string, number> {
+  const extra: Record<string, number> = {}
+  for (const d of devices) {
+    const by = d.by_model[model]
+    if (!by) continue
+    const tier = d.name === 'RAM' ? 'ram' : `gpu${d.name.replace(/^CUDA/, '')}`
+    const weights = Object.values(planned).reduce((s, t) => s + (t[tier] ?? 0), 0)
+    const more = by - weights - (d.runtime?.[model] ?? 0)
+    if (more > 0) extra[tier] = more
+  }
+  return extra
+}

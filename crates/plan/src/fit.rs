@@ -31,7 +31,8 @@ pub struct Machine {
 /// Memory llama.cpp needs besides weights, KV cache and expert cache.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Overheads {
-    /// CUDA context on each GPU the worker uses. Not yet measured on the V100s.
+    /// CUDA context on each GPU the worker uses (280 MiB measured on a V100,
+    /// plus a little margin).
     pub cuda_context: u64,
     /// Compute (scratch) buffer per GPU in use. Measured 80-360 MiB for a
     /// 512-token batch on Qwen3-30B-A3B.
@@ -48,12 +49,38 @@ pub struct Overheads {
 impl Default for Overheads {
     fn default() -> Self {
         Overheads {
-            cuda_context: 400 * MIB,
+            cuda_context: 300 * MIB,
             gpu_compute: 512 * MIB,
             op_offload: 192 * MIB,
             cpu_compute: 256 * MIB,
             kv_elem_bytes: 2,
         }
+    }
+}
+
+/// Starts every message that refuses a load for lack of memory.
+pub const DOESNT_FIT: &str = "this placement doesn't fit";
+
+/// Whether a load can be allowed on a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Fits,
+    /// The firm need fits, but not with the estimated part on top: allowed,
+    /// with a warning.
+    Tight,
+    Refused,
+}
+
+/// Only the `firm` need (weights, KV cache and state, and the CUDA context
+/// where `free` doesn't already lack it) can refuse a load: `estimated`
+/// figures (candle's scratch overstates it, and a cache fills only with use)
+/// would refuse models that run. `free` is `None` where it isn't known, which
+/// never refuses.
+pub fn verdict(firm: u64, estimated: u64, free: Option<u64>) -> Verdict {
+    match free {
+        Some(free) if firm > free => Verdict::Refused,
+        Some(free) if firm.saturating_add(estimated) > free => Verdict::Tight,
+        _ => Verdict::Fits,
     }
 }
 
@@ -256,4 +283,17 @@ pub fn expert_cache_active(a: &Anatomy, plan: &Plan) -> bool {
         parts.peek().is_some()
             && parts.all(|p| !matches!(plan.tensors.get(&p.name), Some(Tier::Gpu(_))))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_firm_need_refuses() {
+        assert_eq!(verdict(10, 5, Some(15)), Verdict::Fits);
+        assert_eq!(verdict(10, 6, Some(15)), Verdict::Tight);
+        assert_eq!(verdict(16, 0, Some(15)), Verdict::Refused);
+        assert_eq!(verdict(u64::MAX, u64::MAX, None), Verdict::Fits);
+    }
 }

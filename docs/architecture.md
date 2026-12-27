@@ -153,8 +153,8 @@ Decided (2026-11-15):
 
 - **One worker process per model** (D3). Loading spawns, unloading exits, so
   memory comes back cleanly and a crash takes down one model. Each process pays
-  for a CUDA context on every GPU it uses (typically a few hundred MiB; not yet
-  measured on the V100s), which the memory estimator includes.
+  for a CUDA context on every GPU it uses (280 MiB measured on a V100), which the
+  memory estimator and the checks include.
 
 Consequence to live with, not a choice: **llama.cpp stays pinned.** The Rust
 buffer depends on an internal header (`ggml-backend-impl.h`), so every upgrade
@@ -225,7 +225,36 @@ it allocated (`crates/daemon/src/usage.rs`).
 - Where nothing can be measured, the figure is the rows' sum (plus a CUDA
   context per GPU) and is marked `estimated`.
 
-The placement check before a load still uses the estimate and dry run above.
+### Refusing what won't fit
+
+A load is refused only on its firm need: weights, KV cache and live state,
+and the CUDA context where the free figure doesn't already lack it. What may
+never be needed (`soft` in each memory row) only warns, so a model that runs
+today isn't refused for a figure it never reaches:
+
+- on a GPU: candle's scratch estimate, the vision scratch and the owned decode
+  path's graphs;
+- in RAM: the hot-expert cache (a budget that fills with use), the buffers
+  that read experts from disk (an upper bound, and passing), snapshots of
+  recurrent state, and the vision tower;
+- an embedding model's whole context: its pool is sized to each request.
+
+An unbatched chat model's pool, made at its first request, counts as firm, as
+does a speech model's working memory. Unknown free memory never refuses.
+
+- A candle worker checks the dry run's rows before it allocates anything,
+  against what the driver says is free (with its context already open) and
+  `MemAvailable`.
+- The placement check (`/api/aie/placement/check` and `apply`) uses NVML's
+  free figures, adds a CUDA context per model and GPU (listed in each
+  device's `runtime`), and counts what unloading frees as the loaded copies
+  are measured to hold. It answers `problems` and `warnings`.
+- llama.cpp loads are checked by the estimate and its dry run, as above.
+- Loads run one at a time, so each sees what the one before took. Memory
+  taken only later (scratch, the expert cache, a KV pool made at the first
+  request) still looks free to the next load.
+- The daemon reads the GPUs' PCI bus ids, which takes a probe with a context
+  on every GPU, under the load lock, never beside a load.
 
 ## When a step or a worker fails
 
