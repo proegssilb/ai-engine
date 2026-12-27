@@ -17,8 +17,10 @@ pub struct Want {
     /// the fit check to say.
     pub ram_free: u64,
     pub n_ctx: u64,
-    /// The batch size wanted.
-    pub max_batch: u32,
+    /// Token positions of KV cache the user asked for, shared by the
+    /// requests of a batch. `None`: no one asked, and the layout may shrink
+    /// the pool ([`pool_sizes`]).
+    pub kv_tokens: Option<u64>,
 }
 
 /// A layout that fits.
@@ -27,13 +29,25 @@ pub struct Choice {
     /// Backend [`Backend::Candle`], ready for [`crate::plan()`] and
     /// [`crate::candle::compile`] as it is.
     pub intent: Intent,
-    /// The batch size it was checked with: the wanted one, or 1.
-    pub max_batch: u32,
+    /// The KV pool it was checked with, in token positions.
+    pub kv_tokens: u64,
+}
+
+/// The KV pool sizes to try for a context of `n_ctx` tokens, the biggest
+/// first: `fixed` alone if the user asked for one, else room for 4, 2 and 1
+/// whole contexts (4 is the default batch size). The batch size stays as it
+/// is: requests share the pool, and wait for room when it is full. A request
+/// never needs more than one context, so the smallest pool serves any.
+pub fn pool_sizes(n_ctx: u64, fixed: Option<u64>) -> Vec<u64> {
+    match fixed {
+        Some(t) => vec![t],
+        None => [4, 2, 1].map(|k| n_ctx.saturating_mul(k)).to_vec(),
+    }
 }
 
 /// The first layout `fits` accepts for `a`, or `None` if it accepts none (or
-/// the model has no layers). `fits(intent, max_batch)` says whether the
-/// intent fits the machine when serving that many sequences at once.
+/// the model has no layers). `fits(intent, kv_tokens)` says whether the
+/// intent fits the machine with a KV pool of that many token positions.
 ///
 /// In order:
 /// 1. everything on the GPU with the most free memory;
@@ -43,12 +57,11 @@ pub struct Choice {
 /// 4. the last layers, as many as fit, on GPUs and the rest in RAM;
 /// 5. everything in RAM.
 ///
-/// Each step is tried at the wanted batch size before batch size 1, except
-/// that 1 and 2 go together: both batch sizes are tried with the whole model
-/// on GPUs before any of it moves to RAM, because a model in GPU memory
-/// serving one request at a time is far faster than one that is partly in
-/// RAM serving several. From step 3 on, part of the model is in RAM either
-/// way, so keeping the batch size comes first.
+/// Each step is tried at every pool size of [`pool_sizes`], biggest first,
+/// before the next step: a smaller pool before another GPU, and before any
+/// of the model moves to RAM, because a model in GPU memory serving one
+/// request at a time is far faster than one that is partly in RAM serving
+/// several.
 ///
 /// Step 4 uses the last layers, not the first, because a plan orders layers
 /// RAM first and then GPUs, and the output head goes with the last layer:
@@ -60,13 +73,13 @@ pub struct Choice {
 /// costs. Layer counts are found by binary search, which assumes that a
 /// layout with more on the GPUs never fits where one with less does not;
 /// `fits` has accepted whatever is returned. It is called at most
-/// `6 + 8 * (2 + log2(layers))` times.
+/// `9 + 12 * (2 + log2(layers))` times.
 ///
 /// Disk is never chosen: it has to be asked for.
 pub fn candle_layout(
     a: &Anatomy,
     want: &Want,
-    fits: impl Fn(&Intent, u32) -> bool,
+    fits: impl Fn(&Intent, u64) -> bool,
 ) -> Option<Choice> {
     let n = a.layers as usize;
     if n == 0 {
@@ -90,34 +103,27 @@ pub fn candle_layout(
         sets.push(all.clone());
     }
     sets.extend(best.map(|g| vec![g]));
-    let wanted = want.max_batch.max(1);
-    let mut batches = vec![wanted];
-    if wanted > 1 {
-        batches.push(1);
-    }
-    let attempt = |intent: Intent, max_batch: u32| {
-        fits(&intent, max_batch).then_some(Choice { intent, max_batch })
+    let pools = pool_sizes(want.n_ctx, want.kv_tokens);
+    let attempt = |intent: Intent, kv_tokens: u64| {
+        fits(&intent, kv_tokens).then_some(Choice { intent, kv_tokens })
     };
 
     // 1 and 2: the whole model on GPUs
-    for &batch in &batches {
-        if let Some(g) = best
-            && let Some(c) = attempt(model.intent(&[g], n, None), batch)
-        {
-            return Some(c);
-        }
-        if all.len() > 1
-            && let Some(c) = attempt(model.intent(&all, n, None), batch)
-        {
-            return Some(c);
+    let split = (all.len() > 1).then_some(all.as_slice());
+    let one = best.as_ref().map(std::slice::from_ref);
+    for set in one.into_iter().chain(split) {
+        for &pool in &pools {
+            if let Some(c) = attempt(model.intent(set, n, None), pool) {
+                return Some(c);
+            }
         }
     }
     // 3: experts partly in RAM. All of them on the GPUs was step 1 or 2.
     let e = model.expert_layers.len();
     if e > 0 {
-        for &batch in &batches {
+        for &pool in &pools {
             for set in &sets {
-                let found = largest(0, e - 1, |k| attempt(model.intent(set, n, Some(k)), batch));
+                let found = largest(0, e - 1, |k| attempt(model.intent(set, n, Some(k)), pool));
                 if found.is_some() {
                     return found;
                 }
@@ -125,18 +131,18 @@ pub fn candle_layout(
         }
     }
     // 4: some layers in RAM
-    for &batch in &batches {
+    for &pool in &pools {
         for set in &sets {
-            let found = largest(1, n - 1, |m| attempt(model.intent(set, m, None), batch));
+            let found = largest(1, n - 1, |m| attempt(model.intent(set, m, None), pool));
             if found.is_some() {
                 return found;
             }
         }
     }
     // 5
-    batches
+    pools
         .iter()
-        .find_map(|&batch| attempt(model.intent(&[], 0, None), batch))
+        .find_map(|&pool| attempt(model.intent(&[], 0, None), pool))
 }
 
 /// What `at` gives for the largest number in `lo..=hi` it gives anything
@@ -286,9 +292,9 @@ mod tests {
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
     const CTX: u64 = 4096;
-    /// Fixed cost of using a GPU, and per sequence of a batch.
+    /// Fixed costs of using a GPU.
     const CONTEXT: u64 = 500 * MIB;
-    const PER_SEQUENCE: u64 = 100 * MIB;
+    const SCRATCH: u64 = 100 * MIB;
 
     fn model(name: &str) -> Anatomy {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -311,26 +317,26 @@ mod tests {
         (p, m)
     }
 
-    /// Bytes each device needs: weights, KV cache per sequence, and on a GPU
-    /// in use the fixed costs.
-    fn need(a: &Anatomy, i: &Intent, batch: u32, gpus: usize) -> BTreeMap<Tier, u64> {
+    /// Bytes each device needs: weights, the KV pool, and on a GPU in use
+    /// the fixed costs.
+    fn need(a: &Anatomy, i: &Intent, pool: u64, gpus: usize) -> BTreeMap<Tier, u64> {
         let (p, _) = planned(a, i, gpus);
         let mut need = p.bytes_by_tier(a);
         assert!(!need.contains_key(&Tier::Disk) || need[&Tier::Disk] < MIB);
         need.remove(&Tier::Disk);
         for (l, &home) in p.layer_home.iter().enumerate() {
-            *need.entry(home).or_insert(0) += a.kv_bytes(l as u32, p.n_ctx, 2) * u64::from(batch);
+            *need.entry(home).or_insert(0) += a.kv_bytes(l as u32, pool, 2);
         }
         for (t, b) in &mut need {
             if matches!(t, Tier::Gpu(_)) {
-                *b += CONTEXT + PER_SEQUENCE * u64::from(batch);
+                *b += CONTEXT + SCRATCH;
             }
         }
         need
     }
 
-    fn fake(a: &Anatomy, w: &Want, i: &Intent, batch: u32) -> bool {
-        need(a, i, batch, w.gpu_free.len())
+    fn fake(a: &Anatomy, w: &Want, i: &Intent, pool: u64) -> bool {
+        need(a, i, pool, w.gpu_free.len())
             .into_iter()
             .all(|(t, b)| match t {
                 Tier::Gpu(g) => b <= w.gpu_free[g as usize],
@@ -338,25 +344,26 @@ mod tests {
             })
     }
 
-    fn want(gpu_free: &[u64], ram_free: u64, max_batch: u32) -> Want {
+    /// `contexts`: `None` for no explicit pool, else one of that many.
+    fn want(gpu_free: &[u64], ram_free: u64, contexts: Option<u64>) -> Want {
         Want {
             gpu_free: gpu_free.to_vec(),
             ram_free,
             n_ctx: CTX,
-            max_batch,
+            kv_tokens: contexts.map(|k| k * CTX),
         }
     }
 
     fn layout(a: &Anatomy, w: &Want) -> Option<Choice> {
         let calls = Cell::new(0u32);
-        let c = candle_layout(a, w, |i, b| {
+        let c = candle_layout(a, w, |i, pool| {
             calls.set(calls.get() + 1);
-            fake(a, w, i, b)
+            fake(a, w, i, pool)
         });
-        let bound = 6 + 8 * (2 + a.layers.ilog2());
+        let bound = 9 + 12 * (2 + a.layers.ilog2());
         assert!(calls.get() <= bound, "{} calls", calls.get());
         if let Some(c) = &c {
-            assert!(fake(a, w, &c.intent, c.max_batch));
+            assert!(fake(a, w, &c.intent, c.kv_tokens));
             assert_eq!(c.intent.backend, Backend::Candle);
             assert_eq!(c.intent.n_ctx, CTX);
             // the output head is with the last layer
@@ -387,12 +394,12 @@ mod tests {
     #[test]
     fn everything_on_the_gpu_with_the_most_free() {
         for a in [moe(), dense()] {
-            let w = want(&[30 * GIB, 31 * GIB], 40 * GIB, 4);
+            let w = want(&[30 * GIB, 31 * GIB], 40 * GIB, None);
             let c = layout(&a, &w).unwrap();
-            assert_eq!((step(&a, &c, 2), c.max_batch), (1, 4));
+            assert_eq!((step(&a, &c, 2), c.kv_tokens), (1, 4 * CTX));
             assert_eq!(c.intent.output, Some(Tier::Gpu(1)));
             // equals: the first
-            let c = layout(&a, &want(&[30 * GIB, 30 * GIB], GIB, 4)).unwrap();
+            let c = layout(&a, &want(&[30 * GIB, 30 * GIB], GIB, None)).unwrap();
             assert_eq!(c.intent.output, Some(Tier::Gpu(0)));
         }
     }
@@ -400,7 +407,7 @@ mod tests {
     #[test]
     fn split_over_unequal_gpus_in_proportion() {
         let a = moe();
-        let w = want(&[16 * GIB, 8 * GIB], 40 * GIB, 1);
+        let w = want(&[16 * GIB, 8 * GIB], 40 * GIB, Some(1));
         let c = layout(&a, &w).unwrap();
         assert_eq!(step(&a, &c, 2), 2);
         let (p, _) = planned(&a, &c.intent, 2);
@@ -409,22 +416,50 @@ mod tests {
     }
 
     #[test]
-    fn a_smaller_batch_before_any_of_the_model_leaves_the_gpu() {
+    fn a_smaller_pool_before_another_gpu_or_ram() {
         let a = dense();
-        let all_gpu = want(&[64 * GIB], GIB, 1);
-        let one = layout(&a, &all_gpu).unwrap().intent;
-        let free = need(&a, &one, 1, 1)[&Tier::Gpu(0)];
-        let c = layout(&a, &want(&[free], 40 * GIB, 8)).unwrap();
-        assert_eq!((step(&a, &c, 1), c.max_batch), (1, 1));
+        let one = layout(&a, &want(&[64 * GIB], GIB, Some(1))).unwrap().intent;
+        let need = |contexts: u64| need(&a, &one, contexts * CTX, 1)[&Tier::Gpu(0)];
+        for (free, contexts) in [(need(4), 4), (need(4) - 1, 2), (need(2) - 1, 1)] {
+            // a second GPU that could take half of it is left alone
+            for gpus in [vec![free], vec![free, free / 2]] {
+                let w = want(&gpus, 40 * GIB, None);
+                let c = layout(&a, &w).unwrap();
+                assert_eq!(
+                    (step(&a, &c, gpus.len()), c.kv_tokens),
+                    (1, contexts * CTX),
+                    "{gpus:?}"
+                );
+            }
+        }
+        // not even one context: some of it goes to RAM
+        let w = want(&[need(1) - 1], 40 * GIB, None);
+        assert_eq!(step(&a, &layout(&a, &w).unwrap(), 1), 4);
+    }
+
+    #[test]
+    fn an_explicit_pool_is_never_shrunk() {
+        let a = dense();
+        let one = layout(&a, &want(&[64 * GIB], GIB, Some(1))).unwrap().intent;
+        let free = need(&a, &one, CTX, 1)[&Tier::Gpu(0)];
+        let w = want(&[free], 40 * GIB, Some(4));
+        let c = layout(&a, &w).unwrap();
+        assert_eq!((step(&a, &c, 1), c.kv_tokens), (4, 4 * CTX));
+        assert_eq!(pool_sizes(100, Some(123)), [123]);
+        assert_eq!(pool_sizes(100, None), [400, 200, 100]);
     }
 
     #[test]
     fn experts_partly_in_ram_as_many_on_the_gpus_as_fit() {
         let a = moe();
         for gpus in [vec![12 * GIB], vec![8 * GIB, 5 * GIB], vec![4 * GIB; 3]] {
-            let w = want(&gpus, 40 * GIB, 2);
+            let w = want(&gpus, 40 * GIB, Some(2));
             let c = layout(&a, &w).unwrap();
-            assert_eq!((step(&a, &c, gpus.len()), c.max_batch), (3, 2), "{gpus:?}");
+            assert_eq!(
+                (step(&a, &c, gpus.len()), c.kv_tokens),
+                (3, 2 * CTX),
+                "{gpus:?}"
+            );
             let (p, m) = planned(&a, &c.intent, gpus.len());
             // whole layers, each on its own GPU
             assert!(p.expert_tiers.is_empty(), "{:?}", p.expert_tiers);
@@ -443,7 +478,7 @@ mod tests {
     fn a_dense_model_puts_its_last_layers_on_the_gpus() {
         let a = dense();
         for gpus in [vec![3 * GIB], vec![2 * GIB, 2 * GIB]] {
-            let w = want(&gpus, 40 * GIB, 1);
+            let w = want(&gpus, 40 * GIB, Some(1));
             let c = layout(&a, &w).unwrap();
             assert_eq!(step(&a, &c, gpus.len()), 4);
             let (p, _) = planned(&a, &c.intent, gpus.len());
@@ -463,8 +498,8 @@ mod tests {
         };
         let one = [Gpu { index: 0, free: 1 }];
         let bare = model.intent(&one, model.layers, Some(0));
-        let free = need(&a, &bare, 1, 1)[&Tier::Gpu(0)] - 1;
-        let w = want(&[free], 40 * GIB, 1);
+        let free = need(&a, &bare, CTX, 1)[&Tier::Gpu(0)] - 1;
+        let w = want(&[free], 40 * GIB, Some(1));
         let c = layout(&a, &w).unwrap();
         assert_eq!(step(&a, &c, 1), 4);
     }
@@ -473,7 +508,7 @@ mod tests {
     fn a_full_gpu_is_left_alone() {
         let a = dense();
         // too little on GPU 1 even for its context
-        let w = want(&[3 * GIB, CONTEXT / 2], 40 * GIB, 1);
+        let w = want(&[3 * GIB, CONTEXT / 2], 40 * GIB, Some(1));
         let c = layout(&a, &w).unwrap();
         assert_eq!(step(&a, &c, 2), 4);
         assert_eq!(planned(&a, &c.intent, 2).1.gpus(), [0]);
@@ -483,21 +518,21 @@ mod tests {
     fn without_a_gpu_everything_is_in_ram() {
         for a in [moe(), dense()] {
             for gpus in [vec![], vec![0, 0]] {
-                let w = want(&gpus, 40 * GIB, 4);
+                let w = want(&gpus, 40 * GIB, None);
                 let c = layout(&a, &w).unwrap();
-                assert_eq!((step(&a, &c, gpus.len()), c.max_batch), (5, 4));
+                assert_eq!((step(&a, &c, gpus.len()), c.kv_tokens), (5, 4 * CTX));
             }
         }
         // and with a GPU too small for anything
-        let w = want(&[MIB], 40 * GIB, 4);
+        let w = want(&[MIB], 40 * GIB, None);
         assert_eq!(step(&dense(), &layout(&dense(), &w).unwrap(), 1), 5);
     }
 
     #[test]
     fn nothing_fits() {
         for a in [moe(), dense()] {
-            assert_eq!(layout(&a, &want(&[GIB, GIB], GIB, 4)), None);
-            assert_eq!(layout(&a, &want(&[], 0, 1)), None);
+            assert_eq!(layout(&a, &want(&[GIB, GIB], GIB, None)), None);
+            assert_eq!(layout(&a, &want(&[], 0, Some(1))), None);
         }
     }
 
@@ -507,7 +542,7 @@ mod tests {
             let a = crate::candle::tests::anatomy(5, is_moe, false);
             // accept only the nth candidate, so every kind is built
             for gpus in [0, 1, 3] {
-                let w = want(&vec![GIB; gpus], GIB, 2);
+                let w = want(&vec![GIB; gpus], GIB, None);
                 for nth in 0..40 {
                     let calls = Cell::new(0);
                     candle_layout(&a, &w, |i, _| {
@@ -525,18 +560,16 @@ mod tests {
         let gpu = [0, 1, 3, 5, 8, 12, 16, 20, 24, 32].map(|g: u64| g * GIB);
         let ram = [0, 4 * GIB, 8 * GIB, 16 * GIB, 24 * GIB, 48 * GIB];
         for a in [moe(), dense()] {
-            // lower is better: the order the candidates are tried in, where
-            // both batch sizes of steps 1 and 2 come before step 3
+            // lower is better: the order the candidates are tried in
             let rank = |g: &[u64], ram: u64| {
-                let w = want(g, ram, 4);
+                let w = want(g, ram, None);
                 layout(&a, &w).map_or(99, |c| {
-                    let step = step(&a, &c, g.len());
-                    let small = u32::from(c.max_batch == 1);
-                    if step <= 2 {
-                        small * 2 + step
-                    } else {
-                        step * 2 + small
-                    }
+                    let smaller = match c.kv_tokens / CTX {
+                        4 => 0,
+                        2 => 1,
+                        _ => 2,
+                    };
+                    step(&a, &c, g.len()) * 3 + smaller
                 })
             };
             // one GPU, and two equal ones
