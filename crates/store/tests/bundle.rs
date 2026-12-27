@@ -592,7 +592,7 @@ async fn gguf_manifests_are_written_and_read_as_before() {
     assert_eq!(store.get(&target("hf.co/o/r:Q4_K_M")).unwrap(), Some(m));
 
     // one from a newer version is refused
-    std::fs::write(&path, old.replace("\"schema\": 1", "\"schema\": 4")).unwrap();
+    std::fs::write(&path, old.replace("\"schema\": 1", "\"schema\": 5")).unwrap();
     let err = store.get(&target("hf.co/o/r:Q4_K_M")).unwrap_err();
     assert!(err.to_string().contains("newer"), "{err}");
 }

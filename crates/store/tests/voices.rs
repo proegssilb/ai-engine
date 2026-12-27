@@ -1,8 +1,11 @@
-//! Bundles with voices: a model's own, and those of a voices repo, from a
-//! local mock of the Hugging Face Hub with several repos and commits.
+//! What a model takes from a second repo: the voices of a bundle, the audio
+//! codec of a GGUF. From a local mock of the Hugging Face Hub with several
+//! repos and commits.
 
 #![forbid(unsafe_code)]
 
+use aie_gguf::Value;
+use aie_gguf::write::Writer;
 use aie_store::hf::Hub;
 use aie_store::{
     AddMode, Error, Format, HfRef, LocalRef, Model, ModelRef, Problem, Report, Store, VerifyOptions,
@@ -83,7 +86,7 @@ async fn tree(
             let mut h = Sha1::new();
             h.update(format!("blob {}\0", d.len()));
             h.update(d);
-            let lfs = (p.ends_with(".safetensors") || p.ends_with(".gguf"))
+            let lfs = (p.ends_with(".safetensors") || p.ends_with(".gguf") || p.ends_with(".bin"))
                 .then(|| serde_json::json!({ "oid": sha256(d) }));
             serde_json::json!({ "type": "file", "path": p, "size": d.len(),
                 "oid": hex(&h.finalize()), "lfs": lfs })
@@ -529,4 +532,220 @@ async fn adds_a_folder_with_voices_and_gives_it_more() {
     let report = store.verify(&hub, &added, opts, &mut |_| {}).await.unwrap();
     assert!(report.ok(), "{report:?}");
     assert_eq!(read(&m, "voices/Zoë.safetensors"), b"voice a");
+}
+
+/// A header-only GGUF of `arch` with Orpheus's token layout up to `tokens`.
+fn gguf(arch: &str, tokens: usize, tag: &str) -> Vec<u8> {
+    let start = aie_gguf::ORPHEUS_CUSTOM_TOKEN_0;
+    let list = (0..tokens)
+        .map(|i| match i.checked_sub(start) {
+            Some(n) => Value::String(format!("<custom_token_{n}>")),
+            None => Value::String(format!("t{i}")),
+        })
+        .collect();
+    let w = Writer::new()
+        .str("general.architecture", arch)
+        .str("general.name", tag)
+        .kv("tokenizer.ggml.tokens", Value::Array(8, list));
+    let mut out = Vec::new();
+    w.write(&mut out).unwrap();
+    out
+}
+
+fn orpheus(tag: &str) -> Vec<u8> {
+    let tokens = aie_gguf::ORPHEUS_CUSTOM_TOKEN_0 + aie_gguf::ORPHEUS_CUSTOM_TOKENS;
+    gguf("llama", tokens, tag)
+}
+
+const SNAC: &[u8] = br#"{"sampling_rate":24000,"codebook_size":4096,"vq_strides":[4,2,1]}"#;
+const CODEC: Files = &[("config.json", SNAC), ("pytorch_model.bin", &[3; 500])];
+
+async fn pull_codec(store: &Store, hub: &Hub, name: &str, codec: &str) -> Result<Model, Error> {
+    store
+        .pull_codec(hub, &target(name), &hf(codec), &mut |_| {})
+        .await
+}
+
+#[tokio::test]
+async fn installs_keeps_repairs_and_removes_a_codec() {
+    let (hub, repos) = serve().await;
+    let weights = orpheus("a");
+    repos.commit("tts", &[("tts-Q8_0.gguf", &weights)]);
+    repos.commit("snac", CODEC);
+    let (_d, store) = dir("codec");
+    let had = pull(&store, &hub, "hf.co/o/tts:Q8_0").await.unwrap();
+    assert!(had.codec.is_none());
+    repos.take();
+
+    // into the installed model: no weights again
+    let m = pull_codec(&store, &hub, "hf.co/o/tts", "hf.co/o/snac")
+        .await
+        .unwrap();
+    assert_eq!(repos.take(), ["snac/config.json", "snac/pytorch_model.bin"]);
+    let folder = m.codec.clone().unwrap();
+    assert_eq!(std::fs::read(folder.join("config.json")).unwrap(), SNAC);
+    assert_eq!(
+        std::fs::read(folder.join("pytorch_model.bin")).unwrap(),
+        [3; 500]
+    );
+    assert_eq!(m.path, had.path);
+    assert_eq!(m.manifest.schema, 4);
+    assert_eq!(m.manifest.size(), (weights.len() + SNAC.len() + 500) as u64);
+    assert_eq!(blobs(&store), 3);
+    // versions from before codecs can't read it, so they don't collect it
+    let json = serde_json::to_value(&m.manifest).unwrap();
+    assert!(json.get("files").is_none() && json["bundle_files"].is_array());
+    assert_eq!(store.gc().unwrap(), 0);
+    assert_eq!(store.list().unwrap()[0].manifest, m.manifest);
+
+    // a new pull keeps it
+    let changed = orpheus("b");
+    repos.commit("tts", &[("tts-Q8_0.gguf", &changed)]);
+    let m = pull(&store, &hub, "hf.co/o/tts:Q8_0").await.unwrap();
+    assert!(m.codec.is_some() && m.manifest.codec.is_some());
+    assert_eq!(repos.take(), ["tts/tts-Q8_0.gguf"]);
+
+    // a damaged codec file is found and downloaded again
+    let weights = m.codec.as_ref().unwrap().join("pytorch_model.bin");
+    let blob = std::fs::canonicalize(&weights).unwrap();
+    std::fs::remove_file(&blob).unwrap();
+    std::fs::write(&blob, [4; 500]).unwrap();
+    let report = verify(&store, &hub, "hf.co/o/tts:Q8_0", false).await;
+    assert!(!report.ok() && report.complete, "{report:?}");
+    assert_eq!(report.findings.len(), 1, "{report:?}");
+    assert_eq!(report.findings[0].problem, Problem::Damaged);
+    assert_eq!(report.findings[0].file, "codec/pytorch_model.bin");
+    assert_eq!(report.findings[0].download, 500);
+    let report = verify(&store, &hub, "hf.co/o/tts:Q8_0", true).await;
+    assert!(report.ok(), "{report:?}");
+    assert_eq!(std::fs::read(&weights).unwrap(), [3; 500]);
+    assert_eq!(repos.take(), ["snac/pytorch_model.bin"]);
+
+    // another codec replaces it, safetensors preferred
+    repos.commit(
+        "snac2",
+        &[
+            ("config.json", SNAC),
+            ("pytorch_model.bin", b"pickle"),
+            ("model.safetensors", &[5; 300]),
+        ],
+    );
+    let m = pull_codec(&store, &hub, "hf.co/o/tts:Q8_0", "hf.co/o/snac2")
+        .await
+        .unwrap();
+    // the config is the one already there
+    assert_eq!(repos.take(), ["snac2/model.safetensors"]);
+    assert!(!weights.exists());
+    // the old weights go; the config both have stays
+    assert_eq!(blobs(&store), 3 + 1, "the replaced GGUF waits for gc");
+    assert!(m.codec.is_some());
+    store.remove(&target("hf.co/o/tts:Q8_0")).unwrap();
+    store.gc().unwrap();
+    assert_eq!(blobs(&store), 0);
+
+    // a model that isn't installed is pulled with it
+    let m = pull_codec(&store, &hub, "hf.co/o/tts", "hf.co/o/snac")
+        .await
+        .unwrap();
+    assert!(m.codec.is_some());
+    assert_eq!(m.manifest.name, "hf.co/o/tts:Q8_0");
+}
+
+#[tokio::test]
+async fn refuses_codecs_that_cannot_be_installed() {
+    let (hub, repos) = serve().await;
+    repos.commit("tts", &[("tts-Q8_0.gguf", &orpheus("a"))]);
+    repos.commit(
+        "short",
+        &[("short-Q8_0.gguf", &gguf("llama", 128_300, "s"))],
+    );
+    repos.commit("other", &[("other-Q8_0.gguf", &gguf("qwen3", 1, "o"))]);
+    repos.commit("snac", CODEC);
+    let other_rate: &[u8] =
+        br#"{"sampling_rate":44100,"codebook_size":4096,"vq_strides":[8,4,2,1]}"#;
+    repos.commit(
+        "bad-config",
+        &[("config.json", other_rate), ("pytorch_model.bin", b"w")],
+    );
+    repos.commit("no-weights", &[("config.json", SNAC)]);
+    // names that lead elsewhere are never taken for the weights
+    repos.commit(
+        "traversal",
+        &[
+            ("config.json", SNAC),
+            ("../model.safetensors", b"w"),
+            ("sub/pytorch_model.bin", b"w"),
+        ],
+    );
+    let (_d, store) = dir("codec-refused");
+    pull(&store, &hub, "hf.co/o/tts:Q8_0").await.unwrap();
+    repos.take();
+
+    for (model, codec, why) in [
+        ("tts", "bad-config", "24 kHz"),
+        ("tts", "no-weights", "neither"),
+        ("tts", "traversal", "neither"),
+        ("tts", "snac:main", "without a tag"),
+        ("short", "snac", "Orpheus's audio tokens"),
+        ("other", "snac", "not llama"),
+    ] {
+        let e = pull_codec(
+            &store,
+            &hub,
+            &format!("hf.co/o/{model}:Q8_0"),
+            &format!("hf.co/o/{codec}"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains(why), "{model} {codec}: {e}");
+    }
+    let kept = store.get(&target("hf.co/o/tts:Q8_0")).unwrap().unwrap();
+    assert!(kept.manifest.codec.is_none());
+}
+
+#[tokio::test]
+async fn adds_a_gguf_with_a_codec_folder() {
+    let (d, store) = dir("codec-add");
+    let src = d.0.join("src");
+    let snac = src.join("snac");
+    std::fs::create_dir_all(&snac).unwrap();
+    let model = src.join("tts.gguf");
+    std::fs::write(&model, orpheus("a")).unwrap();
+    std::fs::write(snac.join("config.json"), SNAC).unwrap();
+    let add = |file: std::path::PathBuf, name: &'static str| {
+        let (store, snac) = (&store, snac.clone());
+        async move {
+            let r = LocalRef::new(name, None).unwrap();
+            store
+                .add_with_codec(&file, None, Some(&snac), &r, AddMode::Copy, &mut |_| {})
+                .await
+        }
+    };
+    let e = add(model.clone(), "a").await.unwrap_err().to_string();
+    assert!(e.contains("neither"), "{e}");
+    std::fs::write(snac.join("pytorch_model.bin"), b"weights").unwrap();
+    let plain = src.join("plain.gguf");
+    std::fs::write(&plain, gguf("llama", 3, "p")).unwrap();
+    let e = add(plain, "p").await.unwrap_err().to_string();
+    assert!(e.contains("can't take a codec"), "{e}");
+    assert_eq!(blobs(&store), 0);
+
+    let m = add(model, "a").await.unwrap();
+    assert!(m.path.with_file_name("codec").is_dir());
+    let weights = m.codec.as_ref().unwrap().join("pytorch_model.bin");
+    assert_eq!(std::fs::read(&weights).unwrap(), b"weights");
+    let (hub, _) = serve().await;
+    let opts = VerifyOptions {
+        repair: false,
+        quick: false,
+    };
+    let name = ModelRef::parse("local/a:latest").unwrap();
+    let report = store.verify(&hub, &name, opts, &mut |_| {}).await.unwrap();
+    assert!(report.ok(), "{report:?}");
+    std::fs::remove_file(std::fs::canonicalize(&weights).unwrap()).unwrap();
+    let report = store.verify(&hub, &name, opts, &mut |_| {}).await.unwrap();
+    assert_eq!(report.findings[0].file, "codec/pytorch_model.bin");
+    let why = report.findings[0].unavailable.as_deref().unwrap();
+    assert!(why.contains("add the model again"), "{why}");
 }

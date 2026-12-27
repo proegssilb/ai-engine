@@ -532,3 +532,49 @@ async fn a_dead_worker_breaks_the_audio(s: &Server) {
     // a fresh worker takes the next request
     assert_eq!(speech(s, ask(json!({}))).await.code, 200);
 }
+
+/// A GGUF with Orpheus's tokens takes a codec folder, and shows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn adds_a_gguf_with_a_codec() {
+    let home = std::env::temp_dir().join(format!("aie-e2e-codec-{}", std::process::id()));
+    let codec = home.join("snac");
+    std::fs::create_dir_all(&codec).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        format!("stores = [{:?}]\n", home.join("store")),
+    )
+    .unwrap();
+    std::fs::write(
+        codec.join("config.json"),
+        r#"{"sampling_rate":24000,"codebook_size":4096,"vq_strides":[4,2,1]}"#,
+    )
+    .unwrap();
+    std::fs::write(codec.join("pytorch_model.bin"), b"weights").unwrap();
+    let start = aie_gguf::ORPHEUS_CUSTOM_TOKEN_0;
+    let tokens = (0..start + aie_gguf::ORPHEUS_CUSTOM_TOKENS)
+        .map(|i| match i.checked_sub(start) {
+            Some(n) => aie_gguf::Value::String(format!("<custom_token_{n}>")),
+            None => aie_gguf::Value::String(format!("t{i}")),
+        })
+        .collect();
+    let model = home.join("tts.gguf");
+    aie_gguf::write::Writer::new()
+        .str("general.architecture", "llama")
+        .kv("tokenizer.ggml.tokens", aie_gguf::Value::Array(8, tokens))
+        .write_file(&model)
+        .unwrap();
+
+    let (s, _d) = Server::start(&home).await;
+    let (model, codec) = (model.to_str().unwrap(), codec.to_str().unwrap());
+    let (ok, out) = s.cli(&["add", model, "--codec", codec, "--name", "tts"]);
+    assert!(ok, "{out}");
+    let (code, shown) = s.post("/api/show", json!({ "model": "local/tts" })).await;
+    assert_eq!(code, 200, "{shown}");
+    assert_eq!(shown["codec"]["repo"], codec, "{shown}");
+    let (ok, out) = s.cli(&["pull", "local/tts", "--codec", "a", "--voices", "b"]);
+    assert!(!ok && out.contains("cannot be used with"), "{out}");
+    let both = json!({ "model": "local/tts", "codec": "hf.co/o/c", "voices": "hf.co/o/v",
+        "stream": false });
+    let (code, v) = s.post("/api/pull", both).await;
+    assert_eq!(code, 400, "{v}");
+}

@@ -49,6 +49,11 @@ enum Cmd {
         /// voices are added.
         #[arg(long)]
         voices: Option<String>,
+        /// Also install an audio codec (hf.co/OWNER/REPO) into this GGUF
+        /// model, which makes a model that writes audio tokens speak. If the
+        /// model is installed, only the codec is downloaded.
+        #[arg(long, conflicts_with = "voices")]
+        codec: Option<String>,
     },
     /// Add a model that's already on this machine to the store, as
     /// local/NAME[:TAG]: a GGUF file, or a folder with a safetensors model
@@ -65,6 +70,10 @@ enum Cmd {
         /// it, a single mmproj*.gguf beside the model is taken.
         #[arg(long)]
         vision: Option<PathBuf>,
+        /// The folder of the model's audio codec (config.json and weights),
+        /// for a GGUF that writes audio tokens.
+        #[arg(long)]
+        codec: Option<PathBuf>,
         /// Copy even when a hard link would do, so the store doesn't share
         /// the original file.
         #[arg(long)]
@@ -195,18 +204,31 @@ fn main() {
                 model,
                 store,
                 voices,
+                codec,
             } => {
-                let body =
-                    json!({ "model": model, "stream": true, "store": store, "voices": voices });
+                let body = json!({ "model": model, "stream": true, "store": store,
+                    "voices": voices, "codec": codec });
                 progress_call(&mgmt, "/api/pull", body).await.map(drop)
             }
             Cmd::Add {
                 path,
                 name,
                 vision,
+                codec,
                 copy,
                 store,
-            } => add(&mgmt, &path, vision.as_deref(), name, copy, store).await,
+            } => {
+                add(
+                    &mgmt,
+                    &path,
+                    vision.as_deref(),
+                    codec.as_deref(),
+                    name,
+                    copy,
+                    store,
+                )
+                .await
+            }
             Cmd::Verify {
                 model,
                 repair,
@@ -361,6 +383,7 @@ async fn add(
     host: &str,
     path: &std::path::Path,
     vision: Option<&std::path::Path>,
+    codec: Option<&std::path::Path>,
     name: Option<String>,
     copy: bool,
     store: Option<String>,
@@ -375,9 +398,12 @@ async fn add(
     let vision = vision
         .map(|v| std::path::absolute(v).map_err(|e| format!("{}: {e}", v.display())))
         .transpose()?;
+    let codec = codec
+        .map(|c| std::path::absolute(c).map_err(|e| format!("{}: {e}", c.display())))
+        .transpose()?;
     let name = name.unwrap_or_else(|| default_add_name(&abs));
-    let body = json!({ "path": abs, "vision": vision, "name": name, "copy": copy,
-        "store": store, "stream": true });
+    let body = json!({ "path": abs, "vision": vision, "codec": codec, "name": name,
+        "copy": copy, "store": store, "stream": true });
     progress_call(host, "/api/aie/add", body).await.map(drop)
 }
 
