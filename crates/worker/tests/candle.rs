@@ -610,15 +610,7 @@ async fn a_routing_profile_picks_the_experts_that_stay_in_ram() {
     // the same bytes in RAM and on disk, so the same memory report
     assert_eq!(hot_st.disk_tier_bytes, plain_st.disk_tier_bytes);
     let rows: Vec<aie_worker::Measured> = serde_json::from_str(&hot_st.memory_json).unwrap();
-    // the dry run keeps the cache in a row of its own, as an estimate
-    let mut dry = dry.measured;
-    let cache = dry.pop().unwrap();
-    assert_eq!(
-        (cache.kind.as_str(), cache.compute_estimated),
-        ("host_cache", true)
-    );
-    dry[0].compute += cache.compute;
-    assert_eq!(rows, dry);
+    assert_eq!(rows, dry.measured);
     assert!(
         hot_st.expert_cache_bytes_read < plain_st.expert_cache_bytes_read,
         "{} vs {}",
@@ -703,15 +695,7 @@ async fn the_expert_cache_is_counted_in_the_host_row_and_in_the_status() {
     assert!(first.expert_cache_resident > 0);
     // the cache takes what is on disk and no more, counted in the host row
     let rows: Vec<aie_worker::Measured> = serde_json::from_str(&first.memory_json).unwrap();
-    // the dry run keeps the cache in a row of its own, as an estimate
-    let mut dry = dry.measured;
-    let cache = dry.pop().unwrap();
-    assert_eq!(
-        (cache.kind.as_str(), cache.compute_estimated),
-        ("host_cache", true)
-    );
-    dry[0].compute += cache.compute;
-    assert_eq!(rows, dry);
+    assert_eq!(rows, dry.measured);
     assert_eq!(
         rows[0].compute,
         plain_rows[0].compute + first.disk_tier_bytes

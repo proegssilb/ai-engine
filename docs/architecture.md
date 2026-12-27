@@ -227,13 +227,20 @@ it allocated (`crates/daemon/src/usage.rs`).
 
 ### Refusing what won't fit
 
-A load is refused only on its firm need: weights, KV cache and state, and the
-CUDA context where the free figure doesn't already lack it. What is only
-estimated (candle's scratch overstates it) or fills with use (candle's
-hot-expert cache, up to its budget) warns instead, so a model that runs today
-isn't refused for a figure it never reaches. The KV pool that embedding and
-unbatched models make at their first request counts as firm. Unknown free
-memory never refuses.
+A load is refused only on its firm need: weights, KV cache and live state,
+and the CUDA context where the free figure doesn't already lack it. What may
+never be needed (`soft` in each memory row) only warns, so a model that runs
+today isn't refused for a figure it never reaches:
+
+- on a GPU: candle's scratch estimate, the vision scratch and the owned decode
+  path's graphs;
+- in RAM: the hot-expert cache (a budget that fills with use), the buffers
+  that read experts from disk (an upper bound, and passing), snapshots of
+  recurrent state, and the vision tower;
+- an embedding model's whole context: its pool is sized to each request.
+
+An unbatched chat model's pool, made at its first request, counts as firm, as
+does a speech model's working memory. Unknown free memory never refuses.
 
 - A candle worker checks the dry run's rows before it allocates anything,
   against what the driver says is free (with its context already open) and
@@ -246,6 +253,8 @@ memory never refuses.
 - Loads run one at a time, so each sees what the one before took. Memory
   taken only later (scratch, the expert cache, a KV pool made at the first
   request) still looks free to the next load.
+- The daemon reads the GPUs' PCI bus ids, which takes a probe with a context
+  on every GPU, under the load lock, never beside a load.
 
 ## When a step or a worker fails
 

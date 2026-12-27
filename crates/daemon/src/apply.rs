@@ -13,7 +13,7 @@
 
 use aie_anatomy::Anatomy;
 use aie_plan::fit::{Verdict, verdict};
-use aie_plan::{Plan, Tier};
+use aie_plan::{Backend, Plan, Tier};
 use aie_worker::Measured;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -38,37 +38,42 @@ pub type Usage = BTreeMap<String, u64>;
 pub struct Need {
     /// Everything but the CUDA context.
     pub all: Usage,
-    /// The part of `all` that is only an estimate, or a cache that fills
-    /// with use.
-    pub estimated: Usage,
+    /// The part of `all` that may never be needed ([`Measured::soft`]).
+    pub soft: Usage,
 }
 
 /// What a model with this plan uses per device: on GPUs, the dry run's
-/// breakdown (weights, KV cache and scratch); in RAM, the RAM tier's weights
-/// plus the host's KV cache and scratch (and candle's expert cache). The disk
-/// tier isn't counted: it's the mapped file, which the kernel can always drop.
-pub fn usage(a: &Anatomy, plan: &Plan, measured: &[Measured]) -> Need {
+/// breakdown (weights, KV cache and scratch); in RAM, the weights plus the
+/// host's KV cache and scratch. The disk tier isn't counted: it's the mapped
+/// file, which the kernel can always drop. The RAM weights are what `engine`
+/// will hold: candle's (and speech's) host row says it, which can be more than
+/// the file's sizes; llama.cpp's host row counts mapped files, so the plan's
+/// figure is taken.
+pub fn usage(a: &Anatomy, plan: &Plan, measured: &[Measured], engine: Backend) -> Need {
     let mut n = Need::default();
     let add = |u: &mut Usage, name: &str, bytes: u64| *u.entry(name.into()).or_default() += bytes;
     for m in measured {
         match m.kind.as_str() {
             "device" if m.total > 0 => {
                 add(&mut n.all, &m.name, m.need());
-                if m.compute_estimated {
-                    add(&mut n.estimated, &m.name, m.compute);
-                }
+                add(&mut n.soft, &m.name, m.soft);
             }
-            "host" => add(&mut n.all, RAM, m.context + m.compute),
-            "host_cache" => {
-                add(&mut n.all, RAM, m.compute);
-                add(&mut n.estimated, RAM, m.compute);
+            "host" => {
+                add(&mut n.all, RAM, m.context + m.compute);
+                add(&mut n.soft, RAM, m.soft);
+                if engine == Backend::Candle {
+                    add(&mut n.all, RAM, m.model);
+                }
             }
             _ => {}
         }
     }
-    let ram_weights = plan.bytes_by_tier(a).get(&Tier::Ram).copied().unwrap_or(0);
-    add(&mut n.all, RAM, ram_weights);
+    if engine == Backend::Llama {
+        let ram_weights = plan.bytes_by_tier(a).get(&Tier::Ram).copied().unwrap_or(0);
+        add(&mut n.all, RAM, ram_weights);
+    }
     n.all.retain(|_, b| *b > 0);
+    n.soft.retain(|_, b| *b > 0);
     n
 }
 
@@ -160,7 +165,7 @@ pub fn check(
             if context > 0 {
                 runtime.insert(m.clone(), context);
             }
-            let soft = n.estimated.get(&d.name).copied().unwrap_or(0);
+            let soft = n.soft.get(&d.name).copied().unwrap_or(0);
             by_model.insert(m.clone(), bytes + context);
             firm_by_model.insert(m.clone(), bytes.saturating_sub(soft) + context);
         }
@@ -185,9 +190,9 @@ pub fn check(
         }
         if verdict == Verdict::Tight {
             let what = if d.name == RAM {
-                "may run out of memory as the expert cache fills"
+                "may run out of memory later"
             } else {
-                "may run out of GPU memory while generating"
+                "may run out of GPU memory while serving requests"
             };
             warnings.push(format!(
                 "{what}: {} could need {} and {} will be free ({})",
@@ -246,10 +251,10 @@ mod tests {
     fn u(pairs: &[(&str, u64)]) -> Usage {
         pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
     }
-    fn n(pairs: &[(&str, u64)], estimated: &[(&str, u64)]) -> Need {
+    fn n(pairs: &[(&str, u64)], soft: &[(&str, u64)]) -> Need {
         Need {
             all: u(pairs),
-            estimated: u(estimated),
+            soft: u(soft),
         }
     }
     const CONTEXT: u64 = 300 << 20;
@@ -305,7 +310,7 @@ mod tests {
         assert_eq!(
             c.warnings,
             [
-                "may run out of GPU memory while generating: GPU 0 could need 11.3 GiB and 10.0 GiB will be free (a 11.3 GiB)"
+                "may run out of GPU memory while serving requests: GPU 0 could need 11.3 GiB and 10.0 GiB will be free (a 11.3 GiB)"
             ]
         );
         // the context counts towards the firm need, once per GPU used
@@ -421,6 +426,7 @@ mod tests {
                 compute,
                 context_estimated: false,
                 compute_estimated: false,
+                soft: 0,
             };
         let measured = [
             m("CUDA0", "device", 1000, 100, 20, 30),
@@ -428,17 +434,28 @@ mod tests {
             m("CPU_Mapped", "buffer_type", 0, 50, 0, 0),
         ];
         assert_eq!(
-            usage(&a, &plan, &measured),
+            usage(&a, &plan, &measured, Backend::Llama),
             n(&[("CUDA0", 150), (RAM, 60)], &[])
         );
-        // candle's scratch and expert cache are only estimates
+        // candle's host row says what its weights take, not the plan
+        assert_eq!(
+            usage(&a, &plan, &measured, Backend::Candle),
+            n(&[("CUDA0", 150), (RAM, 1009)], &[])
+        );
+        // what is soft comes from the rows, whatever is shown as estimated
         let mut scratch = m("CUDA0", "device", 1000, 100, 20, 30);
         scratch.compute_estimated = true;
-        scratch.context_estimated = true;
-        let cache = m("Host", "host_cache", 0, 0, 0, 8);
+        scratch.soft = 25;
+        let mut speech = m("CUDA1", "device", 1000, 100, 0, 30);
+        speech.compute_estimated = true;
+        let mut host = m("Host", "host", 0, 5, 7, 3);
+        host.soft = 4;
         assert_eq!(
-            usage(&a, &plan, &[scratch, cache]),
-            n(&[("CUDA0", 150), (RAM, 58)], &[("CUDA0", 30), (RAM, 8)])
+            usage(&a, &plan, &[scratch, speech, host], Backend::Candle),
+            n(
+                &[("CUDA0", 150), ("CUDA1", 130), (RAM, 15)],
+                &[("CUDA0", 25), (RAM, 4)]
+            )
         );
     }
 }

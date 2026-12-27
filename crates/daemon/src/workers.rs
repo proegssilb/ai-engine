@@ -541,6 +541,27 @@ impl Manager {
         true
     }
 
+    /// Run `f` while no load is under way or can start; `None`, without
+    /// running it, when one is.
+    async fn unless_loading<T>(&self, f: impl Future<Output = T>) -> Option<T> {
+        let _one = self.loading.try_lock().ok()?;
+        Some(f.await)
+    }
+
+    /// [`crate::usage::measure`], reading the GPUs' bus ids first if that is
+    /// safe now.
+    pub async fn measure(
+        &self,
+        workers: &[Arc<Worker>],
+    ) -> (
+        Vec<crate::usage::Usage>,
+        Option<Vec<crate::usage::GpuReading>>,
+    ) {
+        self.unless_loading(crate::usage::fill_pci(&self.cfg.worker_exe))
+            .await;
+        crate::usage::measure(workers).await
+    }
+
     /// A copy of the model for one request, claimed for it (see `Lease`).
     async fn get_or_load(&self, spec: &LoadSpec) -> Result<Arc<Worker>, String> {
         let copies = spec.copies().count();
@@ -551,6 +572,8 @@ impl Manager {
             return Ok(w);
         }
         let _one = self.loading.lock().await;
+        // while nothing is loading, which a probe could starve
+        crate::usage::fill_pci(&self.cfg.worker_exe).await;
         let live = self.alive(&spec.name).await;
         if live.iter().any(|w| w.n_ctx < spec.n_ctx) {
             // a bigger context was asked for: reload
@@ -831,9 +854,7 @@ impl Manager {
             .entry(spec.name.clone())
             .or_default()
             .push(w.clone());
-        // beside the load: the first measurement may have to run a probe
-        let (ready, exe) = (w.clone(), self.cfg.worker_exe.clone());
-        tokio::spawn(async move { crate::usage::log_ready(ready, &exe).await });
+        tokio::spawn(crate::usage::log_ready(w.clone()));
         Ok(w)
     }
 
@@ -1342,6 +1363,15 @@ mod tests {
             super::error_reason("error: GPU 3 doesn't exist (this machine has 0)\n"),
             "GPU 3 doesn't exist (this machine has 0)"
         );
+    }
+
+    #[tokio::test]
+    async fn nothing_probes_while_a_model_loads() {
+        let m = Manager::new(Config::new(std::env::temp_dir().join("aie-workers-test")));
+        let load = m.loading.lock().await;
+        assert_eq!(m.unless_loading(async { unreachable!() }).await, None::<()>);
+        drop(load);
+        assert_eq!(m.unless_loading(async { 1 }).await, Some(1));
     }
 
     #[test]

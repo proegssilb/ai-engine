@@ -12,7 +12,9 @@ stage of [docs/vision.md](docs/vision.md)).
 
 - A candle model that can't fit is refused before anything is allocated, with
   the device, the MiB needed and free and what to change (HTTP 507). Estimated
-  scratch memory and the expert cache only warn (#163).
+  memory that may never be needed (scratch, the expert cache, disk read
+  buffers, state snapshots, pictures, an embedding model's pool) only warns
+  (#163).
 - The placement check counts a CUDA context per GPU (`runtime` per device),
   frees what loaded copies measurably hold, uses NVML's free memory, and
   returns `warnings` (#163).

@@ -180,6 +180,7 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
         compute: 0,
         context_estimated: false,
         compute_estimated: false,
+        soft: 0,
     };
     match tier {
         Tier::Gpu(n) => {
@@ -201,6 +202,8 @@ fn prepare(cfg: &Config) -> Result<Prepared, String> {
                 context_estimated: false,
                 // working memory comes and goes with each request
                 compute_estimated: true,
+                // `prepare` refuses on it, so the daemon does too
+                soft: 0,
             });
         }
         Tier::Ram | Tier::Disk => {

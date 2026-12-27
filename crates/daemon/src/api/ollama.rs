@@ -1081,7 +1081,7 @@ pub async fn delete(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiE
 pub async fn ps(st: State) -> Json<Value> {
     let mut list = Vec::new();
     let workers = st.0.workers.list().await;
-    let (usage, _) = crate::usage::measure(&workers, &st.0.cfg.worker_exe).await;
+    let (usage, _) = st.0.workers.measure(&workers).await;
     for (w, usage) in workers.into_iter().zip(usage) {
         // as /api/tags gives it
         let digest =

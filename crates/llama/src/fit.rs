@@ -64,6 +64,10 @@ pub struct Measured {
     pub context_estimated: bool,
     #[serde(default)]
     pub compute_estimated: bool,
+    /// The bytes of [`need`](Self::need) that may never be needed: a check
+    /// only warns about them.
+    #[serde(default)]
+    pub soft: u64,
 }
 
 impl Measured {
@@ -140,6 +144,7 @@ fn convert(rows: &[MemRow]) -> Vec<Measured> {
             compute: r.compute,
             context_estimated: false,
             compute_estimated: false,
+            soft: 0,
         })
         .collect()
 }

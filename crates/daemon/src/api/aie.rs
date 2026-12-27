@@ -561,7 +561,7 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
         // what unloading it frees: every copy's memory, as measured
         let running = st.0.workers.copies(&r.name).await;
         if !running.is_empty() {
-            let (usage, _) = crate::usage::measure(&running, &st.0.cfg.worker_exe).await;
+            let (usage, _) = st.0.workers.measure(&running).await;
             let total = p.loaded.get_or_insert_with(Default::default);
             for u in &usage {
                 crate::apply::add_held(total, u);
@@ -624,6 +624,11 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
                 }
             }
         };
+        // speech runs on candle, whatever its placement says
+        let engine = match bundle {
+            Some(_) => aie_plan::Backend::Candle,
+            None => spec.backend(),
+        };
         match st
             .0
             .workers
@@ -632,7 +637,7 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
         {
             Ok(d) => {
                 p.planned = json!(planned_by_subsystem(&a, &d.plan));
-                p.need = Ok(crate::apply::usage(&a, &d.plan, &d.measured));
+                p.need = Ok(crate::apply::usage(&a, &d.plan, &d.measured, engine));
                 p.spec = Some(spec);
             }
             Err(err) => p.need = Err(err),
@@ -830,7 +835,7 @@ pub async fn machine(st: State) -> Result<Json<Value>, ApiError> {
     v["disks"] = json!(disks);
     let workers = st.0.workers.list().await;
     // measured for every copy, also those the list below has to skip
-    let (usage, gpus) = crate::usage::measure(&workers, &st.0.cfg.worker_exe).await;
+    let (usage, gpus) = st.0.workers.measure(&workers).await;
     crate::usage::overlay(&mut v, gpus.as_deref());
     for d in v["devices"].as_array_mut().into_iter().flatten() {
         if d["gpu"] != true {
