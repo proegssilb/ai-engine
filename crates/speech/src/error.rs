@@ -15,6 +15,14 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+pub(crate) fn check(cancelled: &dyn Fn() -> bool) -> Result<()> {
+    if cancelled() {
+        Err(Error::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

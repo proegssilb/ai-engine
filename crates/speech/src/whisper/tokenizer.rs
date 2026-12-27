@@ -2,9 +2,10 @@
 //! byte-level decoding, and Whisper's special tokens, all found by their
 //! text.
 
-use crate::config::{Config, Generation};
+use super::config::{Config, Generation};
 use crate::error::{Error, Result, model_err};
 use crate::languages::LANGUAGES;
+use crate::weights::read_json;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
@@ -51,7 +52,7 @@ fn byte_of_char() -> HashMap<char, u8> {
 
 impl Tokenizer {
     pub fn load(dir: &Path, cfg: &Config, generation: &Generation) -> Result<Tokenizer> {
-        let Some(json) = crate::config::read_json(&dir.join("tokenizer.json"))? else {
+        let Some(json) = read_json(&dir.join("tokenizer.json"))? else {
             return model_err("tokenizer.json is missing");
         };
         let inner = tokenizers::Tokenizer::from_bytes(json.to_string().as_bytes())

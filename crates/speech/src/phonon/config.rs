@@ -2,8 +2,8 @@
 //! `fuser`), and `generation_config.json`. Sizes come from here; a layout this
 //! code does not compute is refused by name.
 
-use crate::config::read_json;
 use crate::error::{Result, model_err};
+use crate::weights::read_json;
 use serde_json::Value;
 use std::path::Path;
 

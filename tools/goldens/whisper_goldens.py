@@ -44,7 +44,7 @@ FRAMES = 2 * N_CTX_AUDIO
 
 
 def signal(n):
-    """The test audio; crates/speech/src/tests.rs has the same formula."""
+    """The test audio; crates/speech/src/whisper/tests.rs has the same formula."""
     i = np.arange(n, dtype=np.int64)
     loud = 1 + (i // 8000) % 3
     x = (loud * ((i * 37) % 200 - 100)) / 800.0 + ((i * i * 7) % 1009 - 504) / 4096.0

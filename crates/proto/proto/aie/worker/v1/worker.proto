@@ -295,7 +295,7 @@ message TranscribeOptions {
   // A code or English name; unset: detected.
   optional string language = 2;
   optional string prompt = 3;
-  // Unset or 0: greedy, raised while a window's result is poor.
+  // Unset or 0: greedy (Whisper raises it while a window's result is poor).
   optional float temperature = 4;
   bool word_times = 5;
   // How many samples follow; a stream that gives another number is refused.
@@ -319,14 +319,15 @@ message TranscriptSegment {
   float temperature = 7;
   float avg_logprob = 8;
   float compression_ratio = 9;
-  float no_speech_prob = 10;
+  // Unset by a model that has no such estimate.
+  optional float no_speech_prob = 10;
   repeated TranscriptWord words = 11;
 }
 
 message TranscriptDone {
   // The language's code, given or detected (the speech's, also when
-  // translating).
-  string language = 1;
+  // translating). Unset by a model that doesn't say which it heard.
+  optional string language = 1;
   // Seconds of audio.
   double duration = 2;
   string text = 3;

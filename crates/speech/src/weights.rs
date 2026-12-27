@@ -2,7 +2,6 @@
 //! time, converted while it is read. Loading needs about one tensor of host
 //! memory above what the loaded model holds.
 
-use crate::config::read_json;
 use crate::error::{Error, Result, model_err};
 use candle_core::{DType, Device, Tensor};
 use serde_json::Value;
@@ -14,6 +13,40 @@ use std::path::{Path, PathBuf};
 const SINGLE: &str = "model.safetensors";
 const INDEX: &str = "model.safetensors.index.json";
 const MAX_HEADER: u64 = 64 << 20;
+const MAX_JSON: u64 = 64 << 20;
+
+/// What a model needs, for placement. Read from the configs and safetensors
+/// headers alone.
+#[derive(Debug, Clone, Copy)]
+pub struct Memory {
+    /// The loaded weights.
+    pub weights_bytes: u64,
+    /// The most one request adds while it runs, not counting a GPU's driver
+    /// context, or for a transcription its features (Whisper's are
+    /// 400 bytes a second of audio for each mel bin).
+    pub working_bytes: u64,
+}
+
+/// Reads a JSON file of at most [`MAX_JSON`] bytes; `None` if it isn't there.
+pub(crate) fn read_json(path: &Path) -> Result<Option<Value>> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let len = match std::fs::metadata(path) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return model_err(format!("{name}: {e}")),
+    };
+    if len > MAX_JSON {
+        return model_err(format!("{name} is too large ({len} bytes)"));
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => return model_err(format!("{name}: {e}")),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => Ok(Some(v)),
+        Err(e) => model_err(format!("{name}: {e}")),
+    }
+}
 
 struct Entry {
     file: usize,

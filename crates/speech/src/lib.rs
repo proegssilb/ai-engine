@@ -1,53 +1,29 @@
-//! Speech: text to speech in [`phonon`](Speaker), and speech to text.
-//!
-//! Speech to text: Whisper from a Hugging Face model directory
-//! (`config.json`, `generation_config.json`, `tokenizer.json`, safetensors),
-//! on candle. The behaviour follows openai-whisper's `transcribe`: 30-second
-//! windows, language detection, timestamp rules, temperature fallback and
-//! word times. Decoding at temperature 0 is greedy; there is no beam search.
-//!
-//! Where it differs from openai-whisper on purpose:
-//! - A window that no temperature of the fallback gives an acceptable result
-//!   for is dropped (see [`Transcript::dropped_windows`]) and the previous
-//!   text is no longer the prompt; openai-whisper keeps the last attempt,
-//!   which is often made-up text. A temperature asked for alone is kept.
-//! - A window that is digital silence or near it (every half second of it has
-//!   an RMS below -70 dBFS) is
-//!   skipped without running the model. The language is detected from the
-//!   first window that is not, and is `en` if there is none; a window shorter
-//!   than 30 seconds is heard there as it is decoded, padded with zeros
-//!   rather than silence, which saves encoding a short clip twice.
-//! - No time is later than the audio's end.
-//! - Segments without text (or without length) are left out.
+//! Speech: text to speech in [`phonon`](Speaker), and speech to text behind
+//! [`SpeechToText`], one module for each family of models ([`Listener`]).
 
 #![forbid(unsafe_code)]
 
-mod config;
-mod decode;
-mod engine;
 mod error;
 mod languages;
-mod mel;
-mod model;
+mod listen;
+mod parakeet;
 mod phonon;
-mod timing;
-mod tokenizer;
-mod transcribe;
+mod rng;
+mod slaney;
 mod weights;
+mod whisper;
 
-#[cfg(test)]
-mod tests;
-
-/// Where a model runs, as [`Transcriber::load`] takes it.
+/// Where a model runs, as [`Listener::load`] takes it.
 pub use candle_core::Device;
-pub use engine::{Memory, Transcriber};
 pub use error::{Error, Result};
 pub use languages::{LANGUAGES, language_code, language_name};
+pub use listen::{Listener, SAMPLE_RATE, SpeechToText};
 pub use phonon::{
     DEFAULT_VOICE, MAX_AUDIO_SECONDS, MAX_INPUT_CHARS, SpeakOptions, SpeakTimings, Speaker, Spoken,
     find_voice, unknown_voice, voice_names,
 };
-pub use weights::{Info, info};
+pub use weights::{Info, Memory, info};
+pub use whisper::Transcriber;
 
 /// What to do with the speech.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -61,12 +37,12 @@ pub enum Task {
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     pub task: Task,
-    /// A code or English name; detected from the first window when `None`.
+    /// A code or English name; the model finds it out when `None`.
     pub language: Option<String>,
     /// Text that precedes the audio (spelling, vocabulary).
     pub prompt: Option<String>,
-    /// Above 0, this temperature alone; `None` or 0 starts greedy and raises
-    /// it while a window's result is poor.
+    /// Above 0, this temperature alone; `None` or 0 starts greedy (and
+    /// Whisper raises it while a window's result is poor).
     pub temperature: Option<f32>,
     pub word_times: bool,
     /// Seeds sampling; the same request and seed give the same result.
@@ -85,7 +61,7 @@ pub struct Word {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Segment {
     pub id: usize,
-    /// The window's first mel frame (100 a second).
+    /// The window's start, in 10 ms.
     pub seek: usize,
     pub start: f64,
     pub end: f64,
@@ -94,14 +70,16 @@ pub struct Segment {
     pub temperature: f32,
     pub avg_logprob: f32,
     pub compression_ratio: f32,
-    pub no_speech_prob: f32,
+    /// `None` from a model that has no such estimate.
+    pub no_speech_prob: Option<f32>,
     pub words: Vec<Word>,
 }
 
 /// Where a transcription's time went.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Timings {
-    pub mel: std::time::Duration,
+    /// What the encoder is given, made from the samples.
+    pub features: std::time::Duration,
     /// The encoder, over every window.
     pub encode: std::time::Duration,
     /// Language detection and every decoding, fallbacks included.
@@ -112,8 +90,9 @@ pub struct Timings {
 
 #[derive(Debug, Clone)]
 pub struct Transcript {
-    /// The language code, given or detected.
-    pub language: &'static str,
+    /// The language code, given or detected; `None` from a model that
+    /// doesn't say which it heard.
+    pub language: Option<&'static str>,
     /// Seconds of audio.
     pub duration: f64,
     pub text: String,

@@ -18,7 +18,8 @@ use aie_proto::worker::{
     self as pb, speak_event, transcribe_event::Event, transcribe_request::Part,
 };
 use aie_speech::{
-    Device, Memory, Options, Segment, SpeakOptions, Speaker, Task, Transcriber, Transcript,
+    Device, Listener, Memory, Options, Segment, SpeakOptions, Speaker, SpeechToText, Task,
+    Transcript,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -33,47 +34,65 @@ use tonic::{Response, Status, Streaming};
 pub const MAX_AUDIO_SECONDS: u32 = 2 * 60 * 60;
 
 /// The rate of the audio a `Transcribe` request carries.
-pub const SAMPLE_RATE: u32 = 16_000;
+pub const SAMPLE_RATE: u32 = aie_speech::SAMPLE_RATE;
 
 /// The families of safetensors bundles a worker runs. Which one a model is
-/// comes from its `config.json` (`model_type`), never from its name.
+/// comes from its `config.json` (`model_type`), never from its name; that
+/// string is also its serde form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "&'static str")]
 pub enum Bundle {
     /// Speech to text.
-    #[serde(rename = "whisper")]
-    Whisper,
+    Listen(Listener),
     /// Text to speech.
-    #[serde(rename = "gradium_phonon_tts")]
-    Phonon,
+    Speak,
 }
 
 impl Bundle {
     pub fn from_model_type(model_type: &str) -> Option<Bundle> {
         match model_type {
-            "whisper" => Some(Bundle::Whisper),
-            "gradium_phonon_tts" => Some(Bundle::Phonon),
-            _ => None,
+            "gradium_phonon_tts" => Some(Bundle::Speak),
+            other => Listener::from_model_type(other).map(Bundle::Listen),
         }
     }
 
     pub fn model_type(self) -> &'static str {
         match self {
-            Bundle::Whisper => "whisper",
-            Bundle::Phonon => "gradium_phonon_tts",
+            Bundle::Listen(family) => family.model_type(),
+            Bundle::Speak => "gradium_phonon_tts",
         }
     }
 
     /// Text to speech, rather than speech to text.
     pub fn speaks(self) -> bool {
-        matches!(self, Bundle::Phonon)
+        matches!(self, Bundle::Speak)
     }
 
     /// What its models do, for people.
     pub fn task(self) -> &'static str {
-        match self.speaks() {
-            true => "text to speech",
-            false => "speech to text",
-        }
+        task(self.speaks())
+    }
+}
+
+impl TryFrom<String> for Bundle {
+    type Error = String;
+
+    fn try_from(model_type: String) -> Result<Bundle, String> {
+        Bundle::from_model_type(&model_type)
+            .ok_or_else(|| format!("unknown speech model_type {model_type:?}"))
+    }
+}
+
+impl From<Bundle> for &'static str {
+    fn from(bundle: Bundle) -> &'static str {
+        bundle.model_type()
+    }
+}
+
+fn task(speaks: bool) -> &'static str {
+    match speaks {
+        true => "text to speech",
+        false => "speech to text",
     }
 }
 
@@ -147,16 +166,16 @@ pub fn plan(tier: Tier, host_node: Option<u32>) -> Plan {
 /// What the model in `dir` takes on a GPU or in RAM.
 pub fn memory(dir: &Path, bundle: Bundle, on_gpu: bool) -> Result<Memory, String> {
     match bundle {
-        Bundle::Whisper => Transcriber::memory(dir, on_gpu),
-        Bundle::Phonon => Speaker::memory(dir, on_gpu),
+        Bundle::Listen(family) => family.memory(dir, on_gpu),
+        Bundle::Speak => Speaker::memory(dir, on_gpu),
     }
     .map_err(|e| e.to_string())
 }
 
 /// The type a model's weights have where it runs.
 fn precision(bundle: Bundle, on_gpu: bool) -> aie_gguf::GgmlType {
-    match (bundle, on_gpu) {
-        (Bundle::Whisper, true) => aie_gguf::GgmlType::F16,
+    match bundle {
+        Bundle::Listen(family) if on_gpu && family.f16_on_gpu() => aie_gguf::GgmlType::F16,
         _ => aie_gguf::GgmlType::F32,
     }
 }
@@ -290,10 +309,8 @@ pub(crate) fn load(cfg: &Config, bundle: Bundle) -> Result<Loaded, String> {
     };
     let t0 = Instant::now();
     let model = match bundle {
-        Bundle::Whisper => {
-            Transcriber::load(&cfg.model, &device).map(|m| Model::Whisper(Box::new(m)))
-        }
-        Bundle::Phonon => Speaker::load(&cfg.model, &device).map(|m| Model::Phonon(Box::new(m))),
+        Bundle::Listen(family) => family.load(&cfg.model, &device).map(Model::Listens),
+        Bundle::Speak => Speaker::load(&cfg.model, &device).map(|m| Model::Speaks(Box::new(m))),
     }
     .map_err(|e| e.to_string())?;
     let load_ms = t0.elapsed().as_millis() as u64;
@@ -343,6 +360,7 @@ pub(crate) fn load(cfg: &Config, bundle: Bundle) -> Result<Loaded, String> {
     };
     Ok(Loaded {
         kind: Kind::Speech(Arc::new(Speech {
+            bundle,
             model,
             name,
             turn: Arc::new(Semaphore::new(1)),
@@ -373,14 +391,15 @@ mod erased {
     }
 }
 
-/// A loaded speech model of one [`Bundle`].
+/// A loaded speech model, by what it does.
 pub(crate) enum Model {
-    Whisper(Box<Transcriber>),
-    Phonon(Box<Speaker>),
+    Listens(Box<dyn SpeechToText>),
+    Speaks(Box<Speaker>),
 }
 
 /// A loaded speech model, as it is served.
 pub(crate) struct Speech {
+    bundle: Bundle,
     model: Model,
     /// The model's name, for errors.
     pub(crate) name: String,
@@ -401,10 +420,7 @@ impl Speech {
     }
 
     pub(crate) fn bundle(&self) -> Bundle {
-        match &self.model {
-            Model::Whisper(_) => Bundle::Whisper,
-            Model::Phonon(_) => Bundle::Phonon,
-        }
+        self.bundle
     }
 }
 
@@ -452,7 +468,8 @@ async fn receive(
     Ok((options, samples))
 }
 
-fn options(o: pb::TranscribeOptions) -> Options {
+/// A request's options, as the models take them.
+pub fn options(o: pb::TranscribeOptions) -> Options {
     Options {
         task: match o.translate {
             true => Task::Translate,
@@ -495,7 +512,7 @@ fn segment(s: &Segment) -> pb::TranscribeEvent {
 
 fn done(t: Transcript) -> pb::TranscriptDone {
     pb::TranscriptDone {
-        language: t.language.to_string(),
+        language: t.language.map(String::from),
         duration: t.duration,
         text: t.text,
         dropped: t
@@ -518,22 +535,22 @@ pub(crate) type Events = UnboundedReceiverStream<Result<pb::TranscribeEvent, Sta
 /// Sends a `Speak` call's events.
 pub(crate) type SpeakEvents = UnboundedReceiverStream<Result<pb::SpeakEvent, Status>>;
 
-/// The speech model of `loaded`, ready for a request only `wanted` models
-/// take.
-fn speech_model(loaded: &Loaded, wanted: Bundle) -> Result<Arc<Speech>, Status> {
+/// The speech model of `loaded`, ready for a request only a model that
+/// `speaks` (or, if false, listens) takes.
+fn speech_model(loaded: &Loaded, speaks: bool) -> Result<Arc<Speech>, Status> {
     let Kind::Speech(speech) = &loaded.kind else {
         return Err(Status::invalid_argument(format!(
             "this model isn't a {} model",
-            wanted.task()
+            task(speaks)
         )));
     };
     speech.check_alive()?;
-    if speech.bundle() != wanted {
+    if speech.bundle().speaks() != speaks {
         return Err(Status::invalid_argument(format!(
             "{} is a {} model, not a {} one",
             speech.name,
             speech.bundle().task(),
-            wanted.task()
+            task(speaks)
         )));
     }
     Ok(speech.clone())
@@ -544,13 +561,13 @@ pub(crate) async fn transcribe(
     loaded: &Arc<Loaded>,
     parts: Streaming<pb::TranscribeRequest>,
 ) -> Result<Response<Events>, Status> {
-    let speech = speech_model(loaded, Bundle::Whisper)?;
+    let speech = speech_model(loaded, false)?;
     // counted from now, so that an exit waits for it
     let counted = InFlight::new(loaded);
     let (request, samples) = receive(parts).await?;
     let options = options(request);
     // what the model can't do is the call's own error, before any stream
-    if let Model::Whisper(model) = &speech.model {
+    if let Model::Listens(model) = &speech.model {
         model.check(&options).map_err(status)?;
     }
     let (tx, rx) = mpsc::unbounded_channel();
@@ -567,7 +584,7 @@ pub(crate) async fn speak(
     loaded: &Arc<Loaded>,
     request: pb::SpeakRequest,
 ) -> Result<Response<SpeakEvents>, Status> {
-    let speech = speech_model(loaded, Bundle::Phonon)?;
+    let speech = speech_model(loaded, true)?;
     let counted = InFlight::new(loaded);
     let options = SpeakOptions {
         voice: Some(request.voice),
@@ -575,7 +592,7 @@ pub(crate) async fn speak(
         seed: std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), ()),
     };
     let text = request.text;
-    if let Model::Phonon(model) = &speech.model {
+    if let Model::Speaks(model) = &speech.model {
         model.check(&text, &options).map_err(status)?;
     }
     let (tx, rx) = mpsc::unbounded_channel();
@@ -650,7 +667,7 @@ async fn run(
     tx: Sender<pb::TranscribeEvent>,
 ) {
     let done_work = in_turn(&loaded, &speech, &tx, "transcription", move |model, tx| {
-        let Model::Whisper(model) = model else {
+        let Model::Listens(model) = model else {
             return Err(wrong_family());
         };
         model.transcribe(&samples, &options, &|| tx.is_closed(), &mut |s| {
@@ -684,7 +701,7 @@ async fn run_speak(
     tx: Sender<pb::SpeakEvent>,
 ) {
     let done_work = in_turn(&loaded, &speech, &tx, "speech", move |model, tx| {
-        let Model::Phonon(model) = model else {
+        let Model::Speaks(model) = model else {
             return Err(wrong_family());
         };
         let sample_rate = model.sample_rate();
@@ -769,7 +786,7 @@ mod tests {
     #[test]
     fn dropped_windows_are_sent_on() {
         let sent = done(Transcript {
-            language: "en",
+            language: Some("en"),
             duration: 60.0,
             text: "a".into(),
             segments: Vec::new(),
@@ -793,6 +810,16 @@ mod tests {
     fn every_bundle_the_store_installs_has_a_family() {
         for t in aie_store::BUNDLE_ARCHITECTURES {
             assert_eq!(Bundle::from_model_type(t).map(Bundle::model_type), Some(*t));
+        }
+    }
+
+    #[test]
+    fn a_bundle_travels_as_its_model_type() {
+        for t in aie_store::BUNDLE_ARCHITECTURES {
+            let bundle = Bundle::from_model_type(t).unwrap();
+            let sent = serde_json::to_string(&bundle).unwrap();
+            assert_eq!(sent, format!("{t:?}"));
+            assert_eq!(serde_json::from_str::<Bundle>(&sent).unwrap(), bundle);
         }
     }
 }

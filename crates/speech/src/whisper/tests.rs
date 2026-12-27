@@ -1,14 +1,15 @@
 //! Against `fixtures/goldens/whisper` (tools/goldens/whisper_goldens.py):
 //! tensors from transformers, behaviour from openai-whisper.
 
-use crate::config::Config;
-use crate::decode::{Rng, Rules, apply_rules, pick};
-use crate::engine::working_bytes;
-use crate::mel::{HOP, Mel, filters};
-use crate::model::{ENCODES, SelfCache};
-use crate::timing::{self, Timing};
-use crate::tokenizer::Tokenizer;
-use crate::transcribe::{self, Decoded, Engine, FALLBACK, Plan, Window};
+use super::config::Config;
+use super::decode::{Rules, apply_rules, pick};
+use super::engine::working_bytes;
+use super::mel::{HOP, Mel, filters};
+use super::model::{ENCODES, SelfCache};
+use super::timing::{self, Timing};
+use super::tokenizer::Tokenizer;
+use super::transcribe::{self, Decoded, Engine, FALLBACK, Plan, Window};
+use crate::rng::Rng;
 use crate::*;
 use candle_core::{DType, Device, Tensor};
 use serde_json::Value;
@@ -141,7 +142,9 @@ fn same_segments(got: &[Segment], want: &Value, tolerance: f32) {
             (g.avg_logprob - number(&w["avg_logprob"]) as f32).abs() <= tolerance,
             "{g:?} {w}"
         );
-        assert!((g.no_speech_prob - number(&w["no_speech_prob"]) as f32).abs() <= tolerance);
+        assert!(
+            (g.no_speech_prob.unwrap() - number(&w["no_speech_prob"]) as f32).abs() <= tolerance
+        );
         same_words(&g.words, &w["words"], tolerance);
     }
 }
@@ -261,7 +264,7 @@ fn transcriptions_match_openai() {
                 seen.push(s.clone())
             })
             .unwrap();
-        assert_eq!(got.language, detected);
+        assert_eq!(got.language, Some(detected));
         let want = ours(&case["segments"], audio.len());
         same_segments(&got.segments, &want, 1e-4);
         assert_eq!(got.text, case["text"].as_str().unwrap());
@@ -323,7 +326,7 @@ fn requests_a_model_cannot_serve_are_refused() {
     };
     assert!(t.is_multilingual() && t.supports_word_times());
     assert_eq!(t.languages().len(), 99);
-    assert_eq!(go(&t, language("German")).unwrap().language, "de");
+    assert_eq!(go(&t, language("German")).unwrap().language, Some("de"));
     assert!(matches!(go(&t, language("xx")), Err(Error::Request(_))));
     // this vocabulary stops before Cantonese
     assert!(matches!(go(&t, language("yue")), Err(Error::Request(_))));
@@ -354,7 +357,7 @@ fn requests_a_model_cannot_serve_are_refused() {
     let en = Transcriber::load(&dir, &Device::Cpu).unwrap();
     assert!(!en.is_multilingual());
     assert_eq!(en.languages(), [("en", "english")]);
-    assert_eq!(go(&en, language("en")).unwrap().language, "en");
+    assert_eq!(go(&en, language("en")).unwrap().language, Some("en"));
     assert!(matches!(go(&en, language("de")), Err(Error::Request(_))));
     let translate = Options {
         task: Task::Translate,
@@ -383,7 +386,7 @@ fn requests_a_model_cannot_serve_are_refused() {
     });
     let en = Transcriber::load(&dir, &Device::Cpu).unwrap();
     assert!(!en.is_multilingual());
-    assert_eq!(go(&en, Options::default()).unwrap().language, "en");
+    assert_eq!(go(&en, Options::default()).unwrap().language, Some("en"));
 }
 
 #[test]
@@ -547,7 +550,7 @@ fn word_times_match_openai() {
                 temperature: 0.0,
                 avg_logprob: 0.0,
                 compression_ratio: 0.0,
-                no_speech_prob: 0.0,
+                no_speech_prob: Some(0.0),
                 words: Vec::new(),
             })
             .collect();
@@ -1004,14 +1007,14 @@ fn silence_is_not_given_to_the_model() {
     for quiet in [0.0, 1e-4] {
         let (out, encodes) = counted(&[quiet; 80000], None);
         assert_eq!(encodes, 0);
-        assert_eq!(out.language, "en");
+        assert_eq!(out.language, Some("en"));
         assert!(out.segments.is_empty() && out.dropped_windows.is_empty());
     }
     // a silent window, then sound: the language is heard in the second
     let mut audio = vec![0.0; 32000];
     audio.extend(signal(32000));
     let (auto, encodes) = counted(&audio, None);
-    let (given, with_language) = counted(&audio, Some(auto.language));
+    let (given, with_language) = counted(&audio, auto.language);
     assert_eq!(encodes, with_language);
     assert_eq!(auto.segments, given.segments);
     assert!(auto.segments.iter().all(|s| s.seek >= 200));
@@ -1023,7 +1026,7 @@ fn detection_shares_the_first_windows_encoding() {
     for samples in [32000, 16000] {
         let audio = signal(samples);
         let (auto, encodes) = counted(&audio, None);
-        let (given, with_language) = counted(&audio, Some(auto.language));
+        let (given, with_language) = counted(&audio, auto.language);
         assert_eq!(encodes, with_language, "{samples} samples");
         assert_eq!(auto.segments, given.segments);
     }

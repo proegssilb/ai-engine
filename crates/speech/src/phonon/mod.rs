@@ -25,10 +25,9 @@ mod text;
 #[cfg(test)]
 mod tests;
 
-use crate::decode::Rng;
-use crate::engine::Memory;
 use crate::error::{Error, Result, model_err};
-use crate::weights::Weights;
+use crate::rng::Rng;
+use crate::weights::{Memory, Weights};
 use candle_core::{DType, Device, Tensor};
 use config::Config;
 use flow::Flow;
@@ -203,7 +202,7 @@ pub fn unknown_voice<'a>(names: impl Iterator<Item = &'a str>, name: &str) -> St
 }
 
 fn tokenizer(dir: &Path, cfg: &Config) -> Result<Unigram> {
-    let Some(json) = crate::config::read_json(&dir.join("tokenizer.json"))? else {
+    let Some(json) = crate::weights::read_json(&dir.join("tokenizer.json"))? else {
         return model_err("tokenizer.json is missing");
     };
     let tokenizer =

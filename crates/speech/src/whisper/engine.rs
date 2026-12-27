@@ -1,16 +1,18 @@
 //! The public [`Transcriber`], and the window loop's view of the network.
 
-use crate::config::{Config, Generation, read_json};
-use crate::decode::{Rng, Rules, sample};
-use crate::error::{Error, Result, model_err};
+use super::config::{Config, Generation};
+use super::decode::{Rules, log_softmax, sample};
+use super::mel::{HOP, Mel, SAMPLE_RATE};
+use super::model::{KeyValue, Model, SelfCache, weights_bytes};
+use super::timing::{self, Timing};
+use super::tokenizer::Tokenizer;
+use super::transcribe::{self, Decoded, FALLBACK, Plan, Window};
+use crate::error::{Error, Result, check, model_err};
 use crate::languages::{language_code, language_name};
-use crate::mel::{HOP, Mel, SAMPLE_RATE};
-use crate::model::{KeyValue, Model, SelfCache, check, weights_bytes};
-use crate::timing::{self, Timing};
-use crate::tokenizer::Tokenizer;
-use crate::transcribe::{self, Decoded, FALLBACK, Plan, Window};
-use crate::weights::Weights;
-use crate::{Options, Segment, Task, Timings, Transcript};
+use crate::listen::is_silent;
+use crate::rng::Rng;
+use crate::weights::{Memory, Weights, read_json};
+use crate::{Options, Segment, SpeechToText, Task, Timings, Transcript};
 use candle_core::{DType, Device, Tensor};
 use std::path::Path;
 use std::time::Instant;
@@ -19,34 +21,11 @@ use std::time::Instant;
 const MAX_INITIAL_TIMESTAMP: f64 = 1.0;
 /// Seconds between two timestamp tokens.
 const TIMESTAMP_STEP: f64 = 0.02;
-/// The mean square of a window at -70 dBFS RMS: below it there is nothing to
-/// hear.
-const SILENCE_MEAN_SQUARE: f64 = 1e-7;
-/// The samples judged at a time: half a second. The model is not run on a
-/// window only if every such block of it is silent, as one mean over 30 s
-/// would lose a short quiet word.
-const SILENCE_BLOCK: usize = SAMPLE_RATE / 2;
-
 /// Whether `window` of `samples` is digital silence or near it.
-fn is_silent(samples: &[f32], window: Window) -> bool {
+fn is_silent_window(samples: &[f32], window: Window) -> bool {
     let from = (window.seek * HOP).min(samples.len());
     let to = ((window.seek + window.size) * HOP).min(samples.len());
-    samples[from..to].chunks(SILENCE_BLOCK).all(|block| {
-        let energy: f64 = block.iter().map(|&s| f64::from(s).powi(2)).sum();
-        energy <= SILENCE_MEAN_SQUARE * block.len() as f64
-    })
-}
-
-/// What a model needs, for placement. Read from the configs and safetensors
-/// headers alone.
-#[derive(Debug, Clone, Copy)]
-pub struct Memory {
-    /// The loaded weights.
-    pub weights_bytes: u64,
-    /// The most one request adds while it runs, not counting a GPU's driver
-    /// context, or for a transcription the spectrogram (400 bytes a second of
-    /// audio for each mel bin).
-    pub working_bytes: u64,
+    is_silent(&samples[from..to])
 }
 
 /// A loaded Whisper model. A transcription keeps its state to itself, so one
@@ -323,7 +302,7 @@ impl Transcriber {
         let started = Instant::now();
         let mel = Mel::new(samples, window_frames * HOP, cfg.mel_bins, cancelled)?;
         let timings = Timings {
-            mel: started.elapsed(),
+            features: started.elapsed(),
             ..Timings::default()
         };
         let content_frames = mel.frames - window_frames;
@@ -357,7 +336,7 @@ impl Transcriber {
         };
         let out = transcribe::run(&plan, &mut run, cancelled, on_segment)?;
         Ok(Transcript {
-            language,
+            language: Some(language),
             duration,
             text: out.text,
             segments: out.segments,
@@ -384,6 +363,22 @@ impl Transcriber {
             });
         }
         out
+    }
+}
+
+impl SpeechToText for Transcriber {
+    fn check(&self, options: &Options) -> Result<()> {
+        Transcriber::check(self, options)
+    }
+
+    fn transcribe(
+        &self,
+        samples: &[f32],
+        options: &Options,
+        cancelled: &dyn Fn() -> bool,
+        on_segment: &mut dyn FnMut(&Segment),
+    ) -> Result<Transcript> {
+        Transcriber::transcribe(self, samples, options, cancelled, on_segment)
     }
 }
 
@@ -420,7 +415,7 @@ impl Run<'_> {
         let size = self.window_frames;
         let Some(seek) = (0..content_frames).step_by(size).find(|&seek| {
             let size = size.min(content_frames - seek);
-            !is_silent(self.samples, Window { seek, size })
+            !is_silent_window(self.samples, Window { seek, size })
         }) else {
             return Ok("en");
         };
@@ -450,7 +445,7 @@ impl Run<'_> {
 
 impl transcribe::Engine for Run<'_> {
     fn silent(&self, window: Window) -> bool {
-        is_silent(self.samples, window)
+        is_silent_window(self.samples, window)
     }
 
     fn decode(&mut self, window: Window, temperature: f32, prompt: &[u32]) -> Result<Decoded> {
@@ -502,7 +497,7 @@ impl transcribe::Engine for Run<'_> {
                     && let Some(id) = tokenizer.no_speech
                 {
                     let at_sot = model.logits_at(&hidden, sot_index)?;
-                    no_speech_prob = crate::decode::log_softmax(&at_sot)
+                    no_speech_prob = log_softmax(&at_sot)
                         .get(id as usize)
                         .map_or(f32::NAN, |v| v.exp());
                 }
@@ -558,7 +553,7 @@ impl transcribe::Engine for Run<'_> {
             .zip(text_tokens)
             .map(|(row, &token)| {
                 let text = &row[..(tokenizer.eot as usize).min(row.len())];
-                crate::decode::log_softmax(text)
+                log_softmax(text)
                     .get(token as usize)
                     .map_or(0.0, |v| v.exp())
             })
@@ -594,27 +589,5 @@ impl transcribe::Engine for Run<'_> {
 impl Transcriber {
     pub(crate) fn parts(&self) -> (&Model, &Tokenizer) {
         (&self.model, &self.tokenizer)
-    }
-}
-
-#[cfg(test)]
-mod silence_tests {
-    use super::*;
-
-    #[test]
-    fn a_short_quiet_word_is_not_silence() {
-        let window = Window {
-            seek: 0,
-            size: 3000,
-        };
-        let mut samples = vec![0.0f32; 30 * SAMPLE_RATE];
-        assert!(is_silent(&samples, window));
-        // half a second at -55 dBFS: under -70 dBFS as a mean over 30 s
-        samples[SAMPLE_RATE..][..SILENCE_BLOCK].fill(0.00178);
-        assert!(!is_silent(&samples, window));
-        // and across two blocks
-        samples.fill(0.0);
-        samples[SAMPLE_RATE + SILENCE_BLOCK / 2..][..SILENCE_BLOCK].fill(0.00178);
-        assert!(!is_silent(&samples, window));
     }
 }

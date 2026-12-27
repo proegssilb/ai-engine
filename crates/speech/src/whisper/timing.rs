@@ -1,8 +1,8 @@
 //! Word times from cross-attention and dynamic time warping, as
 //! openai-whisper's `timing.py`.
 
+use super::tokenizer::Tokenizer;
 use crate::error::Result;
-use crate::tokenizer::Tokenizer;
 use crate::{Segment, Word};
 
 /// Encoder positions per second.

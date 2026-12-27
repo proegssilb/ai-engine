@@ -39,7 +39,7 @@ Draft: stages marked **?** are open questions, not decisions.
 | Push models to an OCI registry | v1 |
 | Search Hugging Face, ranked by what fits this machine | v1 **?** |
 | Import from ollama's model store | v1 **?** |
-| Safetensors model folders ("bundles") for the families the engine runs itself, Whisper and Phonon so far: `pull` of such a repo, or `add DIR` | v1 |
+| Safetensors model folders ("bundles") for the families the engine runs itself, Whisper, Parakeet and Phonon so far: `pull` of such a repo, or `add DIR` | v1 |
 | Other non-GGUF models (safetensors) via another backend | v2 |
 
 ## 3. Serving
@@ -53,7 +53,7 @@ Draft: stages marked **?** are open questions, not decisions.
 | Several requests at once per model | v1 |
 | Several copies of a model, each its own worker, optionally one per GPU (`copies` in the placement). Requests go to an idle copy; extra copies load on demand when they fit, at most 16, all with the same placement. GPU numbers are the daemon's own, i.e. counted inside its `CUDA_VISIBLE_DEVICES` if set (#17) | MVP |
 | Prompt cache reuse: a request that continues the previous one on its copy decodes only the new tokens (`usage.prompt_tokens_details.cached_tokens`). A client session (`prompt_cache_key` or an `X-Session-Id` header) sticks to one copy, best effort: a request reuses the cache only if the previous request on that copy came from the same session, so the cached count never shows how much of a prompt matched another client's, unless both send the same session id (it acts as a shared secret). Requests without a session share one cache: they reuse each other's, never a session's, and a session never reuses theirs; `anonymous_cache = false` turns that sharing off (#18) | MVP |
-| Speech to text: Whisper bundles on candle, OpenAI `/v1/audio/transcriptions` and `/v1/audio/translations` (text, subtitle and timestamped formats, streaming), in RAM or whole on one GPU. No speaker labels, voice-activity chunking or realtime | v1 |
+| Speech to text: Whisper and Parakeet TDT bundles on candle, OpenAI `/v1/audio/transcriptions` and `/v1/audio/translations` (text, subtitle and timestamped formats, streaming), in RAM or whole on one GPU. Parakeet has no translation, prompt or sampling. No speaker labels, voice-activity chunking or realtime | v1 |
 | ollama-compatible API, so existing ollama clients work unchanged | MVP |
 | Embeddings: Ollama `/api/embed` and `/api/embeddings`, OpenAI `/v1/embeddings`, on the candle backend. Text only, causal models with last-token pooling (Qwen3-Embedding style); no BERT-family models, EmbeddingGemma, rerankers, or image and audio embeddings (#54) | v1 |
 | Listens on localhost by default; the listen address is an ordinary setting. Optional second address for the web UI and model management (`management_listen`, `AIE_MANAGEMENT_HOST`): set, the main address serves only inference and model listing (for a gateway), and the management address serves everything; unset, everything is on one address. Optional API keys (`api_keys`, `AIE_API_KEY`): once one is set, the endpoints that pull, add or delete models or change placements need `Authorization: Bearer <key>` (the CLI sends `AIE_API_KEY`), and without one ollama's `keep_alive` can't unload or pin models. Access control for inference belongs in a gateway in front (as with vLLM, TGI and ollama deployments) | MVP |

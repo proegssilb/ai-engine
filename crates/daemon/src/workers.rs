@@ -1280,11 +1280,12 @@ mod tests {
 
     #[test]
     fn speech_synthesis_takes_four_threads_unless_told() {
-        use aie_worker::Bundle::{Phonon, Whisper};
-        assert_eq!(candle_threads(0, Some(Phonon), 16), 4);
-        assert_eq!(candle_threads(0, Some(Phonon), 2), 2);
-        assert_eq!(candle_threads(12, Some(Phonon), 16), 12);
-        assert_eq!(candle_threads(0, Some(Whisper), 16), 16);
+        use aie_speech::Listener::Whisper;
+        use aie_worker::Bundle::{Listen, Speak};
+        assert_eq!(candle_threads(0, Some(Speak), 16), 4);
+        assert_eq!(candle_threads(0, Some(Speak), 2), 2);
+        assert_eq!(candle_threads(12, Some(Speak), 16), 12);
+        assert_eq!(candle_threads(0, Some(Listen(Whisper)), 16), 16);
         assert_eq!(candle_threads(0, None, 16), 16);
     }
 

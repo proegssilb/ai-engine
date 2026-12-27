@@ -2,12 +2,11 @@
 //! timestamps the model produced, temperature fallback, and the text of
 //! earlier windows as the prompt of the next.
 
-use crate::decode::compression_ratio;
-use crate::error::Result;
-use crate::mel::{HOP, SAMPLE_RATE};
-use crate::model::check;
-use crate::timing::{self, Timing};
-use crate::tokenizer::Tokenizer;
+use super::mel::{HOP, SAMPLE_RATE};
+use super::timing::{self, Timing};
+use super::tokenizer::Tokenizer;
+use crate::error::{Result, check};
+use crate::listen::compression_ratio;
 use crate::{DroppedWindow, RejectedAttempt, Segment};
 
 const COMPRESSION_RATIO_THRESHOLD: f32 = 2.4;
@@ -185,7 +184,7 @@ pub(crate) fn run(
                 temperature: attempt.temperature,
                 avg_logprob: decoded.avg_logprob,
                 compression_ratio: attempt.compression_ratio,
-                no_speech_prob: decoded.no_speech_prob,
+                no_speech_prob: Some(decoded.no_speech_prob),
                 words: Vec::new(),
             }
         };

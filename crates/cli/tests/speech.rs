@@ -1,7 +1,7 @@
 //! Speech to text end to end: the real binary serves the checked-in tiny
-//! Whisper, added to its store as a model folder. The model is random, so
-//! the words mean nothing; what is checked is everything around them. Needs
-//! no pulled model.
+//! Whisper and Parakeet, added to its store as model folders. The models are
+//! random, so the words mean nothing; what is checked is everything around
+//! them. Needs no pulled model.
 
 #![forbid(unsafe_code)]
 
@@ -575,4 +575,120 @@ async fn turns_and_hang_ups(s: &Server) {
             started.elapsed()
         );
     }
+}
+
+const PARAKEET: &str = "local/tiny-parakeet:latest";
+
+/// What differs from Whisper: no translation, prompt or temperature, fewer
+/// languages, and none it says it heard.
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_parakeet() {
+    let home = std::env::temp_dir().join(format!("aie-e2e-parakeet-{}", std::process::id()));
+    let folder = home.join("folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        format!("stores = [{:?}]\nthreads = 2\n", home.join("store")),
+    )
+    .unwrap();
+    let goldens = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/goldens/parakeet");
+    for f in [
+        "config.json",
+        "processor_config.json",
+        "tokenizer.json",
+        "model.safetensors",
+    ] {
+        std::fs::copy(goldens.join(f), folder.join(f)).unwrap();
+    }
+    let (s, _d) = Server::start(&home).await;
+    let (ok, out) = s.cli(&["add", folder.to_str().unwrap(), "--name", "tiny-parakeet"]);
+    assert!(ok, "{out}");
+
+    let audio = wav(5);
+    let model = ("model", PARAKEET);
+    let verbose = ("response_format", "verbose_json");
+
+    // refused by name, before the model is loaded
+    for (field, value, param) in [
+        ("prompt", "word", "prompt"),
+        ("temperature", "0.5", "temperature"),
+        ("language", "ja", "language"),
+        ("languages[]", "ja", "languages"),
+    ] {
+        refused(
+            s.transcribe(&audio, &[model, (field, value)]).await,
+            400,
+            param,
+        );
+    }
+    let (code, _, body) = s
+        .audio("translations", Server::form(&audio, &[model]))
+        .await;
+    refused((code, body), 400, "model");
+    assert_eq!(s.loaded().await, 0);
+
+    let (code, body) = s.transcribe(&audio, &[model, ("temperature", "0")]).await;
+    assert_eq!(code, 200, "{body}");
+    let text = parsed(&body)["text"].as_str().unwrap().to_string();
+    assert!(!text.is_empty());
+
+    let srt = ("response_format", "srt");
+    let (code, body) = s.transcribe(&audio, &[model, srt]).await;
+    assert_eq!(code, 200, "{body}");
+    assert!(body.starts_with("1\n00:00:"), "{body}");
+    assert!(body.contains(" --> ") && body.ends_with("\n\n"), "{body}");
+
+    let words = ("timestamp_granularities[]", "word");
+    let segments = ("timestamp_granularities[]", "segment");
+    let (code, body) = s
+        .transcribe(&audio, &[model, verbose, words, segments])
+        .await;
+    assert_eq!(code, 200, "{body}");
+    let v = parsed(&body);
+    assert_eq!(v["language"], "unknown");
+    assert_eq!(v["text"], text);
+    assert_eq!(v["duration"], 5.0);
+    let words = v["words"].as_array().unwrap();
+    assert!(!words.is_empty(), "{v}");
+    for w in words {
+        assert!(w["word"].is_string(), "{w}");
+        assert!(w["start"].as_f64() <= w["end"].as_f64(), "{w}");
+        assert!(w["end"].as_f64().unwrap() <= 5.0, "{w}");
+    }
+    let segments = v["segments"].as_array().unwrap();
+    assert!(!segments.is_empty(), "{v}");
+    for segment in segments {
+        assert!(segment["start"].as_f64() <= segment["end"].as_f64(), "{v}");
+        assert_eq!(segment["no_speech_prob"], 0.0);
+        assert_eq!(segment["temperature"], 0.0);
+    }
+
+    let (code, body) = s
+        .transcribe(&audio, &[model, verbose, ("language", "fr")])
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(parsed(&body)["language"], "french");
+
+    let (code, body) = s.transcribe(&audio, &[model, ("stream", "true")]).await;
+    assert_eq!(code, 200, "{body}");
+    let events: Vec<Value> = body
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .map(parsed)
+        .collect();
+    let (done, deltas) = events.split_last().unwrap();
+    assert_eq!(done["type"], "transcript.text.done", "{body}");
+    assert_eq!(done["text"], text);
+    let joined: String = deltas
+        .iter()
+        .map(|d| d["delta"].as_str().unwrap())
+        .collect();
+    assert_eq!(joined.trim(), text);
+
+    let ps = s.get("/api/ps").await;
+    assert_eq!(ps["models"][0]["details"]["family"], "parakeet_tdt", "{ps}");
+    let (code, v) = s.post("/api/show", json!({ "model": PARAKEET })).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["capabilities"], json!(["audio"]));
+    assert_eq!(v["model_info"]["general.architecture"], "parakeet_tdt");
 }
