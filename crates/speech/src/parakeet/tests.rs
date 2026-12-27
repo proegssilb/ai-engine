@@ -375,6 +375,46 @@ fn segments_end_at_sentences_pauses_and_thirty_seconds() {
 }
 
 #[test]
+fn broken_bytes_cost_no_word_and_a_segment_has_length() {
+    let p = tiny();
+    let run = |tokens: &[(&str, usize, usize)]| {
+        let mut see = |_: &Segment| {};
+        let mut a = Assembler::new(&p.tokenizer, &p.skip, 0.08, 1e9, true, &mut see);
+        for &(t, frame, duration) in tokens {
+            let id = p.tokenizer.token_to_id(t).unwrap();
+            let logprob = 0.0;
+            a.push(
+                Token {
+                    id,
+                    frame,
+                    duration,
+                    logprob,
+                },
+                0,
+            );
+        }
+        a.finish();
+        std::mem::take(&mut a.segments)
+    };
+    let got = run(&[
+        ("▁a", 0, 1),
+        ("<0xC3>", 1, 0),
+        ("<0xBC>", 1, 1),
+        ("<0xE2>", 2, 1),
+        ("▁the", 3, 1),
+        ("▁word", 4, 1),
+        (".", 5, 1),
+    ]);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].text, "aü the word.");
+    assert_eq!(got[0].words[1].start, 0.24);
+
+    // both tokens on one frame, the word lasting none
+    let got = run(&[("▁the", 100, 0), (".", 100, 4)]);
+    assert_eq!((got[0].start, got[0].end), (8.0, 8.08));
+}
+
+#[test]
 fn sliced_subsampling_equals_unsliced() {
     let p = tiny();
     let encoder = &p.model.encoder;

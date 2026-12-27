@@ -107,11 +107,25 @@ impl<'a, 'b> Assembler<'a, 'b> {
         let text = match self.stream.step(token.id) {
             Ok(Some(text)) => text,
             Ok(None) => return,
-            // bytes that make no character: drop them and start again
+            // bytes that make no character came before: drop them, and start
+            // again at this token
             Err(_) => {
                 self.stream = self.tokenizer.decode_stream(true);
-                self.pending.clear();
-                return;
+                self.pending = vec![(token.id, token.logprob)];
+                self.pending_from = token.frame;
+                match self.stream.step(token.id) {
+                    // a stream's first token loses its space
+                    Ok(Some(text)) if self.starts_word(token.id) && !text.starts_with(' ') => {
+                        format!(" {text}")
+                    }
+                    Ok(Some(text)) => text,
+                    Ok(None) => return,
+                    Err(_) => {
+                        self.stream = self.tokenizer.decode_stream(true);
+                        self.pending.clear();
+                        return;
+                    }
+                }
             }
         };
         let mut piece = Piece {
@@ -149,6 +163,12 @@ impl<'a, 'b> Assembler<'a, 'b> {
             word.logprobs.push(logprob);
         }
         self.pieces.push(piece);
+    }
+
+    fn starts_word(&self, id: u32) -> bool {
+        self.tokenizer
+            .id_to_token(id)
+            .is_some_and(|t| t.starts_with('▁'))
     }
 
     fn seconds(&self, frame: usize) -> f64 {
@@ -189,7 +209,8 @@ impl<'a, 'b> Assembler<'a, 'b> {
             id: self.segments.len(),
             seek: first.seek,
             start: self.seconds(first.start),
-            end: self.seconds(last.end),
+            // a token can last no frames, but a subtitle needs some length
+            end: self.seconds(last.end.max(first.start + 1)),
             tokens: words.iter().flat_map(|w| w.tokens.clone()).collect(),
             temperature: 0.0,
             avg_logprob: mean(&logprobs),
