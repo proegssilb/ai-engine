@@ -116,7 +116,8 @@ pub struct Intent {
 }
 
 /// The engine that runs a model. llama.cpp is the default; candle is the
-/// pure-Rust engine, which for now runs on the CPU only.
+/// pure-Rust engine, which runs on the CPU and, built with the `cuda`
+/// feature, on NVIDIA GPUs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {

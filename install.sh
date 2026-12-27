@@ -7,7 +7,7 @@
 # It picks the build that matches this machine: the x86-64 level of the CPU
 # (v2, v3 = AVX2, v4 = AVX-512) and, if nvidia-smi is present, the CUDA build.
 # The download is checked against the release's SHA256SUMS. Rerunning upgrades
-# in place.
+# in place. A CUDA build whose shared libraries are missing is not installed.
 #
 #   --system     install to /usr/local/bin (uses sudo when not root); default ~/.local/bin
 #   --service    also install and start the systemd service (implies --system):
@@ -105,6 +105,17 @@ say "Checksum OK"
 tar -C "$tmp" -xzf "$tmp/$asset"
 pkg=$tmp/${asset%.tar.gz}
 [ -x "$pkg/ai-engine" ] || die "unexpected archive layout"
+
+# A CUDA build links the CUDA libraries. Check they are there before touching
+# an existing install. Without ldd the check is skipped.
+case "$asset" in
+  *-cuda.tar.gz)
+    if command -v ldd >/dev/null; then
+      missing=$({ ldd "$pkg/ai-engine" || true; } | awk '/=> not found/ { print $1 }' | sort -u | tr '\n' ' ')
+      [ -z "$missing" ] || die "the CUDA build needs libraries this machine lacks: ${missing% }. Install the CUDA 12 runtime libraries (libcuda.so.1 comes with the NVIDIA driver) or pass --cpu-only. Nothing was installed or changed."
+    fi
+    ;;
+esac
 
 # Where to put it.
 sudo=""
