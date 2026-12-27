@@ -21,13 +21,3 @@ pub(super) fn unmarked(c: char) -> String {
         .filter(|&c| category(c) != GeneralCategory::NonspacingMark)
         .collect()
 }
-
-/// A voice's name as it is compared: in any case, with or without accents.
-pub(crate) fn fold_name(name: &str) -> String {
-    DecomposingNormalizerBorrowed::new_nfd()
-        .normalize(name)
-        .chars()
-        .filter(|&c| category(c) != GeneralCategory::NonspacingMark)
-        .flat_map(char::to_lowercase)
-        .collect()
-}

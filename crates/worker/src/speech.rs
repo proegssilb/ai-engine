@@ -18,8 +18,8 @@ use aie_proto::worker::{
     self as pb, speak_event, transcribe_event::Event, transcribe_request::Part,
 };
 use aie_speech::{
-    Device, Listener, Memory, Options, Segment, SpeakOptions, Speaker, SpeechToText, Task,
-    Transcript,
+    Device, Listener, Memory, Options, Segment, SpeakOptions, SpeechToText, Talker, Task,
+    TextToSpeech, Transcript,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -45,27 +45,26 @@ pub enum Bundle {
     /// Speech to text.
     Listen(Listener),
     /// Text to speech.
-    Speak,
+    Speak(Talker),
 }
 
 impl Bundle {
     pub fn from_model_type(model_type: &str) -> Option<Bundle> {
-        match model_type {
-            "gradium_phonon_tts" => Some(Bundle::Speak),
-            other => Listener::from_model_type(other).map(Bundle::Listen),
-        }
+        Listener::from_model_type(model_type)
+            .map(Bundle::Listen)
+            .or_else(|| Talker::from_model_type(model_type).map(Bundle::Speak))
     }
 
     pub fn model_type(self) -> &'static str {
         match self {
             Bundle::Listen(family) => family.model_type(),
-            Bundle::Speak => "gradium_phonon_tts",
+            Bundle::Speak(family) => family.model_type(),
         }
     }
 
     /// Text to speech, rather than speech to text.
     pub fn speaks(self) -> bool {
-        matches!(self, Bundle::Speak)
+        matches!(self, Bundle::Speak(_))
     }
 
     /// What its models do, for people.
@@ -167,16 +166,20 @@ pub fn plan(tier: Tier, host_node: Option<u32>) -> Plan {
 pub fn memory(dir: &Path, bundle: Bundle, on_gpu: bool) -> Result<Memory, String> {
     match bundle {
         Bundle::Listen(family) => family.memory(dir, on_gpu),
-        Bundle::Speak => Speaker::memory(dir, on_gpu),
+        Bundle::Speak(family) => family.memory(dir, on_gpu),
     }
     .map_err(|e| e.to_string())
 }
 
 /// The type a model's weights have where it runs.
 fn precision(bundle: Bundle, on_gpu: bool) -> aie_gguf::GgmlType {
-    match bundle {
-        Bundle::Listen(family) if on_gpu && family.f16_on_gpu() => aie_gguf::GgmlType::F16,
-        _ => aie_gguf::GgmlType::F32,
+    let f16 = match bundle {
+        Bundle::Listen(family) => family.f16_on_gpu(),
+        Bundle::Speak(family) => family.f16_on_gpu(),
+    };
+    match on_gpu && f16 {
+        true => aie_gguf::GgmlType::F16,
+        false => aie_gguf::GgmlType::F32,
     }
 }
 
@@ -310,7 +313,7 @@ pub(crate) fn load(cfg: &Config, bundle: Bundle) -> Result<Loaded, String> {
     let t0 = Instant::now();
     let model = match bundle {
         Bundle::Listen(family) => family.load(&cfg.model, &device).map(Model::Listens),
-        Bundle::Speak => Speaker::load(&cfg.model, &device).map(|m| Model::Speaks(Box::new(m))),
+        Bundle::Speak(family) => family.load(&cfg.model, &device).map(Model::Speaks),
     }
     .map_err(|e| e.to_string())?;
     let load_ms = t0.elapsed().as_millis() as u64;
@@ -394,7 +397,7 @@ mod erased {
 /// A loaded speech model, by what it does.
 pub(crate) enum Model {
     Listens(Box<dyn SpeechToText>),
-    Speaks(Box<Speaker>),
+    Speaks(Box<dyn TextToSpeech>),
 }
 
 /// A loaded speech model, as it is served.
@@ -723,14 +726,14 @@ async fn run_speak(
             eprintln!(
                 "warning: {}: {} of {} parts of a text reached the length cap before the model \
                  ended them: their audio may be cut off, or run on",
-                speech.name, spoken.capped, spoken.chunks
+                speech.name, spoken.capped, spoken.parts
             );
         }
         pb::SpeakEvent {
             event: Some(speak_event::Event::Done(pb::SpeakDone {
                 input_tokens: spoken.input_tokens as u64,
-                output_frames: spoken.frames as u64,
-                chunks: spoken.chunks as u32,
+                output_tokens: spoken.output_tokens as u64,
+                parts: spoken.parts as u32,
                 capped: spoken.capped as u32,
             })),
         }

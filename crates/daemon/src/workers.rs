@@ -230,19 +230,16 @@ fn socket_threads(
         .map_or(available, |cpus| cpus.min(available))
 }
 
-/// The most threads speech synthesis uses by default. Phonon is small and
-/// computes a frame at a time, so more threads cost more than they give:
-/// measured on a Ryzen 5800X (8 cores) with the real model, the real-time
-/// factor was 0.136 with 4 threads, 0.174 with 8 and 0.177 with 1.
-const SPEAKING_THREADS: usize = 4;
-
-/// The configured count, else `available`, but no more than
-/// [`SPEAKING_THREADS`] for a text-to-speech model.
+/// The configured count, else `available`, but no more than a text-to-speech
+/// model's family takes ([`aie_speech::Talker::cpu_threads`]).
 fn candle_threads(configured: i32, bundle: Option<aie_worker::Bundle>, available: usize) -> usize {
+    let most = match bundle {
+        Some(aie_worker::Bundle::Speak(family)) => family.cpu_threads(),
+        _ => None,
+    };
     match usize::try_from(configured) {
         Ok(n) if n > 0 => n,
-        _ if bundle.is_some_and(aie_worker::Bundle::speaks) => available.min(SPEAKING_THREADS),
-        _ => available,
+        _ => most.map_or(available, |most| available.min(most)),
     }
 }
 
@@ -1280,11 +1277,11 @@ mod tests {
 
     #[test]
     fn speech_synthesis_takes_four_threads_unless_told() {
-        use aie_speech::Listener::Whisper;
+        use aie_speech::{Listener::Whisper, Talker::Phonon};
         use aie_worker::Bundle::{Listen, Speak};
-        assert_eq!(candle_threads(0, Some(Speak), 16), 4);
-        assert_eq!(candle_threads(0, Some(Speak), 2), 2);
-        assert_eq!(candle_threads(12, Some(Speak), 16), 12);
+        assert_eq!(candle_threads(0, Some(Speak(Phonon)), 16), 4);
+        assert_eq!(candle_threads(0, Some(Speak(Phonon)), 2), 2);
+        assert_eq!(candle_threads(12, Some(Speak(Phonon)), 16), 12);
         assert_eq!(candle_threads(0, Some(Listen(Whisper)), 16), 16);
         assert_eq!(candle_threads(0, None, 16), 16);
     }

@@ -363,11 +363,11 @@ message SpeechAudio {
 
 message SpeakDone {
   uint64 input_tokens = 1;
-  // Latent audio frames generated.
-  uint64 output_frames = 2;
-  // Groups of sentences, and those stopped by their length cap before the
-  // model signalled their end.
-  uint32 chunks = 3;
+  // What the model generated for the audio, in its own units.
+  uint64 output_tokens = 2;
+  // The parts the text was spoken in, and those stopped by a length cap
+  // before the model signalled their end.
+  uint32 parts = 3;
   uint32 capped = 4;
 }
 
