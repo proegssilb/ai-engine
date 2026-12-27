@@ -11,7 +11,9 @@
 //!   which is often made-up text. A temperature asked for alone is kept.
 //! - A window that is digital silence or near it (RMS below -70 dBFS) is
 //!   skipped without running the model. The language is detected from the
-//!   first window that is not, and is `en` if there is none.
+//!   first window that is not, and is `en` if there is none; a window shorter
+//!   than 30 seconds is heard there as it is decoded, padded with zeros
+//!   rather than silence, which saves encoding a short clip twice.
 //! - No time is later than the audio's end.
 //! - Segments without text (or without length) are left out.
 

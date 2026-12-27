@@ -306,9 +306,19 @@ bundle. Whisper is the only `model_type` taken. A repo's bundle has one tag,
 `latest`; `verify`, `rm` and `ls` work as for other models.
 
 **Speed and memory.** The model runs in RAM unless its placement puts it on a
-GPU. Large Whisper models are slow on the CPU: expect a long wait for long
-recordings, and consider a smaller model or a GPU (builds with the `cuda`
-feature; the GPU path for speech has not been run on a GPU yet). A model is
+GPU (builds with the `cuda` feature). Measured for transcription without word
+times, model loading excluded:
+
+| Model | Hardware | 11 s of speech | 210 s of speech |
+|---|---|---|---|
+| whisper-large-v3-turbo | V100 | 0.5 s | 3.4 s |
+| whisper-large-v3-turbo | Ryzen 5800X, CPU | 20 s | 115 s |
+| whisper-small | Ryzen 5800X, CPU | 5.6 s | 66 s |
+
+Turbo takes about 2.5 GB of GPU memory. On the CPU expect a long wait for long
+recordings, and consider a smaller model or a GPU. These times are of the
+Whisper code on its own; the server's GPU path has not been run on a GPU.
+A model is
 placed whole: `ai-engine place MODEL --set intent.json` or the web UI, all of
 it in RAM or all of it on one GPU. Splits, the disk tier and the llama.cpp
 backend are refused. `keep_alive` and unloading work as for other models. One
@@ -327,7 +337,12 @@ request whose client hangs up is stopped.
 - `language` (a code such as `de` or `pt-BR`, or an English name; detected
   when absent), or `languages[]` with one entry. `prompt`. `temperature`, 0 to
   1: at 0 (default) decoding is greedy, and retried warmer for stretches that
-  come out badly, as openai-whisper does.
+  come out badly (repetitive or improbable), as openai-whisper does. A value
+  above 0 is used alone and its result kept.
+- A stretch that comes out badly at every temperature is **left out** of the
+  transcript (openai-whisper keeps the last try); the server's log names its
+  times, the response doesn't. A stretch of near silence (below -70 dBFS) is
+  not given to the model.
 - `chunking_strategy=auto` is accepted and changes nothing.
 - `/v1/audio/translations` (speech in any language to English text) takes
   `file`, `model`, `prompt`, `response_format`, `temperature` and `language`

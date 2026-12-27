@@ -49,7 +49,7 @@ pub struct Memory {
 /// A loaded Whisper model. A transcription keeps its state to itself, so one
 /// `Transcriber` can be shared between threads.
 pub struct Transcriber {
-    model: Model,
+    pub(crate) model: Model,
     tokenizer: Tokenizer,
     rules: RuleSet,
     alignment_heads: Vec<(usize, usize)>,
@@ -258,7 +258,11 @@ impl Transcriber {
     }
 
     /// The most likely language of the audio features.
-    fn detect(&self, audio: &Tensor, cancelled: &dyn Fn() -> bool) -> Result<&'static str> {
+    pub(crate) fn detect(
+        &self,
+        audio: &Tensor,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<&'static str> {
         let model = &self.model;
         let cross = model.cross(audio)?;
         let hidden = model.decode(
@@ -396,9 +400,11 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    fn encode(&mut self, window: Window, keep: usize) -> Result<Tensor> {
+    fn encode(&mut self, window: Window) -> Result<Tensor> {
         let started = Instant::now();
-        let mel = self.mel.window(window.seek, keep, self.window_frames);
+        let mel = self
+            .mel
+            .window(window.seek, window.size, self.window_frames);
         let audio = self.transcriber.model.encode(mel, self.cancelled)?;
         self.transcriber.model.device.synchronize()?;
         self.timings.encode += started.elapsed();
@@ -415,18 +421,14 @@ impl Run<'_> {
         }) else {
             return Ok("en");
         };
-        // the window's frames as they are, silence after the end included
-        // (openai-whisper's `pad_or_trim` of the whole)
-        let whole = Window { seek, size };
-        let audio = self.encode(whole, self.mel.frames)?;
+        // the same encoding the window is then decoded from, so a short clip is
+        // encoded once. (openai-whisper pads a shorter window with silence
+        // here and with zeros to decode it, and so encodes it twice.)
+        let size = size.min(content_frames - seek);
+        let audio = self.audio(Window { seek, size })?;
         let started = Instant::now();
         let language = self.transcriber.detect(&audio, self.cancelled)?;
         self.timings.decode += started.elapsed();
-        // a full window is decoded from the same frames; a shorter one is
-        // decoded zero-padded, and so encoded again
-        if content_frames - seek >= size {
-            self.encoded = Some((whole, audio));
-        }
         Ok(language)
     }
 
@@ -437,7 +439,7 @@ impl Run<'_> {
             return Ok(audio.clone());
         }
         self.encoded = None;
-        let audio = self.encode(window, window.size)?;
+        let audio = self.encode(window)?;
         self.encoded = Some((window, audio.clone()));
         Ok(audio)
     }

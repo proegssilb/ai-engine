@@ -46,6 +46,13 @@ fn wav(seconds: u32) -> Vec<u8> {
     out
 }
 
+/// [`wav`] with nothing in it.
+fn silence(seconds: u32) -> Vec<u8> {
+    let mut out = wav(seconds);
+    out[44..].fill(0);
+    out
+}
+
 struct Server {
     c: reqwest::Client,
     base: String,
@@ -213,21 +220,57 @@ async fn formats(s: &Server) {
     let audio = wav(5);
     let ask = |fields: &[(&str, &str)]| Server::form(&audio, fields);
     let model = ("model", MODEL);
+    // the random model's decodings are all poor, so the default ladder of
+    // temperatures leaves every window out; one temperature keeps its result
+    let kept = ("temperature", "0.2");
 
-    let (code, kind, body) = s.audio("transcriptions", ask(&[model])).await;
+    let (code, body) = s
+        .transcribe(&audio, &[model, ("response_format", "verbose_json")])
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert!(parsed(&body)["segments"].is_array(), "{body}");
+    // silence never reaches the model, whatever the temperature
+    let (code, body) = s.transcribe(&silence(2), &[model, kept]).await;
+    assert_eq!((code, parsed(&body)), (200, json!({ "text": "" })));
+    // recordings in other formats than WAV
+    let recordings = Path::new(env!("CARGO_MANIFEST_DIR")).join("../audio/tests/fixtures");
+    for name in [
+        "tone.mp3",
+        "tone.flac",
+        "tone.m4a",
+        "tone.webm",
+        "tone-opus.ogg",
+    ] {
+        let recording = std::fs::read(recordings.join(name)).unwrap();
+        let verbose = ("response_format", "verbose_json");
+        let (code, body) = s.transcribe(&recording, &[model, kept, verbose]).await;
+        assert_eq!(code, 200, "{name}: {body}");
+        assert!(
+            parsed(&body)["duration"].as_f64().unwrap() > 0.5,
+            "{name}: {body}"
+        );
+    }
+
+    let (code, kind, body) = s.audio("transcriptions", ask(&[model, kept])).await;
     assert_eq!((code, kind.as_str()), (200, "application/json"), "{body}");
     let text = parsed(&body)["text"].as_str().unwrap().to_string();
     assert!(!text.is_empty());
     assert_eq!(parsed(&body).as_object().unwrap().len(), 1);
 
     let (code, kind, body) = s
-        .audio("transcriptions", ask(&[model, ("response_format", "text")]))
+        .audio(
+            "transcriptions",
+            ask(&[model, kept, ("response_format", "text")]),
+        )
         .await;
     assert_eq!((code, kind.as_str()), (200, "text/plain; charset=utf-8"));
     assert_eq!(body, text);
 
     let (code, kind, body) = s
-        .audio("transcriptions", ask(&[model, ("response_format", "srt")]))
+        .audio(
+            "transcriptions",
+            ask(&[model, kept, ("response_format", "srt")]),
+        )
         .await;
     assert_eq!(code, 200, "{body}");
     assert!(kind.starts_with("application/x-subrip"), "{kind}");
@@ -235,14 +278,19 @@ async fn formats(s: &Server) {
     assert!(body.contains(" --> ") && body.ends_with("\n\n"), "{body}");
 
     let (code, kind, body) = s
-        .audio("transcriptions", ask(&[model, ("response_format", "vtt")]))
+        .audio(
+            "transcriptions",
+            ask(&[model, kept, ("response_format", "vtt")]),
+        )
         .await;
     assert_eq!(code, 200, "{body}");
     assert!(kind.starts_with("text/vtt"), "{kind}");
     assert!(body.starts_with("WEBVTT\n\n00:00:"), "{body}");
 
     let verbose = ("response_format", "verbose_json");
-    let (code, _, body) = s.audio("transcriptions", ask(&[model, verbose])).await;
+    let (code, _, body) = s
+        .audio("transcriptions", ask(&[model, kept, verbose]))
+        .await;
     assert_eq!(code, 200, "{body}");
     let v = parsed(&body);
     assert_eq!(v["task"], "transcribe");
@@ -272,7 +320,7 @@ async fn formats(s: &Server) {
     let (code, _, body) = s
         .audio(
             "transcriptions",
-            ask(&[model, verbose, (granularity, "word")]),
+            ask(&[model, kept, verbose, (granularity, "word")]),
         )
         .await;
     assert_eq!(code, 200, "{body}");
@@ -287,6 +335,7 @@ async fn formats(s: &Server) {
             "transcriptions",
             ask(&[
                 model,
+                kept,
                 verbose,
                 ("timestamp_granularities", "word"),
                 (granularity, "segment"),
@@ -313,7 +362,7 @@ async fn formats(s: &Server) {
         .await;
     assert_eq!(code, 200, "{body}");
     let (code, body) = s
-        .transcribe(&audio, &[model, verbose, ("languages[]", "German")])
+        .transcribe(&audio, &[model, kept, verbose, ("languages[]", "German")])
         .await;
     assert_eq!(code, 200, "{body}");
     assert_eq!(parsed(&body)["language"], "german");
@@ -323,7 +372,7 @@ async fn formats(s: &Server) {
         let (code, kind, body) = s
             .audio(
                 "transcriptions",
-                ask(&[model, ("stream", "true"), ("response_format", format)]),
+                ask(&[model, kept, ("stream", "true"), ("response_format", format)]),
             )
             .await;
         assert_eq!(code, 200, "{body}");
@@ -346,12 +395,12 @@ async fn formats(s: &Server) {
         assert_eq!(joined.trim(), text);
     }
 
-    let (code, _, body) = s.audio("translations", ask(&[model, verbose])).await;
+    let (code, _, body) = s.audio("translations", ask(&[model, kept, verbose])).await;
     assert_eq!(code, 200, "{body}");
     let v = parsed(&body);
     assert_eq!(v["task"], "translate");
     assert_eq!(v["language"], "english");
-    let (code, _, body) = s.audio("translations", ask(&[model])).await;
+    let (code, _, body) = s.audio("translations", ask(&[model, kept])).await;
     assert_eq!(code, 200, "{body}");
     assert!(parsed(&body)["text"].is_string());
 }
@@ -608,12 +657,14 @@ async fn turns_and_hang_ups(s: &Server) {
     let long = wav(20 * 60);
     let short = wav(3);
     let model = ("model", MODEL);
-    let (code, expected) = s.transcribe(&short, &[model]).await;
+    // one temperature: segments are kept, and arrive as they are made
+    let kept = ("temperature", "0.2");
+    let (code, expected) = s.transcribe(&short, &[model, kept]).await;
     assert_eq!(code, 200, "{expected}");
 
     // two at once: both answered, each as on its own
     let medium = wav(120);
-    let fields = [model];
+    let fields = [model, kept];
     let (a, b) = tokio::join!(
         s.transcribe(&medium, &fields),
         s.transcribe(&medium, &fields)
@@ -622,12 +673,12 @@ async fn turns_and_hang_ups(s: &Server) {
     assert_eq!(a.1, b.1);
 
     let started = Instant::now();
-    let (code, _) = s.transcribe(&long, &[model]).await;
+    let (code, _) = s.transcribe(&long, &[model, kept]).await;
     assert_eq!(code, 200);
     let whole = started.elapsed();
 
     for stream in ["true", "false"] {
-        let form = Server::form(&long, &[model, ("stream", stream)]);
+        let form = Server::form(&long, &[model, kept, ("stream", stream)]);
         let request = s.c.post(s.url("/v1/audio/transcriptions")).multipart(form);
         if stream == "true" {
             let mut r = request.send().await.unwrap();
@@ -641,7 +692,7 @@ async fn turns_and_hang_ups(s: &Server) {
         }
         // had the long one gone on, this would wait for it
         let started = Instant::now();
-        let (code, got) = s.transcribe(&short, &[model]).await;
+        let (code, got) = s.transcribe(&short, &[model, kept]).await;
         assert_eq!((code, &got), (200, &expected));
         assert!(
             started.elapsed() < whole / 3,

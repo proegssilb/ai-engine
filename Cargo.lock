@@ -196,8 +196,8 @@ version = "0.1.0"
 dependencies = [
  "candle-core",
  "candle-nn",
- "flate2",
  "half",
+ "miniz_oxide 0.9.1",
  "rayon",
  "realfft",
  "serde",

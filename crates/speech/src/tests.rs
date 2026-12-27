@@ -4,7 +4,7 @@
 use crate::config::Config;
 use crate::decode::{Rng, Rules, apply_rules, pick};
 use crate::engine::working_bytes;
-use crate::mel::{Mel, filters};
+use crate::mel::{HOP, Mel, filters};
 use crate::model::{ENCODES, SelfCache};
 use crate::timing::{self, Timing};
 use crate::tokenizer::Tokenizer;
@@ -229,25 +229,39 @@ fn encoder_decoder_and_cross_attention_match_transformers() {
 fn transcriptions_match_openai() {
     let t = tiny();
     for case in logic()["transcribe"].as_array().unwrap() {
+        let audio = signal(case["samples"].as_u64().unwrap() as usize);
+        let detected = case["detected"].as_str().unwrap();
+        if case["language"].is_null() {
+            // the reference's detection, on its silence-padded window; ours
+            // hears a short clip zero-padded (`detect_language`), where a
+            // random model may well pick another language
+            let frames = 2 * t.model.cfg.audio_ctx;
+            let n_mel = t.model.cfg.mel_bins;
+            let mel = Mel::new(&audio, frames * HOP, n_mel, &|| false).unwrap();
+            let heard = t
+                .model
+                .encode(mel.window(0, mel.frames, frames), &|| false)
+                .unwrap();
+            assert_eq!(t.detect(&heard, &|| false).unwrap(), detected);
+        }
         let options = Options {
             task: if case["task"] == "translate" {
                 Task::Translate
             } else {
                 Task::Transcribe
             },
-            language: case["language"].as_str().map(str::to_string),
+            language: Some(detected.to_string()),
             prompt: case["prompt"].as_str().map(str::to_string),
             word_times: case["word_times"].as_bool().unwrap(),
             ..Options::default()
         };
-        let audio = signal(case["samples"].as_u64().unwrap() as usize);
         let mut seen = Vec::new();
         let got = t
             .transcribe_at(&audio, &options, &[0.0], &|| false, &mut |s| {
                 seen.push(s.clone())
             })
             .unwrap();
-        assert_eq!(got.language, case["detected"].as_str().unwrap());
+        assert_eq!(got.language, detected);
         let want = ours(&case["segments"], audio.len());
         same_segments(&got.segments, &want, 1e-4);
         assert_eq!(got.text, case["text"].as_str().unwrap());
@@ -1005,12 +1019,12 @@ fn silence_is_not_given_to_the_model() {
 
 #[test]
 fn detection_shares_the_first_windows_encoding() {
-    // a full window, and a shorter one, which is padded differently
-    for (samples, extra) in [(32000, 0), (16000, 1)] {
+    // a full window, and a shorter one
+    for samples in [32000, 16000] {
         let audio = signal(samples);
         let (auto, encodes) = counted(&audio, None);
         let (given, with_language) = counted(&audio, Some(auto.language));
-        assert_eq!(encodes, with_language + extra, "{samples} samples");
+        assert_eq!(encodes, with_language, "{samples} samples");
         assert_eq!(auto.segments, given.segments);
     }
 }

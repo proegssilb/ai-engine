@@ -478,6 +478,14 @@ async fn run(
     .await;
     let last = match result {
         Ok((Ok(t), took)) => {
+            // no response format has room to say so: the log does (no text)
+            for w in &t.dropped_windows {
+                eprintln!(
+                    "warning: {}: left {:.1}-{:.1} s of a recording out of its transcript: \
+                     no decoding of it was usable",
+                    speech.name, w.start, w.end
+                );
+            }
             let mut s = loaded.stats.lock().unwrap_or_else(|e| e.into_inner());
             s.requests += 1;
             s.decode_ns += took.as_nanos() as u64;
