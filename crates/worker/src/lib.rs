@@ -2353,7 +2353,7 @@ mod tests {
             gpus: vec![cap("CUDA0", 32 * G, 16 * G), cap("CUDA1", 32 * G, 16 * G)],
             ram: cap("RAM", 64 * G, 32 * G),
         };
-        let intent = aie_plan::Intent::all_on(Tier::Gpu(0), 512);
+        let intent = aie_plan::Intent::all_on(Tier::Gpu(0), 512).resolved(aie_plan::Engine::Llama);
         // against what's free now, it doesn't fit
         let err = plan_intent(&a, &intent, &now).unwrap_err();
         assert!(err.contains("DOES NOT FIT"), "{err}");

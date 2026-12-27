@@ -12,7 +12,7 @@ use aie_llama::pinned::PinOptions;
 use aie_llama::verify::{self, Where};
 use aie_llama::{Context, ContextParams, LoadOptions, Model, Sampling};
 use aie_plan::llama::compile;
-use aie_plan::{Amount, Intent, Share, Tier, plan};
+use aie_plan::{Amount, Engine, Intent, Share, Tier, plan};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -107,7 +107,7 @@ fn placements_are_honoured_and_output_is_identical() {
 
     // 1. Everything in the mapped file except layers, which must be in RAM:
     //    the layers' tensors go to the Rust pinned buffer.
-    let all_ram = Intent::all_on(Tier::Ram, 1024);
+    let all_ram = Intent::all_on(Tier::Ram, 1024).resolved(Engine::Llama);
     // 2. Half the FFN stays in the mapped file (disk tier).
     let mut half = all_ram.clone();
     half.subsystems.insert(
@@ -141,7 +141,8 @@ fn verify_catches_a_wrong_plan() {
     // Load everything in the mapped file, then compare against a plan that
     // claims the layers are pinned: every layer tensor must be reported.
     let m = Arc::new(Model::load(&path, &LoadOptions::cpu()).unwrap());
-    let claimed = plan(&a, &Intent::all_on(Tier::Ram, 1024), 0).unwrap();
+    let intent = Intent::all_on(Tier::Ram, 1024).resolved(Engine::Llama);
+    let claimed = plan(&a, &intent, 0).unwrap();
     let prompt = m.tokenize("hello world", true).unwrap();
     let r = verify::check(
         &m,

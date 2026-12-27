@@ -162,6 +162,10 @@ async fn a_chat_model_runs_on_candle_where_it_can() {
     let row = d.run(&unsupported.0).await;
     assert_eq!(row["backend"], "llama", "{row}");
     assert!(reason(&row).contains("rope scaling \"yarn\""), "{row}");
+    // with nothing saved, that is llama.cpp's own fit, recorded as measured
+    let name = unsupported.0.to_str().unwrap();
+    let placement = d.get(&format!("/api/aie/placement?model={name}")).await;
+    assert_eq!(placement["loaded"]["plan_measured"], true, "{placement}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

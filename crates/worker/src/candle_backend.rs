@@ -468,7 +468,7 @@ pub(crate) fn threads_for(cfg: &Config) -> usize {
 /// `expert_ram_cache_bytes`, host RAM, capped at the bytes
 /// that are on disk). Both the dry run and the live report use it.
 fn host_scratch(p: &Prepared, a: &aie_candle::Allocated, n_ctx: u64, chunk: usize) -> u64 {
-    aie_candle::disk_scratch_bytes(&p.model_cfg, a, n_ctx, chunk)
+    aie_candle::disk_scratch_bytes(p.model_cfg, a, n_ctx, chunk)
         + aie_candle::expert_cache_bytes(a, p.plan.expert_ram_cache_bytes)
 }
 
@@ -667,7 +667,7 @@ struct Predicted {
 }
 
 fn predicted_rows(cfg: &Config, p: &Prepared) -> Result<Predicted, String> {
-    let predicted = aie_candle::predict(&p.model_cfg, &p.shards, &p.placement);
+    let predicted = aie_candle::predict(p.model_cfg, p.shards, &p.placement);
     // the same choice as `load_candle` makes, from the model code the load
     // would pick (no options force one)
     let single = p.shards.len() == 1 && p.placement.single_place().is_some();
@@ -685,8 +685,8 @@ fn predicted_rows(cfg: &Config, p: &Prepared) -> Result<Predicted, String> {
         &context,
         batched,
         embeds,
-        &p.model_cfg,
-        vocab_size(&p.shards),
+        p.model_cfg,
+        vocab_size(p.shards),
         chunk,
     );
     let mut rows = memory_rows(
@@ -1072,8 +1072,8 @@ fn load_candle_into(cfg: &Config, ram: aie_plan::fit::Capacity) -> Result<Loaded
         &context,
         batched,
         embeds,
-        &p.model_cfg,
-        vocab_size(&p.shards),
+        p.model_cfg,
+        vocab_size(p.shards),
         chunk,
     );
     let serving = if embeds {
@@ -1118,7 +1118,7 @@ fn load_candle_into(cfg: &Config, ram: aie_plan::fit::Capacity) -> Result<Loaded
         };
         log_gpu_memory(every, gpus, engine)?;
     }
-    let weight_bytes = files_size(&p.shards)?;
+    let weight_bytes = files_size(p.shards)?;
     let disk_scratch = host_scratch(&p, model.allocated(), n_ctx.into(), chunk);
     let mut rows = memory_rows(
         model.allocated(),

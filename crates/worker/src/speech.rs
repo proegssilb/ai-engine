@@ -586,7 +586,11 @@ mod tests {
         i.layers = vec![Share::new(Tier::Ram, Amount::Fraction(0.5))];
         let e = placement_tier(&i).unwrap_err();
         assert!(e.contains("unplaced"), "{e}");
-        let e = placement_tier(&Intent::all_on(Tier::Ram, 0)).unwrap_err();
+        // no engine named is candle; llama.cpp has no speech models
+        assert!(placement_tier(&Intent::all_on(Tier::Ram, 0)).is_ok());
+        let mut llama = candle(Tier::Ram);
+        llama.backend = Backend::Llama;
+        let e = placement_tier(&llama).unwrap_err();
         assert!(e.contains("candle"), "{e}");
     }
 
