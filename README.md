@@ -311,7 +311,7 @@ model.**
   `wav` or `mp3`; they stay where they are among the text. Ollama `/api/chat`:
   `audio`, a list of base64 files beside `images` (our addition; ollama has no
   such field), in any format a [transcription](#speech-to-text) takes; they go
-  before the text. Anthropic's API has no audio, and `/api/generate` takes
+  after the text, as the model card advises. Anthropic's API has no audio, and `/api/generate` takes
   none.
 - **Limits.** 30 s per recording, 16 per request (every turn sends the earlier
   ones again), 64 MiB for the whole request. A recording is 25 tokens a

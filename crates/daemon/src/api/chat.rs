@@ -344,17 +344,19 @@ pub fn from_ollama(
     Ok(out)
 }
 
-/// An ollama message's content: its `images`, as ollama's own renderer for
-/// Qwen writes them, and then its `audio` go before its text.
+/// An ollama message's content: its `images` go before its text, as ollama's
+/// own renderer for Qwen writes them, and its `audio` after it, as Gemma 4's
+/// model card asks.
 fn ollama_content(text: String, images: &Value, audio: &Value) -> Result<Value, ApiError> {
     let mut parts = base64_list(images, "images", super::images::from_base64)?;
-    parts.extend(base64_list(audio, "audio", super::clips::from_base64)?);
-    if parts.is_empty() {
+    let clips = base64_list(audio, "audio", super::clips::from_base64)?;
+    if parts.is_empty() && clips.is_empty() {
         return Ok(json!(text));
     }
     if !text.is_empty() {
         parts.push(json!({ "type": "text", "text": text }));
     }
+    parts.extend(clips);
     Ok(Value::Array(parts))
 }
 
@@ -465,7 +467,7 @@ mod tests {
         let r = ollama("user").unwrap();
         assert_eq!(
             r["messages"][0]["content"],
-            json!([{ "type": "audio", "data": wav }, { "type": "text", "text": "hi" }])
+            json!([{ "type": "text", "text": "hi" }, { "type": "audio", "data": wav }])
         );
         for role in ["system", "developer", "tool", "assistant"] {
             assert_eq!(openai(role).unwrap_err().0, 400, "{role}");
