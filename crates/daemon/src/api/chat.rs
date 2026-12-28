@@ -190,7 +190,10 @@ pub fn from_openai(body: &Map<String, Value>) -> Result<Value, ApiError> {
             match content {
                 None => {}
                 Some(c @ (Value::Null | Value::String(_))) => m["content"] = c,
-                Some(c) => m["content"] = openai_content(&c)?,
+                Some(c) => {
+                    let user = m["role"] == "user";
+                    m["content"] = openai_content(&c, user)?
+                }
             }
             Ok(m)
         })
@@ -214,19 +217,23 @@ pub fn from_openai(body: &Map<String, Value>) -> Result<Value, ApiError> {
     Ok(out)
 }
 
-/// An OpenAI content array: its text joined, or with pictures among it, the
-/// list of parts the worker takes.
-fn openai_content(content: &Value) -> Result<Value, ApiError> {
+/// An OpenAI content array: its text joined, or with pictures or (in a
+/// `user` message) recordings among it, the list of parts the worker takes.
+fn openai_content(content: &Value, user: bool) -> Result<Value, ApiError> {
     let is_image = |p: &Value| p["type"] == "image_url";
+    let is_audio = |p: &Value| user && p["type"] == "input_audio";
     let Some(parts) = content
         .as_array()
-        .filter(|parts| parts.iter().any(is_image))
+        .filter(|parts| parts.iter().any(|p| is_image(p) || is_audio(p)))
     else {
         return Ok(json!(super::content_text(content)?));
     };
     let parts = parts
         .iter()
         .map(|p| {
+            if is_audio(p) {
+                return super::clips::from_input_audio(&p["input_audio"]);
+            }
             if !is_image(p) {
                 let text = super::content_text(&json!([p]))?;
                 return Ok(json!({ "type": "text", "text": text }));
@@ -267,7 +274,13 @@ pub fn from_ollama(
         let mut o = Map::new();
         o.insert("role".into(), m["role"].clone());
         let text = super::content_text(m.get("content").unwrap_or(&Value::Null))?;
-        o.insert("content".into(), ollama_content(text, &m["images"])?);
+        let audio = &m["audio"];
+        if m["role"] != "user" && super::unsupported::set(audio) {
+            return Err(ApiError::bad_request(
+                "audio is only taken in user messages",
+            ));
+        }
+        o.insert("content".into(), ollama_content(text, &m["images"], audio)?);
         if let Some(t) = m.get("thinking").and_then(Value::as_str) {
             o.insert("reasoning_content".into(), json!(t));
         }
@@ -332,31 +345,35 @@ pub fn from_ollama(
 }
 
 /// An ollama message's content: its `images` go before its text, as ollama's
-/// own renderer for Qwen writes them.
-fn ollama_content(text: String, images: &Value) -> Result<Value, ApiError> {
-    let images = match images {
-        Value::Null => return Ok(json!(text)),
-        Value::Array(a) if a.is_empty() => return Ok(json!(text)),
-        Value::Array(a) => a,
-        _ => {
-            return Err(ApiError::bad_request(
-                "images must be a list of base64 strings",
-            ));
-        }
-    };
-    let mut parts = images
-        .iter()
-        .map(|i| {
-            let data = i
-                .as_str()
-                .ok_or_else(|| ApiError::bad_request("images must be a list of base64 strings"))?;
-            super::images::from_base64(data)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+/// own renderer for Qwen writes them, and its `audio` after it, as Gemma 4's
+/// model card asks.
+fn ollama_content(text: String, images: &Value, audio: &Value) -> Result<Value, ApiError> {
+    let mut parts = base64_list(images, "images", super::images::from_base64)?;
+    let clips = base64_list(audio, "audio", super::clips::from_base64)?;
+    if parts.is_empty() && clips.is_empty() {
+        return Ok(json!(text));
+    }
     if !text.is_empty() {
         parts.push(json!({ "type": "text", "text": text }));
     }
+    parts.extend(clips);
     Ok(Value::Array(parts))
+}
+
+fn base64_list(
+    list: &Value,
+    field: &str,
+    part: fn(&str) -> Result<Value, ApiError>,
+) -> Result<Vec<Value>, ApiError> {
+    let bad = || ApiError::bad_request(format!("{field} must be a list of base64 strings"));
+    let list = match list {
+        Value::Null => return Ok(Vec::new()),
+        Value::Array(a) => a,
+        _ => return Err(bad()),
+    };
+    list.iter()
+        .map(|i| part(i.as_str().ok_or_else(bad)?))
+        .collect()
 }
 
 #[cfg(test)]
@@ -425,6 +442,36 @@ mod tests {
             json!({ "type": "image", "data": "aGk=" }),
         ] {
             assert_eq!(get(part.clone()).unwrap_err().0, 400, "{part}");
+        }
+    }
+
+    #[test]
+    fn recordings_are_taken_from_user_messages_only() {
+        let wav = "UklGRgAAAABXQVZFZm10IA==";
+        let input =
+            json!({ "type": "input_audio", "input_audio": { "data": wav, "format": "wav" } });
+        let openai = |role: &str| {
+            let body = json!({ "messages": [{ "role": role, "content": [
+                { "type": "text", "text": "what is said?" }, input ] }] });
+            from_openai(body.as_object().unwrap())
+        };
+        let r = openai("user").unwrap();
+        assert_eq!(
+            r["messages"][0]["content"],
+            json!([{ "type": "text", "text": "what is said?" }, { "type": "audio", "data": wav }])
+        );
+        let ollama = |role: &str| {
+            let m = json!({ "role": role, "content": "hi", "audio": [wav] });
+            from_ollama(&[m], None, None)
+        };
+        let r = ollama("user").unwrap();
+        assert_eq!(
+            r["messages"][0]["content"],
+            json!([{ "type": "text", "text": "hi" }, { "type": "audio", "data": wav }])
+        );
+        for role in ["system", "developer", "tool", "assistant"] {
+            assert_eq!(openai(role).unwrap_err().0, 400, "{role}");
+            assert_eq!(ollama(role).unwrap_err().0, 400, "{role}");
         }
     }
 

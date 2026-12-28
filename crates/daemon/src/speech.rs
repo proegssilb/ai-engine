@@ -4,6 +4,7 @@
 use crate::workers::{LoadSpec, Sharing};
 use crate::{ApiError, Daemon, Held, Resolved};
 use aie_plan::{Intent, Tier};
+use aie_proto::IMAGE_BASE64;
 use aie_proto::worker::{
     SpeakEvent, SpeakRequest, TranscribeEvent, TranscribeOptions, TranscribeRequest, speak_event,
     transcribe_event::Event, transcribe_request::Part, worker_client::WorkerClient,
@@ -11,6 +12,7 @@ use aie_proto::worker::{
 use aie_speech::{Files, Talker, Voices};
 use aie_store::Format;
 use aie_worker::{Bundle, Placement};
+use base64::Engine as _;
 use futures_util::{Stream, StreamExt};
 use std::io::Read;
 use std::path::Path;
@@ -89,13 +91,7 @@ impl Upload {
                 .upload
                 .clone()
                 .try_acquire_many_owned(more)
-                .map_err(|_| {
-                    ApiError(
-                        503,
-                        "too much audio is being uploaded at once; try again".into(),
-                        None,
-                    )
-                })?;
+                .map_err(|_| busy())?;
             self.held.push(permit);
             self.units = units;
         }
@@ -153,6 +149,86 @@ pub async fn decode(limits: &Limits, upload: Upload) -> Result<Audio, ApiError> 
         samples: Arc::new(samples),
         _held: held,
     })
+}
+
+/// A chat's recordings as samples, counted against the audio budget while
+/// this lives.
+pub struct Clips {
+    /// Each 16 kHz mono, f32 little-endian.
+    pub samples: Vec<Vec<u8>>,
+    pub(crate) held: Option<OwnedSemaphorePermit>,
+}
+
+/// Decode a chat's recordings (base64 files of at most `max_seconds` each),
+/// under the same budgets as transcription uploads. Both permits are taken
+/// once for all of them, so requests can't wait on each other's parts.
+pub async fn decode_clips(
+    limits: &Limits,
+    files: Vec<String>,
+    max_seconds: u32,
+) -> Result<Clips, ApiError> {
+    let internal = |e: &dyn std::fmt::Display| ApiError::internal(format!("decoding: {e}"));
+    if files.is_empty() {
+        return Ok(Clips {
+            samples: Vec::new(),
+            held: None,
+        });
+    }
+    let bytes: usize = files.iter().map(|f| f.len() / 4 * 3).sum();
+    let units = u32::try_from(bytes.div_ceil(UPLOAD_UNIT)).unwrap_or(u32::MAX);
+    let held = limits.upload.clone().try_acquire_many_owned(units);
+    let held = held.map_err(|_| busy())?;
+    let decoder = limits
+        .decode
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|e| internal(&e))?;
+    let decoded = tokio::task::spawn_blocking(move || {
+        let out = files
+            .into_iter()
+            .enumerate()
+            .map(|(i, file)| {
+                let bad = |e: &dyn std::fmt::Display| {
+                    ApiError::bad_request(format!("recording {}: {e}", i + 1))
+                };
+                let file = IMAGE_BASE64
+                    .decode(&file)
+                    .map_err(|_| bad(&"its data isn't valid base64"))?;
+                let samples = aie_audio::decode(
+                    file,
+                    aie_worker::speech::SAMPLE_RATE,
+                    f64::from(max_seconds),
+                )
+                .map_err(|e| bad(&e))?;
+                Ok(samples.iter().flat_map(|s| s.to_le_bytes()).collect())
+            })
+            .collect::<Result<Vec<Vec<u8>>, ApiError>>();
+        drop(held);
+        (out, decoder)
+    })
+    .await;
+    let (samples, _decoder) = decoded.map_err(|e| internal(&e))?;
+    let samples = samples?;
+    let count: usize = samples.iter().map(|s| s.len() / size_of::<f32>()).sum();
+    let held = limits
+        .audio
+        .clone()
+        .acquire_many_owned(u32::try_from(count).unwrap_or(u32::MAX).min(AUDIO_BUDGET))
+        .await
+        .map_err(|e| internal(&e))?;
+    Ok(Clips {
+        samples,
+        held: Some(held),
+    })
+}
+
+fn busy() -> ApiError {
+    ApiError(
+        503,
+        "too much audio is being uploaded at once; try again".into(),
+        None,
+    )
 }
 
 /// The family of `r` if it is a speech model: a safetensors bundle, or a

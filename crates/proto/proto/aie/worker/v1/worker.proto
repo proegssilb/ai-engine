@@ -125,6 +125,8 @@ message StatusReply {
   string backend_reason = 42;
   // Token positions of the candle KV pool (0: llama.cpp, or embeddings).
   uint64 kv_tokens = 43;
+  // Whether recordings can be sent to this worker.
+  bool audio = 44;
 }
 
 message ChatMessage {
@@ -205,6 +207,9 @@ message GenerateRequest {
   // The request asked for the budget in a way that must be followed: a
   // worker that can't cap thinking refuses it, and otherwise ignores one.
   bool thinking_budget_requested = 11;
+  // A chat_json request's recordings, one per {"type": "audio"} part in
+  // order: 16 kHz mono, f32 little-endian.
+  repeated bytes audio = 12;
 }
 
 message Done {
@@ -226,6 +231,8 @@ message Done {
   uint32 cached_tokens = 6;
   // With STOP_STRING: the string that ended generation.
   string stop_sequence = 7;
+  // Of prompt_tokens, how many are recordings' frames.
+  uint32 audio_tokens = 8;
 }
 
 message GenerateEvent {

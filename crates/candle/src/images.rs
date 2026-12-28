@@ -1,5 +1,6 @@
-//! Images in a sequence: which rows take an image's embeddings instead of the
-//! token's, and the rotation position of every token (M-RoPE).
+//! Pictures and recordings in a sequence: which rows take their embeddings
+//! instead of the token's, and the rotation position of every token (M-RoPE).
+//! A recording's tokens have ordinary positions.
 //!
 //! For text, a token's position is one number, its index in the sequence. An
 //! image has three: time, height and width. An image of `rows x cols` tokens
@@ -11,7 +12,7 @@
 //! Only the rotation uses these positions. The KV cache, the masks, the
 //! indexer's blocks and PLE count tokens (indices), as without images.
 
-use aie_backend::ImageSpan;
+use aie_backend::{EmbedSpan, SpanKind};
 use candle_core::{Device, Result, Tensor};
 
 /// An image the sequence holds (some of): what it takes to know positions,
@@ -20,17 +21,15 @@ use candle_core::{Device, Result, Tensor};
 struct Held {
     /// Index of its first token in the sequence.
     start: usize,
-    rows: usize,
-    cols: usize,
+    kind: SpanKind,
     id: [u8; 32],
 }
 
 impl Held {
-    fn of(s: &ImageSpan) -> Held {
+    fn of(s: &EmbedSpan) -> Held {
         Held {
             start: s.start,
-            rows: s.rows,
-            cols: s.cols,
+            kind: s.kind,
             id: s.id,
         }
     }
@@ -44,7 +43,7 @@ pub(crate) struct Images {
     held: Vec<Held>,
     /// The images of the prompt being fed, with their embeddings: in order,
     /// not overlapping (the batcher checks). Empty when no request runs.
-    input: Vec<ImageSpan>,
+    input: Vec<EmbedSpan>,
 }
 
 // (without the embeddings, which are large)
@@ -60,7 +59,7 @@ impl std::fmt::Debug for Images {
 impl Images {
     /// The images of the prompt that is fed from now on. Those the sequence
     /// already holds must be the same ([`reusable`](Self::reusable)).
-    pub(crate) fn set_input(&mut self, input: Vec<ImageSpan>) {
+    pub(crate) fn set_input(&mut self, input: Vec<EmbedSpan>) {
         self.input = input;
     }
 
@@ -95,13 +94,16 @@ impl Images {
             if index < h.start {
                 break;
             }
+            let SpanKind::Image { rows, cols } = h.kind else {
+                continue;
+            };
             let first = h.start - lag;
-            let (at, tokens) = (index - h.start, h.rows * h.cols);
+            let (at, tokens) = (index - h.start, rows * cols);
             if at < tokens {
-                return [first, first + at / h.cols, first + at % h.cols];
+                return [first, first + at / cols, first + at % cols];
             }
             // (at least as many tokens as the longer side)
-            lag += tokens - h.rows.max(h.cols);
+            lag += tokens - rows.max(cols);
         }
         [index - lag; 3]
     }
@@ -110,7 +112,7 @@ impl Images {
     /// far as images go: up to the first one that differs (in place, grid or
     /// picture) or that only one of the two has. The placeholder tokens of
     /// any two pictures are the same, so the tokens alone don't tell.
-    pub(crate) fn reusable(&self, images: &[ImageSpan]) -> usize {
+    pub(crate) fn reusable(&self, images: &[EmbedSpan]) -> usize {
         let mut held = self.held.iter().copied();
         let mut new = images.iter().map(Held::of);
         loop {
@@ -169,11 +171,10 @@ impl Images {
 mod tests {
     use super::*;
 
-    fn span(start: usize, rows: usize, cols: usize, id: u8) -> ImageSpan {
-        ImageSpan {
+    fn span(start: usize, rows: usize, cols: usize, id: u8) -> EmbedSpan {
+        EmbedSpan {
             start,
-            rows,
-            cols,
+            kind: SpanKind::Image { rows, cols },
             id: [id; 32],
             embeddings: vec![f32::from(id); rows * cols * 2].into(),
         }
@@ -208,6 +209,26 @@ mod tests {
             [11, 11, 11],
         ];
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_recording_has_ordinary_positions_and_its_content_is_compared() {
+        let clip = |id: u8| EmbedSpan {
+            start: 2,
+            kind: SpanKind::Audio { tokens: 3 },
+            id: [id; 32],
+            embeddings: vec![0.0; 6].into(),
+        };
+        let mut im = Images::default();
+        im.set_input(vec![clip(1)]);
+        im.advance(8);
+        assert_eq!(
+            (0..8).map(|i| im.position(i)[2]).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4, 5, 6, 7]
+        );
+        assert!(im.takes_embedding(4) && !im.takes_embedding(5));
+        assert_eq!(im.reusable(&[clip(1)]), usize::MAX);
+        assert_eq!(im.reusable(&[clip(2)]), 2);
     }
 
     #[test]

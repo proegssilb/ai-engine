@@ -224,28 +224,38 @@ impl<'a> Turn<'a> {
     }
 }
 
-/// The file being loaded.
-struct VisionFile<'a> {
+/// The `mmproj` file being loaded.
+pub(crate) struct MmprojFile<'a> {
     path: &'a Path,
-    gguf: Gguf,
+    pub(crate) gguf: Gguf,
     file: File,
     /// Bytes of the tensors read so far.
     bytes: u64,
 }
 
-impl VisionFile<'_> {
-    fn error(&self, what: impl std::fmt::Display) -> Error {
+impl<'a> MmprojFile<'a> {
+    pub(crate) fn open(path: &'a Path) -> Result<Self> {
+        let at = |e: &dyn std::fmt::Display| Error(format!("{}: {e}", path.display()));
+        Ok(MmprojFile {
+            path,
+            gguf: Gguf::open(path).map_err(|e| at(&e))?,
+            file: File::open(path).map_err(|e| at(&e))?,
+            bytes: 0,
+        })
+    }
+
+    pub(crate) fn error(&self, what: impl std::fmt::Display) -> Error {
         Error(format!("{}: {what}", self.path.display()))
     }
 
-    fn value(&self, key: &str) -> Result<&Value> {
+    pub(crate) fn value(&self, key: &str) -> Result<&Value> {
         self.gguf
             .get(key)
             .ok_or_else(|| self.error(format!("no {key} in the metadata")))
     }
 
     /// A positive number no larger than `max`.
-    fn number(&self, key: &str, max: u64) -> Result<usize> {
+    pub(crate) fn number(&self, key: &str, max: u64) -> Result<usize> {
         match self.value(key)?.as_u64() {
             Some(n) if n > 0 && n <= max => Ok(n as usize),
             _ => Err(self.error(format!("{key} must be a number from 1 to {max}"))),
@@ -264,7 +274,7 @@ impl VisionFile<'_> {
 
     /// The tensor `name`, which must have `shape` (outermost first, as in
     /// PyTorch), in host memory as it is stored.
-    fn tensor(&mut self, name: &str, shape: &[usize]) -> Result<Tensor> {
+    pub(crate) fn tensor(&mut self, name: &str, shape: &[usize]) -> Result<Tensor> {
         let info: &TensorInfo = self
             .gguf
             .tensor(name)
@@ -313,15 +323,7 @@ impl VisionFile<'_> {
 impl Vision {
     /// Load the tower in `path` for `model`, whose embedding width it must give.
     pub fn load(path: &Path, model: &Arc<Model>) -> Result<Vision> {
-        let at = |e: &dyn std::fmt::Display| Error(format!("{}: {e}", path.display()));
-        let gguf = Gguf::open(path).map_err(|e| at(&e))?;
-        let file = File::open(path).map_err(|e| at(&e))?;
-        let mut f = VisionFile {
-            path,
-            gguf,
-            file,
-            bytes: 0,
-        };
+        let mut f = MmprojFile::open(path)?;
 
         if f.gguf.architecture() != Some("clip")
             || f.gguf.get("clip.has_vision_encoder") != Some(&Value::Bool(true))

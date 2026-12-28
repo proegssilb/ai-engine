@@ -860,6 +860,7 @@ async fn answer(st: State, headers: HeaderMap, t: Translated) -> Result<Response
     }
     known(&t.model)?;
     let o = GenOptions {
+        audio: Vec::new(),
         sampling: t.sampling,
         max_tokens,
         // none given: the model's own stop strings still apply

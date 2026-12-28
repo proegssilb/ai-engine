@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use aie_backend::{ImageSpan, Token};
+use aie_backend::{EmbedSpan, SpanKind, Token};
 use aie_image::Prepared;
 use aie_proto::IMAGE_BASE64;
 use base64::Engine as _;
@@ -262,7 +262,7 @@ impl Images {
     ///
     /// Dropping the future stops between pictures; the one being encoded is
     /// finished and cached.
-    pub(crate) async fn encode(&self, layout: Layout) -> Result<Vec<ImageSpan>, Status> {
+    pub(crate) async fn encode(&self, layout: Layout) -> Result<Vec<EmbedSpan>, Status> {
         let r = self.ready()?;
         let mut spans = Vec::with_capacity(layout.places.len());
         for (i, p) in layout.places.into_iter().enumerate() {
@@ -291,10 +291,12 @@ impl Images {
                     .map_err(|e| Status::internal(format!("encoding image {}: {e}", i + 1)))?
                 }
             };
-            spans.push(ImageSpan {
+            spans.push(EmbedSpan {
                 start: p.start,
-                rows: p.rows,
-                cols: p.cols,
+                kind: SpanKind::Image {
+                    rows: p.rows,
+                    cols: p.cols,
+                },
                 id: p.id,
                 embeddings,
             });

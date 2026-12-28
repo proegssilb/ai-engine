@@ -15,6 +15,7 @@ mod engine;
 mod images;
 pub mod numa;
 pub mod profile;
+mod recordings;
 /// llama.cpp's dry-run memory row, for callers of [`dry_run`].
 pub use aie_llama::fit::Measured;
 pub mod ram_tier;
@@ -37,6 +38,21 @@ pub fn chat_support(shards: &[aie_gguf::Shard]) -> Result<(), String> {
 }
 
 use aie_backend::{PenaltyScope, Sampling};
+/// Whether an `mmproj` file may hold pictures a worker can take: not Gemma
+/// 4's. One that doesn't read is only found out at load.
+pub fn mmproj_has_pictures(mmproj: &std::path::Path) -> bool {
+    !aie_gguf::Gguf::open_header(mmproj).is_ok_and(|g| candle_backend::gemma4_mmproj(&g))
+}
+
+/// Whether the model and its `mmproj` file are ones whose audio candle runs.
+pub fn takes_audio(shards: &[aie_gguf::Shard], mmproj: &std::path::Path) -> bool {
+    shards
+        .first()
+        .is_some_and(|s| s.gguf.architecture() == Some("gemma4"))
+        && chat_support(shards).is_ok()
+        && aie_gguf::Gguf::open_header(mmproj).is_ok_and(|g| aie_candle::audio::in_file(&g))
+}
+
 pub use aie_backend::{Stop, Utf8Stream};
 pub use aie_llama::ContextParams;
 pub use aie_llama::pinned::PinOptions;
@@ -54,6 +70,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::{Mutex, mpsc};
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tonic::{Request, Response, Status};
@@ -486,6 +503,8 @@ struct Llm {
     /// The vision tower and its cache of encoded pictures, or why pictures
     /// can't be taken.
     images: images::Images,
+    /// The same for recordings.
+    recordings: recordings::Recordings,
 }
 
 impl Loaded {
@@ -516,6 +535,8 @@ struct ChatMeta {
     bos: Option<aie_backend::Token>,
     /// The token a picture's place is marked with, if the model has one.
     image_pad: Option<aie_backend::Token>,
+    /// The tokens around and in a recording's place, if the model has them.
+    audio_marks: Option<recordings::Marks>,
     /// For llama.cpp, whose tokenizer can't be told where a client's text is:
     /// ours, which reads text the same. `None` with candle (it has this one
     /// already) or if it doesn't support the model's.
@@ -531,6 +552,7 @@ impl ChatMeta {
                 .get_u64("tokenizer.ggml.bos_token_id")
                 .and_then(|id| aie_backend::Token::try_from(id).ok()),
             image_pad: image_pad(meta),
+            audio_marks: audio_marks(meta),
             tokenizer: None,
         }
     }
@@ -547,6 +569,20 @@ fn image_pad(meta: &aie_gguf::Gguf) -> Option<aie_backend::Token> {
         u64::try_from(at).ok()
     })?;
     aie_backend::Token::try_from(id).ok()
+}
+
+/// Gemma 4's audio marks, by their texts in the vocabulary.
+fn audio_marks(meta: &aie_gguf::Gguf) -> Option<recordings::Marks> {
+    let tokens = meta.get("tokenizer.ggml.tokens")?.as_array()?;
+    let id = |text: &str| {
+        let at = tokens.iter().position(|t| t.as_str() == Some(text))?;
+        aie_backend::Token::try_from(at).ok()
+    };
+    Some(recordings::Marks {
+        begin: id("<|audio>")?,
+        placeholder: id("<|audio|>")?,
+        end: id("<audio|>")?,
+    })
 }
 
 /// A chat template from a GGUF's metadata, with its BOS and EOS texts: the
@@ -655,6 +691,8 @@ struct RequestStream {
     one_call_made: bool,
     /// Set while a thinking budget writes the end of the reasoning.
     forced: Option<Arc<AtomicBool>>,
+    /// Of the prompt's tokens, the recordings' frames, for [`pb::Done`].
+    audio_tokens: u32,
 }
 
 impl RequestStream {
@@ -675,6 +713,7 @@ impl RequestStream {
             cancelled: false,
             one_call_made: false,
             forced,
+            audio_tokens: 0,
         }
     }
 
@@ -788,6 +827,7 @@ impl RequestStream {
             completion_tokens: g.tokens.len() as u32,
             prefill_ns: g.prefill.as_nanos() as u64,
             decode_ns: g.decode.as_nanos() as u64,
+            audio_tokens: self.audio_tokens,
         }
     }
 }
@@ -1168,6 +1208,9 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
             images: images::Images::unavailable(
                 "images need the candle backend: set \"backend\": \"candle\" in this model's placement",
             ),
+            recordings: recordings::Recordings::unavailable(
+                "audio needs the candle backend: set \"backend\": \"candle\" in this model's placement",
+            ),
         })),
         in_flight: Default::default(),
         status,
@@ -1375,6 +1418,7 @@ impl Worker for Service {
                 Ok(()) => st.vision = true,
                 Err(e) => st.vision_unavailable = e.message().to_string(),
             }
+            st.audio = llm.recordings.check().is_ok();
             match &llm.serving {
                 Serving::Embed(e) => {
                     // one group is computed at a time
@@ -1517,6 +1561,13 @@ impl Worker for Service {
         let mut calls = Grammar::Free;
         // a chat's pictures, in the order the template marks their places
         let mut pictures = Vec::new();
+        let clips = req.audio;
+        if !clips.is_empty() {
+            if !matches!(req.input, Some(Input::ChatJson(_))) {
+                return Err(Status::invalid_argument("audio needs a chat request"));
+            }
+            llm.recordings.check()?;
+        }
         let (text, breaks) = match req.input {
             // used as is: whoever sends it writes the template's markup too
             Some(Input::Prompt(p)) => (p, Vec::new()),
@@ -1565,18 +1616,26 @@ impl Worker for Service {
         if chat.is_some() {
             dedupe_bos(&mut prompt, llm.chat.bos);
         }
-        // Each picture's place becomes one token per patch of it. Encoding
-        // is left until the request is known to fit.
-        let layout = match pictures.is_empty() {
-            true => None,
-            false => {
-                let taken = std::mem::take(&mut prompt);
-                let images = &llm.images;
-                let n_ctx = self.0.status.n_ctx;
-                let mut layout = images.layout(taken, pictures, n_ctx).await?;
-                prompt = std::mem::take(&mut layout.tokens);
-                Some(layout)
-            }
+        // Each picture's place becomes one token per patch of it, each
+        // recording's one per frame. Encoding is left until the request is
+        // known to fit. (A model takes one of the two.)
+        let mut audio_tokens = 0;
+        let unencoded = if !pictures.is_empty() {
+            let taken = std::mem::take(&mut prompt);
+            let images = &llm.images;
+            let n_ctx = self.0.status.n_ctx;
+            let mut layout = images.layout(taken, pictures, n_ctx).await?;
+            prompt = std::mem::take(&mut layout.tokens);
+            Some(Unencoded::Pictures(layout))
+        } else if !clips.is_empty() {
+            let taken = std::mem::take(&mut prompt);
+            let n_ctx = self.0.status.n_ctx;
+            let (placed, pending) = llm.recordings.layout(taken, clips, n_ctx)?;
+            prompt = placed;
+            audio_tokens = pending.tokens() as u32;
+            Some(Unencoded::Recordings(pending))
+        } else {
+            None
         };
         // Refuse an oversized prompt here, before the stream starts, so the
         // daemon can answer with a client error instead of a stream that
@@ -1639,7 +1698,9 @@ impl Worker for Service {
 
         let job = Job {
             prompt,
-            images: Vec::new(),
+            spans: Vec::new(),
+            room: None,
+            audio_tokens,
             max,
             sampling,
             constraint,
@@ -1651,8 +1712,8 @@ impl Worker for Service {
         };
         // known before anything is generated, for a stream's first event
         let prompt_tokens = job.prompt.len() as u64;
-        let events = match layout {
-            Some(layout) => self.serve_after_encoding(llm, layout, job),
+        let events = match unencoded {
+            Some(unencoded) => self.serve_after_encoding(llm, unencoded, job),
             None => self.serve(job)?,
         };
         let mut response = Response::new(events);
@@ -1664,7 +1725,7 @@ impl Worker for Service {
 }
 
 impl Service {
-    /// Run a request whose pictures, if any, are encoded.
+    /// Run a request whose pictures or recordings, if any, are encoded.
     fn serve(&self, job: Job) -> Result<Events, Status> {
         match &self.0.llm()?.serving {
             Serving::Queue { ctx, cache_owner } => Ok(self.serve_queued(ctx, cache_owner, job)),
@@ -1673,12 +1734,13 @@ impl Service {
         }
     }
 
-    /// Encode a request's pictures and then run it, all behind the stream
-    /// returned: encoding takes seconds (minutes on the CPU), and the client
-    /// gets its response's headers, and the daemon's keep-alives, meanwhile.
+    /// Encode a request's pictures or recordings and then run it, all behind
+    /// the stream returned: encoding takes seconds (minutes on the CPU), and
+    /// recordings may wait for room, while the client gets its response's
+    /// headers, and the daemon's keep-alives.
     /// What goes wrong from here on is the stream's error. A client that
-    /// hangs up stops the encoding before the next picture.
-    fn serve_after_encoding(&self, llm: &Arc<Llm>, layout: images::Layout, mut job: Job) -> Events {
+    /// hangs up stops the wait, or the encoding before the next picture.
+    fn serve_after_encoding(&self, llm: &Arc<Llm>, what: Unencoded, mut job: Job) -> Events {
         let (tx, rx) = mpsc::channel(64);
         let service = self.clone();
         let llm = llm.clone();
@@ -1686,11 +1748,12 @@ impl Service {
         let counted = InFlight::new(&self.0);
         tokio::spawn(async move {
             let encoded = tokio::select! {
-                e = llm.images.encode(layout) => e,
+                e = llm.encode(what) => e,
                 _ = tx.closed() => return,
             };
-            let served = encoded.and_then(|images| {
-                job.images = images;
+            let served = encoded.and_then(|(spans, room)| {
+                job.spans = spans;
+                job.room = room;
                 service.serve(job)
             });
             // `serve` counts the request itself
@@ -1968,11 +2031,37 @@ async fn constraint(
     }))
 }
 
+/// A request's pictures or recordings, not yet encoded.
+enum Unencoded {
+    Pictures(images::Layout),
+    Recordings(recordings::Pending),
+}
+
+impl Llm {
+    /// The spans of `what`, and what recordings' embeddings take of their
+    /// room.
+    async fn encode(
+        &self,
+        what: Unencoded,
+    ) -> Result<(Vec<aie_backend::EmbedSpan>, Option<OwnedSemaphorePermit>), Status> {
+        match what {
+            Unencoded::Pictures(layout) => Ok((self.images.encode(layout).await?, None)),
+            Unencoded::Recordings(pending) => {
+                let (spans, room) = self.recordings.encode(pending).await?;
+                Ok((spans, Some(room)))
+            }
+        }
+    }
+}
+
 /// A request ready to run: the prompt is tokenized and the options read.
 struct Job {
     prompt: Vec<aie_backend::Token>,
     /// The pictures at their places in `prompt`; only the batch path takes any.
-    images: Vec<aie_backend::ImageSpan>,
+    spans: Vec<aie_backend::EmbedSpan>,
+    /// Held while the recordings' embeddings are.
+    room: Option<OwnedSemaphorePermit>,
+    audio_tokens: u32,
     /// `max_tokens`, with 0 (no limit) already turned into a big number.
     max: usize,
     sampling: Sampling,
@@ -2054,6 +2143,7 @@ impl Service {
                 *lock() = job.cache_key;
                 let send = move |e: Event| tx2.blocking_send(event(e)).is_ok();
                 let mut stream = RequestStream::new(loaded, job.stops, job.chat, job.forced, send);
+                stream.audio_tokens = job.audio_tokens;
                 let g = ctx.generate_constrained(
                     &job.prompt,
                     job.max,
@@ -2092,13 +2182,9 @@ impl Service {
             let utx = utx.clone();
             move |e: Event| utx.send(event(e)).is_ok()
         };
-        let stream = Arc::new(std::sync::Mutex::new(Some(RequestStream::new(
-            self.0.clone(),
-            job.stops,
-            job.chat,
-            job.forced,
-            send,
-        ))));
+        let mut stream = RequestStream::new(self.0.clone(), job.stops, job.chat, job.forced, send);
+        stream.audio_tokens = job.audio_tokens;
+        let stream = Arc::new(std::sync::Mutex::new(Some(stream)));
         let on_token = {
             let stream = stream.clone();
             Box::new(move |t| {
@@ -2112,9 +2198,12 @@ impl Service {
         let loaded = self.0.clone();
         // counted until the engine is done with the request
         let counted = InFlight::new(&self.0);
+        // dropped with `done`, when the engine has let the request go
+        let room = job.room;
         let done = Box::new(
             move |result: aie_backend::Result<aie_backend::Generation>| {
                 let _counted = counted;
+                let _room = room;
                 let taken = stream
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2134,7 +2223,7 @@ impl Service {
         );
         let request = aie_backend::Request {
             prompt: job.prompt,
-            images: job.images,
+            spans: job.spans,
             max_tokens: job.max,
             sampling: job.sampling,
             constraint: job.constraint,

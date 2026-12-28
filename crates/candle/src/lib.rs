@@ -56,6 +56,7 @@
 #![forbid(unsafe_code)]
 
 mod accounting;
+pub mod audio;
 mod batch;
 mod blocks;
 mod cache;
@@ -90,7 +91,7 @@ pub mod usage;
 pub mod vision;
 mod weights;
 
-use aie_backend::{Error, Generation, ImageSpan, Result, Sampling, Stop, Token};
+use aie_backend::{EmbedSpan, Error, Generation, Result, Sampling, Stop, Token};
 use aie_tokenizer::Tokenizer;
 use candle_core::Device;
 use std::collections::HashSet;
@@ -844,6 +845,12 @@ impl Model {
         (matches!(self.engine, Engine::Own(_)) && mrope).then_some(self.cfg.n_embd)
     }
 
+    /// The width of an audio embedding, for a model that takes recordings.
+    pub fn audio_width(&self) -> Option<usize> {
+        (matches!(self.engine, Engine::Own(_)) && self.cfg.arch == Arch::Gemma4)
+            .then_some(self.cfg.n_embd)
+    }
+
     /// Run `f` on our thread pool, if we have one.
     fn run<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
         match &self.pool {
@@ -1010,7 +1017,7 @@ impl BatchPool {
 
     /// How long a start of `seq` a prompt with `images` may reuse, as far as
     /// images go (see `Images::reusable`).
-    pub(crate) fn image_reusable(&self, seq: &BatchSeq, images: &[ImageSpan]) -> usize {
+    pub(crate) fn image_reusable(&self, seq: &BatchSeq, images: &[EmbedSpan]) -> usize {
         seq.0.images.reusable(images)
     }
 
@@ -1106,7 +1113,7 @@ impl BlockSession {
 
     /// The images of the tokens later [`run`](Self::run)s of that block
     /// feed (for their positions; the block gets its input from the caller).
-    pub fn set_images(&mut self, layer: usize, sub: usize, images: Vec<ImageSpan>) {
+    pub fn set_images(&mut self, layer: usize, sub: usize, images: Vec<EmbedSpan>) {
         let seq = self.seqs.entry((layer, sub)).or_default();
         seq.images.set_input(images);
     }
@@ -1155,11 +1162,11 @@ impl BatchSeq {
     }
 
     /// The images of the prompt it is fed from now on, where
-    /// [`ImageSpan::start`] counts from the sequence's first token. The
+    /// [`EmbedSpan::start`] counts from the sequence's first token. The
     /// batcher sets them; they must be in order, not overlapping, and match
     /// the embedding width (tests that call this check that themselves).
     #[doc(hidden)]
-    pub fn set_images(&mut self, images: Vec<ImageSpan>) {
+    pub fn set_images(&mut self, images: Vec<EmbedSpan>) {
         self.0.images.set_input(images);
     }
 

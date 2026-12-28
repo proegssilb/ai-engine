@@ -45,7 +45,7 @@
 //!
 //! # Images
 //!
-//! A request's [`ImageSpan`](aie_backend::ImageSpan)s go with its sequence:
+//! A request's [`EmbedSpan`](aie_backend::EmbedSpan)s go with its sequence:
 //! their tokens take the image's embeddings, and positions follow the grids
 //! (see the `images` module). The placeholder tokens are the same for every
 //! picture, so a retained sequence remembers which pictures it holds, and a
@@ -130,7 +130,7 @@
 
 use crate::kv::BLOCK_SIZE;
 use crate::{BatchPool, BatchSeq, Model, Sampler, scratch};
-use aie_backend::{Engine, EngineStats, Error, Generation, Request, Result, Stop, Token};
+use aie_backend::{Engine, EngineStats, Error, Generation, Request, Result, SpanKind, Stop, Token};
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
@@ -226,6 +226,8 @@ struct Shared {
     total_blocks: usize,
     /// The width of an image embedding, for a model that takes images.
     image_width: Option<usize>,
+    /// The same for a recording's.
+    audio_width: Option<usize>,
     /// Test hook, see [`Batcher::inject_fault`]: 0 none, 1 error, 2 panic.
     fault: AtomicU8,
     /// Test hooks: how many of the next steps run out of memory, and whether
@@ -354,6 +356,7 @@ impl Model {
             snapshots: AtomicUsize::new(0),
             total_blocks,
             image_width: self.image_width(),
+            audio_width: self.audio_width(),
             fault: AtomicU8::new(0),
             oom_faults: AtomicU32::new(0),
             scratch_turns: AtomicBool::new(self.on_gpu()),
@@ -484,7 +487,7 @@ impl Engine for Batcher {
         {
             return Err(Error(format!("token {t} is outside the vocabulary")));
         }
-        check_images(&r, sh.image_width)?;
+        check_spans(&r, sh.image_width, sh.audio_width)?;
         // a request that could not run even in an empty pool would wait forever
         let worst = blocks_for(worst_len(&r, n_ctx));
         if worst > sh.total_blocks {
@@ -518,36 +521,38 @@ impl Engine for Batcher {
     }
 }
 
-/// Whether the model takes `r`'s images and they fit its prompt: in order,
-/// apart, inside it but not on its last token (whose logits are wanted), and
-/// with one embedding of `width` values for each token. What a client sends
+/// Whether the model takes `r`'s pictures and recordings and they fit its
+/// prompt: in order, apart, inside it but not on its last token (whose logits
+/// are wanted), and with one embedding for each token. `image` and `audio`
+/// are the embedding widths, where the model takes them. What a client sends
 /// ends up here, so nothing is assumed.
-fn check_images(r: &Request, width: Option<usize>) -> Result<()> {
-    if r.images.is_empty() {
-        return Ok(());
-    }
-    let Some(width) = width else {
-        return Err(Error("this model takes no images".into()));
-    };
-    // where the previous image ends
+fn check_spans(r: &Request, image: Option<usize>, audio: Option<usize>) -> Result<()> {
+    // where the previous span ends
     let mut free = 0;
-    for (i, image) in r.images.iter().enumerate() {
-        let bad = |what: &str| Error(format!("image {i}: {what}"));
-        let tokens = image
-            .rows
-            .checked_mul(image.cols)
+    for (i, span) in r.spans.iter().enumerate() {
+        let (what, width) = match span.kind {
+            SpanKind::Image { .. } => ("image", image),
+            SpanKind::Audio { .. } => ("recording", audio),
+        };
+        let Some(width) = width else {
+            return Err(Error(format!("this model takes no {what}s")));
+        };
+        let bad = |why: &str| Error(format!("{what} {i}: {why}"));
+        let tokens = span
+            .kind
+            .tokens()
             .filter(|&n| n > 0)
             .ok_or_else(|| bad("its grid is empty or too large"))?;
-        if image.start < free {
+        if span.start < free {
             return Err(bad("it overlaps the one before, or is out of order"));
         }
-        free = image
+        free = span
             .start
             .checked_add(tokens)
             .filter(|&end| end < r.prompt.len())
             .ok_or_else(|| bad("it reaches the end of the prompt, or past it"))?;
-        if tokens.checked_mul(width) != Some(image.embeddings.len()) {
-            return Err(bad("the embeddings don't match its grid"));
+        if tokens.checked_mul(width) != Some(span.embeddings.len()) {
+            return Err(bad("the embeddings don't match its size"));
         }
     }
     Ok(())
@@ -852,7 +857,7 @@ impl Scheduler {
                     let lcp = common_prefix(&e.tokens, &r.prompt)
                         .min(r.prompt.len() - 1)
                         // other pictures have the same tokens
-                        .min(self.pool.image_reusable(&e.seq, &r.images));
+                        .min(self.pool.image_reusable(&e.seq, &r.spans));
                     // a sequence with recurrent state goes back to a snapshot
                     let lcp = self.pool.reusable_len(&e.seq, lcp);
                     (lcp, e.seq.n_blocks().saturating_sub(blocks_for(lcp)))
@@ -876,7 +881,7 @@ impl Scheduler {
             }
             // (shorter than asked if restoring the snapshot failed)
             let lcp = self.pool.truncate(&mut seq, lcp);
-            seq.set_images(std::mem::take(&mut r.images));
+            seq.set_images(std::mem::take(&mut r.spans));
             while self.pool.free_blocks() < need_total.saturating_sub(seq.n_blocks()) {
                 let oldest = self
                     .retained

@@ -61,6 +61,7 @@ Draft: stages marked **?** are open questions, not decisions.
 | API keys for inference too, several users with their own keys | later, if users ask |
 | Text-to-speech: Gradium Phonon (English) on candle, OpenAI `/v1/audio/speech` (streamed `mp3`, `opus`, `flac`, `wav`, `pcm`, or `sse`) and `/v1/audio/voices`. No speed or style control, no voice cloning (the mockup showed Kokoro) | v1 |
 | Image input for models with a vision file (`mmproj`), candle backend: Ollama, OpenAI and Anthropic forms, images sent in the request (nothing is fetched) (#62) | v1 |
+| Audio input in chats for Gemma 4 12B (`mmproj`), candle backend: OpenAI `input_audio` and an `audio` list in ollama's chat, up to 30 s each | v1 |
 
 ## 4. Placement (the differentiator)
 

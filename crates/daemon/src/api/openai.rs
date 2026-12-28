@@ -39,7 +39,10 @@ fn usage(d: &aie_proto::worker::Done) -> Value {
         "prompt_tokens": d.prompt_tokens,
         "completion_tokens": d.completion_tokens,
         "total_tokens": d.prompt_tokens + d.completion_tokens,
-        "prompt_tokens_details": { "cached_tokens": d.cached_tokens },
+        "prompt_tokens_details": {
+            "cached_tokens": d.cached_tokens,
+            "audio_tokens": d.audio_tokens,
+        },
     })
 }
 
@@ -160,6 +163,7 @@ fn options(d: &crate::Daemon, r: &Req, headers: &HeaderMap) -> GenOptions {
         ..Default::default()
     };
     GenOptions {
+        audio: Vec::new(),
         sampling: s,
         max_tokens: r.max_completion_tokens.or(r.max_tokens).unwrap_or(0),
         // checked in `check`
@@ -209,11 +213,15 @@ pub async fn chat(st: State, headers: HeaderMap, body: Parsed) -> Response {
         Err(e) => return err(e),
     };
     // The model's own template, with tools and thinking (issue #11).
-    let req = match super::chat::from_openai(body.as_object().unwrap_or(&Default::default())) {
+    let mut req = match super::chat::from_openai(body.as_object().unwrap_or(&Default::default())) {
         Ok(v) => v,
         Err(e) => return err(e),
     };
     let mut o = options(&st.0, &r, &headers);
+    o.audio = match super::clips::take(&mut req) {
+        Ok(a) => a,
+        Err(e) => return err(e),
+    };
     o.json_schema = match super::chat::openai_response_format(body.get("response_format")) {
         Ok(f) => f,
         Err(e) => return err(e),

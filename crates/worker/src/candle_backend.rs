@@ -603,7 +603,6 @@ fn vision_host_bytes(file: u64, gpu: Option<usize>) -> u64 {
 /// Why pictures can't be taken, for a model that has no vision file to load
 /// or isn't to use it.
 fn no_vision(cfg: &Config, batched: bool) -> Option<String> {
-    let name = &cfg.candle.model_name;
     if cfg.candle.no_pictures {
         return Some("there is no memory for this model's vision file beside it".into());
     }
@@ -611,13 +610,7 @@ fn no_vision(cfg: &Config, batched: bool) -> Option<String> {
         return Some("image input is turned off on this server (max_image_tokens = 0)".into());
     }
     if cfg.candle.vision.is_none() {
-        let how = if name.starts_with("local/") {
-            "add it again with `ai-engine add --vision <mmproj file>`".to_string()
-        } else if name.is_empty() || Path::new(name).is_absolute() {
-            "put its mmproj*.gguf file beside it".to_string()
-        } else {
-            format!("run `ai-engine pull {name}` again to fetch it, if its repository has one")
-        };
+        let how = how_to_add_mmproj(&cfg.candle.model_name);
         return Some(format!("this model has no vision file; {how}"));
     }
     (!batched).then(|| {
@@ -625,6 +618,97 @@ fn no_vision(cfg: &Config, batched: bool) -> Option<String> {
          it serves itself)"
             .into()
     })
+}
+
+/// How to get the model `name` its `mmproj` file.
+fn how_to_add_mmproj(name: &str) -> String {
+    if name.starts_with("local/") {
+        "add it again with `ai-engine add --vision <mmproj file>`".to_string()
+    } else if name.is_empty() || Path::new(name).is_absolute() {
+        "put its mmproj*.gguf file beside it".to_string()
+    } else {
+        format!("run `ai-engine pull {name}` again to fetch it, if its repository has one")
+    }
+}
+
+/// The header of the model's `mmproj` file, if it has one that reads.
+fn mmproj_header(cfg: &Config) -> Option<aie_gguf::Gguf> {
+    aie_gguf::Gguf::open_header(cfg.candle.vision.as_ref()?).ok()
+}
+
+/// Whether an `mmproj` file is Gemma 4's, whose pictures nothing here runs.
+pub(crate) fn gemma4_mmproj(g: &aie_gguf::Gguf) -> bool {
+    ["clip.vision.projector_type", "clip.audio.projector_type"]
+        .iter()
+        .any(|k| g.get_str(k).is_some_and(|p| p.starts_with("gemma4")))
+}
+
+/// The host memory the audio weights will take.
+fn audio_bytes(cfg: &Config, batched: bool, p: &Prepared, embeds: bool) -> u64 {
+    if embeds || !batched || p.model_cfg.arch != aie_candle::Arch::Gemma4 {
+        return 0;
+    }
+    mmproj_header(cfg)
+        .filter(aie_candle::audio::in_file)
+        .and_then(|g| aie_candle::audio::weight_bytes(&g))
+        .unwrap_or(0)
+}
+
+/// Load the audio embedder, if the model has one. As for pictures, the model
+/// loads without it, and whoever sends a recording is told why.
+fn load_audio(
+    cfg: &Config,
+    model: &aie_candle::Model,
+    marks: Option<crate::recordings::Marks>,
+    batched: bool,
+    warnings: &mut Vec<String>,
+) -> (crate::recordings::Recordings, u64) {
+    use crate::recordings::Recordings;
+    let name = match cfg.candle.model_name.as_str() {
+        "" => "this model",
+        name => name,
+    };
+    let no = |why: String| (Recordings::unavailable(why), 0);
+    if model.audio_width().is_none() {
+        return no(format!("{name} doesn't take audio"));
+    }
+    let Some(path) = &cfg.candle.vision else {
+        let how = how_to_add_mmproj(&cfg.candle.model_name);
+        return no(format!(
+            "{name} takes audio with its mmproj file, which it doesn't have; {how}"
+        ));
+    };
+    if !batched {
+        return no(format!(
+            "{name}: audio needs the candle backend's batching engine (max_batch 1 or more)"
+        ));
+    }
+    if !mmproj_header(cfg).is_some_and(|g| aie_candle::audio::in_file(&g)) {
+        return no(format!(
+            "{name} doesn't take audio: its mmproj file has no audio weights of the one kind \
+             that runs here (gemma4ua)"
+        ));
+    }
+    let marks = marks.filter(|m| model.tokenizer().is_special(m.placeholder));
+    let loaded = marks
+        .ok_or_else(|| "it has no audio tokens".to_string())
+        .and_then(|marks| {
+            let embedder =
+                aie_candle::audio::Embedder::load(path, model).map_err(|e| e.to_string())?;
+            Ok((embedder, marks))
+        });
+    match loaded {
+        Ok((embedder, marks)) => {
+            let bytes = embedder.host_bytes();
+            (Recordings::new(std::sync::Arc::new(embedder), marks), bytes)
+        }
+        Err(e) => {
+            let why = format!("{name}'s audio weights didn't load: {e}");
+            eprintln!("warning: {why}; serving text only");
+            warnings.push(format!("{why}; serving text only"));
+            no(why)
+        }
+    }
 }
 
 /// Load the vision tower, if the model has one that can be used. It never
@@ -640,6 +724,12 @@ fn load_vision(
     warnings: &mut Vec<String>,
 ) -> (crate::images::Images, u64) {
     use crate::images::Images;
+    if model.audio_width().is_some() {
+        return (
+            Images::unavailable("Gemma 4 models don't take pictures here"),
+            0,
+        );
+    }
     if let Some(why) = no_vision(cfg, batched) {
         return (Images::unavailable(why), 0);
     }
@@ -818,6 +908,7 @@ fn vision_file(cfg: &Config, batched: bool, embeds: bool) -> Option<u64> {
         .vision
         .as_ref()
         .filter(|_| !embeds && no_vision(cfg, batched).is_none())
+        .filter(|_| !mmproj_header(cfg).is_some_and(|g| gemma4_mmproj(&g)))
         .and_then(|f| std::fs::metadata(f).ok())
         .map(|m| m.len())
 }
@@ -830,6 +921,7 @@ fn fit(cfg: &Config, p: &Prepared, gpus: &Gpus, pictures: bool) -> Result<Vec<De
         batched,
         embeds,
     } = predicted_rows(cfg, p, gpus)?;
+    add_vision(&mut rows, None, audio_bytes(cfg, batched, p, embeds), 0);
     if let Some(bytes) = vision_file(cfg, batched, embeds).filter(|_| pictures) {
         let gpu = vision_gpu(&p.placement, p.model_cfg.n_layer);
         add_vision(&mut rows, gpu, bytes, VISION_SCRATCH_ESTIMATE);
@@ -1129,6 +1221,12 @@ pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
         batched,
         embeds,
     } = predicted_rows(cfg, &p, &gpus)?;
+    add_vision(
+        &mut measured,
+        None,
+        audio_bytes(cfg, batched, &p, embeds),
+        0,
+    );
     // Counted only where it fits, in host memory and on the GPU, after the
     // model's own need: a model that fits without pictures must not be refused
     // for them (it then loads without).
@@ -1299,11 +1397,18 @@ fn load_candle_into(cfg: &Config, ram: aie_plan::fit::Capacity) -> Result<Loaded
             &mut warnings,
         )
     };
+    let (recordings, audio_weights) = if embeds {
+        let why = "embedding models don't take audio";
+        (crate::recordings::Recordings::unavailable(why), 0)
+    } else {
+        load_audio(cfg, &model, chat.audio_marks, batched, &mut warnings)
+    };
+    add_vision(&mut rows, None, audio_weights, 0);
     let host_row = rows.iter().find(|r| r.kind == "host");
     let host_alloc = numa::HostAlloc {
         // the vision tower's weights are under the row's `compute`, for the
         // placement check; here they are weights
-        weights: host_row.map_or(0, |r| r.model) + vision_bytes,
+        weights: host_row.map_or(0, |r| r.model) + vision_bytes + audio_weights,
         kv_cache: host_row.map_or(0, |r| r.context),
         // the buffers that read experts from disk and the expert cache,
         // as the dry run counts them
@@ -1366,6 +1471,7 @@ fn load_candle_into(cfg: &Config, ram: aie_plan::fit::Capacity) -> Result<Loaded
             think_close: Default::default(),
             budget_warned: std::sync::Once::new(),
             images,
+            recordings,
         })),
         in_flight: Default::default(),
         status,
@@ -2078,6 +2184,7 @@ mod tests {
             let chat = serde_json::json!({ "messages": [{ "role": "user", "content": [
                 { "type": "image", "data": "AQ==" }, { "type": "image", "data": "Ag==" } ] }] });
             tonic::Request::new(crate::pb::GenerateRequest {
+                audio: Vec::new(),
                 input: Some(crate::pb::generate_request::Input::ChatJson(
                     chat.to_string(),
                 )),

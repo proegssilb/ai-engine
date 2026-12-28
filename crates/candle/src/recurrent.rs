@@ -769,10 +769,9 @@ mod tests {
     fn a_sequence_cut_back_forgets_the_images_past_the_cut() {
         let mut pool = pool();
         let mut a = SeqKv::new();
-        a.images.set_input(vec![aie_backend::ImageSpan {
+        a.images.set_input(vec![aie_backend::EmbedSpan {
             start: 3,
-            rows: 2,
-            cols: 2,
+            kind: aie_backend::SpanKind::Image { rows: 2, cols: 2 },
             id: [1; 32],
             embeddings: vec![0.0; 4].into(),
         }]);

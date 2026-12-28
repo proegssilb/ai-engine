@@ -316,7 +316,7 @@ impl Orpheus {
         self.engine
             .submit(Request {
                 prompt: part.prompt,
-                images: Vec::new(),
+                spans: Vec::new(),
                 max_tokens: part.max_tokens,
                 sampling: sampling(seed),
                 constraint: None,
