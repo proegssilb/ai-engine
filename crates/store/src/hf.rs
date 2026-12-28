@@ -172,9 +172,22 @@ fn strip_split(stem: &str) -> Option<(&str, u32, u32)> {
     Some((name, idx.parse().ok()?, of.parse().ok()?))
 }
 
+/// Whether a file is (part of) a model: not its vision file, nor the small
+/// draft model some repos put beside it for speculative decoding (`mtp-*`).
 pub(crate) fn is_model_gguf(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    name.ends_with(".gguf") && !name.starts_with("mmproj") && !name.contains("-mmproj")
+    let name = file_name(path);
+    name.ends_with(".gguf") && !is_projector(path) && !name.starts_with("mtp-")
+}
+
+/// Whether a file is a model's vision or audio part.
+fn is_projector(path: &str) -> bool {
+    let name = file_name(path);
+    name.ends_with(".gguf") && (name.starts_with("mmproj") || name.contains("-mmproj"))
+}
+
+/// A path's last part, in lower case.
+fn file_name(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase()
 }
 
 /// The repo's vision file (`mmproj*.gguf`), if it has one: F16, then BF16,
@@ -183,7 +196,7 @@ pub(crate) fn is_model_gguf(path: &str) -> bool {
 pub fn select_vision(files: &[RepoFile]) -> Result<Option<&RepoFile>, Error> {
     let projectors: Vec<&RepoFile> = files
         .iter()
-        .filter(|f| f.path.ends_with(".gguf") && !is_model_gguf(&f.path))
+        .filter(|f| is_projector(&f.path))
         // one file only: a split one isn't something to hand the worker
         .filter(|f| strip_split(f.path.trim_end_matches(".gguf")).is_none())
         .collect();
@@ -417,6 +430,23 @@ mod tests {
         assert_eq!(pick(&["mmproj-Q8_0.gguf", "mmproj-Q4_0.gguf"]), None);
         let files = [f("mmproj-F16.gguf")];
         assert!(tags(&files).is_empty());
+    }
+
+    #[test]
+    fn a_draft_model_beside_the_model_is_neither_it_nor_its_vision_file() {
+        // unsloth/gemma-4-12b-it-GGUF
+        let files = [
+            f("MTP/mtp-gemma-4-12b-it-Q8_0.gguf"),
+            f("gemma-4-12b-it-Q4_K_M.gguf"),
+            f("gemma-4-12b-it-Q8_0.gguf"),
+        ];
+        assert_eq!(tags(&files), vec!["Q4_K_M", "Q8_0"]);
+        let chosen = select(&files, Some("Q8_0")).unwrap();
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].path, "gemma-4-12b-it-Q8_0.gguf");
+        assert!(select_vision(&files).unwrap().is_none());
+        // a model with its prediction layers inside is a model
+        assert!(is_model_gguf("Qwen4-35B-A3B-MTP-Q4_K_M.gguf"));
     }
 
     #[test]
