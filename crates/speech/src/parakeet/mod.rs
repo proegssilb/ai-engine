@@ -248,6 +248,7 @@ impl Parakeet {
         Ok(Memory {
             weights_bytes: weights_bytes(&config, &Weights::open(dir)?, dtype)?,
             working_bytes: working_bytes(&config, dtype),
+            ..Memory::default()
         })
     }
 

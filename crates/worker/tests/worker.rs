@@ -81,6 +81,7 @@ async fn serves_a_model_over_a_unix_socket() {
     pin.mlock = false;
     let cfg = Config {
         bundle: None,
+        codec: None,
         reclaim: Default::default(),
         candle: Default::default(),
         model: path,
@@ -180,6 +181,7 @@ async fn a_model_with_no_saved_placement_runs_on_candle() {
     };
     let cfg = Config {
         bundle: None,
+        codec: None,
         reclaim: Default::default(),
         candle: Default::default(),
         model: path,

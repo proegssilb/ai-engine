@@ -16,13 +16,15 @@
 //! model by file name (`-00001-of-00003.gguf`), and blobs are named by hash.
 //! A safetensors bundle (see [`BUNDLE_ARCHITECTURES`]) is the same: its
 //! folder holds `config.json`, the tokenizer files, the weights and, for a
-//! model with voices, a `voices` folder.
+//! model with voices, a `voices` folder. A GGUF model with an audio codec has
+//! it in a `codec` folder.
 //!
 //! One pull of a given blob at a time: the daemon serialises pulls.
 
 #![forbid(unsafe_code)]
 
 mod bundle;
+mod codec;
 pub mod hf;
 pub mod oci;
 mod reference;
@@ -209,9 +211,10 @@ pub enum Format {
 
 const SCHEMA_BUNDLE: u32 = 2;
 const SCHEMA_VOICES: u32 = 3;
+const SCHEMA_CODEC: u32 = 4;
 /// The newest manifest schema read: 1 is GGUF, 2 a safetensors bundle, 3 one
-/// with voices from a voices repo.
-const SCHEMA: u32 = SCHEMA_VOICES;
+/// with voices from a voices repo, 4 a GGUF with an audio codec.
+const SCHEMA: u32 = SCHEMA_CODEC;
 
 /// Voices installed into a bundle from a voices repo.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +235,17 @@ pub struct VoiceFile {
     pub source: String,
 }
 
+/// The audio codec installed beside a GGUF model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Codec {
+    /// `OWNER/REPO` on the Hub, or the folder it was added from.
+    pub repo: String,
+    /// The commit it was installed from; empty when added from a folder.
+    pub revision: String,
+    /// `codec/config.json` and `codec/` the weights.
+    pub files: Vec<FileEntry>,
+}
+
 /// What a reference resolved to.
 ///
 /// A GGUF model's manifest is schema 1. A bundle's is schema 2 (3 with
@@ -239,7 +253,8 @@ pub struct VoiceFile {
 /// files as `bundle_files`, not `files`: versions before bundles don't look
 /// at `schema`, and this way they refuse the manifest rather than take its
 /// files for GGUF (they also refuse to collect garbage beside it, so its
-/// blobs are safe from them).
+/// blobs are safe from them). A GGUF model with a `codec` is schema 4 and
+/// lists its files the same way, for the same reason.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Stored", into = "Stored")]
 pub struct Manifest {
@@ -265,6 +280,8 @@ pub struct Manifest {
     pub architecture: Option<String>,
     /// Voices added from a voices repo. The model's own are in `files`.
     pub voices: Option<Voices>,
+    /// A GGUF model's audio codec.
+    pub codec: Option<Codec>,
 }
 
 /// [`Manifest`] as written; the order of the fields is the file's.
@@ -288,6 +305,8 @@ struct Stored {
     architecture: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     voices: Option<Voices>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codec: Option<Codec>,
 }
 
 fn is_gguf(f: &Format) -> bool {
@@ -304,10 +323,16 @@ impl TryFrom<Stored> for Manifest {
                 s.schema
             ));
         }
-        let (files, field) = match s.format {
-            Format::Gguf => (s.files, "files"),
-            Format::Safetensors => (s.bundle_files, "bundle_files"),
+        let (files, field) = match (s.format, &s.codec) {
+            (Format::Gguf, None) => (s.files, "files"),
+            _ => (s.bundle_files, "bundle_files"),
         };
+        // they become links in the model's folder
+        if let Some(c) = &s.codec
+            && let Some(f) = c.files.iter().find(|f| !codec::is_path(&f.path))
+        {
+            return Err(format!("{:?} isn't a codec's file", f.path));
+        }
         Ok(Manifest {
             schema: s.schema,
             name: s.name,
@@ -319,15 +344,16 @@ impl TryFrom<Stored> for Manifest {
             format: s.format,
             architecture: s.architecture,
             voices: s.voices,
+            codec: s.codec,
         })
     }
 }
 
 impl From<Manifest> for Stored {
     fn from(m: Manifest) -> Stored {
-        let (files, bundle_files) = match m.format {
-            Format::Gguf => (Some(m.files), None),
-            Format::Safetensors => (None, Some(m.files)),
+        let (files, bundle_files) = match (m.format, &m.codec) {
+            (Format::Gguf, None) => (Some(m.files), None),
+            _ => (None, Some(m.files)),
         };
         Stored {
             schema: m.schema,
@@ -341,6 +367,7 @@ impl From<Manifest> for Stored {
             format: m.format,
             architecture: m.architecture,
             voices: m.voices,
+            codec: m.codec,
         }
     }
 }
@@ -351,12 +378,17 @@ impl Manifest {
     }
 
     /// Every file the model keeps in the store: the weights, the vision
-    /// file and the added voices.
+    /// file, the added voices and the codec.
     fn blobs(&self) -> impl Iterator<Item = &FileEntry> {
         self.files
             .iter()
             .chain(&self.vision)
             .chain(self.voice_files())
+            .chain(self.codec_files())
+    }
+
+    fn codec_files(&self) -> impl Iterator<Item = &FileEntry> {
+        self.codec.iter().flat_map(|c| &c.files)
     }
 
     fn voice_files(&self) -> impl Iterator<Item = &FileEntry> {
@@ -384,6 +416,8 @@ pub struct Model {
     pub path: PathBuf,
     /// The vision file, if the model has one and it is there.
     pub vision: Option<PathBuf>,
+    /// The codec's folder, if the model has one and all of it is there.
+    pub codec: Option<PathBuf>,
 }
 
 impl Model {
@@ -458,21 +492,28 @@ impl Store {
         r: &HfRef,
         progress: &mut (dyn FnMut(Progress) + Send),
     ) -> Result<Model, Error> {
-        self.pull_with(hub, r, None, progress).await
+        self.pull_with(hub, r, None, false, progress).await
     }
 
     /// [`Store::pull`], with the voices of the repo `voices` if one is given.
+    /// With `codec`, a model that couldn't take one isn't pulled as a bundle.
     async fn pull_with(
         &self,
         hub: &hf::Hub,
         r: &HfRef,
         voices: Option<&HfRef>,
+        codec: bool,
         progress: &mut (dyn FnMut(Progress) + Send),
     ) -> Result<Model, Error> {
+        let bundle_only =
+            || Error::Invalid(format!("hf.co/{}: only a GGUF model takes a codec", r.repo));
         let revision = hub.revision(&r.repo, "main").await?;
         let files = hub.files(&r.repo, &revision).await?;
         if bundle::has_safetensors(&files) {
             if !files.iter().any(|f| hf::is_model_gguf(&f.path)) {
+                if codec {
+                    return Err(bundle_only());
+                }
                 return self
                     .pull_bundle(hub, r, &revision, &files, None, voices, progress)
                     .await;
@@ -482,6 +523,9 @@ impl Store {
                 .as_deref()
                 .is_none_or(|t| t.eq_ignore_ascii_case(BUNDLE_TAG));
             if untagged && let Some(config) = self.bundle_config(hub, r, &revision, &files).await {
+                if codec {
+                    return Err(bundle_only());
+                }
                 let config = Some(config);
                 return self
                     .pull_bundle(hub, r, &revision, &files, config, voices, progress)
@@ -531,13 +575,15 @@ impl Store {
             None => None,
         };
 
+        let pulled = HfRef {
+            repo: r.repo.clone(),
+            tag: Some(tag.clone()),
+        };
+        let installed = ModelRef::Hf(pulled.clone());
+        let codec = self.keep_codec(Some(hub), &installed, progress).await;
         let manifest = Manifest {
-            schema: 1,
-            name: HfRef {
-                repo: r.repo.clone(),
-                tag: Some(tag.clone()),
-            }
-            .to_string(),
+            schema: if codec.is_some() { SCHEMA_CODEC } else { 1 },
+            name: pulled.to_string(),
             source: Source::Hf {
                 repo: r.repo.clone(),
                 tag: tag.clone(),
@@ -549,8 +595,10 @@ impl Store {
             format: Format::Gguf,
             architecture: None,
             voices: None,
+            codec,
             pulled_at: now(),
         };
+        let manifest = self.fit_codec(manifest).await;
         self.commit(&manifest)
     }
 
@@ -620,8 +668,11 @@ impl Store {
             }
             None => None,
         };
+        let codec = self
+            .keep_codec(None, &ModelRef::Oci(r.clone()), progress)
+            .await;
         let manifest = Manifest {
-            schema: 1,
+            schema: if codec.is_some() { SCHEMA_CODEC } else { 1 },
             name: r.to_string(),
             source: Source::Oci {
                 registry: r.registry.clone(),
@@ -635,8 +686,10 @@ impl Store {
             format: Format::Gguf,
             architecture: None,
             voices: None,
+            codec,
             pulled_at: now(),
         };
+        let manifest = self.fit_codec(manifest).await;
         self.commit(&manifest)
     }
 
@@ -772,6 +825,21 @@ impl Store {
         mode: AddMode,
         progress: &mut (dyn FnMut(Progress) + Send),
     ) -> Result<Model, Error> {
+        self.add_with_codec(first, vision, None, r, mode, progress)
+            .await
+    }
+
+    /// [`Store::add_with_vision`] with the folder of the model's audio codec,
+    /// which only a GGUF with the tokens it reads takes.
+    pub async fn add_with_codec(
+        &self,
+        first: &Path,
+        vision: Option<&Path>,
+        codec: Option<&Path>,
+        r: &LocalRef,
+        mode: AddMode,
+        progress: &mut (dyn FnMut(Progress) + Send),
+    ) -> Result<Model, Error> {
         // the fields are public: don't let an unchecked name reach a path
         let r = LocalRef::new(&r.name, Some(&r.tag)).map_err(|e| Error::Invalid(e.to_string()))?;
         // Split parts are found beside the path as given (a symlink's
@@ -783,6 +851,12 @@ impl Store {
                 return Err(Error::Invalid(format!(
                     "{}: a vision file goes with a GGUF, not with a folder",
                     v.display()
+                )));
+            }
+            if codec.is_some() {
+                return Err(Error::Invalid(format!(
+                    "{}: only a GGUF model takes a codec",
+                    first.display()
                 )));
             }
             return self.add_bundle(&first, &r, mode, progress).await;
@@ -811,6 +885,17 @@ impl Store {
             )));
         }
         // checked before anything is placed
+        let codec = match codec {
+            Some(dir) => {
+                if let Some(shard) = shards.first() {
+                    aie_gguf::orpheus_layout(&shard.gguf).map_err(|why| {
+                        Error::Invalid(format!("{}: can't take a codec: {why}", first.display()))
+                    })?;
+                }
+                Some(codec::folder(dir)?)
+            }
+            None => None,
+        };
         let vision = match vision {
             Some(v) => Some((v.to_path_buf(), check_vision(v)?)),
             None => match vision_beside(&first).map(|v| (check_vision(&v), v)) {
@@ -883,8 +968,20 @@ impl Store {
         }
         // the last one placed
         let vision = vision.and_then(|_| files.pop());
+        let codec = match &codec {
+            Some(folder) => match self.place_codec(folder, mode, &mut created, progress).await {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    for p in &created {
+                        std::fs::remove_file(p).ok();
+                    }
+                    return Err(e);
+                }
+            },
+            None => None,
+        };
         let m = Manifest {
-            schema: 1,
+            schema: if codec.is_some() { SCHEMA_CODEC } else { 1 },
             name: r.to_string(),
             source: Source::Local {
                 name: r.name.clone(),
@@ -899,6 +996,7 @@ impl Store {
             format: Format::Gguf,
             architecture: None,
             voices: None,
+            codec,
         };
         let model = match self.commit(&m) {
             Ok(model) => model,
@@ -1036,6 +1134,10 @@ impl Store {
             if let Some(v) = &m.vision {
                 link(&vision_name(m, v), &v.sha256)?;
             }
+            // their paths are the fixed ones `codec::is_path` allows
+            for f in m.codec_files() {
+                link(&f.path, &f.sha256)?;
+            }
             let mp = self.manifest_path(&ns, &tag);
             std::fs::create_dir_all(mp.parent().unwrap())?;
             let tmp = mp.with_extension("json.tmp");
@@ -1102,10 +1204,16 @@ impl Store {
             .as_ref()
             .filter(|v| self.has_blob(v))
             .map(|v| dir.join(vision_name(&manifest, v)));
+        let codec = manifest
+            .codec
+            .as_ref()
+            .filter(|c| c.files.iter().all(|f| self.has_blob(f)))
+            .map(|_| dir.join(codec::DIR));
         Ok(Model {
             manifest,
             path,
             vision,
+            codec,
         })
     }
 

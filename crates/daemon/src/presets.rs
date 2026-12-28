@@ -344,7 +344,8 @@ impl Real<'_> {
             _ => false,
         };
         let run = self.d.workers.dry_run(spec, reclaim).await?;
-        let a = crate::api::aie::anatomy(&spec.path, on_gpu).map_err(|e| e.1)?;
+        let a =
+            crate::api::aie::anatomy(&spec.path, spec.codec.as_deref(), on_gpu).map_err(|e| e.1)?;
         let need = apply::usage(&a, &run.plan, &run.measured, run.backend);
         Ok((run.plan, need))
     }

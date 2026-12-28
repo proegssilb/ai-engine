@@ -97,10 +97,14 @@ pub struct Config {
     /// Settings for the candle engine only.
     #[serde(default)]
     pub candle: CandleSettings,
-    /// Set when `model` is a safetensors bundle's directory, to its family;
-    /// otherwise it is a GGUF.
+    /// Set when `model` is a speech model, to its family: a safetensors
+    /// bundle's directory, or a GGUF with an audio codec. Otherwise `model`
+    /// is a language or embedding model's GGUF.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle: Option<Bundle>,
+    /// The folder of a GGUF speech model's codec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<PathBuf>,
 }
 
 pub use aie_candle::{
@@ -453,7 +457,7 @@ struct Loaded {
     host_alloc: numa::HostAlloc,
 }
 
-/// A language or embedding model (a GGUF), or a speech model (a bundle).
+/// A language or embedding model, or a speech model.
 enum Kind {
     Llm(Arc<Llm>),
     Speech(Arc<speech::Speech>),
@@ -1332,18 +1336,19 @@ impl Worker for Service {
             st.last_prefill_tps = s.last_prefill_tps;
             st.last_decode_tps = s.last_decode_tps;
         }
-        // one at a time, by turns: the running one and those that wait
-        let taking_turns = |st: &mut pb::StatusReply, running: bool| {
+        // by turns: the running ones and those that wait
+        let taking_turns = |st: &mut pb::StatusReply, places: usize, running: usize| {
             let n = self.0.in_flight.load(Ordering::SeqCst) as u32;
-            st.max_batch = 1;
-            st.active_requests = u32::from(running);
+            st.max_batch = places as u32;
+            st.active_requests = running as u32;
             st.queued_requests = n.saturating_sub(st.active_requests);
         };
         let llm = match &self.0.kind {
             Kind::Llm(llm) => Some(llm),
             Kind::Speech(s) => {
                 st.vision_unavailable = "speech models don't take pictures".into();
-                taking_turns(&mut st, s.turn.available_permits() == 0);
+                let running = s.places.saturating_sub(s.turn.available_permits());
+                taking_turns(&mut st, s.places, running);
                 None
             }
         };
@@ -1355,12 +1360,13 @@ impl Worker for Service {
             match &llm.serving {
                 Serving::Embed(e) => {
                     // one group is computed at a time
-                    taking_turns(&mut st, e.turn.available_permits() == 0);
+                    let running = usize::from(e.turn.available_permits() == 0);
+                    taking_turns(&mut st, 1, running);
                 }
                 Serving::Queue { .. } => {
                     // one at a time: the first in flight runs, the rest wait
                     let n = self.0.in_flight.load(Ordering::SeqCst);
-                    taking_turns(&mut st, n > 0);
+                    taking_turns(&mut st, 1, usize::from(n > 0));
                 }
                 Serving::Batch(e) => {
                     let s = e.stats();
@@ -2285,6 +2291,7 @@ mod tests {
             reclaim: Default::default(),
             candle: Default::default(),
             bundle: None,
+            codec: None,
         };
         let mut intent = Intent::all_on(Tier::Ram, 128);
         assert_eq!(

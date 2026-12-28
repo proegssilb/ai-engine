@@ -15,12 +15,16 @@ const INDEX: &str = "model.safetensors.index.json";
 const MAX_HEADER: u64 = 64 << 20;
 const MAX_JSON: u64 = 64 << 20;
 
-/// What a model needs, for placement. Read from the configs and safetensors
-/// headers alone.
-#[derive(Debug, Clone, Copy)]
+/// What a model needs, for placement. Read from the configs and the weight
+/// files' headers alone.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Memory {
-    /// The loaded weights.
+    /// The loaded weights, where the model runs.
     pub weights_bytes: u64,
+    /// Its KV cache there, for a model that keeps one between requests.
+    pub context_bytes: u64,
+    /// Weights that stay in RAM beside a model on a GPU.
+    pub ram_bytes: u64,
     /// The most one request adds while it runs, not counting a GPU's driver
     /// context, or for a transcription its features (Whisper's are
     /// 400 bytes a second of audio for each mel bin).
