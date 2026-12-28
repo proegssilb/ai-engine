@@ -6,6 +6,20 @@
 //! What is left should be of the size of the "1 ulp" rows: ours against ours
 //! with every block's input moved by one ulp, which grows with depth here.
 //!
+//! The `f32_chunks` tests store the matrices of a model in F32, a few layers
+//! to a file, so that nothing is rounded to 8 bits; on a real model:
+//!
+//! ```text
+//! AIE_GEMMA4_REAL=gemma-4-12b-it-Q4_K_M.gguf AIE_GEMMA4_TMP=/some/dir \
+//!     cargo test --release -p aie-candle --test gemma4_rounding real -- --ignored --nocapture
+//! ```
+//!
+//! `gelu,rms,q` must be within 1e-5 there. What the other columns explain:
+//! f16 keys and values round a last-bit difference up to a whole f16 step
+//! here and there ("+ f32 kv" takes that away, on both sides), and ggml
+//! computes the RoPE angles in f32, we in f64, which shows at long positions
+//! (no switch for that one).
+//!
 //! For Q8_0 weights on AVX-512 VNNI or AVX-VNNI, candle's repacked kernel
 //! quantises the activations in blocks of 256 values where llama.cpp takes 32.
 //! `MISTRALRS_FORCE_AVX2=1` (candle's own switch) takes it off that kernel.
@@ -18,11 +32,13 @@ use aie_backend::Token;
 use aie_candle::{Devices, LoadOptions, Model, ggml};
 use aie_gguf::write::Writer;
 use aie_gguf::{GgmlType, Gguf, Value};
-use candle_core::quantized::{GgmlDType, QTensor};
+use candle_core::quantized::{GgmlDType, QTensor, ggml_file::qtensor_from_ggml};
 use candle_core::{Device, Tensor};
 use common::{Remove, serial};
 use llama_logits::{Llama, Settings, relative};
-use std::path::PathBuf;
+use std::io::{BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 const Q8_0: GgmlType = GgmlType(8);
 const EMBD: u64 = 512;
@@ -315,4 +331,273 @@ fn ggml_rounding_explains_the_gap() {
             assert!(exact.layers[2] < 1e-5, "the first full layer, in f32");
         }
     }
+}
+
+/// With F32 weights and llama.cpp's rounding, more than this is not the order
+/// of sums.
+const LIMIT: f32 = 1e-5;
+/// Layers to a file: of Gemma 4 12B about 16 GB in F32.
+const CHUNK: usize = 12;
+/// Logits compared: at the last prompt token and after forced ones.
+const STEPS: usize = 4;
+/// The teacher check's (`real_models.rs`).
+const PROMPTS: &[&str] = &[
+    "The capital of France is",
+    "fn fibonacci(n: u64) -> u64 {\n    // returns the n-th Fibonacci number\n",
+    "Three things to check before a long hike:\n1.",
+];
+/// Past the 1024 tokens of Gemma 4's sliding window.
+const LONG: usize = 1500;
+
+/// Write the layers `keep` of `source` as a model of its own, the other
+/// tensors with them, every tensor in F32. One piece of a tensor is in memory
+/// at a time.
+fn write_chunk(source: &Path, keep: Range<usize>, out: &Path) -> std::io::Result<()> {
+    let gguf = Gguf::open(source).expect("a GGUF file");
+    assert!(
+        gguf.get(aie_gguf::split::SPLIT_COUNT).is_none(),
+        "a split model: merge it first"
+    );
+    let arch = gguf.architecture().expect("an architecture");
+    let blocks = gguf.arch_u64("block_count").expect("a block count") as usize;
+    let mut w = Writer::new();
+    for (key, value) in &gguf.metadata {
+        let value = match value {
+            _ if *key == format!("{arch}.block_count") => Value::U32(keep.len() as u32),
+            // one entry per layer
+            Value::Array(id, all) if key.starts_with(arch) && all.len() == blocks => {
+                Value::Array(*id, all[keep.clone()].to_vec())
+            }
+            _ => value.clone(),
+        };
+        w = w.kv(key.clone(), value);
+    }
+    let mut tensors = Vec::new();
+    for t in &gguf.tensors {
+        let name = match t.name.strip_prefix("blk.") {
+            None => t.name.clone(),
+            Some(rest) => {
+                let (il, rest) = rest.split_once('.').expect("blk.N.");
+                let il: usize = il.parse().expect("a layer number");
+                if !keep.contains(&il) {
+                    continue;
+                }
+                format!("blk.{}.{rest}", il - keep.start)
+            }
+        };
+        w = w.tensor(name, GgmlType::F32, &t.dims);
+        tensors.push(t);
+    }
+
+    let align = gguf.alignment;
+    let mut file = std::fs::File::open(source)?;
+    let mut to = BufWriter::new(std::fs::File::create(out)?);
+    to.write_all(&w.header()?)?;
+    for t in tensors {
+        let row = t.dims[0];
+        let row_bytes = t.ty.tensor_bytes(&[row]).expect("whole blocks") as usize;
+        let mut rows = t.elements() / row;
+        file.seek(SeekFrom::Start(gguf.file_offset(t)))?;
+        while rows > 0 {
+            let now = rows.min(256);
+            rows -= now;
+            let mut bytes = vec![0u8; now as usize * row_bytes];
+            file.read_exact(&mut bytes)?;
+            if t.ty != GgmlType::F32 {
+                let dtype = match t.ty.0 {
+                    1 => GgmlDType::F16,
+                    8 => GgmlDType::Q8_0,
+                    12 => GgmlDType::Q4K,
+                    14 => GgmlDType::Q6K,
+                    30 => GgmlDType::BF16,
+                    other => panic!("{}: tensor type {other} isn't handled", t.name),
+                };
+                let dims = vec![now as usize, row as usize];
+                let q = qtensor_from_ggml(dtype, &bytes, dims, &Device::Cpu).unwrap();
+                let values = q.dequantize(&Device::Cpu).unwrap().flatten_all().unwrap();
+                let values = values.to_vec1::<f32>().unwrap();
+                bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            }
+            to.write_all(&bytes)?;
+        }
+        let size = t.elements() * 4;
+        to.write_all(&vec![0; (size.next_multiple_of(align) - size) as usize])?;
+    }
+    to.flush()
+}
+
+/// One prompt's greedy tokens in llama.cpp and what both of its runs gave.
+struct Theirs {
+    tokens: Vec<Token>,
+    /// With the f16 cache, and with an f32 one and flash attention off.
+    runs: [Run; 2],
+}
+
+/// A difference `gelu,rms,q` leaves over `LIMIT`.
+#[derive(Debug)]
+#[allow(dead_code)] // read through `Debug`
+struct Over {
+    prompt: String,
+    /// Of the whole model; `None` for the logits.
+    layer: Option<usize>,
+    gap: f32,
+    /// The same with f32 keys and values on both sides.
+    f32_kv: f32,
+}
+
+/// llama.cpp against ours on one chunk, whose first layer is `first` of the
+/// whole model. Returns what `gelu,rms,q` leaves over the limit.
+fn compare_chunk(path: &Path, first: usize, prompts: &[(&str, Vec<Token>)]) -> Vec<Over> {
+    let llama = Llama::load(path, false);
+    let theirs: Vec<Theirs> = prompts
+        .iter()
+        .map(|(_, prompt)| {
+            let (mut tokens, _) = llama.run(Settings::default(), prompt, None, STEPS - 1);
+            // the logits before each forced token: one more gives the last
+            tokens.push(0);
+            let runs = [false, true].map(|f32_cache| {
+                let settings = Settings {
+                    f32_cache,
+                    flash_attn: !f32_cache,
+                    ..Default::default()
+                };
+                let logits = llama.run(settings, prompt, Some(&tokens), 0).1;
+                (logits, llama.layers(settings, prompt))
+            });
+            tokens.pop();
+            Theirs { tokens, runs }
+        })
+        .collect();
+    drop(llama);
+
+    let model = Model::load(
+        path,
+        &LoadOptions {
+            devices: Devices::all_cpu(),
+            ..Default::default()
+        },
+    )
+    .expect("candle loads the chunk");
+    let mut over = Vec::new();
+    for ((name, prompt), theirs) in prompts.iter().zip(&theirs) {
+        let ours = |flags: u8, nudge: u64| -> Run {
+            aie_candle::set_ggml_rounding(flags);
+            model.set_input_nudge(nudge);
+            let mut session = model.new_session((prompt.len() + STEPS + 8) as u32);
+            aie_candle::capture_layers(true);
+            let mut logits = vec![model.forward_logits(&mut session, prompt).unwrap()];
+            let layers = aie_candle::captured_layers();
+            aie_candle::capture_layers(false);
+            for &t in &theirs.tokens {
+                logits.push(model.forward_logits(&mut session, &[t]).unwrap());
+            }
+            aie_candle::set_ggml_rounding(0);
+            model.set_input_nudge(0);
+            (logits, layers)
+        };
+        let hooked = ours(ALL, 0);
+        let rows = [
+            gap(&ours(0, 0), &theirs.runs[0]),
+            gap(&hooked, &theirs.runs[0]),
+            gap(&ours(ALL | ggml::F32_CACHE, 0), &theirs.runs[1]),
+            gap(&ours(ALL, 1), &hooked),
+        ];
+        eprintln!(
+            "layers {first}.., {name} ({} tokens): RMS relative difference\n  \
+             {:>9}  no hooks  gelu,rms,q  + f32 kv  ours, 1 ulp apart",
+            prompt.len(),
+            ""
+        );
+        let [a, b, c, d] = &rows;
+        let columns = a.layers.iter().zip(&b.layers).zip(&c.layers).zip(&d.layers);
+        for (il, (((a, b), c), d)) in columns.enumerate() {
+            let what = match il {
+                0 => "embedding".into(),
+                _ => format!("layer {}", first + il - 1),
+            };
+            eprintln!("  {what:>9}  {a:.1e}   {b:.1e}     {c:.1e}   {d:.1e}");
+        }
+        let [a, b, c, d] = [0, 1, 2, 3].map(|r| rows[r].logits);
+        eprintln!("  {:>9}  {a:.1e}   {b:.1e}     {c:.1e}   {d:.1e}", "logits");
+        let [a, b, c, d] = [0, 1, 2, 3].map(|r| rows[r].widest);
+        eprintln!("  {:>9}  {a:.4}    {b:.4}      {c:.4}    {d:.4}", "widest");
+        let of = |r: &Gap| [r.layers.as_slice(), &[r.logits]].concat();
+        let (hooks, f32_kv) = (of(&rows[1]), of(&rows[2]));
+        for (i, (&v, &f32_kv)) in hooks.iter().zip(&f32_kv).enumerate() {
+            if v.is_nan() || v > LIMIT {
+                over.push(Over {
+                    prompt: name.to_string(),
+                    layer: (i + 1 < hooks.len()).then(|| first + i.saturating_sub(1)),
+                    gap: v,
+                    f32_kv,
+                });
+            }
+        }
+    }
+    over
+}
+
+/// Every chunk of `source` in turn, each file deleted before the next one.
+fn f32_chunks(source: &Path, tmp: &Path, long_prompt: bool) -> Vec<Over> {
+    let header = Gguf::open_header(source).expect("a GGUF file");
+    let blocks = header.arch_u64("block_count").expect("a block count") as usize;
+    let tokenizer = aie_tokenizer::Tokenizer::from_gguf(&header).expect("the tokenizer loads");
+    let tokenize = |text: &str| tokenizer.tokenize(text, true).unwrap();
+    let mut prompts: Vec<(&str, Vec<Token>)> = ["capital", "fibonacci", "hike"]
+        .into_iter()
+        .zip(PROMPTS.iter().map(|&p| tokenize(p)))
+        .collect();
+    if long_prompt {
+        let mut long = PROMPTS[2].to_string();
+        while tokenize(&long).len() < LONG {
+            long = format!("{long}\n{}", PROMPTS[2]);
+        }
+        prompts.push(("long", tokenize(&long)));
+    }
+
+    let mut over = Vec::new();
+    for first in (0..blocks).step_by(CHUNK) {
+        let path = tmp.join(format!(
+            "aie-gemma4-f32-{}-{first}.gguf",
+            std::process::id()
+        ));
+        // removed also when something below fails
+        let _remove = Remove(path.clone());
+        write_chunk(source, first..blocks.min(first + CHUNK), &path).expect("the chunk writes");
+        // the long prompt once: the later chunks have the same kinds of layer
+        let skip = usize::from(long_prompt && first > 0);
+        let prompts = &prompts[..prompts.len() - skip];
+        over.extend(compare_chunk(&path, first, prompts));
+    }
+    over
+}
+
+/// The chunks of the random Q4_K model: the first layer of each is
+/// llama.cpp's. Deeper, this model amplifies a difference in the last bit
+/// (the last column), so nothing more is asked of it. Without the long prompt,
+/// which takes minutes in a debug build.
+#[test]
+fn f32_chunks_of_the_random_model_match_llama_cpp() {
+    let _serial = serial();
+    let source = write(GgmlType::Q4_K);
+    let _remove = Remove(source.clone());
+    let over = f32_chunks(&source, &std::env::temp_dir(), false);
+    let shallow: Vec<_> = over
+        .iter()
+        .filter(|o| o.layer.is_some_and(|il| il % CHUNK == 0))
+        .collect();
+    assert!(shallow.is_empty(), "{shallow:?}");
+}
+
+#[test]
+#[ignore = "needs a real model: AIE_GEMMA4_REAL and AIE_GEMMA4_TMP"]
+fn f32_chunks_of_a_real_model_match_llama_cpp() {
+    let _serial = serial();
+    let var = |name: &str| std::env::var_os(name).unwrap_or_else(|| panic!("{name} isn't set"));
+    let over = f32_chunks(
+        Path::new(&var("AIE_GEMMA4_REAL")),
+        Path::new(&var("AIE_GEMMA4_TMP")),
+        true,
+    );
+    assert!(over.is_empty(), "over {LIMIT:e}: {over:#?}");
 }

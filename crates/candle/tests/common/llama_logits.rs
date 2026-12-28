@@ -89,11 +89,14 @@ impl Llama {
 
     /// The last prompt token's row of the scaled embedding and of each
     /// layer's output (`l_out`), by llama.cpp's eval callback. The prompt
-    /// must fit in one batch.
+    /// is decoded in one batch, whatever `settings` say.
     #[allow(dead_code)] // not every test binary looks at layers
     pub fn layers(&self, settings: Settings, prompt: &[Token]) -> Vec<Vec<f32>> {
         let mut rows = Vec::new();
-        assert!(prompt.len() <= settings.n_batch as usize);
+        let settings = Settings {
+            n_batch: settings.n_batch.max(prompt.len() as u32),
+            ..settings
+        };
         self.run_watched(settings, prompt, Some(&[]), 0, Some(&mut rows));
         rows
     }
@@ -110,7 +113,7 @@ impl Llama {
         // SAFETY: the model is live (`&self`); the parameters are by value.
         let ctx = unsafe {
             let mut cp = sys::llama_context_default_params();
-            cp.n_ctx = 1024;
+            cp.n_ctx = 1024.max(prompt.len() as u32 + 256);
             cp.n_batch = settings.n_batch;
             cp.n_ubatch = settings.n_batch;
             cp.n_threads = threads;
