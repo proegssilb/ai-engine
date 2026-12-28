@@ -13,6 +13,8 @@ use crate::speech;
 use crate::{ApiError, Resolved};
 use aie_audio::{Encoder, Format, Resampler};
 use aie_proto::worker::{SpeakRequest, SpeechAudio, speak_event::Event};
+use aie_speech::{Talker, Voices};
+use aie_worker::Bundle;
 use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::Query;
@@ -173,19 +175,16 @@ pub async fn speech(st: State, body: Result<Bytes, BytesRejection>) -> Response 
 }
 
 /// The text-to-speech model a request names.
-fn speaker(st: &State, name: &str) -> Result<(Resolved, aie_worker::Bundle), Refusal> {
+fn speaker(st: &State, name: &str) -> Result<(Resolved, Talker), Refusal> {
     let about_model = |e: ApiError| Refusal(e, Some("model".into()));
     let model = st.0.resolve(name).map_err(about_model)?;
-    let bundle = speech::bundle(&model)
-        .map_err(about_model)?
-        .filter(|b| b.speaks())
-        .ok_or_else(|| {
-            refuse(
-                "model",
-                format!("{} isn't a text-to-speech model", model.name),
-            )
-        })?;
-    Ok((model, bundle))
+    let Some(Bundle::Speak(family)) = speech::bundle(&model).map_err(about_model)? else {
+        return Err(refuse(
+            "model",
+            format!("{} isn't a text-to-speech model", model.name),
+        ));
+    };
+    Ok((model, family))
 }
 
 /// Audio on its way out, or the end of it.
@@ -288,7 +287,7 @@ fn pieces(
                                 }
                                 ready.push_back(Ok(Piece::Done {
                                     input: done.input_tokens,
-                                    output: done.output_frames,
+                                    output: done.output_tokens,
                                 }));
                             }
                             Err(e) => ready.push_back(Err(e)),
@@ -401,18 +400,19 @@ async fn serve(st: State, body: Result<Bytes, BytesRejection>) -> Result<Respons
     let body = body.map_err(|e| ApiError(e.status().as_u16(), e.body_text(), None))?;
     let r = parse(&body)?;
     // everything that can be refused is, before a model is loaded
-    let (model, bundle) = speaker(&st, &r.model)?;
+    let (model, family) = speaker(&st, &r.model)?;
+    let bundle = Bundle::Speak(family);
     let voice = match &r.voice {
         None => String::new(),
         Some(asked) => {
-            let names = speech::voices(&model)?;
+            let names = speech::voices(&model, family)?.names;
             let names = names.iter().map(String::as_str);
             aie_speech::find_voice(names.clone(), asked)
                 .ok_or_else(|| refuse("voice", aie_speech::unknown_voice(names, asked)))?
                 .to_string()
         }
     };
-    let saved = st.0.saved_intent(&model.name)?;
+    let saved = st.0.current_intent(&model.name)?;
     st.0.speech_spec(&model, bundle, saved)
         .map_err(|e| Refusal(e, Some("model".into())))?;
     let request = SpeakRequest {
@@ -459,43 +459,62 @@ pub async fn voices(st: State, Query(q): Query<VoicesQuery>) -> Response {
         .unwrap_or_else(IntoResponse::into_response)
 }
 
+fn voice_entry(name: &str) -> Value {
+    json!({ "id": name, "name": name })
+}
+
 fn list_voices(st: &State, model: Option<String>) -> Result<Value, Refusal> {
-    let entry = |name: &str| json!({ "id": name, "name": name });
-    let voices: Vec<Value> = match model {
-        Some(model) => {
-            let (model, _) = speaker(st, &model)?;
-            speech::voices(&model)?.iter().map(|v| entry(v)).collect()
+    if let Some(model) = model {
+        let (model, family) = speaker(st, &model)?;
+        let voices = speech::voices(&model, family)?;
+        let entries: Vec<Value> = voices.names.iter().map(|v| voice_entry(v)).collect();
+        return Ok(json!({ "voices": entries, "default_voice": voices.default }));
+    }
+    let installed =
+        st.0.stores
+            .list()
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+    let mut models = Vec::new();
+    for m in installed {
+        let Some(Bundle::Speak(family)) = m
+            .manifest
+            .architecture
+            .as_deref()
+            .and_then(Bundle::from_model_type)
+        else {
+            continue;
+        };
+        match family.voices(&m.path) {
+            Ok(voices) => models.push((m.manifest.name, voices)),
+            // one broken model doesn't hide the others' voices
+            Err(e) => eprintln!("voices of {}: {e}", m.manifest.name),
         }
-        None => {
-            let installed =
-                st.0.stores
-                    .list()
-                    .map_err(|e| ApiError::internal(e.to_string()))?;
-            let mut all = Vec::new();
-            for m in installed {
-                let speaks = m
-                    .manifest
-                    .architecture
-                    .as_deref()
-                    .and_then(aie_worker::Bundle::from_model_type)
-                    .is_some_and(aie_worker::Bundle::speaks);
-                if !speaks {
-                    continue;
-                }
-                match aie_speech::voice_names(&m.path) {
-                    Ok(names) => all.extend(names.iter().map(|v| {
-                        let mut voice = entry(v);
-                        voice["model"] = json!(m.manifest.name);
-                        voice
-                    })),
-                    // one broken model doesn't hide the others' voices
-                    Err(e) => eprintln!("voices of {}: {e}", m.manifest.name),
-                }
+    }
+    Ok(all_voices(&models))
+}
+
+/// The voices of several models: each model's default is marked, and there is
+/// a `default_voice` only if they all have the same one.
+fn all_voices(models: &[(String, Voices)]) -> Value {
+    let mut entries = Vec::new();
+    for (model, voices) in models {
+        for name in &voices.names {
+            let mut entry = voice_entry(name);
+            entry["model"] = json!(model);
+            if *name == voices.default {
+                entry["default"] = json!(true);
             }
-            all
+            entries.push(entry);
         }
-    };
-    Ok(json!({ "voices": voices, "default_voice": aie_speech::DEFAULT_VOICE }))
+    }
+    let mut out = json!({ "voices": entries });
+    let mut defaults = models.iter().map(|(_, v)| &v.default);
+    if let Some(first) = defaults.next()
+        && defaults.all(|d| d == first)
+    {
+        out["default_voice"] = json!(first);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -525,6 +544,26 @@ mod tests {
             .await
             .map(|b| b.len())
             .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_default_voice_is_named_only_when_every_model_has_it() {
+        let model = |name: &str, default: &str| {
+            let names = vec!["a".to_string(), "b".to_string()];
+            let default = default.to_string();
+            (name.to_string(), Voices { names, default })
+        };
+        let v = all_voices(&[model("x", "a"), model("y", "a")]);
+        assert_eq!(v["default_voice"], "a");
+        let v = all_voices(&[model("x", "a"), model("y", "b")]);
+        assert!(v.get("default_voice").is_none(), "{v}");
+        assert_eq!(
+            v["voices"][0],
+            json!({ "id": "a", "name": "a", "model": "x", "default": true })
+        );
+        assert!(v["voices"][1].get("default").is_none(), "{v}");
+        assert_eq!(v["voices"][3]["default"], true);
+        assert_eq!(all_voices(&[]), json!({ "voices": [] }));
     }
 
     #[tokio::test]

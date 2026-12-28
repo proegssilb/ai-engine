@@ -463,7 +463,7 @@ pub(crate) async fn fill_pci(worker_exe: &Path) {
     {
         return;
     }
-    let Ok(v) = crate::api::aie::probe(worker_exe).await else {
+    let Ok(v) = crate::api::aie::probe(worker_exe, false).await else {
         return;
     };
     let map = pci_map(&v);

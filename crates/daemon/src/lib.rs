@@ -10,6 +10,7 @@ pub mod apply;
 pub mod config;
 pub mod embeddings;
 pub mod memory;
+pub mod presets;
 pub mod sampling;
 pub mod speech;
 pub mod stores;
@@ -31,7 +32,7 @@ use futures_util::{Stream, StreamExt};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use workers::{Lease, LoadSpec, Manager, Worker};
 
@@ -53,6 +54,10 @@ pub struct Daemon {
     pub embedders: embeddings::Cache,
     /// What audio uploads may take.
     pub audio: speech::Limits,
+    /// The active preset and the switching between presets.
+    pub presets: presets::Presets,
+    /// For tasks that outlive the request that started them.
+    me: Weak<Daemon>,
 }
 
 /// An API error: HTTP status, message, and a machine-readable code for the
@@ -175,10 +180,17 @@ pub struct GenOptions {
 
 impl Daemon {
     pub fn new(cfg: Config) -> Result<Arc<Daemon>, String> {
-        let stores = stores::Stores::open(&cfg.stores)?;
         let hub = aie_store::hf::Hub::public().map_err(|e| e.to_string())?;
+        Daemon::with_hub(cfg, hub)
+    }
+
+    /// [`Daemon::new`] pulling from `hub`.
+    fn with_hub(cfg: Config, hub: aie_store::hf::Hub) -> Result<Arc<Daemon>, String> {
+        let stores = stores::Stores::open(&cfg.stores)?;
         std::fs::create_dir_all(cfg.home.join("placements")).map_err(|e| e.to_string())?;
-        Ok(Arc::new(Daemon {
+        Ok(Arc::new_cyclic(|me| Daemon {
+            me: me.clone(),
+            presets: Default::default(),
             workers: Manager::new(cfg.clone()),
             memory: memory::Sampler::default(),
             cfg,
@@ -421,9 +433,18 @@ impl Daemon {
     /// The load spec for a model: saved intent, else automatic placement (an
     /// embedding model: see [`Daemon::placement_for`]).
     pub fn load_spec(&self, r: &Resolved, n_ctx: Option<u32>) -> Result<LoadSpec, ApiError> {
+        self.spec_with(r, n_ctx, self.saved_intent(&r.name)?)
+    }
+
+    /// [`Daemon::load_spec`] with `saved` in place of the saved placement.
+    pub(crate) fn spec_with(
+        &self,
+        r: &Resolved,
+        n_ctx: Option<u32>,
+        saved: Option<Intent>,
+    ) -> Result<LoadSpec, ApiError> {
         // The request's context wins; else the one saved with the placement
         // (set in the UI); else the config's default.
-        let saved = self.saved_intent(&r.name)?;
         if let Some(bundle) = speech::bundle(r)? {
             // no context to size
             return self.speech_spec(r, bundle, saved);
@@ -460,6 +481,7 @@ impl Daemon {
             n_ctx,
             sharing: self.sharing(r),
             bundle: None,
+            generation: None,
         })
     }
 
@@ -488,12 +510,9 @@ impl Daemon {
     ) -> Result<usize, ApiError> {
         let r = self.resolve(model)?;
         self.refuse_non_llm(&r).await?;
-        let spec = self.load_spec(&r, None)?;
         let lease = self
-            .workers
-            .lease_for(&spec, Some(self.cfg.keep_alive), session)
-            .await
-            .map_err(ApiError::load)?;
+            .lease(&r, None, Some(self.cfg.keep_alive), session)
+            .await?;
         let reply = lease
             .client()
             .tokenize(TokenizeRequest {
@@ -527,12 +546,9 @@ impl Daemon {
         let (thinking_budget, thinking_budget_requested) = thinking_budget(&input, &o, &defaults);
         // an omitted stop list takes the model's; an explicit [] means none
         let stop = o.stop.unwrap_or_else(|| defaults.stop());
-        let spec = self.load_spec(&r, o.n_ctx)?;
         let lease_one = async || {
-            self.workers
-                .lease_for(&spec, o.keep_alive, o.session.as_deref())
+            self.lease(&r, o.n_ctx, o.keep_alive, o.session.as_deref())
                 .await
-                .map_err(ApiError::load)
         };
         let mut lease = lease_one().await?;
         let req = GenerateRequest {
@@ -541,7 +557,7 @@ impl Daemon {
             max_tokens: o.max_tokens,
             stop,
             cache_key: match o.session.as_deref() {
-                Some(s) => Some(self.workers.cache_key(&spec.name, s)),
+                Some(s) => Some(self.workers.cache_key(&r.name, s)),
                 None if self.cfg.anonymous_cache => None,
                 // a fresh random key: matches no other request's
                 None => Some(std::hash::BuildHasher::hash_one(
@@ -564,6 +580,9 @@ impl Daemon {
             // The worker was on its way out when it got the request (another
             // one ended it a moment ago), and nothing of a reply has been
             // sent: ask a fresh worker, once.
+            // released first: a preset switch may be waiting for it, and
+            // the next lease for that switch
+            drop(lease);
             lease = lease_one().await?;
             answer = lease.client().generate(req).await;
         }
@@ -633,13 +652,7 @@ impl Daemon {
             self.workers.unload(&r.name).await;
             return Ok(out);
         }
-        let spec = self.load_spec(&r, o.n_ctx)?;
-        let lease_one = async || {
-            self.workers
-                .lease_for(&spec, o.keep_alive, None)
-                .await
-                .map_err(ApiError::load)
-        };
+        let lease_one = async || self.lease(&r, o.n_ctx, o.keep_alive, None).await;
         let mut lease = lease_one().await?;
         out.load = t0.elapsed();
         if inputs.is_empty() {
@@ -882,6 +895,11 @@ pub async fn serve(cfg: Config) -> Result<(), String> {
         eprintln!(
             "management and web UI on http://{addr}/ui/; http://{listen} serves inference only"
         );
+    }
+    // the preset that was active, loaded again in the background
+    if let Some(name) = d.last_preset() {
+        let d = d.clone();
+        tokio::spawn(async move { d.reactivate_preset(name).await });
     }
     // One signal stops both servers; so does either one failing.
     let stop = Arc::new(tokio::sync::watch::channel(false).0);

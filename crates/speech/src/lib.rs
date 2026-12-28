@@ -1,5 +1,6 @@
-//! Speech: text to speech in [`phonon`](Speaker), and speech to text behind
-//! [`SpeechToText`], one module for each family of models ([`Listener`]).
+//! Speech: speech to text behind [`SpeechToText`] and text to speech behind
+//! [`TextToSpeech`], one module for each family of models ([`Listener`],
+//! [`Talker`]).
 
 #![forbid(unsafe_code)]
 
@@ -10,6 +11,7 @@ mod parakeet;
 mod phonon;
 mod rng;
 mod slaney;
+mod talk;
 mod weights;
 mod whisper;
 
@@ -18,9 +20,10 @@ pub use candle_core::Device;
 pub use error::{Error, Result};
 pub use languages::{LANGUAGES, language_code, language_name};
 pub use listen::{Listener, SAMPLE_RATE, SpeechToText};
-pub use phonon::{
-    DEFAULT_VOICE, MAX_AUDIO_SECONDS, MAX_INPUT_CHARS, SpeakOptions, SpeakTimings, Speaker, Spoken,
-    find_voice, unknown_voice, voice_names,
+pub use phonon::Speaker;
+pub use talk::{
+    MAX_AUDIO_SECONDS, MAX_INPUT_CHARS, SpeakOptions, SpeakTimings, Spoken, Talker, TextToSpeech,
+    Voices, find_voice, unknown_voice,
 };
 pub use weights::{Info, Memory, info};
 pub use whisper::Transcriber;

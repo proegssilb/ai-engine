@@ -8,6 +8,7 @@ use aie_proto::worker::{
     SpeakEvent, SpeakRequest, TranscribeEvent, TranscribeOptions, TranscribeRequest, speak_event,
     transcribe_event::Event, transcribe_request::Part, worker_client::WorkerClient,
 };
+use aie_speech::{Talker, Voices};
 use aie_store::Format;
 use aie_worker::{Bundle, Placement};
 use futures_util::{Stream, StreamExt};
@@ -206,10 +207,12 @@ pub fn no_text(name: &str, bundle: Bundle) -> ApiError {
     ))
 }
 
-/// The names of a text-to-speech model's voices, from its files alone: the
-/// model isn't loaded.
-pub fn voices(r: &Resolved) -> Result<Vec<String>, ApiError> {
-    aie_speech::voice_names(&r.path).map_err(|e| ApiError::internal(format!("{}: {e}", r.name)))
+/// A text-to-speech model's voices, from its files alone: the model isn't
+/// loaded.
+pub fn voices(r: &Resolved, family: Talker) -> Result<Voices, ApiError> {
+    family
+        .voices(&r.path)
+        .map_err(|e| ApiError::internal(format!("{}: {e}", r.name)))
 }
 
 /// The error for speech whose worker went away.
@@ -236,6 +239,7 @@ impl Daemon {
             n_ctx: 0,
             sharing: Sharing::default(),
             bundle: Some(bundle),
+            generation: None,
         })
     }
 
@@ -250,14 +254,10 @@ impl Daemon {
     where
         F: Future<Output = Result<tonic::Response<tonic::Streaming<T>>, tonic::Status>>,
     {
-        let spec = self.speech_spec(r, bundle, self.saved_intent(&r.name)?)?;
+        // a placement the model can't take is refused before anything loads
+        self.speech_spec(r, bundle, self.current_intent(&r.name)?)?;
         let keep = Some(self.cfg.keep_alive);
-        let lease_one = async || {
-            self.workers
-                .lease_for(&spec, keep, None)
-                .await
-                .map_err(ApiError::load)
-        };
+        let lease_one = async || self.lease(r, None, keep, None).await;
         let mut held = Held::new(lease_one().await?, &self.workers, false);
         let mut answer = call(held.client()).await;
         if let Err(s) = &answer
@@ -265,6 +265,8 @@ impl Daemon {
         {
             // as in `generate`: the worker was on its way out, and nothing
             // has been answered
+            // released first, as in `generate`
+            drop(held);
             held = Held::new(lease_one().await?, &self.workers, false);
             answer = call(held.client()).await;
         }

@@ -220,7 +220,10 @@ Where the first implementation refined the design above:
   implement it, and only the `Listener` table names them by `model_type`. A
   bundle is placed whole, in RAM or on one GPU; its memory rows come from the
   speech crate's own figures.
-- **Text to speech** is the same kind of worker: `Speak` streams 32-bit float
+- **Text to speech** is the same kind of worker, behind one interface,
+  `TextToSpeech`: text in, mono samples out. Phonon implements it, and only the
+  `Talker` table names it by `model_type`; the table also lists a model's
+  voices from its files and caps its CPU threads. `Speak` streams 32-bit float
   samples as the model makes them, then one `done` with the token and frame
   counts. One request computes at a time. The daemon takes the samples as they
   come (so a slow client holds neither the model nor the connection to the
@@ -340,6 +343,28 @@ Graphs hold GPU memory outside candle's memory pool, so at most 8 are kept (abou
 `AIE_GPU_MEM_LOG=<seconds>` logs the driver's free and total memory, the
 graph count and what the batcher holds; free memory falling with the graph
 count points at them.
+
+## Presets
+
+As built (`crates/daemon/src/presets.rs`). A preset is a JSON file in
+`$AIE_HOME/presets/`, and `active-preset` names the one to activate again at
+start. The daemon keeps the version it activated, so editing the file changes
+nothing until the next activation.
+
+- Every request gets its worker through `Daemon::lease`, which also decides
+  whether to switch preset. During a switch it takes a running copy with enough
+  context, or waits.
+- A switch runs on its own task, so a client leaving doesn't stop it halfway,
+  one at a time and never beside a placement apply, holding the loading lock.
+- It first resolves every model, dry-runs what has to load with what leaves
+  counted as free, and checks the explicit placements together. A refusal
+  changes nothing.
+- Then loads that were queued decide again (a generation number), and it loads
+  what fits as checked, drains and stops what leaves, moves the models whose
+  placement changes one at a time, and loads the rest, automatic ones last.
+  A copy being drained takes no new request.
+- The active preset's models are held: keep-alive and making room leave them.
+- A failed load is reported and the switch goes on; there is no rollback.
 
 ## Unsafe code
 

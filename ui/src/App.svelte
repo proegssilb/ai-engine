@@ -2,9 +2,10 @@
   import { untrack } from 'svelte'
   import MachineView from './lib/MachineView.svelte'
   import ModelCard from './lib/ModelCard.svelte'
+  import Presets from './lib/Presets.svelte'
   import { ModelEdit } from './lib/edit.svelte'
-  import { api, bytes, sockets, type ApplyResult, type CheckResult, type Edit, type Machine, type ModelTag, type Placement, type Running } from './lib/api'
-  import { demoCatalog, demoMachine, demoPlacements, demoTags, fakeCheck } from './lib/demo'
+  import { api, bytes, sockets, type ApplyResult, type CheckResult, type Edit, type Machine, type ModelTag, type Placement, type Presets as PresetList, type Running } from './lib/api'
+  import { demoCatalog, demoMachine, demoPlacements, demoPresets, demoTags, fakeCheck } from './lib/demo'
   import { extraFromCheck, localPlan, movePiece, putAll, tierOfBox, type Ctx, type PlanLabel, type Role, type Subject, type Target } from './lib/pending'
   import { anatomyCatalog, buildView, size, type PendingPlan } from './lib/view'
 
@@ -20,6 +21,9 @@
   let running = $state<Running[]>([])
   let machine = $state<Machine | null>(demo ? demoMachine : null)
   let placements = $state<Record<string, Placement | undefined>>(demo ? demoPlacements : {})
+  /** null: the daemon has no presets (or hasn't said yet) */
+  let presets = $state<PresetList | null>(demo ? demoPresets : null)
+  const loadedNames = $derived([...new Set(machine?.models.map((m) => m.model) ?? [])])
   let selected = $state<{ model: string; sub: string | null } | null>(null)
   let error = $state('')
   let busy = $state('')
@@ -204,6 +208,19 @@
   /** what fits but may run short later; doesn't stop Apply */
   const warnings = $derived(check.sig === sig && check.result ? (check.result.warnings ?? []) : [])
 
+  let presetSeq = 0
+  /** on its own, so a switch under way shows even while the rest is slow to answer */
+  async function refreshPresets() {
+    if (demo) return
+    const seq = ++presetSeq
+    try {
+      const v = await api.presets()
+      if (seq === presetSeq) presets = v
+    } catch {
+      // keep what we had; an unreachable daemon is reported by refresh()
+    }
+  }
+
   async function refresh() {
     if (demo) return
     try {
@@ -251,9 +268,13 @@
 
   $effect(() => {
     refresh()
+    refreshPresets()
     if (demo) return
     // polling must not overwrite what is being edited: seeding skips edited models
-    const t = setInterval(refresh, 5000)
+    const t = setInterval(() => {
+      refresh()
+      refreshPresets()
+    }, 5000)
     return () => clearInterval(t)
   })
 
@@ -423,6 +444,9 @@
         {#if selected}
           <button class="link" onclick={() => selected && remove(selected.model)}>Delete selected model</button>
         {/if}
+      {/if}
+      {#if presets}
+        <Presets data={presets} loaded={loadedNames} {demo} onchanged={() => Promise.all([refreshPresets(), refresh()])} />
       {/if}
       <h2>Models</h2>
       {#if view}
