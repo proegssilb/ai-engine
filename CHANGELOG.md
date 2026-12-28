@@ -18,6 +18,12 @@ stage of [docs/vision.md](docs/vision.md)).
   `"language": "unknown"`. It is best in English; in French it can garble or
   drop speech, so prefer Whisper there. See the README.
 
+### Changed
+
+- `GET /v1/audio/voices` without `model` marks each model's default voice with
+  `"default": true`, and has `default_voice` only if every listed model has
+  the same one (so none when no text-to-speech model is installed).
+
 ## [0.2.0] - 2026-12-27
 
 This release adds a second backend, candle, written in Rust beside llama.cpp,

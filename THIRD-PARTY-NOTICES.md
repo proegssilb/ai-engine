@@ -93,7 +93,8 @@ SOFTWARE.
 ## Ollama (MIT)
 
 The Phonon text-to-speech model and its text preparation
-(`crates/speech/src/phonon`) are ported from Ollama's
+(`crates/speech/src/phonon`, and the comparison of voice names in
+`crates/speech/src/talk.rs`) are ported from Ollama's
 `mlxrunner/model/phonon`, <https://github.com/ollama/ollama>.
 
 ````text

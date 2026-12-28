@@ -60,10 +60,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         speaker.default_voice()
     );
     println!(
-        "{} input tokens, {} chunks, {} frames, {seconds:.2} s of audio{}",
+        "{} input tokens, {} parts, {} output tokens, {seconds:.2} s of audio{}",
         spoken.input_tokens,
-        spoken.chunks,
-        spoken.frames,
+        spoken.parts,
+        spoken.output_tokens,
         if spoken.capped > 0 {
             ", cut off by the length limit"
         } else {
