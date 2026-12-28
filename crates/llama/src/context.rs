@@ -72,6 +72,8 @@ impl ContextParams {
 struct Sampler(NonNull<sys::llama_sampler>);
 
 impl Sampler {
+    // `s.banned` is ignored: only Gemma 4 requests set it, and this backend
+    // doesn't run that model here.
     fn new(s: &Sampling) -> Sampler {
         // SAFETY: Each sampler is created by its llama.cpp init function and immediately handed
         // to the chain, which takes ownership; the chain pointer is checked non-null below and

@@ -1181,6 +1181,16 @@ impl Llm {
     /// A prompt's tokens. `breaks` are a rendered chat's
     /// ([`chat::Rendered::breaks`]): with none, the whole text is read with
     /// its special tokens, which a raw prompt's sender writes on purpose.
+    /// The token whose text is `name`, if the model has it.
+    fn token_of(&self, name: &str) -> Result<Vec<aie_backend::Token>, Status> {
+        let mut tokens = self
+            .model
+            .tokenize(name, true)
+            .map_err(|e| Status::internal(format!("tokenize {name}: {e}")))?;
+        tokens.retain(|&t| self.model.piece(t, true) == name.as_bytes());
+        Ok(tokens)
+    }
+
     fn tokenize_prompt(
         &self,
         text: &str,
@@ -1249,6 +1259,7 @@ fn sampling(s: Option<pb::Sampling>) -> Sampling {
                 s.repetition_penalty
             },
             repetition_scope: penalty_scope(s.repetition_scope, PenaltyScope::All),
+            banned: Vec::new(),
         },
     }
 }
@@ -1575,6 +1586,11 @@ impl Worker for Service {
         let requested = req.sampling.as_ref().is_some_and(|s| s.penalties_requested);
         let mut sampling = sampling(req.sampling);
         llm.penalties(&mut sampling, requested)?;
+        // Gemma 4 with thinking off: the prompt ends with a closed thought,
+        // and the model must not open another
+        if shape.channels && shape.start == (aie_constrain::Start::Answer { may_think: false }) {
+            sampling.banned = llm.token_of(chat::GEMMA4_CHANNEL)?;
+        }
         // a raw prompt's reply isn't read for reasoning, so has no cap
         let budget = match req.thinking_budget {
             Some(n)

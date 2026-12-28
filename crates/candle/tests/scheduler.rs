@@ -950,6 +950,52 @@ fn penalties_are_the_same_batched_and_alone() {
     assert!(changed, "the penalties never changed a choice");
 }
 
+/// A request's banned tokens are its own: the others in the batch, and a
+/// session, choose as ever.
+#[test]
+fn banned_tokens_are_left_out_batched_and_alone() {
+    let _serial = serial();
+    let model = load(Kind::Qwen3);
+    let engine = model.batcher(options(2, 64)).unwrap();
+    let p = prompt(&model, 9, 2);
+    let plain = alone(&model, &p, 8, 256).tokens;
+    let banned = Sampling {
+        banned: plain[..1].to_vec(),
+        ..Sampling::greedy()
+    };
+    let submit = |sampling: Sampling, key| {
+        let (tx, rx) = mpsc::channel();
+        let request = Request {
+            prompt: p.clone(),
+            images: Vec::new(),
+            max_tokens: 8,
+            sampling,
+            constraint: None,
+            cache_key: Some(key),
+            retain: true,
+            cancel: Default::default(),
+            on_token: Box::new(|_| true),
+            done: reporting(tx),
+        };
+        engine.submit(request).unwrap();
+        rx
+    };
+    let (without, with) = (submit(banned.clone(), 1), submit(Sampling::greedy(), 2));
+    let without = without
+        .recv_timeout(WAIT)
+        .expect("finished")
+        .unwrap()
+        .tokens;
+    assert!(!without.contains(&plain[0]), "{without:?}");
+    assert_eq!(
+        with.recv_timeout(WAIT).expect("finished").unwrap().tokens,
+        plain
+    );
+    let mut session = model.new_session(256);
+    let got = session.generate(&p, 8, &banned, &mut |_| true).unwrap();
+    assert_eq!(got.tokens, without);
+}
+
 // Running out of GPU memory: faked, after the model has done the step's work
 // (`Batcher::inject_oom`), on the CPU.
 
