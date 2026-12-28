@@ -10,6 +10,11 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
+- Presets: named sets of models, each with a placement. `ai-engine preset use`
+  (or the web UI) makes the machine hold exactly that set and keeps it loaded;
+  a preset saved with `on_request` is also switched to when a request asks for
+  a model it has. Models in both presets keep running, and replies under way
+  finish (up to `preset_drain_timeout`). See the README.
 - Speech to text with NVIDIA Parakeet TDT (`parakeet_tdt` safetensors
   bundles, such as `hf.co/nvidia/parakeet-tdt-0.6b-v3`: 25 European
   languages, CC-BY-4.0), on the same audio routes as Whisper, with segment and

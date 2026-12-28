@@ -6,14 +6,14 @@ use crate::config::Config;
 use aie_proto::worker::worker_client::WorkerClient;
 use aie_proto::worker::{StatusReply, StatusRequest};
 use aie_worker::Placement;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 use tonic::transport::Channel;
 
 /// A running worker.
@@ -160,6 +160,26 @@ pub struct LoadSpec {
     pub sharing: Sharing,
     /// Set when `path` is a safetensors bundle's directory.
     pub bundle: Option<aie_worker::Bundle>,
+    /// The presets' generation the spec was made in: a load that was queued
+    /// while a preset switch began is [`LoadError::Stale`]. `None`: not checked.
+    pub generation: Option<u64>,
+}
+
+/// Why no copy of a model could be had.
+#[derive(Debug, PartialEq)]
+pub enum LoadError {
+    /// A preset switch began after the spec was made: decide again.
+    Stale,
+    Failed(String),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Stale => f.write_str("a preset switch began meanwhile; try again"),
+            LoadError::Failed(e) => f.write_str(e),
+        }
+    }
 }
 
 /// How a candle model shares its time while it reads one request's prompt and
@@ -259,6 +279,11 @@ pub struct Manager {
     /// under this, so neither sees the other half done.
     claims: StdMutex<()>,
     seq: AtomicU64,
+    /// Counts preset switches (see [`LoadSpec::generation`]).
+    generation: AtomicU64,
+    /// Models the active preset keeps loaded: neither keep-alive nor making
+    /// room unloads them.
+    held: StdMutex<HashSet<String>>,
     /// Which copy each (model, session) last used (#18).
     /// Which copy each client session last used, by a hash of model and session.
     sessions: StdMutex<HashMap<u64, u32>>,
@@ -343,6 +368,8 @@ impl Manager {
             loading: Mutex::new(()),
             claims: StdMutex::new(()),
             seq: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+            held: StdMutex::new(HashSet::new()),
             sessions: StdMutex::new(HashMap::new()),
             session_hash: std::hash::RandomState::new(),
             swap_free_scope,
@@ -416,7 +443,9 @@ impl Manager {
         spec: &LoadSpec,
         keep_alive: Option<Duration>,
     ) -> Result<Lease, String> {
-        self.lease_for(spec, keep_alive, None).await
+        self.lease_for(spec, keep_alive, None)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     /// A client session's key for `model`, as sent to the worker so that
@@ -439,7 +468,7 @@ impl Manager {
         spec: &LoadSpec,
         keep_alive: Option<Duration>,
         session: Option<&str>,
-    ) -> Result<Lease, String> {
+    ) -> Result<Lease, LoadError> {
         // only a hash is kept, so long session ids cost no memory here
         let key = session.map(|s| self.cache_key(&spec.name, s));
         let held = key.and_then(|k| self.sessions.lock().unwrap().get(&k).copied());
@@ -481,9 +510,108 @@ impl Manager {
             };
         }
         let w = w.expect("a copy was claimed above");
-        *w.keep_alive.lock().unwrap() = keep_alive;
-        *w.last_used.lock().unwrap() = Instant::now();
-        Ok(Lease(w))
+        Ok(lend(w, keep_alive))
+    }
+
+    /// A running copy with at least `n_ctx` of context, for a request that
+    /// may not load one (a preset switch is under way). It queues where every
+    /// copy is full.
+    pub async fn claim_running(
+        &self,
+        name: &str,
+        n_ctx: u32,
+        keep_alive: Option<Duration>,
+        session: Option<&str>,
+    ) -> Option<Lease> {
+        let mut live = self.open(name).await;
+        live.retain(|w| w.n_ctx >= n_ctx);
+        let held = session
+            .map(|s| self.cache_key(name, s))
+            .and_then(|k| self.sessions.lock().unwrap().get(&k).copied());
+        let own = held.and_then(|c| live.iter().find(|w| w.copy == c));
+        let w = match own {
+            Some(w) => self.claim(std::slice::from_ref(w), 1),
+            None => None,
+        };
+        let w = w.or_else(|| self.claim(&live, 1))?;
+        Some(lend(w, keep_alive))
+    }
+
+    /// A model's running copies that aren't being unloaded.
+    pub async fn open(&self, name: &str) -> Vec<Arc<Worker>> {
+        let mut live = self.copies(name).await;
+        live.retain(|w| !w.retired.load(Ordering::SeqCst));
+        live
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Make every load that is queued now [`LoadError::Stale`].
+    pub fn new_generation(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Keep these models loaded, and no others.
+    pub fn hold(&self, names: HashSet<String>) {
+        *self.held.lock().unwrap() = names;
+    }
+
+    /// Whether the active preset keeps this model loaded.
+    pub fn holds(&self, name: &str) -> bool {
+        self.held.lock().unwrap().contains(name)
+    }
+
+    /// Stop keeping any model: each has its ordinary keep-alive from now.
+    pub async fn release_held(&self) {
+        let names = std::mem::take(&mut *self.held.lock().unwrap());
+        for w in self.list().await {
+            if names.contains(&w.name) {
+                *w.last_used.lock().unwrap() = Instant::now();
+                // or a `keep_alive: 0` seen while held would unload it at once
+                let mut keep = w.keep_alive.lock().unwrap();
+                if *keep == Some(Duration::ZERO) {
+                    *keep = Some(self.cfg.keep_alive);
+                }
+            }
+        }
+    }
+
+    /// Keep any load from starting while the guard lives.
+    pub(crate) async fn hold_loading(&self) -> MutexGuard<'_, ()> {
+        let guard = self.loading.lock().await;
+        // while nothing is loading, which a probe could starve
+        crate::usage::fill_pci(&self.cfg.worker_exe).await;
+        guard
+    }
+
+    /// Start a first copy beside whatever of the model runs now, for a preset
+    /// switch, which holds [`Manager::hold_loading`].
+    pub(crate) async fn load_beside(&self, spec: &LoadSpec) -> Result<(), String> {
+        let w = self.spawn(spec, 0).await?;
+        drop(lend(w, Some(self.cfg.keep_alive)));
+        Ok(())
+    }
+
+    /// Unload these copies: no request may claim one from now, those already
+    /// claimed for one get `limit` to finish.
+    pub(crate) async fn retire_and_stop(&self, ws: &[Arc<Worker>], limit: Duration) {
+        {
+            let _c = self.claims.lock().unwrap();
+            for w in ws {
+                w.retired.store(true, Ordering::SeqCst);
+            }
+        }
+        futures_util::future::join_all(ws.iter().map(|w| async move {
+            let until = Instant::now() + limit;
+            while w.is_busy() && Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // past the limit its requests get the usual cut-off error
+            self.unload_one(w).await;
+        }))
+        .await;
     }
 
     /// A model's running copies, forgetting any whose process has exited.
@@ -555,7 +683,7 @@ impl Manager {
     /// request's context and isn't being unloaded.
     async fn claim_copy(&self, spec: &LoadSpec, copy: u32) -> Option<Arc<Worker>> {
         let w = self
-            .alive(&spec.name)
+            .open(&spec.name)
             .await
             .into_iter()
             .find(|w| w.copy == copy && w.n_ctx >= spec.n_ctx)?;
@@ -570,6 +698,11 @@ impl Manager {
     /// Mark an idle worker for unloading; false if it's serving a request
     /// (or was claimed meanwhile) or is going already.
     fn retire_if_idle(&self, w: &Worker) -> bool {
+        !self.holds(&w.name) && self.retire_unused(w)
+    }
+
+    /// [`Manager::retire_if_idle`] for a model the preset holds too.
+    fn retire_unused(&self, w: &Worker) -> bool {
         let _c = self.claims.lock().unwrap();
         if w.is_busy() || w.retired.load(Ordering::SeqCst) {
             return false;
@@ -600,28 +733,32 @@ impl Manager {
     }
 
     /// A copy of the model for one request, claimed for it (see `Lease`).
-    async fn get_or_load(&self, spec: &LoadSpec) -> Result<Arc<Worker>, String> {
+    async fn get_or_load(&self, spec: &LoadSpec) -> Result<Arc<Worker>, LoadError> {
         let copies = spec.copies().count();
-        let live = self.alive(&spec.name).await;
+        // a retired copy counts for nothing: it is on its way out
+        let live = self.open(&spec.name).await;
         if live.iter().all(|w| w.n_ctx >= spec.n_ctx)
             && let Some(w) = self.claim(&live, copies)
         {
             return Ok(w);
         }
         let _one = self.loading.lock().await;
+        if spec.generation.is_some_and(|g| g != self.generation()) {
+            return Err(LoadError::Stale);
+        }
         // while nothing is loading, which a probe could starve
         crate::usage::fill_pci(&self.cfg.worker_exe).await;
-        let live = self.alive(&spec.name).await;
+        let live = self.open(&spec.name).await;
         if live.iter().any(|w| w.n_ctx < spec.n_ctx) {
             // a bigger context was asked for: reload
             self.unload(&spec.name).await;
         } else if let Some(w) = self.claim(&live, copies) {
             return Ok(w);
         }
-        let live = self.alive(&spec.name).await;
+        let live = self.open(&spec.name).await;
         let free = (0..copies).find(|k| live.iter().all(|w| w.copy != *k));
         let key = placement_key(&spec.placement);
-        if live.iter().any(|w| !w.retired.load(Ordering::SeqCst)) {
+        if !live.is_empty() {
             // Every running copy is busy. Start another only if a copy
             // number is free, it fits as things are (never by unloading
             // other models), and the running copies were loaded with this
@@ -648,10 +785,12 @@ impl Manager {
             Err(first) => {
                 // Out of memory is the likeliest cause: free idle models and retry once.
                 if self.unload_idle().await == 0 {
-                    return Err(first);
+                    return Err(LoadError::Failed(first));
                 }
                 self.spawn(spec, copy).await.map_err(|e| {
-                    format!("{e}\n(retried after unloading idle models; first attempt: {first})")
+                    LoadError::Failed(format!(
+                        "{e}\n(retried after unloading idle models; first attempt: {first})"
+                    ))
                 })
             }
         }
@@ -948,6 +1087,14 @@ impl Manager {
         }
     }
 
+    /// Unload this copy if no request is using it, so that it is read anew
+    /// (a pull or repair replaced its files), held by a preset or not.
+    pub async fn unload_outdated_if_idle(&self, w: &Arc<Worker>) {
+        if self.retire_unused(w) {
+            self.unload_one(w).await;
+        }
+    }
+
     /// Unload every worker not serving a request. Returns how many.
     pub async fn unload_idle(&self) -> usize {
         let idle: Vec<Arc<Worker>> = self
@@ -1039,6 +1186,25 @@ impl Manager {
         for n in names {
             self.unload(&n).await;
         }
+    }
+}
+
+/// A claimed copy lent to a request.
+fn lend(w: Arc<Worker>, keep_alive: Option<Duration>) -> Lease {
+    *w.keep_alive.lock().unwrap() = keep_alive;
+    *w.last_used.lock().unwrap() = Instant::now();
+    Lease(w)
+}
+
+impl Worker {
+    /// Whether it was loaded with this placement and at least this context.
+    pub(crate) fn serves(&self, spec: &LoadSpec) -> bool {
+        self.placement == placement_key(&spec.placement) && self.n_ctx >= spec.n_ctx
+    }
+
+    /// The placement it was loaded with.
+    pub(crate) fn loaded_placement(&self) -> Option<Placement> {
+        serde_json::from_str(&self.placement).ok()
     }
 }
 
@@ -1275,7 +1441,7 @@ fn error_reason(stderr: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1330,6 +1496,7 @@ mod tests {
             n_ctx: 512,
             sharing: Sharing::default(),
             bundle: None,
+            generation: None,
         };
         let mut cfg = Config::new(home.clone());
         let on = Manager::new(cfg.clone()).worker_config(&spec);
@@ -1522,6 +1689,116 @@ mod tests {
         })
     }
 
+    /// Put a fake copy of `spec`'s model, loaded as `spec` says, among the
+    /// manager's.
+    pub(crate) async fn insert_fake(m: &Manager, spec: &LoadSpec, copy: u32) -> Arc<Worker> {
+        let mut w = fake(&spec.name, copy, 1, 0).await;
+        let inner = Arc::get_mut(&mut w).expect("not shared yet");
+        inner.n_ctx = spec.n_ctx;
+        inner.placement = placement_key(&spec.placement);
+        let mut all = m.workers.lock().await;
+        all.entry(spec.name.clone()).or_default().push(w.clone());
+        w
+    }
+
+    fn spec(name: &str, n_ctx: u32) -> LoadSpec {
+        LoadSpec {
+            name: name.into(),
+            path: PathBuf::new(),
+            vision: None,
+            placement: Placement::Auto {
+                n_ctx_min: 0,
+                margin: 0,
+            },
+            n_ctx,
+            sharing: Sharing::default(),
+            bundle: None,
+            generation: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retired_copy_takes_no_new_request_while_it_drains() {
+        let m = manager();
+        let w = insert_fake(&m, &spec("m", 0), 0).await;
+        w.active.store(1, Ordering::SeqCst);
+        let lease = Lease(w.clone());
+        let (m2, ws) = (m.clone(), [w.clone()]);
+        let drain =
+            tokio::spawn(async move { m2.retire_and_stop(&ws, Duration::from_secs(60)).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // still serving the one it had, and no other
+        assert!(!drain.is_finished());
+        assert!(w.pid().await.is_some());
+        assert!(m.claim_running("m", 0, None, None).await.is_none());
+        assert!(m.claim_copy(&spec("m", 0), 0).await.is_none());
+        drop(lease);
+        drain.await.unwrap();
+        assert!(m.list().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_drain_gives_up_at_its_time_limit() {
+        let m = manager();
+        let w = insert_fake(&m, &spec("m", 0), 0).await;
+        w.active.store(1, Ordering::SeqCst);
+        let start = Instant::now();
+        m.retire_and_stop(std::slice::from_ref(&w), Duration::from_millis(100))
+            .await;
+        assert!(start.elapsed() >= Duration::from_millis(100));
+        assert!(m.list().await.is_empty());
+        assert!(w.child.lock().await.try_wait().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_held_model_is_unloaded_neither_by_keep_alive_nor_to_make_room() {
+        let m = manager();
+        let w = insert_fake(&m, &spec("m", 0), 0).await;
+        *w.keep_alive.lock().unwrap() = Some(Duration::ZERO);
+        m.hold(["m".to_string()].into());
+        m.reap().await;
+        assert_eq!(m.unload_idle().await, 0);
+        m.unload_if_idle(&w).await;
+        assert_eq!(m.list().await.len(), 1);
+        // released: ordinary keep-alive, not the zero seen meanwhile
+        m.release_held().await;
+        m.reap().await;
+        assert_eq!(m.list().await.len(), 1);
+        assert_eq!(m.unload_idle().await, 1);
+        // a pull or repair replaces even a held model's copy
+        let w = insert_fake(&m, &spec("m", 0), 0).await;
+        m.hold(["m".to_string()].into());
+        m.unload_outdated_if_idle(&w).await;
+        assert!(m.list().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_retired_copy_with_less_context_causes_no_reload() {
+        let m = manager();
+        let old = insert_fake(&m, &spec("m", 100), 0).await;
+        old.retired.store(true, Ordering::SeqCst);
+        insert_fake(&m, &spec("m", 200), 0).await;
+        let got = m.lease_for(&spec("m", 200), None, None).await.unwrap();
+        assert_eq!(got.n_ctx, 200);
+        assert_eq!(m.list().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_load_queued_when_a_switch_begins_is_stale() {
+        let m = manager();
+        let loading = m.loading.lock().await;
+        let m2 = m.clone();
+        let queued = tokio::spawn(async move {
+            let mut s = spec("m", 0);
+            s.generation = Some(m2.generation());
+            m2.lease_for(&s, None, None).await.map(|_| ())
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        m.new_generation();
+        drop(loading);
+        assert_eq!(queued.await.unwrap(), Err(LoadError::Stale));
+    }
+
     fn manager() -> Arc<Manager> {
         Manager::new(Config::new(std::env::temp_dir().join("aie-workers-test")))
     }
@@ -1601,6 +1878,7 @@ mod tests {
             n_ctx: 0,
             sharing: Sharing::default(),
             bundle: None,
+            generation: None,
         };
         let got = m.claim_copy(&spec, 1).await.unwrap();
         assert_eq!((got.copy, got.queued()), (1, 1));

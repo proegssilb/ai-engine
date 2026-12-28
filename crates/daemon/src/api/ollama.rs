@@ -431,12 +431,11 @@ pub async fn chat(
         let d = &st.0;
         let res = d.resolve(&r.model)?;
         d.embedders.load(&res.path).await;
-        let spec = d.load_spec(&res, None)?;
         let ka = keep_alive(&r.keep_alive, d.cfg.keep_alive)?;
         if ka == Some(Duration::ZERO) {
             d.workers.unload(&res.name).await;
         } else {
-            drop(d.workers.lease(&spec, ka).await.map_err(ApiError::load)?);
+            drop(d.lease(&res, None, ka, None).await?);
         }
         return Ok(Json(json!({ "model": res.name, "created_at": rfc3339(SystemTime::now()), "message": { "role": "assistant", "content": "" }, "done": true, "done_reason": if ka == Some(Duration::ZERO) { "unload" } else { "load" } })).into_response());
     }
@@ -817,7 +816,7 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
                         && takes_pictures(&d, name, &m.path).unwrap_or(false))
                 {
                     for w in d.workers.copies(name).await {
-                        d.workers.unload_if_idle(&w).await;
+                        d.workers.unload_outdated_if_idle(&w).await;
                     }
                 }
                 let _ = tx
@@ -1077,7 +1076,7 @@ pub async fn verify(st: State, Body(r): Body<VerifyReq>) -> Result<Response, Api
                 for r in &reports {
                     if r.findings.iter().any(|f| f.repaired) {
                         for w in d.workers.copies(&r.model).await {
-                            d.workers.unload_if_idle(&w).await;
+                            d.workers.unload_outdated_if_idle(&w).await;
                         }
                     }
                 }
@@ -1151,7 +1150,8 @@ pub async fn ps(st: State) -> Json<Value> {
             "usage": usage,
             "digest": digest,
             "details": details(&w.model_path),
-            "expires_at": w.expires_at().map(rfc3339).unwrap_or_else(|| "9999-12-31T23:59:59Z".into()),
+            // never, while a preset keeps it
+            "expires_at": w.expires_at().filter(|_| !st.0.workers.holds(&w.name)).map(rfc3339).unwrap_or_else(|| "9999-12-31T23:59:59Z".into()),
             "context_length": w.n_ctx,
             // Not Ollama's: the engine, and why where the engine chose
             "backend": w.status.backend,
@@ -1341,8 +1341,8 @@ mod tests {
 
         let home = std::env::temp_dir().join(format!("aie-ollama-verify-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        let mut d = crate::Daemon::new(crate::Config::new(home.clone())).unwrap();
-        std::sync::Arc::get_mut(&mut d).unwrap().hub = aie_store::hf::Hub::new(base, None).unwrap();
+        let hub = aie_store::hf::Hub::new(base, None).unwrap();
+        let d = crate::Daemon::with_hub(crate::Config::new(home.clone()), hub).unwrap();
         let root = d.stores.roots().next().unwrap().to_path_buf();
         let manifests = root.join("manifests/hf.co/o/r");
         std::fs::create_dir_all(&manifests).unwrap();
@@ -1403,8 +1403,8 @@ mod tests {
 
         let home = std::env::temp_dir().join(format!("aie-ollama-repair-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        let mut d = crate::Daemon::new(crate::Config::new(home.clone())).unwrap();
-        std::sync::Arc::get_mut(&mut d).unwrap().hub = aie_store::hf::Hub::new(base, None).unwrap();
+        let hub = aie_store::hf::Hub::new(base, None).unwrap();
+        let d = crate::Daemon::with_hub(crate::Config::new(home.clone()), hub).unwrap();
         let root = d.stores.roots().next().unwrap().to_path_buf();
         let manifests = root.join("manifests/hf.co/o/r");
         std::fs::create_dir_all(&manifests).unwrap();

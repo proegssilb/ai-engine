@@ -353,6 +353,37 @@ export interface VerifyReport {
   notes: string[]
 }
 
+/** One model of a preset. Without `intent`: its saved placement, else automatic (at `n_ctx` if given). */
+export interface PresetModel {
+  model: string
+  intent?: Intent | null
+  n_ctx?: number | null
+}
+
+export interface Preset {
+  name: string
+  /** switch to it when a request needs one of its models */
+  on_request: boolean
+  models: PresetModel[]
+}
+
+/** What a switch did; `preset` is null for a deactivation. */
+export interface SwitchResult {
+  preset: string | null
+  kept: string[]
+  loaded: string[]
+  unloaded: string[]
+  failed: { model: string; error: string }[]
+}
+
+export interface Presets {
+  active: string | null
+  /** the preset being switched to */
+  switching: string | null
+  last: SwitchResult | null
+  presets: Preset[]
+}
+
 export class ApiError extends Error {}
 
 const KEY = 'aie-api-key'
@@ -390,7 +421,13 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   const text = await r.text()
-  const v = text ? JSON.parse(text) : null
+  let v
+  try {
+    v = text ? JSON.parse(text) : null
+  } catch (e) {
+    if (r.ok) throw e
+    v = { error: text } // a refusal in plain text
+  }
   if (!r.ok) {
     const msg = v?.error?.message ?? v?.error ?? `HTTP ${r.status}`
     throw new ApiError(String(msg))
@@ -413,6 +450,22 @@ export const api = {
   load: (model: string) => call<unknown>('POST', '/api/chat', { model, messages: [] }),
   unload: (model: string) => call<unknown>('POST', '/api/chat', { model, messages: [], keep_alive: 0 }),
   remove: (model: string) => call<unknown>('DELETE', '/api/delete', { model }),
+
+  /** The presets, or null from a daemon that has none (404). */
+  async presets(): Promise<Presets | null> {
+    const r = await send('/api/aie/presets', { method: 'GET' })
+    if (r.status === 404) return null
+    if (!r.ok) {
+      const v = await r.json().catch(() => null)
+      throw new ApiError(String(v?.error?.message ?? v?.error ?? `HTTP ${r.status}`))
+    }
+    return r.json()
+  },
+  putPreset: (preset: Preset) => call<Preset>('PUT', '/api/aie/presets', preset),
+  savePresetFromLoaded: (name: string, on_request: boolean) => call<Preset>('PUT', '/api/aie/presets', { name, on_request, from_loaded: true }),
+  deletePreset: (name: string) => call<unknown>('DELETE', '/api/aie/presets', { name }),
+  /** Switch to a preset (null deactivates); answers once the switch is over. */
+  activatePreset: (name: string | null) => call<SwitchResult>('POST', '/api/aie/presets/activate', { name }),
 
   /** Pull with progress; resolves when done, rejects on error. */
   async pull(model: string, progress: Progress) {

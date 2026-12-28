@@ -27,6 +27,11 @@ pub struct Config {
     /// How long an idle model stays loaded (30 minutes by default; ollama's
     /// is 5). A request's own `keep_alive` overrides it.
     pub keep_alive: Duration,
+    /// How long a preset switch waits for a model's requests before it stops
+    /// it anyway.
+    pub preset_drain_timeout: Duration,
+    /// How long a preset is up before a request may switch away from it.
+    pub preset_min_uptime: Duration,
     /// Context length when a request doesn't say.
     pub n_ctx: u32,
     /// Prompt tokens per batch.
@@ -97,6 +102,8 @@ struct File {
     store: Option<PathBuf>,
     stores: Option<Vec<PathBuf>>,
     keep_alive: Option<String>,
+    preset_drain_timeout: Option<String>,
+    preset_min_uptime: Option<String>,
     n_ctx: Option<u32>,
     n_batch: Option<u32>,
     threads: Option<i32>,
@@ -140,6 +147,8 @@ impl Config {
             stores: vec![home.join("store")],
             home,
             keep_alive: Duration::from_secs(30 * 60),
+            preset_drain_timeout: Duration::from_secs(600),
+            preset_min_uptime: Duration::from_secs(30),
             n_ctx: 4096,
             n_batch: 512,
             threads: 0,
@@ -241,6 +250,14 @@ impl Config {
             if let Some(v) = f.load_timeout {
                 c.load_timeout =
                     parse_duration(&v).ok_or(format!("load_timeout: bad duration {v:?}"))?;
+            }
+            if let Some(v) = f.preset_drain_timeout {
+                c.preset_drain_timeout = parse_duration(&v)
+                    .ok_or(format!("preset_drain_timeout: bad duration {v:?}"))?;
+            }
+            if let Some(v) = f.preset_min_uptime {
+                c.preset_min_uptime =
+                    parse_duration(&v).ok_or(format!("preset_min_uptime: bad duration {v:?}"))?;
             }
         }
         if let Ok(v) = std::env::var("AIE_MAX_BATCH") {
@@ -489,6 +506,17 @@ mod tests {
         assert_eq!(parse_duration("5x"), None);
         assert_eq!(parse_duration("5"), Some(Duration::from_secs(5)));
         assert_eq!(parse_duration("m"), None);
+    }
+
+    #[test]
+    fn preset_durations_are_read_and_have_defaults() {
+        let c = Config::new("/x".into());
+        assert_eq!(c.preset_drain_timeout, Duration::from_secs(600));
+        assert_eq!(c.preset_min_uptime, Duration::from_secs(30));
+        let f: File =
+            toml::from_str("preset_drain_timeout = \"1m\"\npreset_min_uptime = \"0\"").unwrap();
+        assert_eq!(f.preset_drain_timeout.as_deref(), Some("1m"));
+        assert_eq!(f.preset_min_uptime.as_deref(), Some("0"));
     }
 
     #[test]
