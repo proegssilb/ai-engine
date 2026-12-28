@@ -6,6 +6,7 @@
 //! loader sets all of that when it builds the block; `forward` branches on
 //! the fields, never on the model's architecture.
 
+use super::qsa::QSA_SCORE_BYTES;
 use super::step::StepCx;
 use super::{Block, StateNeed};
 use crate::{ops, testhooks};
@@ -227,12 +228,13 @@ impl Block for Attention {
                 continue;
             }
             let mask = if sliding { &st.mask_swa } else { &st.mask_full };
-            outs.push(ops::attention(
+            outs.push(ops::attention_in_pieces(
                 &qs,
                 &k_all,
                 &v_all,
                 mask.as_ref(),
                 score_scale,
+                QSA_SCORE_BYTES,
             )?);
         }
         for d in tables.decode.iter().flat_map(|t| &t.groups) {

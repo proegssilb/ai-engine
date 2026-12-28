@@ -50,6 +50,7 @@ use crate::blocks::attention::{PREFILL_ATTN_MIN_TOKENS, prefill_on_kernel};
 use crate::blocks::qsa::{QSA_ATTN_ROWS, QSA_GATHER_BYTES, QSA_SCORE_BYTES, UNION_WIDTHS};
 use crate::config::{Arch, Config};
 use crate::kv::{BLOCK_SIZE, sliding_pool_blocks};
+use crate::ops::PIECE_ROWS;
 use crate::owned_util::{owned_max_keys, qsa_dense_keys};
 use crate::placement::{Place, Placement};
 use crate::recurrent::MAX_SNAPSHOTS;
@@ -659,8 +660,8 @@ fn predict_state(cfg: &Config, placement: &Placement) -> Allocated {
 ///
 /// The biggest parts, for a run of `n = min(chunk, n_ctx)` tokens over a
 /// context of `n_ctx` (`chunk` is the prefill chunk):
-/// - attention scores, f32 `(n_head, n, n_ctx)`, held twice (scores and the
-///   softmax of them); `qwen4exp` instead holds [`qsa_scratch_bytes`], which
+/// - [`plain_attention_bytes`], which stops growing with the context but for
+///   the keys and masks; `qwen4exp` instead holds [`qsa_scratch_bytes`], which
 ///   stops growing with the context, and a model whose prefill goes to the
 ///   flash-attention kernel holds [`kernel_attention_bytes`], which has no
 ///   score matrix;
@@ -682,13 +683,7 @@ pub fn scratch_bytes(cfg: &Config, n_ctx: u64, chunk: usize, flash_gpu: bool) ->
     let scores = match cfg.arch {
         Arch::Qwen4Exp => qsa_scratch_bytes(cfg, n_ctx, chunk),
         _ if on_kernel(cfg, flash_gpu, false) => kernel_attention_bytes(cfg, n_ctx, n),
-        // candle's own attention in a sliding-window model (Gemma 4: the
-        // prefill kernel takes neither of its head sizes) also holds two
-        // masks and the gathered keys, which a V100 showed it needs
-        _ if cfg.sliding_window.is_some() => {
-            score_bytes(cfg, n_ctx, n) + mask_bytes(cfg, n_ctx, n) + gathered_bytes(cfg, n_ctx)
-        }
-        _ => score_bytes(cfg, n_ctx, n),
+        _ => plain_attention_bytes(cfg, n_ctx, n),
     };
     let ff = (4 * cfg.n_embd).max(cfg.n_ff_exp) as u64;
     let ffn = 3 * n * ff * 4;
@@ -717,9 +712,38 @@ fn widest(cfg: &Config) -> (u64, u64) {
         })
 }
 
-/// candle's own attention of `n` queries: the f32 scores, twice.
-fn score_bytes(cfg: &Config, n_ctx: u64, n: u64) -> u64 {
-    2 * cfg.n_head as u64 * n * n_ctx * 4
+/// candle's own scores of `n` queries over `keys`: f32, twice, the queries in
+/// pieces within [`QSA_SCORE_BYTES`] ([`PIECE_ROWS`] at least).
+fn score_bytes(cfg: &Config, keys: u64, n: u64) -> u64 {
+    let row = cfg.n_head as u64 * keys * 4;
+    2 * (n * row).min((PIECE_ROWS as u64 * row).max(QSA_SCORE_BYTES as u64))
+}
+
+/// What candle's own attention holds for a prefill piece of `n` tokens: the
+/// step's masks, and the gathered keys and scores of the layer that takes the
+/// most. A full layer reads `n_ctx` keys, a sliding one its window, up to a
+/// block before it, and the piece.
+fn plain_attention_bytes(cfg: &Config, n_ctx: u64, n: u64) -> u64 {
+    let window = cfg.sliding_window.map_or(0, |w| (w + BLOCK_SIZE) as u64);
+    let (mut masks, mut layer) = (0, 0);
+    for sliding in [false, true] {
+        let kv_values = (0..cfg.n_layer)
+            .filter(|&il| cfg.is_sliding(il) == sliding)
+            .map(|il| (cfg.n_head_kv_of(il) * cfg.head_dim_of(il)) as u64)
+            .max();
+        let Some(kv_values) = kv_values else {
+            continue;
+        };
+        let keys = if sliding {
+            n_ctx.min(window + n)
+        } else {
+            n_ctx
+        };
+        masks += n * keys * 4;
+        let gathered = 12 * kv_values * keys.max(1).next_multiple_of(KV_PAD);
+        layer = layer.max(gathered + score_bytes(cfg, keys, n));
+    }
+    masks + layer
 }
 
 /// The additive masks of a prefill piece of `n` tokens, `(n, n_ctx)` f32,
@@ -962,9 +986,12 @@ mod tests {
         assert!(all < 1 << 30, "{all}");
         // never less than a piece too short for the kernel takes
         assert!(attention > score_bytes(&cfg, n_ctx, 31));
-        // a GPU without the kernel, or the CPU: candle's scores, as before
+        // a GPU without the kernel, or the CPU: candle's attention
         let plain = scratch_bytes(&cfg, n_ctx, 1024, false);
-        assert_eq!(plain - all, score_bytes(&cfg, n_ctx, n) - attention);
+        assert_eq!(
+            plain + attention,
+            all + plain_attention_bytes(&cfg, n_ctx, n)
+        );
         assert_eq!(decode_scratch_bytes(&cfg, n_ctx, n_ctx, 1, false), 0);
         // batched decode grows with the sequences, not past twice the pool
         let decode = |seqs| decode_scratch_bytes(&cfg, n_ctx, 4 * n_ctx, seqs, true);
@@ -972,11 +999,10 @@ mod tests {
         assert!(decode(32) < 9 * decode(1));
     }
 
-    /// Llama 3.2 3B's and Qwen3-0.6B's heads are not a multiple of 8 per kv
-    /// head: candle's path, on any device.
-    /// Gemma 4 12B's shapes, at the context it was measured at.
+    /// Gemma 4 12B's shapes: full layers have 1 KV head of 512 and read the
+    /// context, sliding ones 8 of 256 and read their window.
     #[test]
-    fn a_sliding_model_on_the_plain_path_counts_the_masks_and_keys() {
+    fn a_sliding_model_counts_each_kind_of_layer_with_its_own_keys() {
         let mut cfg = plain_config();
         cfg.n_head = 16;
         cfg.n_head_kv_layers = (0..cfg.n_layer).map(|il| [8, 1][il % 2]).collect();
@@ -984,14 +1010,18 @@ mod tests {
         cfg.sliding_window = Some(1024);
         (cfg.head_dim, cfg.head_dim_swa) = (512, 256);
         assert!(!on_kernel(&cfg, true, true));
-        let with = scratch_bytes(&cfg, 8192, 1024, true);
-        cfg.sliding_window = None;
-        let more = with - scratch_bytes(&cfg, 8192, 1024, true);
-        assert_eq!(more, 2 * 1024 * 8192 * 4 + 12 * 2048 * 8192);
+        let n_ctx = 131_072;
+        let window = 1024 + BLOCK_SIZE as u64 + 1024;
+        let masks = 1024 * (n_ctx + window) * 4;
+        // the full layers take the most: 8 MiB a row of scores, 8 rows
+        let full = 12 * 512 * n_ctx + 2 * (64 << 20);
+        assert_eq!(plain_attention_bytes(&cfg, n_ctx, 1024), masks + full);
     }
 
+    /// Llama 3.2 3B's and Qwen3-0.6B's heads are not a multiple of 8 per kv
+    /// head: candle's path, on any device.
     #[test]
-    fn a_model_on_the_plain_path_keeps_its_estimate() {
+    fn a_model_on_the_plain_path_has_a_bounded_score_matrix() {
         for (n_head, n_head_kv) in [(24, 8), (16, 8)] {
             let cfg = Config {
                 n_embd: 1024,
@@ -1000,9 +1030,9 @@ mod tests {
                 head_dim: 128,
                 ..plain_config()
             };
-            let want = 2 * n_head as u64 * 1024 * 32_768 * 4
-                + 3 * 1024 * 4096 * 4
-                + 4 * 1024 * (n_head * 128) as u64 * 4;
+            let attention =
+                1024 * 32_768 * 4 + 12 * (n_head_kv * 128) as u64 * 32_768 + 2 * (64 << 20);
+            let want = attention + 3 * 1024 * 4096 * 4 + 4 * 1024 * (n_head * 128) as u64 * 4;
             for flash_gpu in [false, true] {
                 assert_eq!(scratch_bytes(&cfg, 32_768, 1024, flash_gpu), want);
                 assert_eq!(decode_scratch_bytes(&cfg, 32_768, 32_768, 4, flash_gpu), 0);

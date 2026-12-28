@@ -324,6 +324,41 @@ pub fn attention(
         .reshape((b * n, n_head * head_dim))
 }
 
+/// The fewest query rows of a piece of [`attention_in_pieces`]: on the CPU a
+/// product of fewer rounds differently.
+pub(crate) const PIECE_ROWS: usize = 4;
+
+/// [`attention`] of one sequence, the queries in row pieces whose score matrix
+/// `(n_head, rows, total)` stays within `limit` bytes ([`PIECE_ROWS`] at
+/// least), so that it does not grow with the context. `mask` is `(n, total)`.
+pub(crate) fn attention_in_pieces(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    mask: Option<&Tensor>,
+    scale: f64,
+    limit: usize,
+) -> Result<Tensor> {
+    let (_, n_head, n, head_dim) = q.dims4()?;
+    let total = k.dim(2)?;
+    let rows = (limit / (n_head * total * 4).max(1)).max(PIECE_ROWS);
+    if rows >= n {
+        return attention(q, k, v, mask, scale);
+    }
+    // one tensor for all of them: small results kept until a `cat` would
+    // fragment the CUDA pool
+    let out = Tensor::zeros((n, n_head * head_dim), v.dtype(), v.device())?;
+    for from in (0..n).step_by(rows) {
+        // a shorter last piece takes rows of the one before along again
+        let from = from.min(n - PIECE_ROWS);
+        let m = rows.min(n - from);
+        let q = q.narrow(2, from, m)?.contiguous()?;
+        let mask = mask.map(|t| t.narrow(0, from, m)).transpose()?;
+        out.slice_set(&attention(&q, k, v, mask.as_ref(), scale)?, 0, from)?;
+    }
+    Ok(out)
+}
+
 /// `t` (f32) rounded to f16 precision and back: the value llama.cpp reads
 /// from its f16 cache, and what our GPU pool stores. The CPU pool keeps f32,
 /// so a block that must see the same numbers rounds them itself.
@@ -371,6 +406,36 @@ mod tests {
 
     fn bits(row: (Vec<f32>, Vec<f32>)) -> Vec<u32> {
         row.0.iter().chain(&row.1).map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn attention_in_pieces_gives_each_row_the_same_bits() {
+        let dev = Device::Cpu;
+        let noise = |shape: [usize; 4], seed: usize| -> Tensor {
+            let n = shape.iter().product::<usize>();
+            let data: Vec<f32> = (0..n)
+                .map(|i| (((i * 7919 + seed * 131) % 1009) as f32 - 504.0) / 733.0)
+                .collect();
+            Tensor::from_vec(data, &shape, &dev).unwrap()
+        };
+        // grouped and ungrouped heads, few and many keys
+        for (heads, kv, d, total) in [(8, 2, 64, 300), (4, 4, 32, 70), (16, 1, 512, 2100)] {
+            let n = 37;
+            let q = noise([1, heads, n, d], 1);
+            let k = noise([1, kv, total, d], 2);
+            let v = noise([1, kv, total, d], 3);
+            let mask = mask(total - n, n, Some(50), &dev).unwrap();
+            let flat = |t: Result<Tensor>| -> Vec<u32> {
+                let t = t.unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                t.iter().map(|x| x.to_bits()).collect()
+            };
+            let whole = flat(attention(&q, &k, &v, mask.as_ref(), 0.5));
+            for rows in [1, 2, 3, 4, 5, 6, 7, 9, 12, 16, 33, 36, 37] {
+                let limit = rows * heads * total * 4;
+                let pieces = attention_in_pieces(&q, &k, &v, mask.as_ref(), 0.5, limit);
+                assert!(flat(pieces) == whole, "{heads} heads, {rows} rows");
+            }
+        }
     }
 
     #[test]

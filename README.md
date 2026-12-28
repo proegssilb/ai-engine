@@ -197,6 +197,9 @@ default 4 contexts (computed, not measured):
 | Whole context in every layer | 5.3 GiB | 10.5 GiB | 42 GiB | 168 GiB |
 | Sliding layers keep their window | 3.2 GiB | 3.4 GiB | 4.9 GiB | 10.9 GiB |
 
+Working memory for reading a prompt also grows with `n_ctx`, but much less: it
+is estimated at 0.5 GiB for this model at 4,096 and 1.7 GiB at 131,072.
+
 A model with a vision file is given room for pictures by the same means. Where
 keeping them would move more of the model off the GPUs, it loads without them,
 and says so.
