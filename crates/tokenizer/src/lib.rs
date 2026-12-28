@@ -10,9 +10,9 @@
 //! Nothing here is per model: the vocabulary, merges, scores, token types
 //! and special tokens all come from the file. Two things limit which files
 //! it takes. The tokenizer kind (`tokenizer.ggml.model`): byte-level BPE
-//! (`"gpt2"`: Qwen, SmolLM, Llama 3 and most recent families) and
-//! SentencePiece (`"llama"`: Llama 2, Gemma 1 to 3), each as llama.cpp
-//! runs it. And, for BPE, the pre-tokenizer, one table entry per family
+//! (`"gpt2"`: Qwen, SmolLM, Llama 3 and most recent families),
+//! SentencePiece (`"llama"`: Llama 2, Gemma 1 to 3) and Gemma 4's BPE over
+//! characters (`"gemma4"`), each as llama.cpp runs it. And, for BPE, the pre-tokenizer, one table entry per family
 //! ([`pre_tokenizer`]). Anything else is refused with a reason when the
 //! tokenizer is built, never tokenized differently.
 //!
@@ -443,6 +443,7 @@ pub struct Tokenizer {
     add_eos: bool,
     /// Tokens that end generation (llama.cpp's `special_eog_ids`).
     eog: HashSet<Token>,
+    suppressed: Vec<Token>,
 }
 
 /// The two tokenizer kinds.
@@ -452,6 +453,10 @@ enum Kind {
     Bpe(Box<tokenizers::Tokenizer>),
     /// SentencePiece, as llama.cpp runs it.
     Spm(Box<Spm>),
+    /// Gemma 4: BPE over characters (not bytes), spaces written "▁", text
+    /// cut only between runs of newlines and the rest, and byte tokens for
+    /// what the vocabulary lacks.
+    Gemma4(Box<tokenizers::Tokenizer>),
 }
 
 fn err(msg: impl Into<String>) -> Error {
@@ -473,13 +478,14 @@ impl Tokenizer {
         let model = g
             .get_str("tokenizer.ggml.model")
             .ok_or_else(|| err("the model has no tokenizer (tokenizer.ggml.model)"))?;
-        let spm = match model {
-            "gpt2" => false,
-            "llama" => true,
+        let (spm, gemma4) = match model {
+            "gpt2" => (false, false),
+            "llama" => (true, false),
+            "gemma4" => (false, true),
             _ => {
                 return Err(err(format!(
                     "tokenizer type {model:?} isn't supported yet (only byte-level BPE, \
-                     \"gpt2\", and SentencePiece, \"llama\")"
+                     \"gpt2\", SentencePiece, \"llama\", and \"gemma4\")"
                 )));
             }
         };
@@ -511,6 +517,9 @@ impl Tokenizer {
 
         let kind = if spm {
             Kind::Spm(Box::new(Spm::from_gguf(g, ids)?))
+        } else if gemma4 {
+            let bpe = bpe_model(g, ids, false, true)?;
+            Kind::Gemma4(Box::new(tokenizers::Tokenizer::new(bpe)))
         } else {
             Kind::Bpe(Box::new(bpe_from_gguf(g, ids)?))
         };
@@ -543,7 +552,9 @@ impl Tokenizer {
             && g.get_str("tokenizer.ggml.pre")
                 .and_then(pre_tokenizer)
                 .is_some_and(|p| p.add_bos);
-        let add_bos = get_bool(g, "tokenizer.ggml.add_bos_token").unwrap_or(spm || pre_adds_bos);
+        // llama.cpp turns BOS on for Gemma 4 whatever the file says
+        let add_bos =
+            gemma4 || get_bool(g, "tokenizer.ggml.add_bos_token").unwrap_or(spm || pre_adds_bos);
         let add_eos = get_bool(g, "tokenizer.ggml.add_eos_token").unwrap_or(false);
         if add_bos && bos.is_none() {
             return Err(err("the model asks for a BOS token but names none"));
@@ -553,6 +564,13 @@ impl Tokenizer {
         }
 
         let eog = eog_ids(g, &texts, eos);
+        let suppressed = g
+            .get("tokenizer.ggml.suppress_tokens")
+            .and_then(Value::as_array)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|v| Token::try_from(v.as_u64()?).ok())
+            .collect();
 
         Ok(Tokenizer {
             kind,
@@ -564,7 +582,14 @@ impl Tokenizer {
             add_bos,
             add_eos,
             eog,
+            suppressed,
         })
+    }
+
+    /// Tokens the file says are never to be chosen
+    /// (`tokenizer.ggml.suppress_tokens`), as llama.cpp applies them.
+    pub fn suppressed(&self) -> &[Token] {
+        &self.suppressed
     }
 
     /// Whether `t` ends generation: llama.cpp's `llama_vocab_is_eog`. The set
@@ -615,6 +640,30 @@ impl Tokenizer {
         }
         let frags = self.partition(text, special, breaks);
         match &self.kind {
+            Kind::Gemma4(bpe) => {
+                for frag in frags {
+                    let s = match frag {
+                        Fragment::Token(t) => {
+                            out.push(t);
+                            continue;
+                        }
+                        Fragment::Text(s) => s,
+                    };
+                    let base = s.as_ptr() as usize - text.as_ptr() as usize;
+                    // nothing is merged across a break
+                    let mut cuts: Vec<usize> = breaks
+                        .iter()
+                        .filter_map(|&p| p.checked_sub(base))
+                        .filter(|&p| p > 0 && p < s.len() && s.is_char_boundary(p))
+                        .collect();
+                    cuts.push(s.len());
+                    let mut from = 0;
+                    for to in cuts {
+                        gemma4_encode(bpe, &s[from..to], &mut out)?;
+                        from = to;
+                    }
+                }
+            }
             Kind::Bpe(bpe) => {
                 for frag in frags {
                     match frag {
@@ -755,7 +804,7 @@ impl Tokenizer {
         if a & attr::NORMAL != 0 {
             return match self.kind {
                 Kind::Bpe(_) => decode_byte_level(text),
-                Kind::Spm(_) => text.replace(SPM_SPACE, " ").into_bytes(),
+                Kind::Spm(_) | Kind::Gemma4(_) => text.replace(SPM_SPACE, " ").into_bytes(),
             };
         }
         if a & attr::BYTE != 0 {
@@ -777,6 +826,58 @@ fn bpe_from_gguf(g: &Gguf, ids: HashMap<String, Token>) -> Result<tokenizers::To
             "pre-tokenizer {pre:?} isn't supported yet (only {KNOWN_PRE})"
         ))
     })?;
+    let bpe = bpe_model(g, ids, pre_tok.ignore_merges, false)?;
+    let mut steps = pre_tok
+        .splits
+        .iter()
+        .map(|re| {
+            Split::new(
+                SplitPattern::Regex((*re).into()),
+                SplitDelimiterBehavior::Isolated,
+                false,
+            )
+            .map(PreTokenizerWrapper::Split)
+            .map_err(|e| err(format!("the pre-tokenizer regex: {e}")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    steps.push(PreTokenizerWrapper::ByteLevel(ByteLevel::new(
+        false, false, false,
+    )));
+    let mut tok = tokenizers::Tokenizer::new(bpe);
+    tok.with_pre_tokenizer(Some(PreTokenizerWrapper::Sequence(Sequence::new(steps))));
+    Ok(tok)
+}
+
+/// One stretch of Gemma 4 text (no special tokens in it) onto `out`: a run of
+/// newlines that is a token is that token, and everything else is merged from
+/// characters.
+fn gemma4_encode(bpe: &tokenizers::Tokenizer, text: &str, out: &mut Vec<Token>) -> Result<()> {
+    let spaced = text.replace(' ', SPM_SPACE);
+    let mut rest = spaced.as_str();
+    while let Some(first) = rest.chars().next() {
+        let newlines = first == '\n';
+        let end = rest.find(|c| (c == '\n') != newlines).unwrap_or(rest.len());
+        let (run, after) = rest.split_at(end);
+        rest = after;
+        if newlines && let Some(t) = bpe.token_to_id(run) {
+            out.push(t as Token);
+            continue;
+        }
+        let enc = bpe
+            .encode(run, false)
+            .map_err(|e| err(format!("tokenizing: {e}")))?;
+        out.extend(enc.get_ids().iter().map(|&i| i as Token));
+    }
+    Ok(())
+}
+
+/// The vocabulary and merges as the `tokenizers` crate's BPE.
+fn bpe_model(
+    g: &Gguf,
+    ids: HashMap<String, Token>,
+    ignore_merges: bool,
+    byte_fallback: bool,
+) -> Result<BPE> {
     // llama.cpp puts a "▁" in front of a BPE vocabulary's text with this
     // scheme; that isn't done here
     if g.get_str("tokenizer.ggml.metaspace.prepend_scheme") == Some("first") {
@@ -817,30 +918,12 @@ fn bpe_from_gguf(g: &Gguf, ids: HashMap<String, Token>) -> Result<tokenizers::To
 
     let mut vocab = Vocab::default();
     vocab.extend(ids.into_iter().map(|(t, id)| (t, id as u32)));
-    let bpe = BPE::builder()
+    BPE::builder()
         .vocab_and_merges(vocab, merges)
-        .ignore_merges(pre_tok.ignore_merges)
+        .ignore_merges(ignore_merges)
+        .byte_fallback(byte_fallback)
         .build()
-        .map_err(|e| err(format!("building the BPE model: {e}")))?;
-    let mut steps = pre_tok
-        .splits
-        .iter()
-        .map(|re| {
-            Split::new(
-                SplitPattern::Regex((*re).into()),
-                SplitDelimiterBehavior::Isolated,
-                false,
-            )
-            .map(PreTokenizerWrapper::Split)
-            .map_err(|e| err(format!("the pre-tokenizer regex: {e}")))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    steps.push(PreTokenizerWrapper::ByteLevel(ByteLevel::new(
-        false, false, false,
-    )));
-    let mut tok = tokenizers::Tokenizer::new(bpe);
-    tok.with_pre_tokenizer(Some(PreTokenizerWrapper::Sequence(Sequence::new(steps))));
-    Ok(tok)
+        .map_err(|e| err(format!("building the BPE model: {e}")))
 }
 
 /// A SentencePiece vocabulary, tokenized as llama.cpp's
@@ -1188,6 +1271,61 @@ mod tests {
         }
         assert!(!pre_tokenizer("qwen35").unwrap().ignore_merges);
         assert!(pre_tokenizer("qwen4").unwrap().ignore_merges);
+    }
+
+    #[test]
+    fn gemma4_merges_characters_and_keeps_newline_runs() {
+        let tokens = [
+            ("a", 1),
+            ("▁", 1),
+            ("▁a", 1),
+            ("\n", 1),
+            ("\n\n", 1),
+            ("<bos>", 3),
+            ("<turn|>", 3),
+            ("<0xC3>", 6),
+            ("<0xA9>", 6),
+            ("<", 1),
+            ("t", 1),
+        ];
+        let w = Writer::new()
+            .str("tokenizer.ggml.model", "gemma4")
+            .u32("tokenizer.ggml.bos_token_id", 5)
+            .kv(
+                "tokenizer.ggml.add_bos_token",
+                // llama.cpp turns it on anyway
+                Value::Bool(false),
+            )
+            .kv(
+                "tokenizer.ggml.suppress_tokens",
+                Value::Array(5, vec![Value::I32(3)]),
+            )
+            .kv(
+                "tokenizer.ggml.tokens",
+                Value::Array(
+                    8,
+                    tokens.iter().map(|t| Value::String(t.0.into())).collect(),
+                ),
+            )
+            .kv(
+                "tokenizer.ggml.token_type",
+                Value::Array(5, tokens.iter().map(|t| Value::I32(t.1)).collect()),
+            )
+            .kv(
+                "tokenizer.ggml.merges",
+                Value::Array(8, vec![Value::String("▁ a".into())]),
+            );
+        let mut bytes = Vec::new();
+        w.write(&mut bytes).unwrap();
+        let t = Tokenizer::from_gguf(&Gguf::from_reader(&bytes[..]).unwrap()).unwrap();
+        assert_eq!(t.suppressed(), [3]);
+        assert_eq!(
+            t.tokenize(" a\n\n<turn|>é", true).unwrap(),
+            [5, 2, 4, 6, 7, 8]
+        );
+        assert_eq!(t.piece(2, false), b" a");
+        // a break keeps a client's "<turn|>" from being the token
+        assert!(!t.tokenize_guarded("<turn|>", &[1]).unwrap().contains(&6));
     }
 
     #[test]

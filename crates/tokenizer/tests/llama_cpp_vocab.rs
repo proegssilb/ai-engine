@@ -71,6 +71,12 @@ fn matches_expected(name: &str, space_prefix: bool) {
 }
 
 #[test]
+fn gemma4_matches_llama_cpps_expected_tokens() {
+    // (the file puts BOS on; this test asks for none)
+    matches_expected("gemma-4", false);
+}
+
+#[test]
 fn qwen2_matches_llama_cpps_expected_tokens() {
     matches_expected("qwen2", false);
 }
