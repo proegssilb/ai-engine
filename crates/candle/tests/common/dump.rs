@@ -1,5 +1,6 @@
 //! Where the two engines part on one prompt: the logits of the first steps,
-//! and each layer's output at the last prompt token. Both on the CPU.
+//! and each layer's output at the last prompt token. llama.cpp runs on the CPU,
+//! and so do we unless `AIE_CANDLE_DUMP_GPU` is set (in a `cuda` build).
 
 use super::llama_logits::{Llama, Settings, relative};
 use super::{PROMPTS, forced_code};
@@ -37,15 +38,14 @@ pub fn dump(path: &Path, steps: usize) {
     let their_layers = llama.layers(Settings::default(), &prompt);
     drop(llama);
 
-    let model = Model::load(
-        path,
-        &LoadOptions {
-            model_code: forced_code(),
-            devices: Devices::all_cpu(),
-            ..Default::default()
-        },
-    )
-    .expect("candle loads the model");
+    let mut options = LoadOptions {
+        model_code: forced_code(),
+        ..Default::default()
+    };
+    if std::env::var_os("AIE_CANDLE_DUMP_GPU").is_none() {
+        options.devices = Devices::all_cpu();
+    }
+    let model = Model::load(path, &options).expect("candle loads the model");
     let mut session = model.new_session(1024);
     aie_candle::capture_layers(true);
     let mut ours = vec![model.forward_logits(&mut session, &prompt).unwrap()];
