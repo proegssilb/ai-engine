@@ -12,13 +12,13 @@ use crate::blocks::ple::{IQ4_NL_BYTES, IQ4_NL_VALUES, Ple, PleTable, RowType, de
 use crate::blocks::probe::StateProbe;
 use crate::blocks::qsa::{self, Indexer, Qsa};
 use crate::blocks::step::{
-    DecodeGroup, DecodeTables, Phase, SeqTables, Span, StepCx, StepTiming, Tables,
+    DecodeGroup, DecodeKeys, DecodeTables, Phase, SeqTables, Span, StepCx, StepTiming, Tables,
 };
 use crate::blocks::{Block, Layer, Residual, RmsNorm, StateNeed, Sublayer};
 use crate::cache::CacheStats;
 use crate::config::{Arch, Config};
 use crate::fused::FusedMoe;
-use crate::kv::{BLOCK_SIZE, BlockPool, SeqKv};
+use crate::kv::{BLOCK_SIZE, BlockPool, SeqKv, Slide, window_start};
 use crate::moe::{ChunkedMat, DiskCache, GpuStack, Moe, StackSource, split_experts};
 use crate::nudge;
 use crate::ops;
@@ -1578,6 +1578,7 @@ impl Weights {
             "the blocks declare other state than `declared_state` says"
         );
         accounting::add_state(&mut alloc, placement, &needs);
+        accounting::add_sliding(&mut alloc, c, placement, &needs);
         Ok(Weights {
             cfg,
             devices: places,
@@ -1739,6 +1740,17 @@ impl Weights {
     /// the layer's own device, and recurrent state for up to `state_seqs`
     /// sequences. All of it is allocated now.
     pub fn new_pool(&self, n_blocks: usize, state_seqs: usize) -> Result<BlockPool> {
+        self.new_pool_with(n_blocks, n_blocks, state_seqs)
+    }
+
+    /// [`new_pool`](Self::new_pool) with `sliding_blocks` blocks for the
+    /// layers with a sliding window (see [`crate::kv::sliding_pool_blocks`]).
+    pub(crate) fn new_pool_with(
+        &self,
+        n_blocks: usize,
+        sliding_blocks: usize,
+        state_seqs: usize,
+    ) -> Result<BlockPool> {
         let _gate = GATE.read().unwrap_or_else(|e| e.into_inner());
         let devices: Vec<&Device> = self.homes.iter().map(|p| self.device(*p)).collect();
         // only the layers with a block that declares a KV need get storage
@@ -1757,7 +1769,17 @@ impl Weights {
                 })
             })
             .collect();
-        let pool = BlockPool::with_layer_shapes(n_blocks, BLOCK_SIZE, &kv_layers)?;
+        let c = &self.cfg;
+        let sliding: Vec<bool> = (0..self.layers.len()).map(|il| c.is_sliding(il)).collect();
+        let slide = c
+            .sliding_window
+            .filter(|_| sliding.contains(&true))
+            .map(|window| Slide {
+                window,
+                n_blocks: sliding_blocks,
+                layers: &sliding,
+            });
+        let pool = BlockPool::with_layer_shapes(n_blocks, BLOCK_SIZE, &kv_layers, slide)?;
         let layout = StateLayout {
             buffers: self.layers.iter().map(state_buffers).collect(),
             devices: devices.iter().map(|d| (*d).clone()).collect(),
@@ -1881,30 +1903,33 @@ impl Weights {
         for (i, (span, w)) in spans.iter().zip(work).enumerate() {
             // (QSA makes its own masks: these, `(rows, keys)` on the device,
             // would only take memory)
-            if c.arch == Arch::Qwen4Exp {
+            if c.arch == Arch::Qwen4Exp || (decode.is_some() && spans[i].n == 1) {
                 seqs.push(SeqTables {
                     mask_full: None,
                     mask_swa: None,
                     blocks: None,
+                    blocks_swa: None,
                 });
                 continue;
             }
-            if decode.is_some() && spans[i].n == 1 {
-                seqs.push(SeqTables {
-                    mask_full: None,
-                    mask_swa: None,
-                    blocks: None,
-                });
-                continue;
-            }
+            // sliding layers read from the block where the window of the
+            // first new token starts
+            let (mask_swa, blocks_swa) = match pool.window() {
+                Some(window) => {
+                    let from = window_start(span.start + 1, window);
+                    let end = span.start + span.n;
+                    (
+                        ops::mask(span.start - from, span.n, Some(window), device)?,
+                        Some(pool.sliding_runs(w.kv, from, end)),
+                    )
+                }
+                None => (None, None),
+            };
             seqs.push(SeqTables {
                 mask_full: ops::mask(span.start, span.n, None, device)?,
-                mask_swa: if swa {
-                    ops::mask(span.start, span.n, c.sliding_window, device)?
-                } else {
-                    None
-                },
+                mask_swa,
                 blocks: Some(pool.runs(w.kv, span.start + span.n)),
+                blocks_swa,
             });
         }
         Ok(Tables {
@@ -1941,22 +1966,42 @@ impl Weights {
             let kvs: Vec<&SeqKv> = g.iter().map(|&i| &*work[i].kv).collect();
             let lens: Vec<usize> = g.iter().map(|&i| spans[i].start + 1).collect();
             let max_len = lens.iter().copied().max().unwrap_or(0);
-            let write = c
-                .kv_shapes()
+            let mut shapes: Vec<(bool, usize, usize)> = (0..c.n_layer)
+                .map(|il| (c.is_sliding(il), c.n_head_kv_of(il), c.head_dim_of(il)))
+                .collect();
+            shapes.sort_unstable();
+            shapes.dedup();
+            let write = shapes
                 .into_iter()
-                .map(|(n_kv, head_dim)| {
-                    let rows = pool.row_index(&kvs, n_kv, head_dim, device)?;
-                    Ok(((n_kv, head_dim), rows))
+                .map(|(sliding, n_kv, head_dim)| {
+                    let rows = pool.row_index_in(sliding, &kvs, n_kv, head_dim, device)?;
+                    Ok(((sliding, n_kv, head_dim), rows))
                 })
                 .collect::<Result<_>>()?;
             let with_len: Vec<(&SeqKv, usize)> =
                 kvs.iter().copied().zip(lens.iter().copied()).collect();
             let gather = pool.gather_index(&with_len, max_len, device)?;
             let mask_full = ops::decode_mask(&lens, max_len, None, device)?;
-            let mask_swa = if c.sliding_window.is_some() {
-                ops::decode_mask(&lens, max_len, c.sliding_window, device)?
-            } else {
-                None
+            let to_tensor = |lens: &[usize]| {
+                let lens_t: Vec<u32> = lens.iter().map(|&l| l as u32).collect();
+                Tensor::from_vec(lens_t, lens.len(), device)
+            };
+            let swa = match pool.window() {
+                Some(window) => {
+                    let ranges: Vec<(&SeqKv, usize, usize)> = with_len
+                        .iter()
+                        .map(|&(kv, len)| (kv, window_start(len, window), len))
+                        .collect();
+                    let lens: Vec<usize> = ranges.iter().map(|&(_, f, t)| t - f).collect();
+                    let max_len = lens.iter().copied().max().unwrap_or(0);
+                    Some(DecodeKeys {
+                        gather: pool.sliding_gather_index(&ranges, max_len, device)?,
+                        lens: to_tensor(&lens)?,
+                        max_len,
+                        mask: ops::decode_mask(&lens, max_len, Some(window), device)?,
+                    })
+                }
+                None => None,
             };
             let r: Vec<u32> = g.iter().map(|&i| spans[i].row as u32).collect();
             let identity = r.len() == total && r.iter().enumerate().all(|(k, &x)| x as usize == k);
@@ -1965,16 +2010,17 @@ impl Weights {
             } else {
                 Some(Tensor::from_slice(&r, r.len(), device)?)
             };
-            let lens_t: Vec<u32> = lens.iter().map(|&l| l as u32).collect();
             groups.push(DecodeGroup {
                 spans: g.clone(),
                 rows,
                 write,
-                gather,
-                lens: Tensor::from_vec(lens_t, lens.len(), device)?,
-                max_len,
-                mask_full,
-                mask_swa,
+                full: DecodeKeys {
+                    gather,
+                    lens: to_tensor(&lens)?,
+                    max_len,
+                    mask: mask_full,
+                },
+                swa,
             });
         }
         let order: Vec<usize> = cuts.concat();
@@ -2107,6 +2153,10 @@ impl Weights {
         }
         if result.is_err() {
             Self::roll_back_failed_step(pool, work, &spans);
+        } else {
+            for w in work.iter_mut() {
+                pool.give_back(w.kv);
+            }
         }
         result
     }

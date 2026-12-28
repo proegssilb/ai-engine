@@ -39,6 +39,9 @@
 //! per token ([`Allocated::kv_per_token`]) and sized when a session is made.
 //! It lives in blocks of [`BLOCK_SIZE`] tokens, and the pool is allocated
 //! whole, so [`Allocated::kv_pool_bytes`] rounds the context up to blocks.
+//! Layers with a sliding window have a space of their own in the pool
+//! ([`crate::kv`]), whose size [`sliding_pool_tokens`] gives and which
+//! [`Allocated::pool_bytes`] counts.
 //!
 //! [`Weights::allocated`]: crate::weights::Weights::allocated
 
@@ -46,7 +49,7 @@ use crate::blocks::StateNeed;
 use crate::blocks::attention::{PREFILL_ATTN_MIN_TOKENS, prefill_on_kernel};
 use crate::blocks::qsa::{QSA_ATTN_ROWS, QSA_GATHER_BYTES, QSA_SCORE_BYTES, UNION_WIDTHS};
 use crate::config::{Arch, Config};
-use crate::kv::BLOCK_SIZE;
+use crate::kv::{BLOCK_SIZE, sliding_pool_blocks};
 use crate::owned_util::{owned_max_keys, qsa_dense_keys};
 use crate::placement::{Place, Placement};
 use crate::recurrent::MAX_SNAPSHOTS;
@@ -64,6 +67,9 @@ pub struct Allocated {
     /// Bytes of KV cache for each token of context (keys and values of the
     /// layers homed there).
     pub kv_per_token: BTreeMap<Place, u64>,
+    /// The part of [`kv_per_token`](Self::kv_per_token) that is layers with a
+    /// sliding window.
+    pub sliding_per_token: BTreeMap<Place, u64>,
     /// Bytes of recurrent state of one sequence (one copy), on the place of
     /// the layers that keep it. Empty for a model without such layers. Unlike
     /// the KV cache it does not depend on the context, only on how many
@@ -124,10 +130,19 @@ impl Allocated {
     /// Bytes of KV cache per place for a context of `n_ctx` tokens: what a
     /// session's pool allocates, which is `n_ctx` rounded up to whole blocks.
     pub fn kv_pool_bytes(&self, n_ctx: u64) -> BTreeMap<Place, u64> {
-        let tokens = n_ctx.div_ceil(BLOCK_SIZE as u64) * BLOCK_SIZE as u64;
+        self.pool_bytes(n_ctx, n_ctx)
+    }
+
+    /// Bytes of a KV pool of `tokens` positions whose sliding layers hold
+    /// `sliding` ([`sliding_pool_tokens`]), per place.
+    pub fn pool_bytes(&self, tokens: u64, sliding: u64) -> BTreeMap<Place, u64> {
+        let blocks = |n: u64| n.div_ceil(BLOCK_SIZE as u64) * BLOCK_SIZE as u64;
         self.kv_per_token
             .iter()
-            .map(|(p, b)| (*p, b * tokens))
+            .map(|(p, b)| {
+                let s = self.sliding_per_token.get(p).copied().unwrap_or(0);
+                (*p, (b - s) * blocks(tokens) + s * blocks(sliding))
+            })
             .collect()
     }
 
@@ -515,6 +530,7 @@ pub fn predict(cfg: &Config, shards: &[Shard], placement: &Placement) -> Allocat
     // builds them (a test checks the two agree)
     let state = predict_state(cfg, placement);
     a.kv_per_token = state.kv_per_token;
+    a.sliding_per_token = state.sliding_per_token;
     a.recurrent_per_seq = state.recurrent_per_seq;
     a
 }
@@ -567,6 +583,52 @@ pub(crate) fn add_state(a: &mut Allocated, placement: &Placement, needs: &[Vec<S
     }
 }
 
+/// Fill in [`Allocated::sliding_per_token`], after [`add_state`].
+pub(crate) fn add_sliding(
+    a: &mut Allocated,
+    cfg: &Config,
+    placement: &Placement,
+    needs: &[Vec<StateNeed>],
+) {
+    let sliding: Vec<Vec<StateNeed>> = needs
+        .iter()
+        .enumerate()
+        .map(|(il, n)| {
+            if cfg.is_sliding(il) {
+                n.clone()
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    let mut only = Allocated::default();
+    add_state(&mut only, placement, &sliding);
+    a.sliding_per_token = only.kv_per_token;
+}
+
+/// The positions the sliding layers of `cfg` get in a pool of `tokens`
+/// positions, used by `seqs` sequences of at most `n_ctx` tokens at a time in
+/// steps of at most `chunk` prompt tokens (see [`crate::kv`]). The pool's
+/// own size for a model without such layers.
+pub fn sliding_pool_tokens(
+    cfg: &Config,
+    tokens: u64,
+    n_ctx: u64,
+    chunk: usize,
+    seqs: usize,
+) -> u64 {
+    let block = BLOCK_SIZE as u64;
+    let n_blocks = tokens.div_ceil(block) as usize;
+    let blocks = match cfg.sliding_window {
+        Some(window) if (0..cfg.n_layer).any(|il| cfg.is_sliding(il)) => {
+            let n_ctx = n_ctx as usize;
+            sliding_pool_blocks(window, BLOCK_SIZE, n_blocks, n_ctx, chunk, seqs)
+        }
+        _ => n_blocks,
+    };
+    blocks as u64 * block
+}
+
 /// Bytes of KV cache per token on each place: keys and values of every
 /// layer that keeps them and is homed there, in the cache's storage type:
 /// f16 on a GPU, f32 on the CPU (see [`crate::kv::storage_dtype`]).
@@ -581,6 +643,7 @@ fn predict_state(cfg: &Config, placement: &Placement) -> Allocated {
         .collect();
     let mut a = Allocated::default();
     add_state(&mut a, placement, &needs);
+    add_sliding(&mut a, cfg, placement, &needs);
     a
 }
 

@@ -300,8 +300,10 @@ fn prepare<'a>(cfg: &Config, files: &'a Files, gpu_info: &Gpus) -> Result<Prepar
     })
 }
 
-/// How many token positions of KV cache the engine allocates, and how much
-/// scratch it needs, for these settings. `batched` is false for a model
+/// How many token positions of KV cache the engine allocates, how many of
+/// those the layers with a sliding window get
+/// ([`aie_candle::sliding_pool_tokens`]), and how much scratch it needs, for
+/// these settings. `batched` is false for a model
 /// served one request at a time (the worker's queue): one context's worth.
 ///
 /// A batcher's pool holds `kv_tokens` positions (0 = `n_ctx` for each of
@@ -319,7 +321,7 @@ fn kv_and_scratch(
     vocab: u64,
     chunk: usize,
     flash_gpu: bool,
-) -> (u64, u64) {
+) -> (u64, u64, u64) {
     let n_ctx = u64::from(ctx.n_ctx);
     let n_ctx = if embeds {
         n_ctx.max(chunk as u64)
@@ -327,8 +329,13 @@ fn kv_and_scratch(
         n_ctx
     };
     let scratch = aie_candle::scratch_bytes(model, n_ctx, chunk, flash_gpu);
-    if embeds || !batched {
-        return (n_ctx, scratch);
+    let sliding = |tokens, seqs| aie_candle::sliding_pool_tokens(model, tokens, n_ctx, chunk, seqs);
+    if embeds {
+        // a pool per group of inputs, all of which it holds
+        return (n_ctx, n_ctx, scratch);
+    }
+    if !batched {
+        return (n_ctx, sliding(n_ctx, 1), scratch);
     }
     let slots = ctx.max_batch.max(1) as u64;
     let tokens = if ctx.kv_tokens > 0 {
@@ -342,6 +349,7 @@ fn kv_and_scratch(
     ));
     (
         tokens,
+        sliding(tokens, ctx.max_batch.max(1)),
         scratch.saturating_add(slots.saturating_mul(vocab).saturating_mul(4)),
     )
 }
@@ -423,7 +431,8 @@ fn log_gpu_memory(
 /// One memory row per place the model uses: the weights, the KV pool
 /// for `n_ctx` tokens (rounded up to whole blocks) and the recurrent state of
 /// `n_seqs` sequences that the engine's accounting gives for it.
-/// (`n_ctx` is the pool's size in tokens: see [`kv_and_scratch`].)
+/// (`n_ctx` is the pool's size in tokens and `sliding` what its sliding
+/// layers get: see [`kv_and_scratch`].)
 ///
 /// A GPU row also carries the GPU's `(free, total)` memory from `gpu_mem`
 /// (the daemon ignores a device row whose total is 0) and the engine's
@@ -436,12 +445,13 @@ fn log_gpu_memory(
 fn memory_rows(
     a: &aie_candle::Allocated,
     n_ctx: u64,
+    sliding: u64,
     n_seqs: u64,
     scratch: u64,
     host_scratch: u64,
     gpu_mem: impl Fn(usize) -> Option<(u64, u64)>,
 ) -> Vec<aie_llama::fit::Measured> {
-    let kv = a.kv_pool_bytes(n_ctx);
+    let kv = a.pool_bytes(n_ctx, sliding);
     // recurrent state of every sequence that can be alive, and the snapshots
     // of it in host memory (none for most models)
     let recurrent = a.recurrent_pool_bytes(n_seqs);
@@ -812,7 +822,7 @@ fn predicted_rows(cfg: &Config, p: &Prepared, gpus: &Gpus) -> Result<Predicted, 
     }
     let batched = context.max_batch >= 1 && own && !embeds;
     let chunk = cfg.candle.prefill_chunk_tokens;
-    let (kv, scratch) = kv_and_scratch(
+    let (kv, sliding, scratch) = kv_and_scratch(
         &context,
         batched,
         embeds,
@@ -824,6 +834,7 @@ fn predicted_rows(cfg: &Config, p: &Prepared, gpus: &Gpus) -> Result<Predicted, 
     let mut rows = memory_rows(
         &predicted,
         kv,
+        sliding,
         state_seqs(&context, batched),
         scratch,
         host_scratch(p, &predicted, context.n_ctx.into(), chunk),
@@ -1310,7 +1321,7 @@ fn load_candle_into(cfg: &Config, ram: aie_plan::fit::Capacity) -> Result<Loaded
     let batched =
         !embeds && context.max_batch >= 1 && model.model_code() == aie_candle::ModelCode::Own;
     let chunk = cfg.candle.prefill_chunk_tokens;
-    let (kv_tokens, scratch) = kv_and_scratch(
+    let (kv_tokens, sliding, scratch) = kv_and_scratch(
         &context,
         batched,
         embeds,
@@ -1366,6 +1377,7 @@ fn load_candle_into(cfg: &Config, ram: aie_plan::fit::Capacity) -> Result<Loaded
     let mut rows = memory_rows(
         model.allocated(),
         kv_tokens,
+        sliding,
         state_seqs(&context, batched),
         scratch,
         disk_scratch,
@@ -1800,7 +1812,7 @@ mod tests {
         a.add_weights(Place::Cpu, 100);
         a.add_weights(Place::Cuda(1), 40);
         a.kv_per_token.insert(Place::Cuda(1), 8);
-        let rows = memory_rows(&a, 10, 1, 7, 5, |n| (n == 1).then_some((50, 1000)));
+        let rows = memory_rows(&a, 10, 10, 1, 7, 5, |n| (n == 1).then_some((50, 1000)));
         assert_eq!(rows.len(), 2);
         assert_eq!(
             (rows[0].name.as_str(), rows[0].kind.as_str()),
@@ -1834,7 +1846,7 @@ mod tests {
         // to 4 snapshots each on the host
         let n = state_seqs(&ctx, true);
         assert_eq!(n, 8);
-        let rows = memory_rows(&a, 16, n, 0, 0, |_| None);
+        let rows = memory_rows(&a, 16, 16, n, 0, 0, |_| None);
         assert_eq!((rows[0].name.as_str(), rows[0].context), ("Host", 32_000));
         assert_eq!(
             (rows[1].name.as_str(), rows[1].context),
@@ -1842,7 +1854,7 @@ mod tests {
         );
         // one session: its state and its snapshots
         assert_eq!(state_seqs(&ctx, false), 1);
-        let rows = memory_rows(&a, 16, 1, 0, 0, |_| None);
+        let rows = memory_rows(&a, 16, 16, 1, 0, 0, |_| None);
         assert_eq!((rows[0].context, rows[1].context), (4000, 128 + 1000));
     }
 
@@ -1859,7 +1871,7 @@ mod tests {
         a.add_weights(Place::Cuda(0), 400 * M);
         a.add_weights(Place::Cuda(1), 500 * M);
         let gpus = |free: [u64; 2]| {
-            memory_rows(&a, 16, 1, 200 * M, 0, move |n| {
+            memory_rows(&a, 16, 16, 1, 200 * M, 0, move |n| {
                 Some((free[n] * M, 1000 * M))
             })
         };
@@ -1905,7 +1917,7 @@ mod tests {
         .into();
         assert!(check(&with_scratch([399, 499]), 99 * M, &reclaim).is_ok());
         // unknown totals never refuse
-        let rows = memory_rows(&a, 16, 1, 0, 0, |_| None);
+        let rows = memory_rows(&a, 16, 16, 1, 0, 0, |_| None);
         let unknown = aie_plan::fit::Capacity {
             name: "RAM".into(),
             total: 0,
@@ -1920,7 +1932,7 @@ mod tests {
         a.add_weights(Place::Cpu, 100 << 20);
         a.recurrent_per_seq.insert(Place::Cpu, 1 << 20);
         // the host row's buffers: disk reads and the expert cache
-        let mut rows = memory_rows(&a, 16, 1, 0, 60 << 20, |_| None);
+        let mut rows = memory_rows(&a, 16, 16, 1, 0, 60 << 20, |_| None);
         // and pictures
         add_vision(&mut rows, None, 30 << 20, 10 << 20);
         let snapshots = a.recurrent_snapshot_bytes(1);
@@ -1944,7 +1956,7 @@ mod tests {
         let mut a = aie_candle::Allocated::default();
         a.add_weights(Place::Cuda(0), 100);
         a.kv_per_token.insert(Place::Cuda(0), 8);
-        let rows = |free| memory_rows(&a, 16, 1, 7, 0, move |_| Some((free, 1000)));
+        let rows = |free| memory_rows(&a, 16, 16, 1, 7, 0, move |_| Some((free, 1000)));
         let ram = aie_plan::fit::Capacity {
             name: "RAM".into(),
             total: 0,
@@ -1999,7 +2011,7 @@ mod tests {
         a.add_weights(Place::Cuda(1), 40);
         a.kv_per_token.insert(Place::Cuda(0), 8);
         a.kv_per_token.insert(Place::Cuda(1), 8);
-        let mut rows = memory_rows(&a, 10, 1, 7, 5, |_| Some((50, 1000)));
+        let mut rows = memory_rows(&a, 10, 10, 1, 7, 5, |_| Some((50, 1000)));
         // the GPU asked for, not the lowest-numbered one
         add_vision(&mut rows, Some(1), 900, 300);
         let compute = |rows: &[aie_llama::fit::Measured], name: &str| {
