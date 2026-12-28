@@ -24,6 +24,8 @@
 //! candle against.
 
 mod common;
+#[path = "common/dump.rs"]
+mod dump;
 #[path = "common/llama_logits.rs"]
 mod llama_logits;
 
@@ -46,6 +48,7 @@ const VARIANTS: &[(&str, bool, Settings)] = &[
         Settings {
             n_batch: 4,
             flash_attn: true,
+            f32_cache: false,
         },
     ),
     (
@@ -54,6 +57,7 @@ const VARIANTS: &[(&str, bool, Settings)] = &[
         Settings {
             n_batch: 512,
             flash_attn: false,
+            f32_cache: false,
         },
     ),
     (
@@ -62,6 +66,7 @@ const VARIANTS: &[(&str, bool, Settings)] = &[
         Settings {
             n_batch: 512,
             flash_attn: true,
+            f32_cache: false,
         },
     ),
 ];
@@ -200,12 +205,35 @@ fn teacher_forced_agreement_on_real_models() {
         return;
     };
     let _serial = serial();
+    aie_candle::set_ggml_rounding(rounding_from_env());
     let mut failures = Vec::new();
+    let steps = std::env::var("AIE_CANDLE_DUMP").ok();
     for path in std::env::split_paths(&list).filter(|p| !p.as_os_str().is_empty()) {
-        compare(&path, &mut failures);
+        match &steps {
+            Some(n) => dump::dump(&path, n.parse().expect("AIE_CANDLE_DUMP is a step count")),
+            None => compare(&path, &mut failures),
+        }
     }
     // every prompt is reported before the test fails
     assert!(failures.is_empty(), "disagreements: {failures:#?}");
+}
+
+/// `AIE_CANDLE_GGML_ROUNDING` is a list of `gelu`, `rms` and `q` (see
+/// `aie_candle::ggml`): our engine then does those sums as llama.cpp does.
+fn rounding_from_env() -> u8 {
+    use aie_candle::ggml;
+    let list = std::env::var("AIE_CANDLE_GGML_ROUNDING").unwrap_or_default();
+    list.split(',')
+        .filter(|s| !s.is_empty())
+        .fold(0, |flags, s| {
+            flags
+                | match s {
+                    "gelu" => ggml::GELU,
+                    "rms" => ggml::RMS,
+                    "q" => ggml::F32_QUERIES,
+                    other => panic!("AIE_CANDLE_GGML_ROUNDING: unknown {other:?}"),
+                }
+        })
 }
 
 /// `AIE_CANDLE_TEST_CODE=own` or `upstream` forces the model code (to compare
