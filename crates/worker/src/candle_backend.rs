@@ -407,8 +407,15 @@ fn log_gpu_memory(
                     .filter_map(|&n| aie_candle::gpu::memory_report(n))
                     .collect();
                 if let Some(s) = engine.as_ref().map(|e| e.stats()) {
+                    let sliding = match s.sliding_blocks_total {
+                        0 => String::new(),
+                        total => format!(
+                            " and {} of {total} of the sliding layers",
+                            total.saturating_sub(s.sliding_blocks_free)
+                        ),
+                    };
                     now.push(format!(
-                        "KV blocks {} of {} used, {} retained sequences (the prompt cache), {} snapshots, {} requests active",
+                        "KV blocks {} of {} used{sliding}, {} retained sequences (the prompt cache), {} snapshots, {} requests active",
                         s.kv_blocks_total.saturating_sub(s.kv_blocks_free),
                         s.kv_blocks_total,
                         s.retained,

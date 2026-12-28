@@ -258,6 +258,10 @@ pub struct EngineStats {
     /// the engine hands them out when it needs them).
     pub kv_blocks_total: usize,
     pub kv_blocks_free: usize,
+    /// The same for the smaller space of the layers with a sliding window,
+    /// whose blocks are not among those above; 0 for a model without any.
+    pub sliding_blocks_total: usize,
+    pub sliding_blocks_free: usize,
     /// Finished sequences whose cache is kept (the prompt cache's entries).
     pub retained: usize,
     /// Snapshots of recurrent state held, by running and retained sequences.

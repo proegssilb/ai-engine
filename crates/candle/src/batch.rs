@@ -53,7 +53,7 @@
 //! admitted: a later request with its key can go back to near its end.
 //!
 //! # Images
-//!//!
+//!
 //! A request's [`EmbedSpan`](aie_backend::EmbedSpan)s go with its sequence:
 //! their tokens take the image's embeddings, and positions follow the grids
 //! (see the `images` module). The placeholder tokens are the same for every
@@ -233,6 +233,8 @@ struct Shared {
     retained: AtomicUsize,
     snapshots: AtomicUsize,
     total_blocks: usize,
+    free_sliding: AtomicUsize,
+    total_sliding: usize,
     /// The width of an image embedding, for a model that takes images.
     image_width: Option<usize>,
     /// The same for a recording's.
@@ -366,6 +368,7 @@ impl Model {
             max_state_seqs(opts.max_batch),
         )?;
         let total_blocks = blocks_for(opts.kv_tokens);
+        let total_sliding = pool.sliding_blocks().map_or(0, |(total, _)| total);
         let shared = Arc::new(Shared {
             inbox: Mutex::new(Inbox::default()),
             wake: Condvar::new(),
@@ -375,6 +378,8 @@ impl Model {
             retained: AtomicUsize::new(0),
             snapshots: AtomicUsize::new(0),
             total_blocks,
+            free_sliding: AtomicUsize::new(total_sliding),
+            total_sliding,
             image_width: self.image_width(),
             audio_width: self.audio_width(),
             fault: AtomicU8::new(0),
@@ -535,6 +540,8 @@ impl Engine for Batcher {
             queued: in_inbox + sh.waiting.load(Ordering::SeqCst),
             kv_blocks_total: sh.total_blocks,
             kv_blocks_free: sh.free_blocks.load(Ordering::SeqCst),
+            sliding_blocks_total: sh.total_sliding,
+            sliding_blocks_free: sh.free_sliding.load(Ordering::SeqCst),
             retained: sh.retained.load(Ordering::SeqCst),
             snapshots: sh.snapshots.load(Ordering::SeqCst),
         }
@@ -803,6 +810,8 @@ impl Scheduler {
         sh.waiting.store(self.waiting.len(), Ordering::SeqCst);
         sh.free_blocks
             .store(self.pool.free_blocks(), Ordering::SeqCst);
+        let sliding = self.pool.sliding_blocks().map_or(0, |(_, free)| free);
+        sh.free_sliding.store(sliding, Ordering::SeqCst);
         sh.retained.store(self.retained.len(), Ordering::SeqCst);
         let seqs = self.running.iter().map(|a| &a.seq);
         let seqs = seqs.chain(self.retained.values().map(|e| &e.seq));
