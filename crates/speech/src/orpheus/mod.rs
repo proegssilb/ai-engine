@@ -45,9 +45,12 @@ const PROMPT_END: [Token; 4] = [128_009, 128_260, 128_261, 128_257];
 const END_OF_SPEECH: [Token; 2] = [CUSTOM as Token + 2, 49_158];
 
 const CONTEXT: u32 = 4096;
-/// KV cache for all requests, and how many run at once.
-const KV_TOKENS: usize = 8192;
-const BATCH: usize = 2;
+/// How many requests run at once. One: on a V100, two at once each took 1.27 s
+/// of computing for a second of audio (one alone 0.78), so both listeners
+/// would hear gaps.
+const BATCH: usize = 1;
+/// KV cache for all requests: each may take a whole context.
+const KV_TOKENS: usize = BATCH * CONTEXT as usize;
 /// Prompts are short: a step of this size needs less scratch memory.
 const STEP_TOKENS: usize = 256;
 /// The most tokens a part may take (about 25 s).

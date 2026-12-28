@@ -499,7 +499,7 @@ Without `--voices` the model has its `default` voice alone; a later pull with
 it adds the others. A model folder on disk is added with `ai-engine add DIR`,
 voices in its `voices/` folder. The model is placed and unloaded as a
 speech-to-text model is: in RAM unless placed whole on one GPU. One request
-at a time is spoken per Phonon copy, two per Orpheus copy; a slow reader doesn't delay the next one,
+at a time is spoken per model copy; a slow reader doesn't delay the next one,
 and a client that hangs up stops its request.
 
 **Speed and memory.** Measured with the real model on a Ryzen 5800X CPU:
@@ -576,8 +576,6 @@ curl http://127.0.0.1:11435/v1/audio/speech \
   -o hello.mp3
 ```
 
-This has not yet been run with the real weights.
-
 - If the model is already installed, only the codec is downloaded. For local
   files: `ai-engine add FILE.gguf --codec DIR`, with the codec's `config.json`
   and `model.safetensors` or `pytorch_model.bin` in `DIR`. The `/api/pull`
@@ -590,12 +588,28 @@ This has not yet been run with the real weights.
 - Emotion tags can be written in the text: `<laugh>`, `<chuckle>`, `<sigh>`,
   `<cough>`, `<sniffle>`, `<groan>`, `<yawn>`, `<gasp>`.
 - Long text is spoken in groups of whole sentences of up to 240 characters,
-  each generated on its own.
+  a digit counting as five and a spoken symbol as eight. Each group is
+  generated on its own.
 - It runs in one place: RAM or one GPU. It cannot be split. A placement saved
   while it was a text model is refused if it splits the model; its context
   size is ignored. On a GPU the token embeddings stay in RAM. `ai-engine ps`
   shows both parts.
-- Speed and memory have not been measured with the real model.
+
+**Speed, memory and accuracy**, with the 8-bit GGUF above:
+
+- On a V100 the first audio comes after 0.26 s (2.8 s for the first request,
+  which loads the model), and a second of audio takes 0.75 to 0.8 s to
+  compute. One request is spoken at a time per copy and the others wait: two
+  at once took 1.27 s for each second, so both listeners heard gaps.
+- On a Ryzen 5800X CPU it is 12 times slower than real time. Use a GPU there,
+  or Phonon.
+- On the GPU it may take up to 4.5 GiB, and 0.5 GiB of RAM besides; in RAM
+  alone, up to 5.1 GiB. `ai-engine place MODEL` shows this before a load.
+  Idle it holds less, as not all of the KV cache has been touched.
+- Whisper heard short texts without errors, and 1500 characters with 2 to 4%
+  of the words wrong. Digits such as "0142" are sometimes said unclearly.
+- The emotion tags are taken, but whether each one sounds was not checked.
+- There is no seed option.
 
 **Licence.** The Orpheus page says Apache-2.0. Its base is Llama 3.2 3B
 Instruct, so Meta's Llama 3.2 Community License also binds whoever uses or
@@ -867,7 +881,7 @@ models on V100s with both backends. Against the MVP list in [features.md](docs/f
 |---|---|---|
 | Install | one binary (daemon, worker, CLI); config file; CUDA build; systemd unit (`contrib/systemd`); portable CPU builds (x86-64 v2/v3/v4, `AIE_CPU_TARGET`); `tools/release.sh` and `install.sh` (see below for what is verified) | CUDA release builds not yet run on a GPU; v4 build compiled but not run (no AVX-512 here) |
 | Models | pull by Hugging Face shorthand and from OCI registries (verified, resumable, split models); local GGUF files; Whisper, Parakeet and Phonon safetensors folders (pulled or added); an audio codec beside an Orpheus GGUF; list, verify and repair, remove; several stores, one per disk, chosen at pull (`--store`) | registry credentials (v1) |
-| Serving | ollama and OpenAI APIs with streaming; several models at once; keep-alive; one request at a time per model copy on llama.cpp, continuous batching on candle, with optional copies per model (#17); image input for models with a vision file, candle backend (#62); text embeddings, candle backend (#54); speech to text with Whisper and Parakeet; English text to speech with Phonon and Orpheus (Orpheus not yet run with real weights) | image input on llama.cpp; realtime audio and audio input to chat; video |
+| Serving | ollama and OpenAI APIs with streaming; several models at once; keep-alive; one request at a time per model copy on llama.cpp, continuous batching on candle, with optional copies per model (#17); image input for models with a vision file, candle backend (#62); text embeddings, candle backend (#54); speech to text with Whisper and Parakeet; English text to speech with Phonon and Orpheus | image input on llama.cpp; realtime audio and audio input to chat; video |
 | Placement | anatomy; auto-place (candle's layout, or llama.cpp's fit); intents by share per tier; fit check by our estimate, then llama.cpp's dry run before loading; apply on reload; every load verified weight by weight; web UI with machine view and placement editor (`/ui/`) | KV cache placement (v1) |
 | Monitoring | per model: requests, tokens, prompt and generation speed, disk-tier residency (`/api/aie/stats`, UI); per device: used and free memory, and what each model holds as measured by NVML and the kernel (`/api/ps`, `ai-engine ps`, `/api/aie/machine`; see "Memory usage"); the machine view's RAM bar shows the last minute of host memory (ours, free, other, disk cache; blurred by how much each border moved), per NUMA node on multi-socket machines (verified on a one-node machine only); placement panel shows per-device weights/KV/scratch, expert cache split and disk-tier residency | Prometheus (v1) |
 

@@ -381,7 +381,21 @@ pub(crate) fn load(cfg: &Config, bundle: Bundle) -> Result<Loaded, String> {
         ..Default::default()
     };
     let report = numa::report(&topo, &host, threads as i32, &model_files, host_alloc);
+    let warnings = match (bundle, p.tier) {
+        (Bundle::Speak(Talker::Orpheus), Tier::Ram | Tier::Disk) => {
+            vec![
+                "Orpheus in RAM is much slower than real time (about 12 times on a Ryzen \
+                 5800X): place it on a GPU, or use Phonon"
+                    .to_string(),
+            ]
+        }
+        _ => Vec::new(),
+    };
+    for w in &warnings {
+        eprintln!("{w}");
+    }
     let status = pb::StatusReply {
+        warnings,
         model_path: cfg.model.display().to_string(),
         description: format!(
             "{} {}, {}",

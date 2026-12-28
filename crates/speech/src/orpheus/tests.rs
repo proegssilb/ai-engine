@@ -640,7 +640,7 @@ fn files<'a>(model: &'a Path, codec: &'a Path) -> Files<'a> {
 fn a_gguf_speaks_and_requests_at_once_do_not_disturb_each_other() {
     let codec = noisy_codec();
     let o = Orpheus::load(files(speaking_gguf(), codec), &Device::Cpu).unwrap();
-    assert_eq!(o.parallel(), 2);
+    assert_eq!(o.parallel(), BATCH);
     let options = |seed| SpeakOptions { voice: None, seed };
     let speak = |seed| say(&o, "Hello there.", &options(seed)).unwrap();
     let alone = [speak(1), speak(2)];

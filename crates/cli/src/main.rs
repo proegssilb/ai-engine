@@ -830,6 +830,40 @@ fn engine_name(backend: &str) -> &str {
     }
 }
 
+/// What the model of a placement view needs on each device, as the fit check
+/// counts it: weights, cache, working memory and, on a GPU, the CUDA context.
+async fn estimate(host: &str, view: &Value) -> Option<Vec<String>> {
+    let model = view["model"].as_str()?;
+    let edits = json!({ "edits": [{ "model": model, "intent": view["intent"] }] });
+    let v = call(
+        host,
+        reqwest::Method::POST,
+        "/api/aie/placement/check",
+        Some(edits),
+    )
+    .await
+    .ok()?;
+    estimate_lines(&v, model)
+}
+
+fn estimate_lines(check: &Value, model: &str) -> Option<Vec<String>> {
+    let mut lines = Vec::new();
+    for d in check["devices"].as_array()? {
+        let Some(need) = d["by_model"][model].as_u64() else {
+            continue;
+        };
+        let name = d["name"].as_str().unwrap_or("");
+        let runtime = match d["runtime"][model].as_u64() {
+            Some(n) => format!(" (with {} of CUDA context)", human(n)),
+            None => String::new(),
+        };
+        lines.push(format!("{name:<6} {:>10}{runtime}", human(need)));
+    }
+    let problems = check["problems"].as_array()?.iter();
+    lines.extend(problems.filter_map(|p| p.as_str().map(str::to_string)));
+    (!lines.is_empty()).then_some(lines)
+}
+
 async fn place(
     host: &str,
     model: &str,
@@ -916,6 +950,13 @@ async fn place(
         ),
     }
     if loaded.is_null() {
+        // a speech model's sizes leave out what its requests take, so ask
+        // what the fit check counts
+        if speech && let Some(lines) = estimate(host, &v).await {
+            println!("\nnot loaded; it may take up to:");
+            lines.iter().for_each(|l| println!("  {l}"));
+            return Ok(());
+        }
         println!("\nnot loaded; subsystem sizes:");
         for (s, b) in a["subsystems"].as_object().into_iter().flatten() {
             println!("  {s:<16} {:>10}", human(b.as_u64().unwrap_or(0)));

@@ -694,6 +694,13 @@ async fn serve_orpheus() {
     assert_eq!(v["voices"].as_array().unwrap().len(), 8, "{v}");
     let v = s.get("/v1/audio/voices").await;
     assert_eq!(v["voices"].as_array().unwrap().len(), 8, "{v}");
+    // before a load, `place` says what the fit check counts
+    let (ok, out) = s.cli(&["place", ORPHEUS]);
+    assert!(
+        ok && out.contains("it may take up to") && out.contains("RAM"),
+        "{out}"
+    );
+    assert_eq!(s.loaded().await, 0);
     assert!(v["voices"][0]["model"] == ORPHEUS, "{v}");
     for (path, body) in [
         ("/api/generate", json!({ "model": ORPHEUS, "prompt": "Hi" })),
@@ -726,7 +733,7 @@ async fn serve_orpheus() {
     let why = refused(got, 400, "voice");
     assert!(why.contains("tara, leah"), "{why}");
 
-    // every frame, whole and streamed, two at once
+    // every frame, whole and streamed; the second waits its turn
     let want = ORPHEUS_FRAMES * ORPHEUS_FRAME;
     let (wav, pcm) = tokio::join!(
         speech(&s, ask(ORPHEUS, "wav")),
@@ -745,7 +752,7 @@ async fn serve_orpheus() {
     let m = &ps["models"][0];
     assert_eq!(m["name"], ORPHEUS, "{ps}");
     assert_eq!(m["size_vram"], 0, "{ps}");
-    assert_eq!(m["max_batch"], 2, "{ps}");
+    assert_eq!(m["max_batch"], 1, "{ps}");
     assert!(m["size_weights"].as_u64().unwrap() > 0, "{ps}");
     for part in ["weights", "context"] {
         assert!(m["usage"]["host"][part].as_u64().unwrap() > 0, "{ps}");
@@ -754,6 +761,8 @@ async fn serve_orpheus() {
     let v = s.get(&format!("/api/aie/placement?model={ORPHEUS}")).await;
     assert_eq!(v["anatomy"]["speech"], true, "{v}");
     assert_eq!(v["anatomy"]["architecture"], "orpheus", "{v}");
+    let warnings = v["loaded"]["warnings"].to_string();
+    assert!(warnings.contains("slower than real time"), "{v}");
     // a split saved while it was a text model is refused with the reason
     s.refused_placements(ORPHEUS).await;
     let edits =
@@ -763,8 +772,8 @@ async fn serve_orpheus() {
     assert_eq!(v["check"]["fits"], true, "{v}");
     assert_eq!(v["results"][0]["ok"], true, "{v}");
 
-    // a client that leaves: the engine's request ends, so both places are
-    // free again for the next ones
+    // a client that leaves: the engine's request ends, so the place is free
+    // again for the next one
     let long = json!({ "model": ORPHEUS, "response_format": "pcm",
         "input": "A long test of the voice, and of the one who waits. ".repeat(40) });
     let started = Instant::now();

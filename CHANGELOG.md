@@ -13,8 +13,9 @@ stage of [docs/vision.md](docs/vision.md)).
 - Text to speech with Orpheus 3B: a GGUF of it plus the SNAC 24 kHz codec,
   installed with `ai-engine pull MODEL --codec REPO` (`codec` in `/api/pull`)
   or `ai-engine add FILE.gguf --codec DIR`. It has 8 English voices and
-  emotion tags, runs in RAM or on one GPU, and speaks two requests at once. It
-  has not yet been run with the real weights. See the README.
+  emotion tags, runs in RAM or on one GPU, and speaks one request at a time. It
+  needs a GPU to keep up with playback: on a V100 a second of audio takes 0.75
+  to 0.8 s, on a Ryzen 5800X CPU about 12 s. See the README.
 - Speech to text with NVIDIA Parakeet TDT (`parakeet_tdt` safetensors
   bundles, such as `hf.co/nvidia/parakeet-tdt-0.6b-v3`: 25 European
   languages, CC-BY-4.0), on the same audio routes as Whisper, with segment and
@@ -25,6 +26,8 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Changed
 
+- `ai-engine place` shows for a speech model that isn't loaded what it may
+  take on each device, working memory and CUDA context included.
 - `GET /v1/audio/voices` without `model` marks each model's default voice with
   `"default": true`, and has `default_voice` only if every listed model has
   the same one (so none when no text-to-speech model is installed).
