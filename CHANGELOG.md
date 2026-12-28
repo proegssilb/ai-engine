@@ -28,6 +28,9 @@ stage of [docs/vision.md](docs/vision.md)).
 - A pull that brings new weights for a loaded model unloads it once it is idle,
   so that its next request uses them. It used to keep the old ones until its
   keep-alive ran out.
+- `GET /v1/audio/voices` without `model` marks each model's default voice with
+  `"default": true`, and has `default_voice` only if every listed model has
+  the same one (so none when no text-to-speech model is installed).
 
 ## [0.2.0] - 2026-12-27
 

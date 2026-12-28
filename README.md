@@ -598,7 +598,9 @@ says so, and the response succeeds.
 
 **Voices.** `GET /v1/audio/voices?model=NAME` gives
 `{"voices": [{"id", "name"}], "default_voice": "default"}`; without `model`,
-the voices of every installed text-to-speech model, each with its `model`.
+the voices of every installed text-to-speech model, each with its `model`,
+and `"default": true` on each model's default voice. The top-level
+`default_voice` is then there only if every listed model has the same one.
 `/api/show` lists the `speech` capability and `voices`. Neither loads the
 model.
 

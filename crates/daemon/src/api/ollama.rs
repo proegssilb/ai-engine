@@ -682,9 +682,9 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
             "capabilities": ["audio"],
             "modified_at": rfc3339(modified),
         });
-        if bundle.speaks() {
+        if let aie_worker::Bundle::Speak(family) = bundle {
             shown["capabilities"] = json!(["speech"]);
-            shown["voices"] = json!(crate::speech::voices(&res)?);
+            shown["voices"] = json!(crate::speech::voices(&res, family)?.names);
         }
         return Ok(Json(shown));
     }

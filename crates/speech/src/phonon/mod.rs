@@ -27,6 +27,10 @@ mod tests;
 
 use crate::error::{Error, Result, model_err};
 use crate::rng::Rng;
+use crate::talk::{
+    MAX_AUDIO_SECONDS, MAX_INPUT_CHARS, SpeakOptions, Spoken, TextToSpeech, Voices, find_voice,
+    unknown_voice,
+};
 use crate::weights::{Memory, Weights};
 use candle_core::{DType, Device, Tensor};
 use config::Config;
@@ -35,61 +39,15 @@ use layers::{Source, Transformer, check};
 use mimi::Mimi;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
-use text::{Unigram, fold_name, prepare};
+use std::time::Instant;
+use text::{Unigram, prepare};
 
 /// The voice in `default-voice.safetensors`.
-pub const DEFAULT_VOICE: &str = "default";
+const DEFAULT_VOICE: &str = "default";
 /// The longest voice prompt taken (two minutes at 12.5 frames a second).
 const MAX_VOICE_FRAMES: usize = 1500;
 const MAX_VOICES: usize = 4096;
-/// The longest text taken, in characters.
-pub const MAX_INPUT_CHARS: usize = 16_384;
 const FADE_IN_SECONDS: f64 = 0.02;
-/// The most audio one request may ask for, by the length caps of its groups
-/// of sentences. Reading digits and symbols out makes a short text long; this
-/// bounds what one request's audio takes (86 MB as samples at 24 kHz).
-pub const MAX_AUDIO_SECONDS: usize = 15 * 60;
-
-/// How to speak a text.
-#[derive(Debug, Clone, Default)]
-pub struct SpeakOptions {
-    /// One of [`Speaker::voices`], in any case, with or without accents;
-    /// `"default"` when `None` or empty.
-    pub voice: Option<String>,
-    /// Seeds the sampling; the same request and seed give the same audio.
-    pub seed: u64,
-}
-
-/// Where a request's time went.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SpeakTimings {
-    /// Running the voice's prompt through the model: its first use only.
-    pub voice: Duration,
-    /// The text's tokens through the model.
-    pub prompt: Duration,
-    /// Every frame's latent.
-    pub generate: Duration,
-    /// Latents to samples.
-    pub decode: Duration,
-}
-
-/// What a request made.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Spoken {
-    /// Samples handed to `on_audio`.
-    pub samples: usize,
-    /// Text tokens, over every group of sentences.
-    pub input_tokens: usize,
-    /// Latent frames that were decoded.
-    pub frames: usize,
-    /// The groups of sentences the text was cut into.
-    pub chunks: usize,
-    /// Groups stopped by their frame budget before the model signalled their
-    /// end: their audio may be cut off, or run on.
-    pub capped: usize,
-    pub timings: SpeakTimings,
-}
 
 /// Each layer's keys and values.
 type Snapshot = Vec<(Tensor, Tensor)>;
@@ -172,33 +130,17 @@ fn voice_files(dir: &Path, speaker_dim: usize) -> Result<Vec<Voice>> {
         .collect()
 }
 
-/// The names [`Speaker::voices`] of the model in `dir` would have, from the
-/// configs and safetensors headers alone.
-pub fn voice_names(dir: &Path) -> Result<Vec<String>> {
+/// The voices of the model in `dir`, from the configs and safetensors headers
+/// alone.
+pub(crate) fn voices(dir: &Path) -> Result<Voices> {
     let speaker_dim = Flow::speaker_dim(&Weights::open(dir)?)?;
-    Ok(voice_files(dir, speaker_dim)?
-        .into_iter()
-        .map(|v| v.name)
-        .collect())
-}
-
-/// Which of `names` a request's voice means: the same name, else the first
-/// that is the same but for case and accents.
-pub fn find_voice<'a>(names: impl Iterator<Item = &'a str> + Clone, name: &str) -> Option<&'a str> {
-    let folded = fold_name(name);
-    names
-        .clone()
-        .find(|v| *v == name)
-        .or_else(|| names.clone().find(|v| fold_name(v) == folded))
-}
-
-/// The refusal of a voice that isn't among `names`.
-pub fn unknown_voice<'a>(names: impl Iterator<Item = &'a str>, name: &str) -> String {
-    let shown: String = name.chars().take(80).collect();
-    format!(
-        "voice {shown:?} not found; available voices: {}",
-        names.collect::<Vec<_>>().join(", ")
-    )
+    Ok(Voices {
+        names: voice_files(dir, speaker_dim)?
+            .into_iter()
+            .map(|v| v.name)
+            .collect(),
+        default: DEFAULT_VOICE.to_string(),
+    })
 }
 
 fn tokenizer(dir: &Path, cfg: &Config) -> Result<Unigram> {
@@ -417,7 +359,7 @@ impl Speaker {
             if tokens.is_empty() {
                 continue;
             }
-            out.chunks += 1;
+            out.parts += 1;
             out.input_tokens += tokens.len();
             let budget = frame_budget(tokens.len(), self.cfg.frame_rate);
 
@@ -472,7 +414,7 @@ impl Speaker {
                     *s *= 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
                     faded += 1;
                 }
-                out.frames += frames;
+                out.output_tokens += frames;
                 out.samples += samples.len();
                 check(cancelled)?;
                 on_audio(&samples);
@@ -481,5 +423,25 @@ impl Speaker {
             out.capped += usize::from(!ended);
         }
         Ok(out)
+    }
+}
+
+impl TextToSpeech for Speaker {
+    fn sample_rate(&self) -> u32 {
+        Speaker::sample_rate(self)
+    }
+
+    fn check(&self, text: &str, options: &SpeakOptions) -> Result<()> {
+        Speaker::check(self, text, options)
+    }
+
+    fn speak(
+        &self,
+        text: &str,
+        options: &SpeakOptions,
+        cancelled: &dyn Fn() -> bool,
+        on_audio: &mut dyn FnMut(&[f32]),
+    ) -> Result<Spoken> {
+        Speaker::speak(self, text, options, cancelled, on_audio)
     }
 }

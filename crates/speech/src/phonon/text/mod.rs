@@ -35,7 +35,6 @@ mod tests;
 
 pub(crate) use normalize::normalize;
 pub(crate) use tokenizer::{MAX_TOKENS, Unigram};
-pub(crate) use unicode::fold_name;
 
 /// The words of `text`, one space apart, capitalised and ending in
 /// punctuation, as the reference `prepare_text_prompt` leaves them; and the

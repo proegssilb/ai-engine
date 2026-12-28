@@ -8,6 +8,7 @@ use aie_proto::worker::{
     SpeakEvent, SpeakRequest, TranscribeEvent, TranscribeOptions, TranscribeRequest, speak_event,
     transcribe_event::Event, transcribe_request::Part, worker_client::WorkerClient,
 };
+use aie_speech::{Talker, Voices};
 use aie_store::Format;
 use aie_worker::{Bundle, Placement};
 use futures_util::{Stream, StreamExt};
@@ -206,10 +207,12 @@ pub fn no_text(name: &str, bundle: Bundle) -> ApiError {
     ))
 }
 
-/// The names of a text-to-speech model's voices, from its files alone: the
-/// model isn't loaded.
-pub fn voices(r: &Resolved) -> Result<Vec<String>, ApiError> {
-    aie_speech::voice_names(&r.path).map_err(|e| ApiError::internal(format!("{}: {e}", r.name)))
+/// A text-to-speech model's voices, from its files alone: the model isn't
+/// loaded.
+pub fn voices(r: &Resolved, family: Talker) -> Result<Voices, ApiError> {
+    family
+        .voices(&r.path)
+        .map_err(|e| ApiError::internal(format!("{}: {e}", r.name)))
 }
 
 /// The error for speech whose worker went away.

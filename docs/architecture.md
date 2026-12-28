@@ -220,7 +220,10 @@ Where the first implementation refined the design above:
   implement it, and only the `Listener` table names them by `model_type`. A
   bundle is placed whole, in RAM or on one GPU; its memory rows come from the
   speech crate's own figures.
-- **Text to speech** is the same kind of worker: `Speak` streams 32-bit float
+- **Text to speech** is the same kind of worker, behind one interface,
+  `TextToSpeech`: text in, mono samples out. Phonon implements it, and only the
+  `Talker` table names it by `model_type`; the table also lists a model's
+  voices from its files and caps its CPU threads. `Speak` streams 32-bit float
   samples as the model makes them, then one `done` with the token and frame
   counts. One request computes at a time. The daemon takes the samples as they
   come (so a slow client holds neither the model nor the connection to the

@@ -173,8 +173,8 @@ fn speaking_at_temperature_zero_matches_the_reference_loop() {
         .speak(text, &options, &|| false, &mut |a| parts.push(a.to_vec()))
         .unwrap();
     let frames = g["e2e.frames"].to_vec1::<i32>().unwrap()[0] as usize;
-    assert_eq!(spoken.frames, frames);
-    assert_eq!((spoken.chunks, spoken.capped), (1, 0));
+    assert_eq!(spoken.output_tokens, frames);
+    assert_eq!((spoken.parts, spoken.capped), (1, 0));
     assert_eq!(spoken.input_tokens, g["e2e.tokens"].dim(0).unwrap());
     // one frame first, then eight
     assert_eq!(parts[0].len(), 1920);
@@ -262,8 +262,8 @@ fn long_texts_are_spoken_in_groups_that_stand_alone() {
     let chunks = s.tokenizer.chunks(&text).unwrap();
     assert!(chunks.len() > 1, "{chunks:?}");
     let (spoken, audio) = say(&s, &text, None, 0);
-    assert_eq!(spoken.chunks, chunks.len());
-    assert_eq!(spoken.samples, spoken.frames * 1920);
+    assert_eq!(spoken.parts, chunks.len());
+    assert_eq!(spoken.samples, spoken.output_tokens * 1920);
     let parts: Vec<f32> = chunks.iter().flat_map(|c| say(&s, c, None, 0).1).collect();
     assert_eq!(audio, parts);
 }
@@ -274,13 +274,16 @@ fn the_frame_budget_ends_what_the_model_does_not() {
     s.cfg.eos_threshold = f32::MAX;
     let (spoken, audio) = say(&s, "hello", None, 0);
     assert_eq!(spoken.capped, 1);
-    assert_eq!(spoken.frames, frame_budget(spoken.input_tokens, 12.5));
-    assert_eq!(audio.len(), spoken.frames * 1920);
+    assert_eq!(
+        spoken.output_tokens,
+        frame_budget(spoken.input_tokens, 12.5)
+    );
+    assert_eq!(audio.len(), spoken.output_tokens * 1920);
     // an end signalled at once still has its tail: four words or fewer get
     // three more frames, longer texts one
     s.cfg.eos_threshold = f32::MIN;
-    assert_eq!(say(&s, "hello", None, 0).0.frames, 4);
-    assert_eq!(say(&s, "this is a test there", None, 0).0.frames, 2);
+    assert_eq!(say(&s, "hello", None, 0).0.output_tokens, 4);
+    assert_eq!(say(&s, "this is a test there", None, 0).0.output_tokens, 2);
 }
 
 #[test]
