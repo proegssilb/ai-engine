@@ -30,7 +30,7 @@ pub struct PutReq {
 pub async fn put(st: State, Body(r): Body<PutReq>) -> Result<Json<Value>, ApiError> {
     let models = match (r.models, r.from_loaded) {
         (Some(m), false) => m,
-        (None, true) => st.0.loaded_entries().await,
+        (None, true) => st.0.loaded_entries().await?,
         _ => {
             return Err(ApiError::bad_request(
                 "give either `models` or `from_loaded: true`",
@@ -60,7 +60,7 @@ pub async fn delete(st: State, Body(r): Body<DeleteReq>) -> Result<Json<Value>, 
 pub async fn activate(st: State, Body(r): Body<Value>) -> Result<Json<SwitchResult>, ApiError> {
     // `null` deactivates, so a request without a name mustn't count as one
     let result = match r.get("name") {
-        Some(Value::String(name)) => st.0.switch_preset(name.clone(), None).await?,
+        Some(Value::String(name)) => st.0.switch_preset(name.clone()).await?,
         Some(Value::Null) => st.0.deactivate_preset().await?,
         _ => {
             return Err(ApiError::bad_request(

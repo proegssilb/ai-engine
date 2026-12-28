@@ -23,6 +23,12 @@ stage of [docs/vision.md](docs/vision.md)).
   `"language": "unknown"`. It is best in English; in French it can garble or
   drop speech, so prefer Whisper there. See the README.
 
+### Changed
+
+- A pull that brings new weights for a loaded model unloads it once it is idle,
+  so that its next request uses them. It used to keep the old ones until its
+  keep-alive ran out.
+
 ## [0.2.0] - 2026-12-27
 
 This release adds a second backend, candle, written in Rust beside llama.cpp,

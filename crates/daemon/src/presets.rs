@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 use tokio::task::JoinHandle;
 
 /// One model of a preset.
@@ -28,6 +28,10 @@ pub struct Entry {
     /// Only without an intent, which has its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub n_ctx: Option<u32>,
+    /// Placed by the engine even where a placement is saved. Not with an
+    /// intent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -82,7 +86,7 @@ struct State {
 pub struct Presets {
     /// One switch at a time, in the order asked; also held while placements
     /// are applied.
-    pub(crate) switch: tokio::sync::Mutex<()>,
+    pub(crate) switch: Arc<Mutex<()>>,
     state: StdMutex<State>,
     /// Sent to when a switch has a worker up, or starts or ends.
     changed: watch::Sender<u64>,
@@ -217,14 +221,11 @@ fn choose<'a>(
         .map(|(name, _)| name.as_str())
 }
 
-/// How long a switch waits before it may begin: an on-request one lets the
-/// active preset be up `min`, so two clients taking turns can't make the
-/// machine do nothing but load.
-fn wait_before(on_request: bool, up: Option<Duration>, min: Duration) -> Duration {
-    match up {
-        Some(up) if on_request => min.saturating_sub(up),
-        _ => Duration::ZERO,
-    }
+/// How long an on-request switch still waits: it lets the active preset be up
+/// `min`, so two clients taking turns can't make the machine do nothing but
+/// load.
+fn wait_before(up: Option<Duration>, min: Duration) -> Duration {
+    up.map_or(Duration::ZERO, |up| min.saturating_sub(up))
 }
 
 // --- the order of a switch ---
@@ -411,6 +412,9 @@ impl Daemon {
         keep_alive: Option<Duration>,
         session: Option<&str>,
     ) -> Result<Lease, ApiError> {
+        // presets not to switch to, and why the last of them was refused
+        let mut refused = HashSet::new();
+        let mut why = String::new();
         loop {
             // before the state is read, so no change after it is missed
             let mut changed = self.presets.changed.subscribe();
@@ -459,14 +463,35 @@ impl Daemon {
                 }
                 // nothing switches for a model that runs
                 (_, None) if self.workers.open(&r.name).await.is_empty() => {
-                    if let Some(to) = self.preset_for(&r.name).await? {
-                        let mut switch = self.start_switch(to, Some(r.name.clone()));
+                    if let Some(to) = self.preset_for(r, floor, &refused).await? {
+                        let turn = self.turn(&r.name);
+                        tokio::pin!(turn);
+                        let guard = loop {
+                            tokio::select! {
+                                guard = &mut turn => break guard,
+                                _ = changed.changed() => {
+                                    if let Some(lease) = running().await {
+                                        return Ok(lease);
+                                    }
+                                }
+                            }
+                        };
+                        let Some(guard) = guard else { continue };
+                        if !self.workers.open(&r.name).await.is_empty() {
+                            continue; // it was loaded meanwhile
+                        }
+                        let mut switch = self.start_switch(to.clone(), guard);
                         // served as soon as the model is up: the rest of the
                         // switch may wait long for others' replies
                         loop {
                             tokio::select! {
                                 done = &mut switch => {
-                                    switched(done)?;
+                                    // nothing has changed: do without it
+                                    if let Err(e) = switched(done) {
+                                        why = format!("\n(not switched to preset {to}: {})", e.1);
+                                        eprintln!("{}: for a request{why}", r.name);
+                                        refused.insert(to);
+                                    }
                                     break;
                                 }
                                 _ = changed.changed() => {
@@ -485,77 +510,106 @@ impl Daemon {
             match self.workers.lease_for(&spec, keep_alive, session).await {
                 Ok(lease) => return Ok(lease),
                 Err(LoadError::Stale) => continue,
-                Err(LoadError::Failed(e)) => return Err(ApiError::load(e)),
+                Err(LoadError::Failed(e)) => return Err(ApiError::load(e + &why)),
             }
         }
     }
 
-    /// The `on_request` preset a request for `model` switches to, if any.
-    async fn preset_for(&self, model: &str) -> Result<Option<String>, ApiError> {
-        let presets = all(&self.cfg.home)?;
+    /// The `on_request` preset a request for `r` with at least `n_ctx` of
+    /// context switches to, if any.
+    async fn preset_for(
+        &self,
+        r: &Resolved,
+        n_ctx: u32,
+        refused: &HashSet<String>,
+    ) -> Result<Option<String>, ApiError> {
+        let mut presets = all(&self.cfg.home)?;
+        presets.retain(|(name, p)| {
+            !refused.contains(name)
+                && p.entry(&r.name).is_some_and(|e| {
+                    // its spec would refuse the request once it is active
+                    self.preset_spec(r, e)
+                        .is_ok_and(|s| s.bundle.is_some() || s.n_ctx >= n_ctx)
+                })
+        });
         if presets.is_empty() {
             return Ok(None);
         }
         let mut current = names(self.presets.state.lock().unwrap().active.as_ref());
         current.extend(self.workers.list().await.iter().map(|w| w.name.clone()));
-        Ok(choose(model, &presets, &current).map(str::to_string))
+        Ok(choose(&r.name, &presets, &current).map(str::to_string))
+    }
+
+    /// Wait until a request for `model` may switch preset; `None` when the
+    /// active one has the model by now. The minimum uptime is waited out
+    /// without the lock, so a person's switch goes first, and a request whose
+    /// client leaves meanwhile switches nothing.
+    async fn turn(&self, model: &str) -> Option<OwnedMutexGuard<()>> {
+        loop {
+            let guard = self.presets.switch.clone().lock_owned().await;
+            let up = {
+                let s = self.presets.state.lock().unwrap();
+                match &s.active {
+                    Some(a) if a.preset.entry(model).is_some() => return None,
+                    active => active.as_ref().map(|a| a.since.elapsed()),
+                }
+            };
+            let left = wait_before(up, self.cfg.preset_min_uptime);
+            if left.is_zero() {
+                return Some(guard);
+            }
+            drop(guard);
+            tokio::time::sleep(left).await;
+        }
+    }
+
+    /// The placement a model would load with now: the active preset's, else
+    /// the saved one; `None`: automatic.
+    pub(crate) fn current_intent(&self, model: &str) -> Result<Option<Intent>, ApiError> {
+        let active = self.presets.state.lock().unwrap().active.clone();
+        match active.as_ref().and_then(|a| a.preset.entry(model)) {
+            Some(e) => self.entry_intent(model, e),
+            None => self.saved_intent(model),
+        }
+    }
+
+    fn entry_intent(&self, model: &str, e: &Entry) -> Result<Option<Intent>, ApiError> {
+        match &e.intent {
+            Some(i) => Ok(Some(i.clone())),
+            None if e.automatic => Ok(None),
+            None => self.saved_intent(model),
+        }
     }
 
     /// How a preset's model loads.
     fn preset_spec(&self, r: &Resolved, e: &Entry) -> Result<LoadSpec, ApiError> {
-        let intent = match &e.intent {
-            Some(i) => Some(i.clone()),
-            None => self.saved_intent(&r.name)?,
-        };
-        self.spec_with(r, e.n_ctx, intent)
+        self.spec_with(r, e.n_ctx, self.entry_intent(&r.name, e)?)
     }
 
-    /// Switch to the preset `to`, and wait. `wanted`: the model whose request
-    /// asks for it, `None` when a person does. The switch runs on its own
-    /// task, so a client leaving doesn't stop it halfway.
-    pub async fn switch_preset(
-        &self,
-        to: String,
-        wanted: Option<String>,
-    ) -> Result<SwitchResult, ApiError> {
-        switched(self.start_switch(to, wanted).await)
+    /// Switch to the preset `to`, and wait.
+    pub async fn switch_preset(&self, to: String) -> Result<SwitchResult, ApiError> {
+        let guard = self.presets.switch.clone().lock_owned().await;
+        switched(self.start_switch(to, guard).await)
     }
 
+    /// The switch runs on its own task, so a client leaving doesn't stop it
+    /// halfway. `guard`: of `Presets::switch`.
     fn start_switch(
         &self,
         to: String,
-        wanted: Option<String>,
+        guard: OwnedMutexGuard<()>,
     ) -> JoinHandle<Result<SwitchResult, ApiError>> {
         let d = self.me.upgrade().expect("the daemon is in use");
-        tokio::spawn(async move { d.switch_now(to, wanted).await })
+        tokio::spawn(async move { d.switch_now(to, guard).await })
     }
 
     async fn switch_now(
         &self,
         to: String,
-        wanted: Option<String>,
+        _one: OwnedMutexGuard<()>,
     ) -> Result<SwitchResult, ApiError> {
-        let _one = self.presets.switch.lock().await;
         let _guard = Switching(self);
         check_name(&to)?;
-        let up = {
-            let s = self.presets.state.lock().unwrap();
-            // another request's switch may have done it
-            if let Some(m) = &wanted
-                && s.active
-                    .as_ref()
-                    .is_some_and(|a| a.preset.entry(m).is_some())
-            {
-                return Ok(SwitchResult::default());
-            }
-            s.active.as_ref().map(|a| a.since.elapsed())
-        };
-        tokio::time::sleep(wait_before(
-            wanted.is_some(),
-            up,
-            self.cfg.preset_min_uptime,
-        ))
-        .await;
         let mut preset = {
             let mut s = self.presets.state.lock().unwrap();
             s.target = Some(to.clone());
@@ -745,7 +799,7 @@ impl Daemon {
     }
 
     pub(crate) async fn reactivate_preset(&self, name: String) {
-        if let Err(e) = self.switch_preset(name.clone(), None).await {
+        if let Err(e) = self.switch_preset(name.clone()).await {
             eprintln!("preset {name} not activated: {}", e.1);
         }
     }
@@ -755,9 +809,13 @@ impl Daemon {
     pub(crate) fn refuse_preset_placement(&self, model: &str) -> Result<(), ApiError> {
         let s = self.presets.state.lock().unwrap();
         match &s.active {
-            Some(a) if a.preset.entry(model).is_some_and(|e| e.intent.is_some()) => {
+            Some(a)
+                if a.preset
+                    .entry(model)
+                    .is_some_and(|e| e.intent.is_some() || e.automatic || e.n_ctx.is_some()) =>
+            {
                 Err(ApiError::conflict(format!(
-                    "{model}: the active preset {} sets its placement; edit the preset, or save without reloading",
+                    "{model}: the active preset {} sets its placement or context; change or deactivate the preset, or save without reloading",
                     a.name
                 )))
             }
@@ -783,23 +841,30 @@ impl Daemon {
     }
 
     /// The loaded models as a preset's entries, each as it is placed.
-    pub(crate) async fn loaded_entries(&self) -> Vec<Entry> {
+    pub(crate) async fn loaded_entries(&self) -> Result<Vec<Entry>, ApiError> {
+        if self.presets.state.lock().unwrap().switching.is_some() {
+            return Err(ApiError::conflict(
+                "a preset switch is under way: save what is loaded once it is done",
+            ));
+        }
         let mut out: Vec<Entry> = Vec::new();
         for w in self.workers.list().await {
-            if out.last().is_some_and(|e| e.model == w.name) {
+            if w.is_retired() || out.last().is_some_and(|e| e.model == w.name) {
                 continue;
             }
             let (intent, n_ctx) = match w.loaded_placement() {
                 Some(Placement::Intent { intent }) => (Some(intent), None),
                 _ => (None, Some(w.n_ctx).filter(|n| *n > 0)),
             };
+            let automatic = intent.is_none();
             out.push(Entry {
                 model: w.name.clone(),
                 intent,
                 n_ctx,
+                automatic,
             });
         }
-        out
+        Ok(out)
     }
 
     /// Check a preset's models and save it under their canonical names.
@@ -811,9 +876,15 @@ impl Daemon {
         let mut seen = HashSet::new();
         for e in &mut preset.models {
             let r = self.resolve(&e.model)?;
-            if e.intent.is_some() && e.n_ctx.is_some() {
+            if e.intent.is_some() && (e.n_ctx.is_some() || e.automatic) {
                 return Err(ApiError::bad_request(format!(
-                    "{}: give `intent` or `n_ctx`, not both",
+                    "{}: `intent` takes neither `n_ctx` nor `automatic` beside it",
+                    r.name
+                )));
+            }
+            if e.n_ctx == Some(0) {
+                return Err(ApiError::bad_request(format!(
+                    "{}: `n_ctx` must be over 0; leave it out for the default",
                     r.name
                 )));
             }
@@ -862,6 +933,7 @@ mod tests {
                     model: m.to_string(),
                     intent: None,
                     n_ctx: None,
+                    automatic: false,
                 })
                 .collect(),
         }
@@ -913,6 +985,9 @@ mod tests {
         both.models[0].intent = Some(Intent::all_on(aie_plan::Tier::Ram, 100));
         both.models[0].n_ctx = Some(100);
         assert_eq!(code(both), 400);
+        let mut zero = preset(false, &[&a]);
+        zero.models[0].n_ctx = Some(0);
+        assert_eq!(code(zero), 400);
         d.delete_preset("work.1_a-B").unwrap();
         assert_eq!(d.delete_preset("work.1_a-B").unwrap_err().0, 404);
     }
@@ -934,12 +1009,11 @@ mod tests {
     }
 
     #[test]
-    fn only_an_on_request_switch_waits_out_the_min_uptime() {
+    fn an_on_request_switch_waits_out_the_min_uptime() {
         let (min, up) = (Duration::from_secs(30), Some(Duration::from_secs(10)));
-        assert_eq!(wait_before(true, up, min), Duration::from_secs(20));
-        assert_eq!(wait_before(false, up, min), Duration::ZERO);
-        assert_eq!(wait_before(true, None, min), Duration::ZERO);
-        assert_eq!(wait_before(true, Some(min * 2), min), Duration::ZERO);
+        assert_eq!(wait_before(up, min), Duration::from_secs(20));
+        assert_eq!(wait_before(None, min), Duration::ZERO);
+        assert_eq!(wait_before(Some(min * 2), min), Duration::ZERO);
     }
 
     /// Two GPUs (or more), each with room for one model: a model fits where
@@ -1085,7 +1159,7 @@ mod tests {
         run_fake(&d, &a).await;
         run_fake(&d, &b).await;
         d.save_preset("one", preset(false, &[&a])).unwrap();
-        let r = d.switch_preset("one".into(), None).await.unwrap();
+        let r = d.switch_preset("one".into()).await.unwrap();
         assert_eq!((r.kept, r.unloaded), (vec![a.clone()], vec![b.clone()]));
         assert_eq!(d.preset_status().unwrap()["active"], "one");
         assert_eq!(
@@ -1107,21 +1181,84 @@ mod tests {
         let (d, a, b) = daemon("refused");
         run_fake(&d, &a).await;
         d.save_preset("one", preset(false, &[&a])).unwrap();
-        d.switch_preset("one".into(), None).await.unwrap();
+        d.switch_preset("one".into()).await.unwrap();
         d.save_preset("two", preset(true, &[&b])).unwrap();
         let generation = d.workers.generation();
         // its dry run fails
-        let e = d.switch_preset("two".into(), None).await.unwrap_err();
+        let e = d.switch_preset("two".into()).await.unwrap_err();
         assert_eq!(e.0, 500, "{}", e.1);
-        // and a request that asks for the switch gets the same
+        // a request that asks for the switch loads the model by itself; that
+        // fails here too, and says both
         let r = d.resolve(&b).unwrap();
-        assert!(d.lease(&r, None, None, None).await.is_err());
+        let e = d.lease(&r, None, None, None).await.err().unwrap();
+        assert!(e.1.contains("not switched to preset two"), "{}", e.1);
         let status = d.preset_status().unwrap();
         assert_eq!(status["active"], "one");
         assert!(status["switching"].is_null());
         assert_eq!(d.workers.generation(), generation);
         assert_eq!(d.workers.list().await.len(), 1);
         assert_eq!(d.workers.unload_idle().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_request_neither_holds_up_a_person_nor_switches_once_gone() {
+        let (d, a, b) = daemon("turn");
+        run_fake(&d, &a).await;
+        d.save_preset("one", preset(false, &[&a])).unwrap();
+        d.save_preset("two", preset(true, &[&b])).unwrap();
+        d.switch_preset("one".into()).await.unwrap();
+        let mut cfg = d.cfg.clone();
+        cfg.preset_min_uptime = Duration::from_secs(3600);
+        let d = {
+            let new = Daemon::new(cfg).unwrap();
+            let active = d.presets.state.lock().unwrap().active.clone();
+            new.presets.state.lock().unwrap().active = active;
+            new
+        };
+        run_fake(&d, &a).await;
+        let d2 = d.clone();
+        let asking = tokio::spawn(async move {
+            let r = d2.resolve(&b).unwrap();
+            d2.lease(&r, None, None, None).await.map(|_| ())
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!asking.is_finished());
+        let again = d.switch_preset("one".into());
+        let r = tokio::time::timeout(Duration::from_secs(5), again).await;
+        assert_eq!(r.expect("not held up").unwrap().kept, [a]);
+        asking.abort();
+        assert!(asking.await.unwrap_err().is_cancelled());
+        assert!(d.presets.switch.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn no_switch_is_made_for_more_context_than_the_preset_gives() {
+        let (d, a, _) = daemon("too-small");
+        let mut p = preset(true, &[&a]);
+        p.models[0].n_ctx = Some(100);
+        d.save_preset("small", p).unwrap();
+        let r = d.resolve(&a).unwrap();
+        let none = HashSet::new();
+        assert_eq!(d.preset_for(&r, 200, &none).await.unwrap(), None);
+        let small = Some("small".to_string());
+        assert_eq!(d.preset_for(&r, 100, &none).await.unwrap(), small);
+        let refused = ["small".to_string()].into();
+        assert_eq!(d.preset_for(&r, 100, &refused).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn an_automatic_entry_ignores_the_saved_placement() {
+        let (d, a, _) = daemon("automatic");
+        run_fake(&d, &a).await;
+        let entries = d.loaded_entries().await.unwrap();
+        assert!(entries[0].automatic);
+        let saved = Intent::all_on(aie_plan::Tier::Ram, 100);
+        d.save_intent(&a, Some(&saved)).unwrap();
+        let r = d.resolve(&a).unwrap();
+        let spec = d.preset_spec(&r, &entries[0]).unwrap();
+        assert!(matches!(spec.placement, Placement::Auto { .. }));
+        d.presets.state.lock().unwrap().switching = Some("x".into());
+        assert_eq!(d.loaded_entries().await.unwrap_err().0, 409);
     }
 
     #[tokio::test]
@@ -1156,7 +1293,7 @@ mod tests {
             &load(&d.cfg.home, "small").unwrap().models[0],
         );
         insert_fake(&d.workers, &spec.unwrap(), 0).await;
-        d.switch_preset("small".into(), None).await.unwrap();
+        d.switch_preset("small".into()).await.unwrap();
         let r = d.resolve(&a).unwrap();
         let e = d.lease(&r, Some(200), None, None).await.err().unwrap();
         assert_eq!(e.0, 400);

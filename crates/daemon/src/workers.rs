@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, MutexGuard, watch};
 use tonic::transport::Channel;
 
 /// A running worker.
@@ -46,6 +46,8 @@ pub struct Worker {
     /// Set (under `Manager::claims`) once it's chosen for unloading: no new
     /// request may claim it after that.
     retired: AtomicBool,
+    /// Its files have been replaced since it loaded: it goes once idle.
+    outdated: AtomicBool,
 }
 
 impl Worker {
@@ -280,7 +282,7 @@ pub struct Manager {
     claims: StdMutex<()>,
     seq: AtomicU64,
     /// Counts preset switches (see [`LoadSpec::generation`]).
-    generation: AtomicU64,
+    generation: watch::Sender<u64>,
     /// Models the active preset keeps loaded: neither keep-alive nor making
     /// room unloads them.
     held: StdMutex<HashSet<String>>,
@@ -368,7 +370,7 @@ impl Manager {
             loading: Mutex::new(()),
             claims: StdMutex::new(()),
             seq: AtomicU64::new(0),
-            generation: AtomicU64::new(0),
+            generation: watch::Sender::new(0),
             held: StdMutex::new(HashSet::new()),
             sessions: StdMutex::new(HashMap::new()),
             session_hash: std::hash::RandomState::new(),
@@ -545,12 +547,12 @@ impl Manager {
     }
 
     pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::SeqCst)
+        *self.generation.borrow()
     }
 
     /// Make every load that is queued now [`LoadError::Stale`].
     pub fn new_generation(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.generation.send_modify(|n| *n += 1);
     }
 
     /// Keep these models loaded, and no others.
@@ -742,7 +744,19 @@ impl Manager {
         {
             return Ok(w);
         }
-        let _one = self.loading.lock().await;
+        // a switch holds the lock to its end, and may have the model up long
+        // before: a load that queues when one begins gives up at once
+        let mut generation = self.generation.subscribe();
+        let _one = tokio::select! {
+            biased;
+            _ = async {
+                match spec.generation {
+                    Some(g) => drop(generation.wait_for(|now| *now != g).await),
+                    None => std::future::pending().await,
+                }
+            } => return Err(LoadError::Stale),
+            one = self.loading.lock() => one,
+        };
         if spec.generation.is_some_and(|g| g != self.generation()) {
             return Err(LoadError::Stale);
         }
@@ -1039,6 +1053,7 @@ impl Manager {
             // claimed for the request that started it
             active: AtomicUsize::new(1),
             retired: AtomicBool::new(false),
+            outdated: AtomicBool::new(false),
         });
         self.workers
             .lock()
@@ -1087,9 +1102,11 @@ impl Manager {
         }
     }
 
-    /// Unload this copy if no request is using it, so that it is read anew
-    /// (a pull or repair replaced its files), held by a preset or not.
+    /// Unload this copy, held by a preset or not, so that it is read anew (a
+    /// pull or repair replaced its files): now if no request is using it, else
+    /// once it is idle ([`Manager::reap`]).
     pub async fn unload_outdated_if_idle(&self, w: &Arc<Worker>) {
+        w.outdated.store(true, Ordering::SeqCst);
         if self.retire_unused(w) {
             self.unload_one(w).await;
         }
@@ -1173,7 +1190,8 @@ impl Manager {
                     Some(ka) => w.last_used.lock().unwrap().elapsed() >= ka,
                     None => false,
                 };
-                expired && self.retire_if_idle(w)
+                (w.outdated.load(Ordering::SeqCst) && self.retire_unused(w))
+                    || (expired && self.retire_if_idle(w))
             })
             .collect();
         for w in &expired {
@@ -1197,9 +1215,17 @@ fn lend(w: Arc<Worker>, keep_alive: Option<Duration>) -> Lease {
 }
 
 impl Worker {
-    /// Whether it was loaded with this placement and at least this context.
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+    }
+
+    /// Whether it is what `spec` would load. An intent's context is part of
+    /// its placement: a model with more than asked for is loaded again, since
+    /// the memory may be meant for another.
     pub(crate) fn serves(&self, spec: &LoadSpec) -> bool {
-        self.placement == placement_key(&spec.placement) && self.n_ctx >= spec.n_ctx
+        !self.outdated.load(Ordering::SeqCst)
+            && self.placement == placement_key(&spec.placement)
+            && self.n_ctx >= spec.n_ctx
     }
 
     /// The placement it was loaded with.
@@ -1686,6 +1712,7 @@ pub(crate) mod tests {
             keep_alive: StdMutex::new(None),
             active: AtomicUsize::new(active),
             retired: AtomicBool::new(false),
+            outdated: AtomicBool::new(false),
         })
     }
 
@@ -1768,7 +1795,13 @@ pub(crate) mod tests {
         // a pull or repair replaces even a held model's copy
         let w = insert_fake(&m, &spec("m", 0), 0).await;
         m.hold(["m".to_string()].into());
+        w.active.store(1, Ordering::SeqCst);
         m.unload_outdated_if_idle(&w).await;
+        assert_eq!(m.list().await.len(), 1);
+        assert!(!w.serves(&spec("m", 0)));
+        // once its request is done
+        drop(Lease(w));
+        m.reap().await;
         assert!(m.list().await.is_empty());
     }
 
@@ -1795,8 +1828,9 @@ pub(crate) mod tests {
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
         m.new_generation();
-        drop(loading);
+        // without waiting for the lock, which the switch keeps
         assert_eq!(queued.await.unwrap(), Err(LoadError::Stale));
+        drop(loading);
     }
 
     fn manager() -> Arc<Manager> {

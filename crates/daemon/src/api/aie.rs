@@ -509,6 +509,11 @@ pub(crate) fn check_intent(
 
 pub async fn put_placement(st: State, Body(r): Body<PutReq>) -> Result<Json<Value>, ApiError> {
     let res = st.0.resolve(&r.model)?;
+    // not during a preset switch, which may just have loaded the model
+    let _one = match r.reload {
+        true => Some(st.0.presets.switch.lock().await),
+        false => None,
+    };
     if r.reload {
         st.0.refuse_preset_placement(&res.name)?;
     }
@@ -679,7 +684,7 @@ pub(crate) async fn held_by(
 pub(crate) async fn devices(
     worker_exe: &std::path::Path,
 ) -> Result<Vec<crate::apply::Device>, ApiError> {
-    let mut probe = probe(worker_exe).await?;
+    let mut probe = probe(worker_exe, true).await?;
     let gpus = tokio::task::spawn_blocking(crate::usage::read_gpus)
         .await
         .ok()
@@ -833,10 +838,12 @@ fn disk(path: &std::path::Path) -> Option<(u64, u64)> {
     Some((d.free, d.total))
 }
 
-pub(crate) async fn probe(exe: &std::path::Path) -> Result<Value, ApiError> {
+/// The machine, read anew when `fresh`, else at most 5 s old.
+pub(crate) async fn probe(exe: &std::path::Path, fresh: bool) -> Result<Value, ApiError> {
     static CACHE: std::sync::Mutex<Option<(std::time::Instant, Value)>> =
         std::sync::Mutex::new(None);
-    if let Some((t, v)) = CACHE.lock().unwrap().as_ref()
+    if !fresh
+        && let Some((t, v)) = CACHE.lock().unwrap().as_ref()
         && t.elapsed() < std::time::Duration::from_secs(5)
     {
         return Ok(v.clone());
@@ -861,7 +868,7 @@ pub(crate) async fn probe(exe: &std::path::Path) -> Result<Value, ApiError> {
 /// The machine for the placement view: devices with free memory, RAM per
 /// NUMA node, the store's disk, and what each loaded model planned where.
 pub async fn machine(st: State) -> Result<Json<Value>, ApiError> {
-    let mut v = probe(&st.0.cfg.worker_exe).await?;
+    let mut v = probe(&st.0.cfg.worker_exe, false).await?;
     let disks: Vec<Value> =
         st.0.stores
             .roots()

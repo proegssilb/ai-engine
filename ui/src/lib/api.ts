@@ -353,11 +353,12 @@ export interface VerifyReport {
   notes: string[]
 }
 
-/** One model of a preset. Without `intent`: its saved placement, else automatic (at `n_ctx` if given). */
+/** One model of a preset. Without `intent`: its saved placement, else automatic (always so with `automatic`), at `n_ctx` if given. */
 export interface PresetModel {
   model: string
   intent?: Intent | null
   n_ctx?: number | null
+  automatic?: boolean
 }
 
 export interface Preset {

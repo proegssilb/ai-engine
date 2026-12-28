@@ -134,7 +134,7 @@ fn takes_pictures(d: &crate::Daemon, name: &str, path: &std::path::Path) -> Resu
     if d.cfg.max_image_tokens == 0 || d.cfg.max_batch == 0 {
         return Ok(false);
     }
-    let saved = d.saved_intent(name)?;
+    let saved = d.current_intent(name)?;
     Ok(match saved.as_ref().map(|i| i.backend) {
         Some(Backend::Llama) => false,
         Some(Backend::Candle) => true,
@@ -811,7 +811,13 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
                 let old = before.iter().find(|b| &b.manifest.name == name);
                 // likewise for voices, which are read at load
                 let new_voices = old.is_some_and(|o| o.manifest.voices != m.manifest.voices);
+                // and for new weights
+                let sums = |m: &aie_store::Manifest| -> Vec<String> {
+                    m.files.iter().map(|f| f.sha256.clone()).collect()
+                };
+                let new_files = old.is_some_and(|o| sums(&o.manifest) != sums(&m.manifest));
                 if new_voices
+                    || new_files
                     || (new_vision(old, &m.manifest)
                         && takes_pictures(&d, name, &m.path).unwrap_or(false))
                 {

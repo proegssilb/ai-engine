@@ -102,7 +102,8 @@ ai-engine preset rm chat                          # not the active one
 
 `code.json` holds the models, and may hold `"on_request": true`. A model takes
 a placement `intent` (as `place --set` does) or an `n_ctx`; without an intent
-it gets its saved placement, else an automatic one:
+it gets its saved placement, else an automatic one (always automatic with
+`"automatic": true`):
 
 ```json
 {"models": [
@@ -112,23 +113,25 @@ it gets its saved placement, else an automatic one:
 ```
 
 The active preset is activated again when the daemon starts. A request that
-asks for more context than the preset gives a model is answered 400. A
-placement edit with reload is refused (409) for a model the preset gives an
-intent.
-Editing the active preset takes effect when it is activated again. A request
-for a model no preset switches for loads it beside the preset's models, with
-ordinary keep-alive.
+asks for more context than the active preset gives a model is answered 400. A
+placement edit with reload is refused (409) for a model whose placement or
+context the preset sets. Editing the active preset takes effect when it is
+activated again. A request for a model no preset switches for loads it beside
+the preset's models, with ordinary keep-alive.
 
 **Switching on request.** With `on_request`, a request for a model that isn't
 loaded and isn't in the active preset switches to a preset that has it (of
 several, the one sharing the most models with what is active and loaded, then
-the first by name). That request is answered as soon as its model is up. A
+the first by name). A preset that gives the model less context than the request
+names is passed over; where the switch is refused (a model of the preset is
+missing, or it doesn't fit), the model loads by itself, as with no preset. The
+request is answered as soon as its model is up. A
 preset stays up for `preset_min_uptime` (default `30s`) before a request can
 switch away from it, so two clients taking turns don't make the machine do
 nothing but load.
 
 **What stays up during a switch.** A model in both presets with the same
-placement and enough context keeps its process and goes on serving. New models
+placement and context keeps its process and goes on serving. New models
 that fit beside the old ones load before anything stops. Models that are
 leaving finish their replies, then stop. A model whose placement changes keeps
 serving until its new copy is up, if both fit; otherwise it is stopped first,

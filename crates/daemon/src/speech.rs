@@ -252,7 +252,7 @@ impl Daemon {
         F: Future<Output = Result<tonic::Response<tonic::Streaming<T>>, tonic::Status>>,
     {
         // a placement the model can't take is refused before anything loads
-        self.speech_spec(r, bundle, self.saved_intent(&r.name)?)?;
+        self.speech_spec(r, bundle, self.current_intent(&r.name)?)?;
         let keep = Some(self.cfg.keep_alive);
         let lease_one = async || self.lease(r, None, keep, None).await;
         let mut held = Held::new(lease_one().await?, &self.workers, false);
