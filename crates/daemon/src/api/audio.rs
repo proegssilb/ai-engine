@@ -406,7 +406,7 @@ async fn serve(st: State, route: Route, body: Posted) -> Result<Response, Refusa
         };
         return Err(refuse(field, format!("{}: {why}", model.name)));
     }
-    let saved = d.saved_intent(&model.name)?;
+    let saved = d.current_intent(&model.name)?;
     d.speech_spec(&model, bundle, saved).map_err(about_model)?;
     let upload = form
         .file

@@ -420,6 +420,45 @@ async fn placement(s: &Server) {
     assert!(ok, "{out}");
 }
 
+/// A preset holds `model`, a GGUF with a codec, and switches to it for speech.
+async fn presets(s: &Server, model: &str) {
+    let disk = intent(json!("Disk"), "candle");
+    let body = json!({ "name": "disk", "models": [{ "model": model, "intent": disk }] });
+    let r =
+        s.c.put(s.url("/api/aie/presets"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    // saved from what is loaded, as the web UI does it too
+    let (ok, out) = s.cli(&["preset", "save", "voice", "--on-request"]);
+    assert!(ok && out.contains("1 model"), "{out}");
+    let unload = json!({ "model": model, "messages": [], "keep_alive": 0 });
+    let (code, v) = s.post("/api/chat", unload.clone()).await;
+    assert_eq!((code, s.loaded().await), (200, 0), "{v}");
+    let (ok, out) = s.cli(&["preset", "use", "voice"]);
+    assert!(ok && out.contains(&format!("loaded: {model}")), "{out}");
+    let ps = s.get("/api/ps").await;
+    let m = &ps["models"][0];
+    assert_eq!(m["expires_at"], "9999-12-31T23:59:59Z", "{ps}");
+    assert_eq!(m["size_vram"], 0, "{ps}");
+    assert!(m["usage"]["host"]["weights"].as_u64().unwrap() > 0, "{ps}");
+    let ask = json!({ "model": model, "input": "Hello there.", "response_format": "pcm" });
+    assert_eq!(speech(s, ask.clone()).await.code, 200);
+    assert_eq!(s.loaded().await, 1);
+    // nothing loaded and no preset active: a speech request switches to it
+    let (ok, out) = s.cli(&["preset", "off"]);
+    assert!(ok, "{out}");
+    let (code, v) = s.post("/api/chat", unload).await;
+    assert_eq!((code, s.loaded().await), (200, 0), "{v}");
+    assert_eq!(speech(s, ask).await.code, 200);
+    let v = s.get("/api/aie/presets").await;
+    assert_eq!(v["active"], "voice", "{v}");
+    let (ok, out) = s.cli(&["preset", "off"]);
+    assert!(ok, "{out}");
+}
+
 /// A request that takes the model a good while.
 fn long() -> Value {
     let text = "A long test of the voice, and of the one who waits. ".repeat(30);
@@ -771,6 +810,8 @@ async fn serve_orpheus() {
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["check"]["fits"], true, "{v}");
     assert_eq!(v["results"][0]["ok"], true, "{v}");
+
+    presets(&s, ORPHEUS).await;
 
     // a client that leaves: the engine's request ends, so the place is free
     // again for the next one

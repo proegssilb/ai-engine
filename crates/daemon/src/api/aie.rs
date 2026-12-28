@@ -23,8 +23,9 @@ pub struct ModelQuery {
 
 /// The anatomy of the model whose first (or only) file is `path`, with every
 /// file of a split model read (issue #8). A speech model (`path` is its
-/// folder, or its GGUF with the `codec`) is one piece, whose size depends on whether it is `on_gpu`.
-fn anatomy(
+/// folder, or its GGUF with the `codec`) is one piece, whose size depends on
+/// whether it is `on_gpu`.
+pub(crate) fn anatomy(
     path: &std::path::Path,
     codec: Option<&std::path::Path>,
     on_gpu: bool,
@@ -139,7 +140,7 @@ pub(crate) fn reason(st: &aie_proto::worker::StatusReply) -> Option<&str> {
 }
 
 /// Whether a placement is a speech model's on a GPU.
-fn speech_on_gpu(i: Option<&Intent>) -> bool {
+pub(crate) fn speech_on_gpu(i: Option<&Intent>) -> bool {
     i.is_some_and(|i| matches!(aie_worker::speech::placement_tier(i), Ok(Tier::Gpu(_))))
 }
 
@@ -488,26 +489,43 @@ pub struct PutReq {
     reload: bool,
 }
 
+/// Plan an intent against its model now so obvious mistakes fail here, not at
+/// load.
+pub(crate) fn check_intent(
+    d: &crate::Daemon,
+    res: &crate::Resolved,
+    i: &Intent,
+) -> Result<(), ApiError> {
+    // The GPU count isn't known in the daemon (no CUDA here), so allow as
+    // many GPUs as the intent mentions.
+    let gpus = intent_gpus(i);
+    let i = &d.effective_intent(&res.path, i.clone());
+    if crate::speech::bundle(res)?.is_some() {
+        aie_worker::speech::usable_tier(i)
+            .map_err(|e| ApiError::bad_request(format!("{}: {e}", res.name)))?;
+    } else {
+        let a = anatomy(&res.path, None, false)?;
+        crate::plan_intent(&a, i, gpus).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    }
+    i.copies.check(gpus).map_err(ApiError::bad_request)?;
+    // The socket must exist here (the daemon reads the same sysfs the workers do).
+    let topo = aie_worker::numa::Topology::read(std::path::Path::new("/"));
+    aie_worker::numa::choose(&topo, i.host_node, None, |_| None).map_err(ApiError::bad_request)?;
+    Ok(())
+}
+
 pub async fn put_placement(st: State, Body(r): Body<PutReq>) -> Result<Json<Value>, ApiError> {
     let res = st.0.resolve(&r.model)?;
+    // not during a preset switch, which may just have loaded the model
+    let _one = match r.reload {
+        true => Some(st.0.presets.switch.lock().await),
+        false => None,
+    };
+    if r.reload {
+        st.0.refuse_preset_placement(&res.name)?;
+    }
     if let Some(i) = &r.intent {
-        // Plan it against the model now so obvious mistakes fail here, not at
-        // load. The GPU count isn't known in the daemon (no CUDA here), so
-        // allow as many GPUs as the intent mentions.
-        let gpus = intent_gpus(i);
-        let i = &st.0.effective_intent(&res.path, i.clone());
-        if crate::speech::bundle(&res)?.is_some() {
-            aie_worker::speech::usable_tier(i)
-                .map_err(|e| ApiError::bad_request(format!("{}: {e}", res.name)))?;
-        } else {
-            let a = anatomy(&res.path, None, false)?;
-            crate::plan_intent(&a, i, gpus).map_err(|e| ApiError::bad_request(e.to_string()))?;
-        }
-        i.copies.check(gpus).map_err(ApiError::bad_request)?;
-        // The socket must exist here (the daemon reads the same sysfs the workers do).
-        let topo = aie_worker::numa::Topology::read(std::path::Path::new("/"));
-        aie_worker::numa::choose(&topo, i.host_node, None, |_| None)
-            .map_err(ApiError::bad_request)?;
+        check_intent(&st.0, &res, i)?;
     }
     st.0.save_intent(&res.name, r.intent.as_ref())?;
     let unloaded = if r.reload {
@@ -582,11 +600,7 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
         // what unloading it frees: every copy's memory, as measured
         let running = st.0.workers.copies(&r.name).await;
         if !running.is_empty() {
-            let (usage, _) = st.0.workers.measure(&running).await;
-            let total = p.loaded.get_or_insert_with(Default::default);
-            for u in &usage {
-                crate::apply::add_held(total, u);
-            }
+            p.loaded = Some(held_by(&st.0, &running).await);
         }
         let w = running.first();
         st.0.embedders.load(&r.path).await;
@@ -643,7 +657,7 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
                     sharing: st.0.sharing(&r),
                     bundle: None,
                     codec: None,
-                    added: String::new(),
+                    generation: None,
                 }
             }
         };
@@ -665,11 +679,24 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
     futures_util::future::join_all(edits.into_iter().map(one)).await
 }
 
-async fn check_prepared(
-    st: &State,
-    prepared: &[Prepared],
-) -> Result<crate::apply::Check, ApiError> {
-    let mut probe = probe(&st.0.cfg.worker_exe).await?;
+/// What these copies hold on each device, as measured.
+pub(crate) async fn held_by(
+    d: &crate::Daemon,
+    copies: &[std::sync::Arc<Worker>],
+) -> crate::apply::Usage {
+    let (usage, _) = d.workers.measure(copies).await;
+    let mut total = Default::default();
+    for u in &usage {
+        crate::apply::add_held(&mut total, u);
+    }
+    total
+}
+
+/// The GPUs and RAM a joint check counts against, as they are now.
+pub(crate) async fn devices(
+    worker_exe: &std::path::Path,
+) -> Result<Vec<crate::apply::Device>, ApiError> {
+    let mut probe = probe(worker_exe, true).await?;
     let gpus = tokio::task::spawn_blocking(crate::usage::read_gpus)
         .await
         .ok()
@@ -701,6 +728,14 @@ async fn check_prepared(
         total: probe["ram"]["total"].as_u64().unwrap_or(0),
         free: probe["ram"]["available"].as_u64().unwrap_or(0),
     });
+    Ok(devices)
+}
+
+async fn check_prepared(
+    st: &State,
+    prepared: &[Prepared],
+) -> Result<crate::apply::Check, ApiError> {
+    let devices = devices(&st.0.cfg.worker_exe).await?;
     let edits: Vec<_> = prepared
         .iter()
         .map(|p| (p.name.clone(), p.need.clone()))
@@ -749,8 +784,13 @@ pub async fn check_edits(st: State, Body(r): Body<EditsReq>) -> Result<Json<Valu
 /// new placement and verified. A model that still fails to load goes back to
 /// its previous placement (and is loaded again if it was loaded).
 pub async fn apply_edits(st: State, Body(r): Body<EditsReq>) -> Result<Json<Value>, ApiError> {
-    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _one = ONE.lock().await;
+    // one at a time, and never beside a preset switch
+    let _one = st.0.presets.switch.lock().await;
+    for e in &r.edits {
+        if let Ok(res) = st.0.resolve(&e.model) {
+            st.0.refuse_preset_placement(&res.name)?;
+        }
+    }
     let prepared = prepare(&st, r.edits).await;
     let c = check_prepared(&st, &prepared).await?;
     let check = check_json(&prepared, &c);
@@ -810,10 +850,12 @@ fn disk(path: &std::path::Path) -> Option<(u64, u64)> {
     Some((d.free, d.total))
 }
 
-pub(crate) async fn probe(exe: &std::path::Path) -> Result<Value, ApiError> {
+/// The machine, read anew when `fresh`, else at most 5 s old.
+pub(crate) async fn probe(exe: &std::path::Path, fresh: bool) -> Result<Value, ApiError> {
     static CACHE: std::sync::Mutex<Option<(std::time::Instant, Value)>> =
         std::sync::Mutex::new(None);
-    if let Some((t, v)) = CACHE.lock().unwrap().as_ref()
+    if !fresh
+        && let Some((t, v)) = CACHE.lock().unwrap().as_ref()
         && t.elapsed() < std::time::Duration::from_secs(5)
     {
         return Ok(v.clone());
@@ -838,7 +880,7 @@ pub(crate) async fn probe(exe: &std::path::Path) -> Result<Value, ApiError> {
 /// The machine for the placement view: devices with free memory, RAM per
 /// NUMA node, the store's disk, and what each loaded model planned where.
 pub async fn machine(st: State) -> Result<Json<Value>, ApiError> {
-    let mut v = probe(&st.0.cfg.worker_exe).await?;
+    let mut v = probe(&st.0.cfg.worker_exe, false).await?;
     let disks: Vec<Value> =
         st.0.stores
             .roots()

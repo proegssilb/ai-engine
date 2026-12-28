@@ -16,6 +16,11 @@ stage of [docs/vision.md](docs/vision.md)).
   emotion tags, runs in RAM or on one GPU, and speaks one request at a time. It
   needs a GPU to keep up with playback: on a V100 a second of audio takes 0.75
   to 0.8 s, on a Ryzen 5800X CPU about 12 s. See the README.
+- Presets: named sets of models, each with a placement. `ai-engine preset use`
+  (or the web UI) makes the machine hold exactly that set and keeps it loaded;
+  a preset saved with `on_request` is also switched to when a request asks for
+  a model it has. Models in both presets keep running, and replies under way
+  finish (up to `preset_drain_timeout`). See the README.
 - Speech to text with NVIDIA Parakeet TDT (`parakeet_tdt` safetensors
   bundles, such as `hf.co/nvidia/parakeet-tdt-0.6b-v3`: 25 European
   languages, CC-BY-4.0), on the same audio routes as Whisper, with segment and
@@ -28,9 +33,18 @@ stage of [docs/vision.md](docs/vision.md)).
 
 - `ai-engine place` shows for a speech model that isn't loaded what it may
   take on each device, working memory and CUDA context included.
+- A pull that brings new weights for a loaded model unloads it once it is idle,
+  so that its next request uses them. It used to keep the old ones until its
+  keep-alive ran out.
 - `GET /v1/audio/voices` without `model` marks each model's default voice with
   `"default": true`, and has `default_voice` only if every listed model has
   the same one (so none when no text-to-speech model is installed).
+
+### Fixed
+
+- The server or a worker could be killed (by SIGPIPE) when the other end of a
+  connection closed just as it wrote to it, for example while a model was being
+  unloaded.
 
 ## [0.2.0] - 2026-12-27
 

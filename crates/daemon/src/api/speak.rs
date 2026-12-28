@@ -426,7 +426,7 @@ async fn serve(st: State, body: Result<Bytes, BytesRejection>) -> Result<Respons
                 .to_string()
         }
     };
-    let saved = st.0.saved_intent(&model.name)?;
+    let saved = st.0.current_intent(&model.name)?;
     st.0.speech_spec(&model, bundle, saved)
         .map_err(|e| Refusal(e, Some("model".into())))?;
     let request = SpeakRequest {

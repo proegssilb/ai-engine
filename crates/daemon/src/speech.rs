@@ -223,16 +223,6 @@ pub fn voices(r: &Resolved, family: Talker) -> Result<Voices, ApiError> {
         .map_err(|e| ApiError::internal(format!("{}: {e}", r.name)))
 }
 
-/// The hashes of the voices and codec installed into the model.
-fn added(r: &Resolved) -> String {
-    let Some(m) = &r.manifest else {
-        return String::new();
-    };
-    let voices = m.voices.iter().flat_map(|v| &v.files).map(|v| &v.file);
-    let codec = m.codec.iter().flat_map(|c| &c.files);
-    voices.chain(codec).map(|f| f.sha256.as_str()).collect()
-}
-
 /// The error for speech whose worker went away.
 const SPEECH_CUT_OFF: &str = "the model process stopped before the text was spoken; try again";
 
@@ -258,7 +248,7 @@ impl Daemon {
             sharing: Sharing::default(),
             bundle: Some(bundle),
             codec: r.codec.clone(),
-            added: added(r),
+            generation: None,
         })
     }
 
@@ -273,14 +263,10 @@ impl Daemon {
     where
         F: Future<Output = Result<tonic::Response<tonic::Streaming<T>>, tonic::Status>>,
     {
-        let spec = self.speech_spec(r, bundle, self.saved_intent(&r.name)?)?;
+        // a placement the model can't take is refused before anything loads
+        self.speech_spec(r, bundle, self.current_intent(&r.name)?)?;
         let keep = Some(self.cfg.keep_alive);
-        let lease_one = async || {
-            self.workers
-                .lease_for(&spec, keep, None)
-                .await
-                .map_err(ApiError::load)
-        };
+        let lease_one = async || self.lease(r, None, keep, None).await;
         let mut held = Held::new(lease_one().await?, &self.workers, false);
         let mut answer = call(held.client()).await;
         if let Err(s) = &answer
@@ -288,6 +274,8 @@ impl Daemon {
         {
             // as in `generate`: the worker was on its way out, and nothing
             // has been answered
+            // released first, as in `generate`
+            drop(held);
             held = Held::new(lease_one().await?, &self.workers, false);
             answer = call(held.client()).await;
         }
