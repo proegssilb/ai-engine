@@ -7,6 +7,7 @@
 mod error;
 mod languages;
 mod listen;
+mod orpheus;
 mod parakeet;
 mod phonon;
 mod rng;
@@ -22,8 +23,8 @@ pub use languages::{LANGUAGES, language_code, language_name};
 pub use listen::{Listener, SAMPLE_RATE, SpeechToText};
 pub use phonon::Speaker;
 pub use talk::{
-    MAX_AUDIO_SECONDS, MAX_INPUT_CHARS, SpeakOptions, SpeakTimings, Spoken, Talker, TextToSpeech,
-    Voices, find_voice, unknown_voice,
+    Files, MAX_AUDIO_SECONDS, MAX_INPUT_CHARS, SpeakOptions, SpeakTimings, Spoken, Talker,
+    TextToSpeech, Voices, find_voice, unknown_voice,
 };
 pub use weights::{Info, Memory, info};
 pub use whisper::Transcriber;

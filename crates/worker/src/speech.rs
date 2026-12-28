@@ -18,7 +18,7 @@ use aie_proto::worker::{
     self as pb, speak_event, transcribe_event::Event, transcribe_request::Part,
 };
 use aie_speech::{
-    Device, Listener, Memory, Options, Segment, SpeakOptions, SpeechToText, Talker, Task,
+    Device, Files, Listener, Memory, Options, Segment, SpeakOptions, SpeechToText, Talker, Task,
     TextToSpeech, Transcript,
 };
 use serde::{Deserialize, Serialize};
@@ -162,11 +162,19 @@ pub fn plan(tier: Tier, host_node: Option<u32>) -> Plan {
     }
 }
 
+/// A speech model that is a directory of its own.
+fn files(dir: &Path) -> Files<'_> {
+    Files {
+        model: dir,
+        codec: None,
+    }
+}
+
 /// What the model in `dir` takes on a GPU or in RAM.
 pub fn memory(dir: &Path, bundle: Bundle, on_gpu: bool) -> Result<Memory, String> {
     match bundle {
         Bundle::Listen(family) => family.memory(dir, on_gpu),
-        Bundle::Speak(family) => family.memory(dir, on_gpu),
+        Bundle::Speak(family) => family.memory(files(dir), on_gpu),
     }
     .map_err(|e| e.to_string())
 }
@@ -313,7 +321,7 @@ pub(crate) fn load(cfg: &Config, bundle: Bundle) -> Result<Loaded, String> {
     let t0 = Instant::now();
     let model = match bundle {
         Bundle::Listen(family) => family.load(&cfg.model, &device).map(Model::Listens),
-        Bundle::Speak(family) => family.load(&cfg.model, &device).map(Model::Speaks),
+        Bundle::Speak(family) => family.load(files(&cfg.model), &device).map(Model::Speaks),
     }
     .map_err(|e| e.to_string())?;
     let load_ms = t0.elapsed().as_millis() as u64;

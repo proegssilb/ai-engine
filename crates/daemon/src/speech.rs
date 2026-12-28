@@ -8,7 +8,7 @@ use aie_proto::worker::{
     SpeakEvent, SpeakRequest, TranscribeEvent, TranscribeOptions, TranscribeRequest, speak_event,
     transcribe_event::Event, transcribe_request::Part, worker_client::WorkerClient,
 };
-use aie_speech::{Talker, Voices};
+use aie_speech::{Files, Talker, Voices};
 use aie_store::Format;
 use aie_worker::{Bundle, Placement};
 use futures_util::{Stream, StreamExt};
@@ -211,7 +211,10 @@ pub fn no_text(name: &str, bundle: Bundle) -> ApiError {
 /// loaded.
 pub fn voices(r: &Resolved, family: Talker) -> Result<Voices, ApiError> {
     family
-        .voices(&r.path)
+        .voices(Files {
+            model: &r.path,
+            codec: None,
+        })
         .map_err(|e| ApiError::internal(format!("{}: {e}", r.name)))
 }
 
