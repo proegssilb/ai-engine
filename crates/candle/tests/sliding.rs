@@ -231,3 +231,32 @@ fn the_scheduler_makes_room_and_keeps_what_it_can() {
         assert_eq!(again.reused_tokens, 178, "{name}");
     }
 }
+
+/// A pool much larger than `max_batch` contexts has room to keep that many
+/// conversations, in the sliding layers' space too.
+#[test]
+fn a_large_pool_keeps_more_conversations_than_run_at_once() {
+    let _serial = serial();
+    for (name, model) in models() {
+        let engine = model
+            .batcher(BatchOptions {
+                max_batch: 1,
+                kv_tokens: 8 * 512,
+                step_tokens: 16,
+                n_ctx: 512,
+                ..BatchOptions::default()
+            })
+            .unwrap();
+        let talks = [prompt(&model, 200, 0), prompt(&model, 200, 1)];
+        for turn in 0..2 {
+            for (i, p) in talks.iter().enumerate() {
+                let got = submit(&engine, i as u64, p).recv().unwrap();
+                let reused = if turn == 0 { 0 } else { p.len() - 1 };
+                assert_eq!(got.reused_tokens, reused, "{name} turn {turn} talk {i}");
+            }
+        }
+        let st = engine.stats();
+        assert_eq!(st.retained, 2, "{name}");
+        assert!(st.sliding_blocks_free < st.sliding_blocks_total, "{name}");
+    }
+}

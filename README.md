@@ -185,13 +185,17 @@ isn't set, so with a pool of one context such requests run one at a time. Set
 
 Layers with a sliding window (Gemma 3 and 4) take less of it: they keep the
 last 1,024 tokens, and the same again from near the end of the prompt so that
-the next turn can reuse it. That is at most about 2,100 positions for each of
-`max_batch` requests, plus one prompt piece (1,024 by default), whatever the
-context. A later request that changes something further back reads its whole
-prompt again. For Gemma 4 12B (40 of its 48 layers slide) and one request at a
-time, the KV cache comes to about 4, 5 and 11 GiB at 4,000, 8,000 and 32,000
-tokens of context, down from 5, 11 and 43. These are computed, taking every
-layer's cache to be the same size, not measured.
+the next turn can reuse it. That is at most about 2,100 positions for each
+conversation, plus one prompt piece (1,024 by default), whatever the context;
+there is room for `max_batch` of them, or for as many as `kv_tokens` holds
+whole contexts if that is more. A later request that changes something further
+back reads its whole prompt again. Gemma 4 12B's KV cache on a GPU with the
+default 4 contexts (computed, not measured):
+
+| `n_ctx` | 4,096 | 8,192 | 32,768 | 131,072 |
+|---|---|---|---|---|
+| Whole context in every layer | 5.3 GiB | 10.5 GiB | 42 GiB | 168 GiB |
+| Sliding layers keep their window | 3.2 GiB | 3.4 GiB | 4.9 GiB | 10.9 GiB |
 
 A model with a vision file is given room for pictures by the same means. Where
 keeping them would move more of the model off the GPUs, it loads without them,

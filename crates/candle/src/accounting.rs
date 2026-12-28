@@ -607,16 +607,21 @@ pub(crate) fn add_sliding(
 }
 
 /// The positions the sliding layers of `cfg` get in a pool of `tokens`
-/// positions, used by `seqs` sequences of at most `n_ctx` tokens at a time in
-/// steps of at most `chunk` prompt tokens (see [`crate::kv`]). The pool's
-/// own size for a model without such layers.
+/// positions, serving `max_batch` requests of at most `n_ctx` tokens at a time
+/// in steps of at most `chunk` prompt tokens (see [`crate::kv`]). It has a
+/// share for each of those requests, and for as many conversations as the
+/// pool holds whole contexts if that is more, so that retained ones are not
+/// given up while the pool has room. The pool's own size for a model without
+/// sliding layers. The engine and the worker's memory report both ask this.
 pub fn sliding_pool_tokens(
     cfg: &Config,
     tokens: u64,
     n_ctx: u64,
     chunk: usize,
-    seqs: usize,
+    max_batch: usize,
 ) -> u64 {
+    let contexts = usize::try_from(tokens.div_ceil(n_ctx.max(1))).unwrap_or(usize::MAX);
+    let seqs = max_batch.max(contexts);
     let block = BLOCK_SIZE as u64;
     let n_blocks = tokens.div_ceil(block) as usize;
     let blocks = match cfg.sliding_window {
@@ -677,6 +682,12 @@ pub fn scratch_bytes(cfg: &Config, n_ctx: u64, chunk: usize, flash_gpu: bool) ->
     let scores = match cfg.arch {
         Arch::Qwen4Exp => qsa_scratch_bytes(cfg, n_ctx, chunk),
         _ if on_kernel(cfg, flash_gpu, false) => kernel_attention_bytes(cfg, n_ctx, n),
+        // candle's own attention in a sliding-window model (Gemma 4: the
+        // prefill kernel takes neither of its head sizes) also holds two
+        // masks and the gathered keys, which a V100 showed it needs
+        _ if cfg.sliding_window.is_some() => {
+            score_bytes(cfg, n_ctx, n) + mask_bytes(cfg, n_ctx, n) + gathered_bytes(cfg, n_ctx)
+        }
         _ => score_bytes(cfg, n_ctx, n),
     };
     let ff = (4 * cfg.n_embd).max(cfg.n_ff_exp) as u64;
@@ -711,6 +722,19 @@ fn score_bytes(cfg: &Config, n_ctx: u64, n: u64) -> u64 {
     2 * cfg.n_head as u64 * n * n_ctx * 4
 }
 
+/// The additive masks of a prefill piece of `n` tokens, `(n, n_ctx)` f32,
+/// one for each kind of layer.
+fn mask_bytes(cfg: &Config, n_ctx: u64, n: u64) -> u64 {
+    let masks = 1 + u64::from(cfg.sliding_window.is_some());
+    masks * n * n_ctx * 4
+}
+
+/// The keys and values one layer gathers: f32 copies, and f16 ones while they
+/// are made.
+fn gathered_bytes(cfg: &Config, n_ctx: u64) -> u64 {
+    12 * widest(cfg).0 * n_ctx.max(1).next_multiple_of(KV_PAD)
+}
+
 /// What one layer's attention allocates for a prefill piece of up to `n`
 /// tokens in a model that runs on the flash-attention kernel:
 /// - the additive mask `(n, n_ctx)`, f32, which the step's tables hold even
@@ -728,9 +752,8 @@ fn score_bytes(cfg: &Config, n_ctx: u64, n: u64) -> u64 {
 fn kernel_attention_bytes(cfg: &Config, n_ctx: u64, n: u64) -> u64 {
     let (kv_values, dim) = widest(cfg);
     let pad = n_ctx.max(1).next_multiple_of(KV_PAD);
-    let gathered = 12 * kv_values * pad;
-    let masks = 1 + u64::from(cfg.sliding_window.is_some());
-    let mask = |n: u64| masks * n * n_ctx * 4;
+    let gathered = gathered_bytes(cfg, n_ctx);
+    let mask = |n: u64| mask_bytes(cfg, n_ctx, n);
     let kernel = if n >= PREFILL_ATTN_MIN_TOKENS as u64 {
         mask(n) + gathered + n.next_multiple_of(8) * pad * 2 + n.div_ceil(8) * 4
     } else {
@@ -951,6 +974,22 @@ mod tests {
 
     /// Llama 3.2 3B's and Qwen3-0.6B's heads are not a multiple of 8 per kv
     /// head: candle's path, on any device.
+    /// Gemma 4 12B's shapes, at the context it was measured at.
+    #[test]
+    fn a_sliding_model_on_the_plain_path_counts_the_masks_and_keys() {
+        let mut cfg = plain_config();
+        cfg.n_head = 16;
+        cfg.n_head_kv_layers = (0..cfg.n_layer).map(|il| [8, 1][il % 2]).collect();
+        cfg.swa_layers = (0..cfg.n_layer).map(|il| il % 2 == 0).collect();
+        cfg.sliding_window = Some(1024);
+        (cfg.head_dim, cfg.head_dim_swa) = (512, 256);
+        assert!(!on_kernel(&cfg, true, true));
+        let with = scratch_bytes(&cfg, 8192, 1024, true);
+        cfg.sliding_window = None;
+        let more = with - scratch_bytes(&cfg, 8192, 1024, true);
+        assert_eq!(more, 2 * 1024 * 8192 * 4 + 12 * 2048 * 8192);
+    }
+
     #[test]
     fn a_model_on_the_plain_path_keeps_its_estimate() {
         for (n_head, n_head_kv) in [(24, 8), (16, 8)] {

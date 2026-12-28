@@ -96,7 +96,8 @@ pub(crate) fn sliding_chunk_blocks(chunk: usize, block_size: usize) -> usize {
 /// The size of the sliding space, for a pool of `n_blocks` blocks used by
 /// `seqs` sequences of at most `n_ctx` tokens at a time, one of which may be
 /// adding a prompt chunk of `chunk` tokens: never more than `n_blocks`.
-/// Sequences that are only retained live in what is left.
+/// Sequences that are only retained live in what is left
+/// ([`crate::sliding_pool_tokens`] picks `seqs` to leave them room).
 pub(crate) fn sliding_pool_blocks(
     window: usize,
     block_size: usize,

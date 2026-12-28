@@ -59,7 +59,8 @@ stage of [docs/vision.md](docs/vision.md)).
   memory than needed, and read all of them for every token. They now keep the
   window (and, for the next turn of a chat, the window near the end of the
   prompt). A request that changes something further back than that reads its
-  whole prompt again.
+  whole prompt again. For Gemma 4 12B with 4 contexts of 8,192 tokens the KV
+  cache is computed to take 3.4 GiB instead of 10.5.
 
 ## [0.2.0] - 2026-12-27
 
