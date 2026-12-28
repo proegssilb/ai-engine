@@ -11,8 +11,8 @@ stage of [docs/vision.md](docs/vision.md)).
 ### Added
 
 - Gemma 4's dense models (12B, 31B) on the candle engine, with thinking and
-  tool calls. 12B was run on a V100: 47 tokens/s after a short prompt, 22
-  after 4,000 tokens. 31B has not been tried. With thinking on, or with tools,
+  tool calls. 12B was run on a V100: 46 tokens/s after a short prompt,
+  about 30 after 4,000 to 16,000 tokens. 31B has not been tried. With thinking on, or with tools,
   a JSON schema is refused.
 - Audio in chats for Gemma 4 12B (with its `mmproj` file): OpenAI
   `input_audio` (wav, mp3) and an `audio` list in ollama's `/api/chat`, up to
@@ -59,8 +59,9 @@ stage of [docs/vision.md](docs/vision.md)).
   memory than needed, and read all of them for every token. They now keep the
   window (and, for the next turn of a chat, the window near the end of the
   prompt). A request that changes something further back than that reads its
-  whole prompt again. For Gemma 4 12B with 4 contexts of 8,192 tokens the KV
-  cache is computed to take 3.4 GiB instead of 10.5.
+  whole prompt again. The memory for reading a long prompt is limited too. On
+  a V100, Gemma 4 12B with 4 contexts of 8,192 tokens now takes at most
+  10.9 GiB instead of 19.3, and contexts up to 131,072 fit.
 
 ## [0.2.0] - 2026-12-27
 
