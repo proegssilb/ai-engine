@@ -25,11 +25,11 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Changed
 
-- Q8_0 models in RAM on the candle backend are faster on CPUs with AVX2 but no
-  VNNI (such as AMD Zen 2 and Zen 3): embedding took about a third of the time
-  in tests. candle has no fast matrix product for those CPUs, so there is now
-  one of our own, in safe Rust, with the same results bit for bit (#151).
-  `AIE_CANDLE_Q8=candle` turns it off.
+- Embedding with Q8_0 models on CPUs with AVX2 but no VNNI (such as AMD Zen 2
+  and Zen 3) takes about a third of the time. candle has no fast matrix product
+  for those CPUs, so there is now one of our own, in safe Rust, with the same
+  results bit for bit (#151). Chat models use it too for what they keep in RAM
+  as Q8_0, except routed experts. `AIE_CANDLE_Q8=candle` turns it off.
 - A pull that brings new weights for a loaded model unloads it once it is idle,
   so that its next request uses them. It used to keep the old ones until its
   keep-alive ran out.

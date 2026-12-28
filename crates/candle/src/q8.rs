@@ -128,7 +128,9 @@ mod x86 {
     fn product(simd: V3, weights: &[Block], x: &[f32], k: usize) -> Vec<f32> {
         let kb = k / QK;
         let (m, n) = (x.len() / k, weights.len() / kb);
-        let threads = if m * n * k < INLINE {
+        // on a worker of candle's pool everything runs here: waiting for a
+        // pool inside its job could deadlock
+        let threads = if m * n * k < INLINE || on_worker() {
             1
         } else {
             rayon::current_num_threads()
@@ -228,18 +230,18 @@ mod x86 {
         out
     }
 
-    /// `f(i, chunk)` for each `chunk` values of `out`, on candle's barrier
-    /// pool, whose threads take the chunks one by one. On one of its own
-    /// workers, where another job would deadlock, they run in turn. (Short
-    /// prompts run about 9% faster than on rayon's pool, long ones the same.)
-    fn on_pool(out: &mut [f32], chunk: usize, f: &(dyn Fn(usize, &mut [f32]) + Sync)) {
-        let is_worker = std::thread::current()
+    /// Whether this thread is a worker of candle's barrier pool.
+    fn on_worker() -> bool {
+        std::thread::current()
             .name()
-            .is_some_and(|n| n.starts_with("candle-bp-"));
-        if is_worker {
-            out.chunks_mut(chunk).enumerate().for_each(|(i, c)| f(i, c));
-            return;
-        }
+            .is_some_and(|n| n.starts_with("candle-bp-"))
+    }
+
+    /// `f(i, chunk)` for each `chunk` values of `out`, on candle's barrier
+    /// pool, whose threads take the chunks one by one. Not to be called inside
+    /// a job of that pool. (Short prompts run about 9% faster than on rayon's
+    /// pool, long ones the same.)
+    fn on_pool(out: &mut [f32], chunk: usize, f: &(dyn Fn(usize, &mut [f32]) + Sync)) {
         // each chunk is locked once, by the thread that took its number
         let chunks: Vec<Mutex<&mut [f32]>> = out.chunks_mut(chunk).map(Mutex::new).collect();
         let next = AtomicUsize::new(0);
