@@ -17,7 +17,7 @@ const CALL_OPEN: &str = "\u{10FE02}";
 const CALL_CLOSE: &str = "\u{10FE03}";
 const QUOTE: &str = "\u{10FE04}";
 /// Each mark's token, and what stands for it in the parser's input.
-const MARKS: [(&str, &str); 5] = [
+pub(super) const MARKS: [(&str, &str); 5] = [
     ("<|channel>", CHANNEL_OPEN),
     ("<channel|>", CHANNEL_CLOSE),
     ("<|tool_call>", CALL_OPEN),
@@ -26,6 +26,8 @@ const MARKS: [(&str, &str); 5] = [
 ];
 /// The name of the reasoning channel.
 const THOUGHT: &str = "thought";
+/// What follows the mark that opens it.
+const NAMED: &str = "thought\n";
 const CALL_WORD: &str = "call:";
 /// How deeply a call's arguments may nest.
 const MAX_DEPTH: usize = 64;
@@ -189,9 +191,10 @@ impl Parser {
         match (self.state, self.tools) {
             (State::Content, true) => &[CHANNEL_OPEN, CHANNEL_CLOSE, CALL_OPEN],
             (State::Content, false) => &[CHANNEL_OPEN, CHANNEL_CLOSE],
-            // a call may start before the thought channel is closed
-            (State::Reasoning, true) => &[CHANNEL_CLOSE, CALL_OPEN],
-            (State::Reasoning, false) => &[CHANNEL_CLOSE],
+            // a call may start before the thought channel is closed, and the
+            // model may open the channel it is already in
+            (State::Reasoning, true) => &[CHANNEL_CLOSE, CHANNEL_OPEN, CALL_OPEN],
+            (State::Reasoning, false) => &[CHANNEL_CLOSE, CHANNEL_OPEN],
             (State::Channel | State::Call, _) => &[],
         }
     }
@@ -229,6 +232,16 @@ impl Parser {
                     self.end_gemma4_call(&body, true, &mut out);
                 }
                 State::Content | State::Reasoning => {
+                    // the name and newline of a channel opened twice
+                    if self.reopened {
+                        if NAMED.starts_with(&self.held) && self.held != NAMED {
+                            return out;
+                        }
+                        if let Some(rest) = self.held.strip_prefix(THOUGHT) {
+                            self.held = rest.strip_prefix('\n').unwrap_or(rest).to_string();
+                        }
+                        self.reopened = false;
+                    }
                     let tags = self.gemma4_tags();
                     let found = tags
                         .iter()
@@ -244,6 +257,10 @@ impl Parser {
                     let before = self.held[..i].to_string();
                     self.push_out(&mut out, &before);
                     self.held.drain(..i + tag.len());
+                    if tag == CHANNEL_OPEN && self.state == State::Reasoning {
+                        self.reopened = true;
+                        continue;
+                    }
                     self.trim = false;
                     if tag == CALL_OPEN {
                         self.call_in_thought = self.state == State::Reasoning;
@@ -291,6 +308,8 @@ impl Parser {
                     self.end_gemma4_call(&held, false, out);
                 }
             }
+            // cut off inside a second opening's name
+            State::Reasoning if self.reopened && NAMED.starts_with(&held) => {}
             State::Content | State::Reasoning => self.push_out(out, &held),
         }
     }
@@ -585,6 +604,43 @@ mod tests {
             split("a <channel|> b"),
             (json!("a <channel|> b"), Json::Null)
         );
+    }
+
+    #[test]
+    fn a_second_opening_inside_a_thought_is_dropped() {
+        let reply = "<|channel>thought\na <|channel>thought\nb<|channel>c<channel|>answer";
+        let split = |i: usize| parse(false, false, &[&reply[..i], &reply[i..]]);
+        let chars: Vec<String> = reply
+            .replace("<|channel>", "\u{1}")
+            .replace("<channel|>", "\u{2}")
+            .chars()
+            .map(|c| match c {
+                '\u{1}' => "<|channel>".to_string(),
+                '\u{2}' => "<channel|>".to_string(),
+                c => c.to_string(),
+            })
+            .collect();
+        let chars: Vec<&str> = chars.iter().map(String::as_str).collect();
+        let mut got = vec![parse(false, false, &[reply]), parse(false, false, &chars)];
+        // every cut in two that keeps the marks' tokens whole
+        for i in 1..reply.len() {
+            let inside = |tag: &str| {
+                reply
+                    .match_indices(tag)
+                    .any(|(at, _)| i > at && i < at + tag.len())
+            };
+            if !inside("<|channel>") && !inside("<channel|>") {
+                got.push(split(i));
+            }
+        }
+        for (content, reasoning, _) in got {
+            assert_eq!((content.as_str(), reasoning.as_str()), ("answer", "a bc"));
+        }
+        // cut off after the second mark, or inside the name
+        for tail in ["", "thou", "thought", "thought\n"] {
+            let text = format!("<|channel>thought\na<|channel>{tail}");
+            assert_eq!(parse(false, true, &[&text]).1, "a", "{tail:?}");
+        }
     }
 
     #[test]

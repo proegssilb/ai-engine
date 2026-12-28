@@ -282,6 +282,10 @@ pub struct Sampling {
     /// `repetition_scope` holds. 1 = off.
     pub repetition_penalty: f32,
     pub repetition_scope: PenaltyScope,
+    /// Tokens this reply never takes. Set by the server, not by clients; the
+    /// llama.cpp backend ignores it.
+    #[serde(skip)]
+    pub banned: Vec<Token>,
 }
 
 /// Which tokens a penalty counts. The engine never penalises the tokens
@@ -330,6 +334,7 @@ impl Default for Sampling {
             count_scope: PenaltyScope::Output,
             repetition_penalty: 1.0,
             repetition_scope: PenaltyScope::All,
+            banned: Vec::new(),
         }
     }
 }

@@ -191,9 +191,9 @@ impl Sampler {
     /// reach; `None` when that changes nothing.
     fn adjusted(&self, logits: &[f32]) -> Option<Vec<f32>> {
         let mut out = self.penalties.as_ref().map(|p| p.apply(logits));
-        if !self.suppressed.is_empty() {
+        if !self.suppressed.is_empty() || !self.cfg.banned.is_empty() {
             let out = out.get_or_insert_with(|| logits.to_vec());
-            for &t in self.suppressed.iter() {
+            for &t in self.suppressed.iter().chain(&self.cfg.banned) {
                 if let Some(l) = out.get_mut(t as usize) {
                     *l = f32::NEG_INFINITY;
                 }
@@ -304,7 +304,11 @@ impl Sampler {
         if need.is_none_or(|n| ids.len() < n) {
             ids = c.allowed();
         }
-        ids.retain(|&t| (t as usize) < logits.len() && !self.suppressed.contains(&t));
+        ids.retain(|&t| {
+            (t as usize) < logits.len()
+                && !self.suppressed.contains(&t)
+                && !self.cfg.banned.contains(&t)
+        });
         // in id order, so ties fall as they do without a constraint
         ids.sort_unstable();
         if ids.is_empty() {
@@ -489,6 +493,23 @@ mod tests {
             let mut s = Sampler::new(&cfg, &[], &Arc::default()).suppressing(&out);
             for _ in 0..50 {
                 assert_ne!(s.sample(&[0.0, 5.0, 1.0]), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_banned_token_is_never_chosen_for_that_request() {
+        let suppressed = Arc::new(vec![1]);
+        for temperature in [0.0, 1.0] {
+            let cfg = Sampling {
+                temperature,
+                top_k: 0,
+                banned: vec![2],
+                ..Sampling::greedy()
+            };
+            let mut s = Sampler::new(&cfg, &[], &Arc::default()).suppressing(&suppressed);
+            for _ in 0..50 {
+                assert_eq!(s.sample(&[0.0, 5.0, 4.0]), 0);
             }
         }
     }
