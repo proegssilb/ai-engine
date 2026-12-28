@@ -404,6 +404,14 @@ file (the same file, fetched and added the same way, as for
   and with thinking off it says it can't hear sounds that aren't speech;
   llama.cpp gives the same kind of replies. The first token took 0.2 s for a
   5 s clip and 1 s for 28 s.
+- **A recording after a lot of text isn't heard.** The model then answers that
+  no recording was sent, with no error. In a chat, Gemma 4 12B Q4_K_M heard a
+  spoken question after about 700 tokens and missed it from about 1,300; Q8_0
+  heard it after about 1,900 and missed it from about 2,500. That is one clip
+  and one kind of text, so the lengths will vary. llama.cpp misses it at
+  similar lengths. Over the OpenAI API, a recording placed before the text of
+  its message was heard with up to 6,800 tokens in the prompt. For long spoken
+  chats, [transcribe](#speech-to-text) the speech and send the text.
 - Anything else (another kind of model, llama.cpp, no `mmproj` file) is a 400
   that says why. `/api/show` lists the `audio` capability for a model that
   takes it; a transcription model has `audio` without `completion`.
