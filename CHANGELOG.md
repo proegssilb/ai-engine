@@ -60,6 +60,10 @@ stage of [docs/vision.md](docs/vision.md)).
 - The server or a worker could be killed (by SIGPIPE) when the other end of a
   connection closed just as it wrote to it, for example while a model was being
   unloaded.
+- `pull` refused a tag with "matches several files" when the repo also has a
+  draft model for speculative decoding (`mtp-*.gguf`) of the same quantization,
+  as `hf.co/unsloth/gemma-4-12b-it-GGUF:Q8_0` does. Those files are left out
+  now, as `mmproj` ones are.
 
 ## [0.2.0] - 2026-12-27
 
