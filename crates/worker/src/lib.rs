@@ -1178,9 +1178,6 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
 }
 
 impl Llm {
-    /// A prompt's tokens. `breaks` are a rendered chat's
-    /// ([`chat::Rendered::breaks`]): with none, the whole text is read with
-    /// its special tokens, which a raw prompt's sender writes on purpose.
     /// The token whose text is `name`, if the model has it.
     fn token_of(&self, name: &str) -> Result<Vec<aie_backend::Token>, Status> {
         let mut tokens = self
@@ -1191,6 +1188,9 @@ impl Llm {
         Ok(tokens)
     }
 
+    /// A prompt's tokens. `breaks` are a rendered chat's
+    /// ([`chat::Rendered::breaks`]): with none, the whole text is read with
+    /// its special tokens, which a raw prompt's sender writes on purpose.
     fn tokenize_prompt(
         &self,
         text: &str,
