@@ -157,9 +157,13 @@ when built with the `cuda` feature, tested on a V100) wherever candle supports
 it, and on **llama.cpp** otherwise. The choice is made before each load:
 
 - candle supports GGUF models, split files included, of architecture `qwen3`,
-  `qwen3moe`, `qwen4exp`, `llama` and `gemma3`, when it computes everything
-  their files describe. A tensor it would leave out, or a type a GPU can't
-  take, means llama.cpp.
+  `qwen3moe`, `qwen4exp`, `llama`, `gemma3` and `gemma4`, when it computes
+  everything their files describe. A tensor it would leave out, or a type a
+  GPU can't take, means llama.cpp. Of Gemma 4 that is the dense 12B and 31B,
+  text only (12B run on a V100, 31B not tried yet; both keep the whole context
+  in their KV cache, about 1.3 GiB per 1,000 tokens for 12B); E2B, E4B (per-layer embeddings,
+  shared KV) and 26B-A4B (mixture of experts) run on llama.cpp. With thinking
+  on, or with tools, a JSON schema is refused.
 - With a saved placement, candle runs it if it can in the free memory, and
   the placement doesn't set `expert_cache_bytes` (a llama.cpp cache).
 - With none saved, candle lays the model out itself: GPUs first, then RAM.

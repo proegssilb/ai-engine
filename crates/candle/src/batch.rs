@@ -895,6 +895,7 @@ impl Scheduler {
             }
             self.running.push(Active {
                 sampler: Sampler::new(&r.sampling, &r.prompt, &self.model.unpenalised)
+                    .suppressing(&self.model.suppressed)
                     .temperature_first(self.model.temperature_first),
                 constraint: r.constraint,
                 max_tokens: r.max_tokens,

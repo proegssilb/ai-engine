@@ -12,6 +12,9 @@ pub enum Arch {
     Qwen3Moe,
     Llama,
     Gemma3,
+    /// Gemma 4's dense models (12B, 31B): sliding and full layers that
+    /// differ in head size, KV heads and RoPE.
+    Gemma4,
     /// Qwen 4 (Qwen4-35B-A3B): DeltaNet and sparse attention layers,
     /// hyper-connections, routed plus shared experts, PLE. See [`Qwen4Config`].
     Qwen4Exp,
@@ -35,6 +38,11 @@ pub struct Config {
     pub n_head_kv: usize,
     /// Width of one attention head (`attention.key_length`).
     pub head_dim: usize,
+    /// The same in sliding-window layers (Gemma 4's differ).
+    pub head_dim_swa: usize,
+    /// KV heads of each layer where they differ between layers (Gemma 4),
+    /// else empty: then every layer has `n_head_kv`.
+    pub n_head_kv_layers: Vec<usize>,
     pub rms_eps: f32,
     pub act: Activation,
 
@@ -263,6 +271,131 @@ fn check_embedding(g: &Gguf, name: &str, c: &Config) -> Result<(), String> {
             "embedding models with recurrent state ({name}) aren't supported"
         ));
     }
+    Ok(())
+}
+
+/// Which layers attend to a sliding window: llama.cpp's reading of
+/// `attention.sliding_window_pattern`, an array of one flag per layer, or a
+/// number (6 when absent) that gives the pattern.
+fn swa_layers(g: &Gguf, name: &str, n_layer: usize) -> Result<Vec<bool>, String> {
+    let pat = format!("{name}.attention.sliding_window_pattern");
+    match g.get(&pat) {
+        Some(v) if v.as_array().is_some() => {
+            let a = v.as_array().unwrap_or_default();
+            if a.len() != n_layer {
+                return Err(format!(
+                    "{pat} has {} entries for {n_layer} layers",
+                    a.len()
+                ));
+            }
+            a.iter()
+                .map(|e| match e {
+                    Value::Bool(b) => Ok(*b),
+                    e => e
+                        .as_u64()
+                        .map(|n| n != 0)
+                        .ok_or_else(|| format!("{pat} holds something other than flags")),
+                })
+                .collect()
+        }
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| format!("{pat} isn't a non-negative integer"))?;
+            Ok(Config::swa_pattern_layers(n_layer, n as usize))
+        }
+        None => Ok(Config::swa_pattern_layers(n_layer, 6)),
+    }
+}
+
+/// The `gemma4` part of the configuration, as llama.cpp's `gemma4.cpp` reads
+/// it. The variants this engine doesn't compute are refused here.
+fn gemma4_config(g: &Gguf, name: &str, c: &mut Config) -> Result<(), String> {
+    let key = |suffix: &str| format!("{name}.{suffix}");
+    let number = |suffix: &str| g.arch_u64(suffix).unwrap_or(0);
+    let float = |suffix: &str| g.get(&key(suffix)).and_then(|v| v.as_f64());
+    if number("embedding_length_per_layer_input") > 0 {
+        return Err(
+            "per-layer embeddings (Gemma 4 E2B and E4B) aren't supported by the candle backend"
+                .into(),
+        );
+    }
+    if number("attention.shared_kv_layers") > 0 {
+        return Err(
+            "layers that share keys and values aren't supported by the candle backend".into(),
+        );
+    }
+    if number("expert_count") > 0 {
+        return Err(
+            "mixture-of-experts Gemma 4 (26B-A4B) isn't supported by the candle backend".into(),
+        );
+    }
+    c.act = Activation::GeluTanh;
+    c.embed_scale = Some((c.n_embd as f32).sqrt());
+    c.attn_scale = 1.0;
+    c.logit_softcap = float("final_logit_softcapping")
+        .filter(|&v| v != 0.0)
+        .map(|v| v as f32);
+    let window = positive(g, &key("attention.sliding_window"))?;
+    c.sliding_window = Some(window);
+    c.swa_layers = swa_layers(g, name, c.n_layer)?;
+    c.rope_base_swa = float("rope.freq_base_swa").map_or(10000.0, |v| v as f32);
+    c.rope_scale_swa = 1.0;
+
+    let swa = g
+        .arch_u64("attention.key_length_swa")
+        .map_or(c.head_dim, |v| v as usize);
+    if g.arch_u64("attention.value_length_swa")
+        .is_some_and(|v| v as usize != swa)
+    {
+        return Err("attention.value_length_swa differs from key_length_swa".into());
+    }
+    c.head_dim_swa = swa;
+    // llama.cpp: the sliding layers rotate as many values as the full ones
+    // when the file doesn't say
+    let rotated = g
+        .arch_u64("rope.dimension_count_swa")
+        .or_else(|| g.arch_u64("rope.dimension_count"))
+        .map_or(c.head_dim, |v| v as usize);
+    if c.swa_layers.contains(&true) && rotated != swa {
+        return Err(format!(
+            "rope.dimension_count_swa {rotated} differs from the sliding head size {swa}"
+        ));
+    }
+    if [c.head_dim, swa].iter().any(|d| *d == 0 || d % 2 != 0) {
+        return Err(format!("head sizes of {} and {swa}", c.head_dim));
+    }
+
+    let kv = key("attention.head_count_kv");
+    let heads: Vec<usize> = match g.get(&kv) {
+        Some(v) if v.as_array().is_some() => uint_array(g, &kv)?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|n| n as usize)
+            .collect(),
+        Some(v) => vec![
+            v.as_u64()
+                .ok_or_else(|| format!("{kv} isn't a non-negative integer"))?
+                as usize;
+            c.n_layer
+        ],
+        None => vec![c.n_head; c.n_layer],
+    };
+    if heads.len() != c.n_layer {
+        return Err(format!(
+            "{kv} has {} entries for {} layers",
+            heads.len(),
+            c.n_layer
+        ));
+    }
+    if let Some(n) = heads
+        .iter()
+        .find(|&&n| n == 0 || !c.n_head.is_multiple_of(n))
+    {
+        return Err(format!("{} heads and {n} key/value heads", c.n_head));
+    }
+    c.n_head_kv = heads[c.n_layer - 1];
+    c.n_head_kv_layers = heads;
     Ok(())
 }
 
@@ -499,6 +632,33 @@ impl Config {
         self.sliding_window.is_some() && self.swa_layers.get(il).copied().unwrap_or(false)
     }
 
+    /// The width of one attention head in layer `il`.
+    pub fn head_dim_of(&self, il: usize) -> usize {
+        if self.is_sliding(il) {
+            self.head_dim_swa
+        } else {
+            self.head_dim
+        }
+    }
+
+    /// How many KV heads layer `il` has.
+    pub fn n_head_kv_of(&self, il: usize) -> usize {
+        self.n_head_kv_layers
+            .get(il)
+            .copied()
+            .unwrap_or(self.n_head_kv)
+    }
+
+    /// The distinct `(KV heads, head width)` of the layers.
+    pub fn kv_shapes(&self) -> Vec<(usize, usize)> {
+        let mut shapes: Vec<_> = (0..self.n_layer)
+            .map(|il| (self.n_head_kv_of(il), self.head_dim_of(il)))
+            .collect();
+        shapes.sort_unstable();
+        shapes.dedup();
+        shapes
+    }
+
     /// llama.cpp's `set_swa_pattern` (without dense-first): pattern 0 makes
     /// every layer sliding, else every `n_pattern`-th one is a full one.
     pub fn swa_pattern_layers(n_layer: usize, n_pattern: usize) -> Vec<bool> {
@@ -516,11 +676,12 @@ impl Config {
             "qwen3moe" => Arch::Qwen3Moe,
             "llama" => Arch::Llama,
             "gemma3" => Arch::Gemma3,
+            "gemma4" => Arch::Gemma4,
             "qwen4exp" => Arch::Qwen4Exp,
             other => {
                 return Err(format!(
                     "architecture {other:?} isn't supported by the candle backend \
-                     (only qwen3, qwen3moe, qwen4exp, llama and gemma3)"
+                     (only qwen3, qwen3moe, qwen4exp, llama, gemma3 and gemma4)"
                 ));
             }
         };
@@ -607,6 +768,8 @@ impl Config {
             n_head,
             n_head_kv,
             head_dim,
+            head_dim_swa: head_dim,
+            n_head_kv_layers: Vec::new(),
             rms_eps,
             act: Activation::Silu,
             rope_interleaved: arch == Arch::Llama,
@@ -678,41 +841,16 @@ impl Config {
                 && w > 0
             {
                 c.sliding_window = Some(w as usize);
-                // llama.cpp: an array holds one flag per layer; otherwise a
-                // number (6 when absent) gives the pattern
-                let pat = key("attention.sliding_window_pattern");
-                c.swa_layers = match g.get(&pat) {
-                    Some(v) if v.as_array().is_some() => {
-                        let a = v.as_array().unwrap_or_default();
-                        if a.len() != n_layer {
-                            return Err(format!(
-                                "{pat} has {} entries for {n_layer} layers",
-                                a.len()
-                            ));
-                        }
-                        a.iter()
-                            .map(|e| match e {
-                                Value::Bool(b) => Ok(*b),
-                                e => e.as_u64().map(|n| n != 0).ok_or_else(|| {
-                                    format!("{pat} holds something other than flags")
-                                }),
-                            })
-                            .collect::<Result<Vec<_>, _>>()?
-                    }
-                    Some(v) => {
-                        let n = v
-                            .as_u64()
-                            .ok_or_else(|| format!("{pat} isn't a non-negative integer"))?;
-                        Config::swa_pattern_layers(n_layer, n as usize)
-                    }
-                    None => Config::swa_pattern_layers(n_layer, 6),
-                };
+                c.swa_layers = swa_layers(g, name, n_layer)?;
                 // the sliding layers' own base (10000 by default) and no scaling
                 c.rope_base_swa = float("rope.freq_base_swa")
                     .or_else(|| float("rope.local_freq_base"))
                     .map_or(10000.0, |v| v as f32);
                 c.rope_scale_swa = 1.0;
             }
+        }
+        if arch == Arch::Gemma4 {
+            gemma4_config(g, name, &mut c)?;
         }
         if aie_gguf::embeds(g) {
             check_embedding(g, name, &c)?;
@@ -984,6 +1122,61 @@ mod tests {
         let g = production_with(&[], vec![("ple.layers", ints(&[3]))]);
         let e = Config::from_gguf(&g).unwrap_err();
         assert!(e.contains("not a DeltaNet layer"), "{e}");
+    }
+
+    fn gemma4_like(extra: Vec<(&str, Value)>) -> Result<Config, String> {
+        let mut kv: Vec<(&str, Value)> = vec![
+            ("block_count", Value::U32(3)),
+            ("embedding_length", Value::U32(32)),
+            ("attention.head_count", Value::U32(4)),
+            ("attention.head_count_kv", ints(&[2, 2, 1])),
+            ("attention.key_length", Value::U32(16)),
+            ("attention.key_length_swa", Value::U32(8)),
+            ("attention.layer_norm_rms_epsilon", Value::F32(1e-6)),
+            ("attention.sliding_window", Value::U32(8)),
+            (
+                "attention.sliding_window_pattern",
+                flags(&[true, true, false]),
+            ),
+            ("rope.dimension_count", Value::U32(16)),
+            ("rope.dimension_count_swa", Value::U32(8)),
+            ("rope.freq_base", Value::F32(1e6)),
+        ];
+        kv.retain(|(k, _)| !extra.iter().any(|(e, _)| e == k));
+        kv.extend(extra);
+        let mut w = Writer::new().str("general.architecture", "gemma4");
+        for (k, v) in kv {
+            w = w.kv(format!("gemma4.{k}"), v);
+        }
+        let mut bytes = Vec::new();
+        w.write(&mut bytes).unwrap();
+        Config::from_gguf(&Gguf::from_reader(bytes.as_slice()).unwrap())
+    }
+
+    #[test]
+    fn gemma4_shapes_are_per_layer() {
+        let c = gemma4_like(Vec::new()).unwrap();
+        assert_eq!(c.arch, Arch::Gemma4);
+        assert_eq!((c.head_dim_of(0), c.head_dim_of(2)), (8, 16));
+        assert_eq!((c.n_head_kv_of(0), c.n_head_kv_of(2)), (2, 1));
+        assert_eq!((c.rope_base, c.rope_base_swa), (1e6, 1e4));
+        assert_eq!((c.attn_scale, c.sliding_window), (1.0, Some(8)));
+    }
+
+    #[test]
+    fn gemma4_variants_are_refused_with_a_reason() {
+        for (key, word) in [
+            ("embedding_length_per_layer_input", "per-layer embeddings"),
+            ("attention.shared_kv_layers", "share"),
+            ("expert_count", "mixture-of-experts"),
+        ] {
+            let e = gemma4_like(vec![(key, Value::U32(4))]).unwrap_err();
+            assert!(e.contains(word), "{e}");
+        }
+        // the converter writes 0 for a model without them
+        gemma4_like(vec![("attention.shared_kv_layers", Value::U32(0))]).unwrap();
+        let e = gemma4_like(vec![("attention.head_count_kv", ints(&[3, 2, 1]))]).unwrap_err();
+        assert!(e.contains("key/value heads"), "{e}");
     }
 
     #[test]

@@ -165,6 +165,8 @@ pub struct Sampler {
     rng: Rng,
     /// `None` when nothing is penalised: the logits are used as they are.
     penalties: Option<Penalties>,
+    /// Tokens that are never chosen (the file's `suppress_tokens`).
+    suppressed: Arc<Vec<Token>>,
     /// Temperature scales the logits before the filters see them.
     temperature_first: bool,
 }
@@ -177,8 +179,30 @@ impl Sampler {
             cfg: cfg.clone(),
             rng: Rng::new(cfg.seed),
             penalties: Penalties::new(cfg, prompt, exempt),
+            suppressed: Arc::default(),
             temperature_first: false,
         }
+    }
+
+    /// Never choose `tokens`.
+    pub fn suppressing(mut self, tokens: &Arc<Vec<Token>>) -> Sampler {
+        self.suppressed = tokens.clone();
+        self
+    }
+
+    /// The logits with the penalties taken and the suppressed tokens out of
+    /// reach; `None` when that changes nothing.
+    fn adjusted(&self, logits: &[f32]) -> Option<Vec<f32>> {
+        let mut out = self.penalties.as_ref().map(|p| p.apply(logits));
+        if !self.suppressed.is_empty() || !self.cfg.banned.is_empty() {
+            let out = out.get_or_insert_with(|| logits.to_vec());
+            for &t in self.suppressed.iter().chain(&self.cfg.banned) {
+                if let Some(l) = out.get_mut(t as usize) {
+                    *l = f32::NEG_INFINITY;
+                }
+            }
+        }
+        out
     }
 
     pub(crate) fn temperature_first(mut self, on: bool) -> Sampler {
@@ -188,8 +212,8 @@ impl Sampler {
 
     /// The next token, given the logits of the last position.
     pub fn sample(&mut self, logits: &[f32]) -> Token {
-        let penalised = self.penalties.as_ref().map(|p| p.apply(logits));
-        let t = self.pick(penalised.as_deref().unwrap_or(logits));
+        let adjusted = self.adjusted(logits);
+        let t = self.pick(adjusted.as_deref().unwrap_or(logits));
         self.record(t);
         t
     }
@@ -254,8 +278,8 @@ impl Sampler {
         };
         let t = if c.active() {
             // penalised first, then masked
-            let penalised = self.penalties.as_ref().map(|p| p.apply(logits));
-            let logits = penalised.as_deref().unwrap_or(logits);
+            let adjusted = self.adjusted(logits);
+            let logits = adjusted.as_deref().unwrap_or(logits);
             let Some(t) = self.sample_within(logits, c) else {
                 eprintln!(
                     "error: the output constraint allows no next token; \
@@ -300,7 +324,11 @@ impl Sampler {
         if need.is_none_or(|n| ids.len() < n) {
             ids = c.allowed();
         }
-        ids.retain(|&t| (t as usize) < logits.len());
+        ids.retain(|&t| {
+            (t as usize) < logits.len()
+                && !self.suppressed.contains(&t)
+                && !self.cfg.banned.contains(&t)
+        });
         // in id order, so ties fall as they do without a constraint
         ids.sort_unstable();
         if ids.is_empty() {
@@ -472,6 +500,39 @@ mod test_sampler {
 mod tests {
     use super::test_sampler::plain;
     use super::*;
+
+    #[test]
+    fn a_suppressed_token_is_never_chosen() {
+        let out = Arc::new(vec![1]);
+        for temperature in [0.0, 1.0] {
+            let cfg = Sampling {
+                temperature,
+                top_k: 0,
+                ..Sampling::greedy()
+            };
+            let mut s = Sampler::new(&cfg, &[], &Arc::default()).suppressing(&out);
+            for _ in 0..50 {
+                assert_ne!(s.sample(&[0.0, 5.0, 1.0]), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_banned_token_is_never_chosen_for_that_request() {
+        let suppressed = Arc::new(vec![1]);
+        for temperature in [0.0, 1.0] {
+            let cfg = Sampling {
+                temperature,
+                top_k: 0,
+                banned: vec![2],
+                ..Sampling::greedy()
+            };
+            let mut s = Sampler::new(&cfg, &[], &Arc::default()).suppressing(&suppressed);
+            for _ in 0..50 {
+                assert_eq!(s.sample(&[0.0, 5.0, 4.0]), 0);
+            }
+        }
+    }
 
     fn sampling(temperature: f32, top_k: i32, top_p: f32, min_p: f32, seed: u32) -> Sampling {
         Sampling {

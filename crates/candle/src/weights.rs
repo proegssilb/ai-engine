@@ -515,9 +515,24 @@ impl<'a> Loader<'a> {
 
     /// The query, key and value matrices of layer `il`: stacked into one when
     /// the three have the same type and place, and the switch allows it.
-    fn qkv(&mut self, il: usize, q_dim: usize, kv_dim: usize, n_embd: usize) -> Result<Qkv> {
+    /// `v_may_lack`: without an `attn_v` the values are the keys' projection.
+    fn qkv(
+        &mut self,
+        il: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        n_embd: usize,
+        v_may_lack: bool,
+    ) -> Result<Qkv> {
         let names = ["attn_q", "attn_k", "attn_v"].map(|s| format!("blk.{il}.{s}.weight"));
         let place = self.placement.of(&names[0]);
+        if v_may_lack && !self.has(&names[2]) {
+            return Ok(Qkv::Split {
+                wq: self.matmul(&names[0], q_dim, n_embd)?,
+                wk: self.matmul(&names[1], kv_dim, n_embd)?,
+                wv: None,
+            });
+        }
         let same_place = names.iter().all(|n| self.placement.of(n) == place);
         let same_type = names
             .iter()
@@ -526,7 +541,7 @@ impl<'a> Loader<'a> {
             return Ok(Qkv::Split {
                 wq: self.matmul(&names[0], q_dim, n_embd)?,
                 wk: self.matmul(&names[1], kv_dim, n_embd)?,
-                wv: self.matmul(&names[2], kv_dim, n_embd)?,
+                wv: Some(self.matmul(&names[2], kv_dim, n_embd)?),
             });
         }
         // rows of a quantized matrix are whole blocks, so stacking the
@@ -671,8 +686,8 @@ impl<'a> Loader<'a> {
 pub(crate) fn declared_state(c: &Config, il: usize) -> Vec<StateNeed> {
     let Some(q) = c.qwen4.as_ref() else {
         return vec![StateNeed::Kv {
-            n_kv_head: c.n_head_kv,
-            head_dim: c.head_dim,
+            n_kv_head: c.n_head_kv_of(il),
+            head_dim: c.head_dim_of(il),
             aux_width: 0,
         }];
     };
@@ -802,8 +817,13 @@ struct LayerEnv<'a> {
 struct LayerPlan {
     /// Per-head norms on the queries and keys.
     qk_norms: bool,
-    /// Gemma 3 normalizes each sublayer's output again before adding it back.
+    /// Gemma normalizes each sublayer's output again before adding it back.
     post_norms: bool,
+    /// Gemma 4 normalizes the values too, without weights.
+    value_norm: bool,
+    /// Gemma 4: `attn_v` may be absent, and a `layer_output_scale` the file
+    /// has multiplies the hidden state after the layer.
+    gemma4: bool,
     /// Gemma 3 scales the queries, the others the scores.
     scale_queries: bool,
     /// The feed-forward block is routed experts, run where the placement
@@ -814,8 +834,13 @@ struct LayerPlan {
 impl LayerPlan {
     fn of(c: &Config) -> LayerPlan {
         LayerPlan {
-            qk_norms: matches!(c.arch, Arch::Qwen3 | Arch::Qwen3Moe | Arch::Gemma3),
-            post_norms: c.arch == Arch::Gemma3,
+            qk_norms: matches!(
+                c.arch,
+                Arch::Qwen3 | Arch::Qwen3Moe | Arch::Gemma3 | Arch::Gemma4
+            ),
+            post_norms: matches!(c.arch, Arch::Gemma3 | Arch::Gemma4),
+            value_norm: c.arch == Arch::Gemma4,
+            gemma4: c.arch == Arch::Gemma4,
             scale_queries: c.arch == Arch::Gemma3,
             moe_ffn: c.arch == Arch::Qwen3Moe,
         }
@@ -831,8 +856,9 @@ fn load_layer(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Layer> {
     }
     let plan = LayerPlan::of(c);
     let name = |s: &str| format!("blk.{il}.{s}");
-    let q_dim = c.n_head * c.head_dim;
-    let kv_dim = c.n_head_kv * c.head_dim;
+    let (n_kv, head_dim) = (c.n_head_kv_of(il), c.head_dim_of(il));
+    let q_dim = c.n_head * head_dim;
+    let kv_dim = n_kv * head_dim;
     let norm = |l: &mut Loader, what: &str| -> Result<RmsNorm> {
         Ok(RmsNorm {
             weight: l.f32(&name(what), &[c.n_embd])?,
@@ -840,21 +866,22 @@ fn load_layer(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Layer> {
     };
 
     let attention = Attention {
-        qkv: l.qkv(il, q_dim, kv_dim, c.n_embd)?,
+        qkv: l.qkv(il, q_dim, kv_dim, c.n_embd, plan.gemma4)?,
         wo: l.matmul(&name("attn_output.weight"), c.n_embd, q_dim)?,
         q_norm: if plan.qk_norms {
-            Some(l.f32(&name("attn_q_norm.weight"), &[c.head_dim])?)
+            Some(l.f32(&name("attn_q_norm.weight"), &[head_dim])?)
         } else {
             None
         },
         k_norm: if plan.qk_norms {
-            Some(l.f32(&name("attn_k_norm.weight"), &[c.head_dim])?)
+            Some(l.f32(&name("attn_k_norm.weight"), &[head_dim])?)
         } else {
             None
         },
+        value_norm: plan.value_norm,
         n_head: c.n_head,
-        n_kv_head: c.n_head_kv,
-        head_dim: c.head_dim,
+        n_kv_head: n_kv,
+        head_dim,
         rms_eps: c.rms_eps,
         window: if c.is_sliding(il) {
             c.sliding_window
@@ -917,7 +944,16 @@ fn load_layer(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Layer> {
             place: home,
         });
     }
-    Ok(Layer { sublayers })
+    let scale = name("layer_output_scale.weight");
+    let out_scale = if plan.gemma4 && l.has(&scale) {
+        Some(l.f32(&scale, &[1])?)
+    } else {
+        None
+    };
+    Ok(Layer {
+        sublayers,
+        out_scale,
+    })
 }
 
 /// Layer `il` of a `qwen4exp` model: an optional PLE step, the token mixer
@@ -1061,7 +1097,10 @@ fn load_qwen4_layer(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Layer> 
         // there and back (`routed_place`).
         place: home,
     });
-    Ok(Layer { sublayers })
+    Ok(Layer {
+        sublayers,
+        out_scale: None,
+    })
 }
 
 /// The tensors the qwen4exp loader reads that the generic guard would
@@ -1460,7 +1499,11 @@ impl Weights {
             }
             output
         };
-        let rope_freqs = if c.arch == Arch::Llama && l.has("rope_freqs.weight") {
+        // Gemma 4's file has the one for its full layers' proportional RoPE,
+        // and can't do without it
+        let needs_freqs = c.arch == Arch::Gemma4 && (0..c.n_layer).any(|il| !c.is_sliding(il));
+        let has_freqs = c.arch == Arch::Llama && l.has("rope_freqs.weight");
+        let rope_freqs = if needs_freqs || has_freqs {
             Some(l.host_f32("rope_freqs.weight", &[c.head_dim / 2])?)
         } else {
             None
@@ -1498,7 +1541,7 @@ impl Weights {
         for il in 0..c.n_layer {
             layers.push(load_layer(&mut l, &env, il)?);
         }
-        // the KV pool is one shape for every layer: refuse blocks that need another
+        // the KV pool's shape of each layer: refuse blocks that need another
         for (il, layer) in layers.iter().enumerate() {
             for sub in &layer.sublayers {
                 if let StateNeed::Kv {
@@ -1506,14 +1549,14 @@ impl Weights {
                     head_dim,
                     ..
                 } = sub.block.state()
-                    && (n_kv_head, head_dim) != (c.n_head_kv, c.head_dim)
+                    && (n_kv_head, head_dim) != (c.n_head_kv_of(il), c.head_dim_of(il))
                 {
                     bail!(
                         "layer {il}: the {} block needs a cache of {n_kv_head} heads of \
                          {head_dim}, the pool has {} of {}",
                         sub.block.kind(),
-                        c.n_head_kv,
-                        c.head_dim
+                        c.n_head_kv_of(il),
+                        c.head_dim_of(il)
                     );
                 }
             }
@@ -1699,24 +1742,22 @@ impl Weights {
         let _gate = GATE.read().unwrap_or_else(|e| e.into_inner());
         let devices: Vec<&Device> = self.homes.iter().map(|p| self.device(*p)).collect();
         // only the layers with a block that declares a KV need get storage
-        let kv_devices: Vec<Option<&Device>> = self
+        let kv_layers: Vec<Option<(&Device, usize, usize)>> = self
             .layers
             .iter()
             .zip(&devices)
             .map(|(layer, d)| {
-                layer_needs(layer)
-                    .iter()
-                    .any(|n| matches!(n, StateNeed::Kv { .. }))
-                    .then_some(*d)
+                layer_needs(layer).iter().find_map(|n| match *n {
+                    StateNeed::Kv {
+                        n_kv_head,
+                        head_dim,
+                        ..
+                    } => Some((*d, n_kv_head, head_dim)),
+                    _ => None,
+                })
             })
             .collect();
-        let pool = BlockPool::with_kv_layers(
-            n_blocks,
-            BLOCK_SIZE,
-            self.cfg.n_head_kv,
-            self.cfg.head_dim,
-            &kv_devices,
-        )?;
+        let pool = BlockPool::with_layer_shapes(n_blocks, BLOCK_SIZE, &kv_layers)?;
         let layout = StateLayout {
             buffers: self.layers.iter().map(state_buffers).collect(),
             devices: devices.iter().map(|d| (*d).clone()).collect(),
@@ -1796,12 +1837,13 @@ impl Weights {
         )?;
         let swa = c.sliding_window.is_some();
         let rope_swa = if swa {
+            // (`rope_freqs` is for the full layers only)
             Some(ops::rope_tables_at(
                 &positions,
-                c.head_dim,
+                c.head_dim_swa,
                 c.rope_base_swa,
                 c.rope_scale_swa,
-                freqs,
+                None,
                 device,
             )?)
         } else {
@@ -1813,12 +1855,14 @@ impl Weights {
         let decoding: Vec<usize> = (0..spans.len()).filter(|&i| spans[i].n == 1).collect();
         // (every shape `decode_attention` takes, head size 256 included: else a
         // batch would use the kernel where the sequence alone does not)
-        let min_batch =
-            if aie_kernels::decode_attention_takes(device, c.n_head, c.n_head_kv, c.head_dim) {
-                1
-            } else {
-                2
-            };
+        let takes = |(n_kv, head_dim)| {
+            aie_kernels::decode_attention_takes(device, c.n_head, n_kv, head_dim)
+        };
+        let min_batch = if c.kv_shapes().into_iter().any(takes) {
+            1
+        } else {
+            2
+        };
         // (QSA attends on its own path: these tables are not what it reads)
         if min_batch != 1
             && c.arch != Arch::Qwen4Exp
@@ -1897,7 +1941,14 @@ impl Weights {
             let kvs: Vec<&SeqKv> = g.iter().map(|&i| &*work[i].kv).collect();
             let lens: Vec<usize> = g.iter().map(|&i| spans[i].start + 1).collect();
             let max_len = lens.iter().copied().max().unwrap_or(0);
-            let write = pool.row_index(&kvs, c.n_head_kv, c.head_dim, device)?;
+            let write = c
+                .kv_shapes()
+                .into_iter()
+                .map(|(n_kv, head_dim)| {
+                    let rows = pool.row_index(&kvs, n_kv, head_dim, device)?;
+                    Ok(((n_kv, head_dim), rows))
+                })
+                .collect::<Result<_>>()?;
             let with_len: Vec<(&SeqKv, usize)> =
                 kvs.iter().copied().zip(lens.iter().copied()).collect();
             let gather = pool.gather_index(&with_len, max_len, device)?;
@@ -2200,6 +2251,7 @@ impl Weights {
             }
         }
         h = self.residual.start(h)?;
+        crate::testhooks::capture(&h, row, None)?;
         // where `h` is now
         let mut at = self.embd_place;
 
@@ -2231,6 +2283,10 @@ impl Weights {
             for sub in &layer.sublayers {
                 h = self.residual.apply(h, sub, &mut cx)?;
             }
+            if let Some(s) = &layer.out_scale {
+                h = h.broadcast_mul(s)?;
+            }
+            crate::testhooks::capture(&h, row, Some(il))?;
         }
 
         // the lengths, and the recurrent state, are now at the end of the

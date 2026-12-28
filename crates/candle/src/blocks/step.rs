@@ -87,8 +87,9 @@ pub(crate) struct DecodeGroup {
     /// The batch rows of these spans; `None` when they are all the rows, in
     /// order.
     pub(crate) rows: Option<Tensor>,
-    /// Pool rows to write (see `BlockPool::row_index`).
-    pub(crate) write: Tensor,
+    /// Pool rows to write (see `BlockPool::row_index`), one index for each
+    /// of `Config::kv_shapes`, keyed by it.
+    pub(crate) write: Vec<((usize, usize), Tensor)>,
     /// Pool rows to read, padded (see `BlockPool::gather_index`).
     pub(crate) gather: Tensor,
     /// Each sequence's length, the new position included (U32), and the

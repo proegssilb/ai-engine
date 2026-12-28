@@ -312,7 +312,7 @@ impl Plan {
                         Qkv::Split { wq, wk, wv } => {
                             quant(wq, q_dim, c.n_embd)
                                 && quant(wk, kv_dim, c.n_embd)
-                                && quant(wv, kv_dim, c.n_embd)
+                                && wv.as_ref().is_some_and(|wv| quant(wv, kv_dim, c.n_embd))
                         }
                     };
                     if !qkv_ok || !quant(&attn.wo, c.n_embd, q_dim) {
@@ -1075,7 +1075,7 @@ fn qkv_part(
         (Qkv::Fused { w, .. }, 0) => (w, 0, q_dim + 2 * kv_dim),
         (Qkv::Split { wq, .. }, 0) => (wq, 0, q_dim),
         (Qkv::Split { wk, .. }, 1) => (wk, q_dim, kv_dim),
-        (Qkv::Split { wv, .. }, 2) => (wv, q_dim + kv_dim, kv_dim),
+        (Qkv::Split { wv: Some(wv), .. }, 2) => (wv, q_dim + kv_dim, kv_dim),
         _ => bail!("owned decode: there is no q/k/v matrix {part}"),
     };
     let QMatMul::QTensor(q) = m else {

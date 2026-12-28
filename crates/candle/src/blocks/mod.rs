@@ -107,6 +107,9 @@ pub(crate) struct Sublayer {
 /// One layer: its sublayers, run in order.
 pub(crate) struct Layer {
     pub(crate) sublayers: Vec<Sublayer>,
+    /// One value the hidden state is multiplied by after the sublayers
+    /// (Gemma 4), on the layer's home.
+    pub(crate) out_scale: Option<Tensor>,
 }
 
 impl Layer {

@@ -4,7 +4,7 @@
 //! model, so runs that differ in them show how far llama.cpp is from itself.
 #![allow(unsafe_code)]
 
-use super::argmax;
+use super::common::argmax;
 use aie_backend::Token;
 use aie_llama::sys;
 use std::ffi::CString;
@@ -18,6 +18,9 @@ pub struct Settings {
     pub n_batch: u32,
     /// `false` turns flash attention off; `true` leaves it to llama.cpp.
     pub flash_attn: bool,
+    /// Keys and values are cached in f32, not f16. (Flash attention casts
+    /// them to f16 all the same, so this shows only with it off.)
+    pub f32_cache: bool,
 }
 
 impl Default for Settings {
@@ -25,6 +28,7 @@ impl Default for Settings {
         Settings {
             n_batch: 512,
             flash_attn: true,
+            f32_cache: false,
         }
     }
 }
@@ -80,19 +84,52 @@ impl Llama {
         forced: Option<&[Token]>,
         n: usize,
     ) -> (Vec<Token>, Vec<Vec<f32>>) {
+        self.run_watched(settings, prompt, forced, n, None)
+    }
+
+    /// The last prompt token's row of the scaled embedding and of each
+    /// layer's output (`l_out`), by llama.cpp's eval callback. The prompt
+    /// is decoded in one batch, whatever `settings` say.
+    #[allow(dead_code)] // not every test binary looks at layers
+    pub fn layers(&self, settings: Settings, prompt: &[Token]) -> Vec<Vec<f32>> {
+        let mut rows = Vec::new();
+        let settings = Settings {
+            n_batch: settings.n_batch.max(prompt.len() as u32),
+            ..settings
+        };
+        self.run_watched(settings, prompt, Some(&[]), 0, Some(&mut rows));
+        rows
+    }
+
+    fn run_watched(
+        &self,
+        settings: Settings,
+        prompt: &[Token],
+        forced: Option<&[Token]>,
+        n: usize,
+        watch: Option<&mut Vec<Vec<f32>>>,
+    ) -> (Vec<Token>, Vec<Vec<f32>>) {
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get() as i32);
         // SAFETY: the model is live (`&self`); the parameters are by value.
         let ctx = unsafe {
             let mut cp = sys::llama_context_default_params();
-            cp.n_ctx = 1024;
+            cp.n_ctx = 1024.max(prompt.len() as u32 + 256);
             cp.n_batch = settings.n_batch;
             cp.n_ubatch = settings.n_batch;
             cp.n_threads = threads;
             cp.n_threads_batch = threads;
             cp.offload_kqv = false;
             cp.op_offload = false;
+            if settings.f32_cache {
+                cp.type_k = sys::ggml_type_GGML_TYPE_F32;
+                cp.type_v = sys::ggml_type_GGML_TYPE_F32;
+            }
             if !settings.flash_attn {
                 cp.flash_attn_type = sys::llama_flash_attn_type_LLAMA_FLASH_ATTN_TYPE_DISABLED;
+            }
+            if let Some(rows) = watch {
+                cp.cb_eval = Some(keep_last_row);
+                cp.cb_eval_user_data = std::ptr::from_mut(rows).cast();
             }
             sys::llama_init_from_model(self.0.as_ptr(), cp)
         };
@@ -148,4 +185,48 @@ impl Llama {
         }
         (tokens, logits)
     }
+}
+
+/// How far `ours` is from `theirs`: the largest difference, and the RMS of
+/// the differences, each relative to the same figure of `theirs`.
+#[allow(dead_code)] // not every test binary looks at layers
+pub fn relative(ours: &[f32], theirs: &[f32]) -> (f32, f32) {
+    assert_eq!(ours.len(), theirs.len());
+    let pairs = || ours.iter().zip(theirs).map(|(a, b)| (a - b, *b));
+    let (max, top) = pairs().fold((0f32, 0f32), |(m, t), (d, b)| {
+        (m.max(d.abs()), t.max(b.abs()))
+    });
+    let (diff, all) = pairs().fold((0f64, 0f64), |(d2, b2), (d, b)| {
+        (d2 + f64::from(d * d), b2 + f64::from(b * b))
+    });
+    (max / top, (diff / all).sqrt() as f32)
+}
+
+/// ggml's eval callback: keeps the last column of the tensors `layers` wants.
+///
+/// # Safety
+///
+/// `t` is a live tensor of the graph, `rows` the `Vec` that `run_watched`
+/// borrows for as long as its context lives.
+unsafe extern "C-unwind" fn keep_last_row(
+    t: *mut sys::ggml_tensor,
+    ask: bool,
+    rows: *mut std::ffi::c_void,
+) -> bool {
+    // SAFETY: as for this function; a tensor's name is NUL-terminated.
+    let name = unsafe { std::ffi::CStr::from_ptr((*t).name.as_ptr()) }.to_bytes();
+    let wanted = name == b"inp_scaled" || name.starts_with(b"l_out-");
+    if ask || !wanted {
+        return !ask || wanted;
+    }
+    // SAFETY: the tensor has been computed; its f32 rows are contiguous, and
+    // the read is of its last one.
+    unsafe {
+        assert!((*t).type_ == sys::ggml_type_GGML_TYPE_F32);
+        let mut row = vec![0f32; (*t).ne[0] as usize];
+        let at = ((*t).ne[1] as usize - 1) * (*t).nb[1];
+        sys::ggml_backend_tensor_get(t, row.as_mut_ptr().cast(), at, row.len() * 4);
+        (*rows.cast::<Vec<Vec<f32>>>()).push(row);
+    }
+    true
 }

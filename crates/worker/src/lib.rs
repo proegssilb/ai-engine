@@ -707,7 +707,14 @@ impl RequestStream {
         };
         let model = &llm.model;
         let mut piece = model.piece(t, false);
-        if self.chat.is_some() && piece.is_empty() {
+        // Gemma 4's marks are told by their token, not by their text
+        let marker = self
+            .chat
+            .as_ref()
+            .and_then(|c| c.parser.marker(&model.piece(t, true)));
+        if let Some(m) = marker {
+            piece = m.into();
+        } else if self.chat.is_some() && piece.is_empty() {
             let special = model.piece(t, true);
             if chat::TAGS
                 .iter()
@@ -1175,6 +1182,16 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
 }
 
 impl Llm {
+    /// The token whose text is `name`, if the model has it.
+    fn token_of(&self, name: &str) -> Result<Vec<aie_backend::Token>, Status> {
+        let mut tokens = self
+            .model
+            .tokenize(name, true)
+            .map_err(|e| Status::internal(format!("tokenize {name}: {e}")))?;
+        tokens.retain(|&t| self.model.piece(t, true) == name.as_bytes());
+        Ok(tokens)
+    }
+
     /// A prompt's tokens. `breaks` are a rendered chat's
     /// ([`chat::Rendered::breaks`]): with none, the whole text is read with
     /// its special tokens, which a raw prompt's sender writes on purpose.
@@ -1246,6 +1263,7 @@ fn sampling(s: Option<pb::Sampling>) -> Sampling {
                 s.repetition_penalty
             },
             repetition_scope: penalty_scope(s.repetition_scope, PenaltyScope::All),
+            banned: Vec::new(),
         },
     }
 }
@@ -1493,6 +1511,7 @@ impl Worker for Service {
             start: aie_constrain::Start::Answer { may_think: false },
             tools: false,
             think_tags: None,
+            channels: false,
         };
         // the grammar of the tool calls, where one holds them
         let mut calls = Grammar::Free;
@@ -1573,6 +1592,11 @@ impl Worker for Service {
         let requested = req.sampling.as_ref().is_some_and(|s| s.penalties_requested);
         let mut sampling = sampling(req.sampling);
         llm.penalties(&mut sampling, requested)?;
+        // Gemma 4 with thinking off: the prompt ends with a closed thought,
+        // and the model must not open another
+        if shape.channels && shape.start == (aie_constrain::Start::Answer { may_think: false }) {
+            sampling.banned = llm.token_of(chat::GEMMA4_CHANNEL)?;
+        }
         // a raw prompt's reply isn't read for reasoning, so has no cap
         let budget = match req.thinking_budget {
             Some(n)
@@ -1583,6 +1607,11 @@ impl Worker for Service {
             _ => None,
         };
         let start = shape.start;
+        if req.json_schema.is_some()
+            && let Some(why) = shape.refuses_schema()
+        {
+            return Err(Status::invalid_argument(why));
+        }
         // a forced call leaves no answer for a JSON schema to hold
         let constraint = match (calls, &req.json_schema) {
             (Grammar::Forced(calls), _) => Some(constraint(llm, Holds::Calls(calls), shape).await?),
@@ -1723,11 +1752,31 @@ struct Shape {
     tools: bool,
     /// The template writes reasoning as `<think>...</think>`.
     think_tags: Option<chat::ThinkTags>,
+    /// The output is in Gemma 4's channels, which the constraints don't
+    /// know.
+    channels: bool,
 }
 
 impl Shape {
+    /// Why a JSON schema can't hold this answer, if it can't: it would hold
+    /// Gemma 4's output from the first token, taking away the thought channel
+    /// or any tool call.
+    fn refuses_schema(&self) -> Option<&'static str> {
+        if !self.channels {
+            None
+        } else if self.start == (aie_constrain::Start::Answer { may_think: true }) {
+            Some("structured output with thinking on is not supported for this model")
+        } else if self.tools {
+            Some("structured output with tools is not supported for this model")
+        } else {
+            None
+        }
+    }
+
     fn of_chat(r: &chat::Rendered) -> Shape {
-        let start = if r.thinking_open {
+        let start = if let Some(may_think) = r.channels {
+            aie_constrain::Start::Answer { may_think }
+        } else if r.thinking_open {
             aie_constrain::Start::Reasoning
         } else {
             // a template that closed an empty think block turned thinking off
@@ -1739,6 +1788,7 @@ impl Shape {
             start,
             tools: r.tools,
             think_tags: r.think_tags,
+            channels: r.channels.is_some(),
         }
     }
 }
@@ -2241,6 +2291,27 @@ fn reuses_cache(owner: Option<u64>, key: Option<u64>) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_schema_is_refused_where_it_would_silence_gemma4() {
+        let refusal = |channels, tools| {
+            let r = chat::Rendered {
+                prompt: String::new(),
+                breaks: Vec::new(),
+                thinking_open: false,
+                think_tags: None,
+                tools,
+                tool_specs: Vec::new(),
+                call_syntax: None,
+                channels,
+            };
+            super::Shape::of_chat(&r).refuses_schema()
+        };
+        assert!(refusal(Some(true), false).unwrap().contains("thinking"));
+        assert!(refusal(Some(false), true).unwrap().contains("tools"));
+        assert_eq!(refusal(Some(false), false), None);
+        assert_eq!(refusal(None, true), None);
+    }
+
+    #[test]
     fn host_buffer_weights_are_those_in_process_memory() {
         use aie_llama::verify::{Report, Where};
         let found = [
@@ -2594,6 +2665,7 @@ mod tests {
             tools: false,
             tool_specs: Vec::new(),
             call_syntax: Some(aie_constrain::CallSyntax::Json),
+            channels: None,
         };
         for choice in [
             r#""required""#,
@@ -2622,6 +2694,7 @@ mod tests {
             tools: true,
             tool_specs: vec![tool("f", text.clone()), tool("g", text)],
             call_syntax: Some(CallSyntax::Xml),
+            channels: None,
         };
         let strict = |r: &chat::Rendered, req: &str| {
             matches!(call_grammar(&json(req), r).unwrap().0, Grammar::Strict(_))
@@ -2664,6 +2737,7 @@ mod tests {
                 tools: true,
                 tool_specs: Vec::new(),
                 call_syntax: Some(aie_constrain::CallSyntax::Json),
+                channels: None,
             };
             let mut c = ChatStream {
                 parser: chat::Parser::new(&r),

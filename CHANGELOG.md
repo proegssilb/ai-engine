@@ -10,6 +10,11 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
+- Gemma 4's dense models (12B, 31B), text only, on the candle engine, with
+  thinking and tool calls. 12B was run on a V100: 47 tokens/s after a short
+  prompt, 22 after 4,000 tokens, 12.5 GB with a 4,096-token context and 18 GB
+  with 8,192. 31B has not been tried. With thinking on, or with tools, a JSON
+  schema is refused.
 - Text to speech with Orpheus 3B: a GGUF of it plus the SNAC 24 kHz codec,
   installed with `ai-engine pull MODEL --codec REPO` (`codec` in `/api/pull`)
   or `ai-engine add FILE.gguf --codec DIR`. It has 8 English voices and

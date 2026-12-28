@@ -301,7 +301,7 @@ fn another_architecture_is_refused_with_the_reason() {
         err.0.contains("\"mamba\"")
             && err
                 .0
-                .contains("qwen3, qwen3moe, qwen4exp, llama and gemma3"),
+                .contains("qwen3, qwen3moe, qwen4exp, llama, gemma3 and gemma4"),
         "{err}"
     );
 }

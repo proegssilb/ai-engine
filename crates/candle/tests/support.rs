@@ -347,3 +347,38 @@ fn expert_types_depend_on_where_the_experts_run() {
     let why = gpu_support(&shards, |_| true).unwrap_err();
     assert!(why.contains("F32") && why.contains("on a GPU"), "{why}");
 }
+
+#[test]
+fn gemma4_is_supported_and_its_other_variants_say_why_not() {
+    let _serial = serial();
+    let source = goldens::dir().join("tiny-gemma4.gguf");
+    passes("gemma4", &source);
+    let check = |what: &str, change: Change, words: &[&str]| {
+        fails(what, &rewritten(&source, "gemma4", &change).0, words);
+    };
+    for (key, word) in [
+        (
+            "gemma4.embedding_length_per_layer_input",
+            "per-layer embeddings",
+        ),
+        ("gemma4.attention.shared_kv_layers", "share keys"),
+        ("gemma4.expert_count", "mixture-of-experts"),
+    ] {
+        check(
+            key,
+            Change {
+                kv: &[(key, Value::U32(2))],
+                ..Default::default()
+            },
+            &[word],
+        );
+    }
+    check(
+        "no rope_freqs",
+        Change {
+            drop: Some("rope_freqs.weight"),
+            ..Default::default()
+        },
+        &["rope_freqs.weight"],
+    );
+}

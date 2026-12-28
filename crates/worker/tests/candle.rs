@@ -1314,3 +1314,79 @@ async fn only_embedding_models_on_candle_embed() {
     let d = aie_worker::dry_run(&cfg).unwrap();
     assert_eq!(d.measured[0].context, 1024 * 2 * 2 * 16 * 2 * 4);
 }
+
+/// The golden Gemma 4 with a chat template of its kind, and every token
+/// suppressed but the channel's opening mark and "e": each token of a reply is
+/// one of those two.
+fn channel_or_e() -> Remove {
+    use aie_gguf::{Gguf, Value, write::Writer};
+    const TEMPLATE: &str = "{% for m in messages %}<|turn>user\n{{ m.content }}<turn|>\n\
+        {% endfor %}<|turn>model\n{% if not enable_thinking | default(false) %}\
+        <|channel>thought\n<channel|>{% endif %}{# <|tool_call>call: #}";
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/goldens/tiny-gemma4.gguf");
+    let file = Gguf::open(&path).expect("the golden model");
+    let bytes = std::fs::read(&path).unwrap();
+    let words = file.get("tokenizer.ggml.tokens").unwrap();
+    let words = words.as_array().unwrap();
+    let kept = |t: &str| t == "<|channel>" || t == "e";
+    let suppressed: Vec<Value> = (0..words.len())
+        .filter(|&i| !words[i].as_str().is_some_and(kept))
+        .map(|i| Value::I32(i as i32))
+        .collect();
+    assert_eq!(suppressed.len() + 2, words.len());
+    let mut w = Writer::new().str("tokenizer.chat_template", TEMPLATE);
+    for (key, value) in &file.metadata {
+        let value = match key.as_str() {
+            "tokenizer.chat_template" => continue,
+            // element type 5: i32
+            "tokenizer.ggml.suppress_tokens" => Value::Array(5, suppressed.clone()),
+            _ => value.clone(),
+        };
+        w = w.kv(key.clone(), value);
+    }
+    for t in &file.tensors {
+        let at = file.file_offset(t) as usize;
+        let data = bytes[at..at + t.size as usize].to_vec();
+        w = w.tensor_data(t.name.clone(), t.ty, &t.dims, data);
+    }
+    let out = std::env::temp_dir().join(format!("aie-gemma4-ban-{}.gguf", std::process::id()));
+    w.write_file(&out).unwrap();
+    Remove(out)
+}
+
+/// With thinking off Gemma 4 can't open a channel: the ban reaches the
+/// sampler, queued and batched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gemma4_opens_no_channel_with_thinking_off() {
+    let _serial = serial();
+    let model = channel_or_e();
+    for (name, cfg) in [
+        ("ban-queue", config(model.0.clone(), candle_intent(512))),
+        ("ban-batch", batched(model.0.clone(), 512, 2)),
+    ] {
+        let (mut client, _socket) = start(cfg, name).await;
+        let ask = |thinking: bool| {
+            let body = serde_json::json!({
+                "messages": [{ "role": "user", "content": "hi" }],
+                "enable_thinking": thinking,
+            });
+            let mut r = request(Input::ChatJson(body.to_string()), 64, vec![], None);
+            r.sampling = Some(Sampling {
+                temperature: 1.0,
+                top_k: 0,
+                top_p: 1.0,
+                seed: 7,
+                ..Default::default()
+            });
+            r
+        };
+        let (off, done) = collect(&mut client, ask(false)).await;
+        assert_eq!(done.completion_tokens, 64, "{name}");
+        assert_eq!(off, "e".repeat(64), "{name}");
+        // the same draws without the ban take the mark now and then
+        let (on, done) = collect(&mut client, ask(true)).await;
+        assert_eq!(done.completion_tokens, 64, "{name}");
+        assert!(on.len() < 64, "{name}: {on:?}");
+    }
+}
