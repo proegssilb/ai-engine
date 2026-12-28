@@ -23,7 +23,7 @@ struct Cli {
     )]
     host: String,
     /// The daemon's management address, when it has one: `pull`, `add`,
-    /// `verify`, `rm` and `place` go there instead of --host. For `serve`, where to
+    /// `verify`, `rm`, `place` and `preset` go there instead of --host. For `serve`, where to
     /// put the web UI and model management (see README).
     #[arg(long, global = true, env = "AIE_MANAGEMENT_HOST")]
     management_host: Option<String>,
@@ -112,6 +112,11 @@ enum Cmd {
         #[arg(long)]
         reload: bool,
     },
+    /// Named sets of models to switch between.
+    Preset {
+        #[command(subcommand)]
+        cmd: PresetCmd,
+    },
     /// Internal: print the devices llama.cpp sees, as JSON (used by the daemon).
     #[command(hide = true)]
     Probe,
@@ -131,11 +136,38 @@ enum Cmd {
     },
 }
 
+#[derive(Subcommand)]
+enum PresetCmd {
+    /// List the presets; `*` marks the active one.
+    #[command(alias = "ls")]
+    List,
+    /// Save a preset, replacing one of the same name: the loaded models as
+    /// they are placed now, or those in --file.
+    Save {
+        name: String,
+        /// A JSON file with {"models": [...]} and optionally "on_request".
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Also switch to it when a request asks for a model it has.
+        #[arg(long)]
+        on_request: bool,
+    },
+    /// Switch to a preset: hold exactly its models.
+    Use { name: String },
+    /// Deactivate the active preset; its models stay loaded.
+    Off,
+    /// Delete a preset (not the active one).
+    Rm { name: String },
+}
+
 fn main() {
-    // Exit quietly when a pipe closes (`ai-engine list | head`) instead of
-    // panicking on the failed write, as command-line tools do.
-    let _ = aie_sys::sigpipe_default();
     let cli = Cli::parse();
+    // Exit quietly when a pipe closes (`ai-engine list | head`) instead of
+    // panicking on the failed write, as command-line tools do. Not the server
+    // or its workers: a connection that closes during a write would end them.
+    if !matches!(cli.cmd, Cmd::Serve | Cmd::Worker { .. }) {
+        let _ = aie_sys::sigpipe_default();
+    }
     // Threads the runtime starts later (the blocking pool runs the model) get
     // the worker's socket pinning; before a worker applies one this does nothing.
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -225,6 +257,7 @@ fn main() {
                 Ok(())
             }
             Cmd::Ps => ps(&cli.host).await,
+            Cmd::Preset { cmd } => preset(&mgmt, cmd).await,
             Cmd::Run { model, prompt } => run(&cli.host, &model, prompt).await,
             Cmd::Place {
                 model,
@@ -804,6 +837,127 @@ fn engine_name(backend: &str) -> &str {
     }
 }
 
+async fn preset(host: &str, cmd: PresetCmd) -> Result<(), String> {
+    use reqwest::Method;
+    const PATH: &str = "/api/aie/presets";
+    match cmd {
+        PresetCmd::List => {
+            let v = call(host, Method::GET, PATH, None).await?;
+            print!("{}", presets_text(&v));
+        }
+        PresetCmd::Save {
+            name,
+            file,
+            on_request,
+        } => {
+            let mut body = match &file {
+                Some(p) => preset_file(p)?,
+                None => json!({ "from_loaded": true }),
+            };
+            body["name"] = json!(name);
+            if on_request {
+                body["on_request"] = json!(true);
+            }
+            let v = call(host, Method::PUT, PATH, Some(body)).await?;
+            let models = v["models"].as_array().map_or(0, Vec::len);
+            let s = if models == 1 { "" } else { "s" };
+            println!("saved preset {name} ({models} model{s})");
+        }
+        PresetCmd::Use { name } => {
+            let body = json!({ "name": name });
+            let v = call(host, Method::POST, "/api/aie/presets/activate", Some(body)).await?;
+            print!("{}", switch_text(&v));
+            all_loaded(&name, &v)?;
+        }
+        PresetCmd::Off => {
+            let body = json!({ "name": null });
+            call(host, Method::POST, "/api/aie/presets/activate", Some(body)).await?;
+            println!("no preset is active; loaded models stay loaded");
+        }
+        PresetCmd::Rm { name } => {
+            call(host, Method::DELETE, PATH, Some(json!({ "name": name }))).await?;
+            println!("deleted preset {name}");
+        }
+    }
+    Ok(())
+}
+
+/// The body to save from a preset file.
+fn preset_file(path: &std::path::Path) -> Result<Value, String> {
+    let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let text = std::fs::read_to_string(path).map_err(|e| at(&e))?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| at(&e))?;
+    let known = |k: &String| k == "models" || k == "on_request";
+    match v.as_object() {
+        Some(o) if o.contains_key("models") && o.keys().all(known) => Ok(v),
+        _ => Err(at(
+            &r#"expected {"models": [...]} and optionally "on_request""#,
+        )),
+    }
+}
+
+/// `GET /api/aie/presets` as text.
+fn presets_text(v: &Value) -> String {
+    let presets = v["presets"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut out = String::new();
+    if presets.is_empty() {
+        out += "no presets\n";
+    }
+    for p in presets {
+        let name = p["name"].as_str().unwrap_or("");
+        let mark = if v["active"] == p["name"] { "*" } else { " " };
+        let on_request = if p["on_request"] == true {
+            "  (on request)"
+        } else {
+            ""
+        };
+        out += &format!("{mark} {name}{on_request}\n");
+        for m in p["models"].as_array().into_iter().flatten() {
+            let how = if !m["intent"].is_null() {
+                "  (own placement)".to_string()
+            } else {
+                m["n_ctx"]
+                    .as_u64()
+                    .map(|n| format!("  (context {n})"))
+                    .unwrap_or_default()
+            };
+            out += &format!("    {}{how}\n", m["model"].as_str().unwrap_or(""));
+        }
+    }
+    if let Some(to) = v["switching"].as_str() {
+        out += &format!("switching to {to}\n");
+    }
+    out
+}
+
+/// What a switch did, a model per line.
+fn switch_text(v: &Value) -> String {
+    let mut out = String::new();
+    for what in ["kept", "loaded", "unloaded"] {
+        for m in v[what].as_array().into_iter().flatten() {
+            out += &format!("{what}: {}\n", m.as_str().unwrap_or(""));
+        }
+    }
+    for f in v["failed"].as_array().into_iter().flatten() {
+        out += &format!(
+            "failed: {}: {}\n",
+            f["model"].as_str().unwrap_or(""),
+            f["error"].as_str().unwrap_or("")
+        );
+    }
+    out
+}
+
+/// An error when a switch left a model of the preset unloaded.
+fn all_loaded(name: &str, switch: &Value) -> Result<(), String> {
+    match switch["failed"].as_array().map_or(0, Vec::len) {
+        0 => Ok(()),
+        n => Err(format!(
+            "preset {name} is active, but {n} of its models failed to load"
+        )),
+    }
+}
+
 async fn place(
     host: &str,
     model: &str,
@@ -1026,6 +1180,17 @@ fn urlencode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_switch_lists_what_it_did_and_a_failed_load_is_an_error() {
+        let mut v = json!({ "preset": "p", "kept": ["a"], "loaded": ["b"],
+            "unloaded": ["c"], "failed": [] });
+        assert_eq!(switch_text(&v), "kept: a\nloaded: b\nunloaded: c\n");
+        assert_eq!(all_loaded("p", &v), Ok(()));
+        v["failed"] = json!([{ "model": "d", "error": "no memory" }]);
+        assert!(switch_text(&v).ends_with("failed: d: no memory\n"));
+        assert!(all_loaded("p", &v).unwrap_err().contains("1 of its models"));
+    }
 
     #[test]
     fn a_verify_report_lists_what_is_wrong_and_how_to_repair_it() {

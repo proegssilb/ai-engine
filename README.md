@@ -85,6 +85,71 @@ would put where and whether they fit together, without changing anything;
 `POST /api/aie/placement/apply` with the same body applies them all, or none
 if they don't fit.
 
+### Presets
+
+A preset is a named set of models, each with a placement. Activating one makes
+the machine hold that set: its models are loaded, everything else is unloaded,
+and neither keep-alive nor making room for another model unloads them.
+
+```sh
+ai-engine preset save chat                        # from the loaded models, as they are placed now
+ai-engine preset save code --file code.json --on-request
+ai-engine preset use code                         # prints what was kept, loaded, unloaded and failed
+ai-engine preset list                             # * marks the active one
+ai-engine preset off                              # deactivate; the models stay loaded
+ai-engine preset rm chat                          # not the active one
+```
+
+`code.json` holds the models, and may hold `"on_request": true`. A model takes
+a placement `intent` (as `place --set` does) or an `n_ctx`; without an intent
+it gets its saved placement, else an automatic one (always automatic with
+`"automatic": true`):
+
+```json
+{"models": [
+  {"model": "hf.co/Qwen/Qwen3-8B-GGUF:Q4_K_M", "n_ctx": 8192},
+  {"model": "local/whisper:latest"}
+]}
+```
+
+The active preset is activated again when the daemon starts. A request that
+asks for more context than the active preset gives a model is answered 400. A
+placement edit with reload is refused (409) for a model whose placement or
+context the preset sets. Editing the active preset takes effect when it is
+activated again. A request for a model no preset switches for loads it beside
+the preset's models, with ordinary keep-alive.
+
+**Switching on request.** With `on_request`, a request for a model that isn't
+loaded and isn't in the active preset switches to a preset that has it (of
+several, the one sharing the most models with what is active and loaded, then
+the first by name). A preset that gives the model less context than the request
+names is passed over; where the switch is refused (a model of the preset is
+missing, or it doesn't fit), the model loads by itself, as with no preset. The
+request is answered as soon as its model is up. A
+preset stays up for `preset_min_uptime` (default `30s`) before a request can
+switch away from it, so two clients taking turns don't make the machine do
+nothing but load.
+
+**What stays up during a switch.** A model in both presets with the same
+placement and context keeps its process and goes on serving. New models
+that fit beside the old ones load before anything stops. Models that are
+leaving finish their replies, then stop. A model whose placement changes keeps
+serving until its new copy is up, if both fit; otherwise it is stopped first,
+and there is a gap until it has loaded. Models that move are moved one at a
+time. Requests for a model that isn't up wait for it.
+
+**Limits.** Nothing changes if a preset's model is missing or the explicit
+placements don't fit together (507). But there is no rollback if a load fails
+after the switch has begun: the others load, the preset is active, and the
+failure is reported. A reply still running after `preset_drain_timeout`
+(default `10m`) is cut off. Automatic placements load last, into what is left,
+so they are not part of the joint fit check.
+
+The API is `GET /api/aie/presets`, `PUT /api/aie/presets` (`{"name": ...,
+"on_request": false, "models": [...]}`, or `"from_loaded": true` in place of
+`models`), `DELETE /api/aie/presets` (`{"name": ...}`) and
+`POST /api/aie/presets/activate` (`{"name": ...}`, or `null` to deactivate).
+
 ### Which engine runs a model
 
 A chat model runs on the **candle** backend (pure Rust; CPU, or NVIDIA GPUs
@@ -138,7 +203,7 @@ target/release/ai-engine place hf.co/Qwen/Qwen3-8B-GGUF --set intent.json
 ```
 
 Settings go in `~/.ai-engine/config.toml` (`listen`, `management_listen`, `stores` (one per disk),
-`keep_alive`, `n_ctx`, `n_batch`, `threads`, `load_timeout`, `anonymous_cache`, `max_batch`,
+`keep_alive`, `preset_drain_timeout`, `preset_min_uptime`, `n_ctx`, `n_batch`, `threads`, `load_timeout`, `anonymous_cache`, `max_batch`,
 `kv_tokens`, `prefill_chunk_tokens`, `candle_drop_page_cache`, `routing_profiles`,
 `max_image_tokens`, `api_keys`, `model_defaults`) or `AIE_HOME` / `AIE_HOST` / `AIE_MANAGEMENT_HOST` / `AIE_API_KEY` /
 `AIE_MAX_BATCH` / `AIE_KV_TOKENS` / `AIE_MAX_IMAGE_TOKENS` /
@@ -635,12 +700,12 @@ the management port separately:
 | `POST /v1/audio/transcriptions`, `POST /v1/audio/translations` | yes | yes |
 | `POST /v1/audio/speech`, `GET /v1/audio/voices` | yes | yes |
 | `POST /api/pull`, `DELETE /api/delete` | no | yes |
-| everything under `/api/aie/` (add, verify, placement, machine, stats) | no | yes |
+| everything under `/api/aie/` (add, verify, placement, presets, machine, stats) | no | yes |
 | the web UI, `/ui/` | no | yes |
 
 The management address serves every route, because the web UI loads and
 unloads models through `/api/chat` and lists them with `/api/tags` and
-`/api/ps`. The CLI sends `pull`, `add`, `verify`, `rm` and `place` to
+`/api/ps`. The CLI sends `pull`, `add`, `verify`, `rm`, `place` and `preset` to
 `--management-host` / `AIE_MANAGEMENT_HOST` when that is set, and
 everything else to `--host` / `AIE_HOST`, so the same two variables work
 for `serve` and for the client commands. On the inference address the
@@ -801,7 +866,8 @@ config.toml, and/or `AIE_API_KEY`), the endpoints that change what the
 server holds need `Authorization: Bearer <key>` (or `x-api-key: <key>`) and answer 401 without it:
 `POST /api/pull`, `DELETE /api/delete`, `POST /api/aie/add`,
 `POST /api/aie/verify`,
-`PUT /api/aie/placement` and `POST /api/aie/placement/apply`. Reading and
+`PUT /api/aie/placement`, `POST /api/aie/placement/apply`,
+`PUT` and `DELETE /api/aie/presets` and `POST /api/aie/presets/activate`. Reading and
 inference stay open, but without a key ollama's `keep_alive` is ignored and
 an explicit load or unload (an empty chat or embedding request with
 `keep_alive`) is refused, so
@@ -825,7 +891,7 @@ models on V100s with both backends. Against the MVP list in [features.md](docs/f
 |---|---|---|
 | Install | one binary (daemon, worker, CLI); config file; CUDA build; systemd unit (`contrib/systemd`); portable CPU builds (x86-64 v2/v3/v4, `AIE_CPU_TARGET`); `tools/release.sh` and `install.sh` (see below for what is verified) | CUDA release builds not yet run on a GPU; v4 build compiled but not run (no AVX-512 here) |
 | Models | pull by Hugging Face shorthand and from OCI registries (verified, resumable, split models); local GGUF files; Whisper, Parakeet and Phonon safetensors folders (pulled or added); list, verify and repair, remove; several stores, one per disk, chosen at pull (`--store`) | registry credentials (v1) |
-| Serving | ollama and OpenAI APIs with streaming; several models at once; keep-alive; one request at a time per model copy on llama.cpp, continuous batching on candle, with optional copies per model (#17); image input for models with a vision file, candle backend (#62); text embeddings, candle backend (#54); speech to text with Whisper and Parakeet; English text to speech with Phonon | image input on llama.cpp; realtime audio and audio input to chat; video |
+| Serving | ollama and OpenAI APIs with streaming; several models at once; presets; keep-alive; one request at a time per model copy on llama.cpp, continuous batching on candle, with optional copies per model (#17); image input for models with a vision file, candle backend (#62); text embeddings, candle backend (#54); speech to text with Whisper and Parakeet; English text to speech with Phonon | image input on llama.cpp; realtime audio and audio input to chat; video |
 | Placement | anatomy; auto-place (candle's layout, or llama.cpp's fit); intents by share per tier; fit check by our estimate, then llama.cpp's dry run before loading; apply on reload; every load verified weight by weight; web UI with machine view and placement editor (`/ui/`) | KV cache placement (v1) |
 | Monitoring | per model: requests, tokens, prompt and generation speed, disk-tier residency (`/api/aie/stats`, UI); per device: used and free memory, and what each model holds as measured by NVML and the kernel (`/api/ps`, `ai-engine ps`, `/api/aie/machine`; see "Memory usage"); the machine view's RAM bar shows the last minute of host memory (ours, free, other, disk cache; blurred by how much each border moved), per NUMA node on multi-socket machines (verified on a one-node machine only); placement panel shows per-device weights/KV/scratch, expert cache split and disk-tier residency | Prometheus (v1) |
 
