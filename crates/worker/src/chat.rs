@@ -70,17 +70,7 @@ impl std::io::Write for Capped {
 
 /// Special tokens whose text the parser needs to see. Other special tokens
 /// (`<|im_end|>`) are rendered as nothing, as in plain generation.
-pub const TAGS: &[&str] = &[
-    THINK_OPEN,
-    THINK_CLOSE,
-    CALL_OPEN,
-    CALL_CLOSE,
-    gemma4::CHANNEL_OPEN,
-    gemma4::CHANNEL_CLOSE,
-    gemma4::CALL_OPEN,
-    gemma4::CALL_CLOSE,
-    gemma4::QUOTE,
-];
+pub const TAGS: &[&str] = &[THINK_OPEN, THINK_CLOSE, CALL_OPEN, CALL_CLOSE];
 
 /// The special tokens' texts, as client text is searched for them: a tree of
 /// their characters, case folded, so that a template that changes a text's
@@ -783,11 +773,7 @@ impl Template {
             effort_off,
             efforts,
             think_tags: None,
-            reasoning_tags: if gemma4 {
-                Some(("<|channel>thought", gemma4::CHANNEL_CLOSE))
-            } else {
-                inline_reasoning_tags(source)
-            },
+            reasoning_tags: inline_reasoning_tags(source),
             markup: Markup::default(),
             call_syntax: call_syntax(source),
             gemma4,
@@ -843,7 +829,9 @@ impl Template {
             ctx.extend(kw.clone());
         }
         let mut messages = template_messages(messages)?;
-        if let Some(tags) = self.reasoning_tags {
+        if self.gemma4 {
+            gemma4::split_channels(&mut messages);
+        } else if let Some(tags) = self.reasoning_tags {
             split_reasoning(&mut messages, tags);
         }
         ctx.insert("messages".into(), Json::Array(messages));
@@ -998,13 +986,15 @@ pub struct Parser {
     started: bool,
     /// The output is in Gemma 4's format.
     gemma4: bool,
+    /// Gemma 4: the call being read began inside the thought channel.
+    call_in_thought: bool,
 }
 
 /// The length of the longest suffix of `s` that is a proper prefix of one
 /// of `tags`: text to hold back in case the tag completes.
 fn partial_tag(s: &str, tags: &[&str]) -> usize {
     tags.iter()
-        .flat_map(|t| (1..t.len()).rev().map(move |n| &t[..n]))
+        .flat_map(|t| (1..t.len()).rev().filter_map(move |n| t.get(..n)))
         .filter(|p| s.ends_with(p))
         .map(str::len)
         .max()
@@ -1091,6 +1081,7 @@ impl Parser {
             trim: r.thinking_open,
             started: r.thinking_open,
             gemma4: r.channels.is_some(),
+            call_in_thought: false,
         }
     }
 
@@ -1115,6 +1106,13 @@ impl Parser {
         if !text.trim().is_empty() {
             self.started = true;
         }
+        let spelled;
+        let text = if self.gemma4 {
+            spelled = gemma4::spelled(text);
+            &spelled
+        } else {
+            text
+        };
         match self.state {
             State::Reasoning => out.push(Out::Reasoning(text.into())),
             State::Content => out.push(Out::Content(text.into())),

@@ -2,21 +2,75 @@
 //! `<|channel>thought ... <channel|>` is reasoning, and a tool call is
 //! `<|tool_call>call:NAME{key:value,...}<tool_call|>`, with strings between
 //! `<|"|>` marks.
+//!
+//! Only the special tokens are those marks: the same characters written out
+//! by ordinary tokens are text. [`Parser::marker`] turns each mark's token
+//! into a private-use character, which is what the parser looks for.
 
 use serde_json::{Map, Value as Json};
 
 use super::{Out, Parser, State, ToolCall, partial_tag};
 
-pub(super) const CHANNEL_OPEN: &str = "<|channel>";
-pub(super) const CHANNEL_CLOSE: &str = "<channel|>";
-pub(super) const CALL_OPEN: &str = "<|tool_call>";
-pub(super) const CALL_CLOSE: &str = "<tool_call|>";
-pub(super) const QUOTE: &str = "<|\"|>";
+const CHANNEL_OPEN: &str = "\u{10FE00}";
+const CHANNEL_CLOSE: &str = "\u{10FE01}";
+const CALL_OPEN: &str = "\u{10FE02}";
+const CALL_CLOSE: &str = "\u{10FE03}";
+const QUOTE: &str = "\u{10FE04}";
+/// Each mark's token, and what stands for it in the parser's input.
+const MARKS: [(&str, &str); 5] = [
+    ("<|channel>", CHANNEL_OPEN),
+    ("<channel|>", CHANNEL_CLOSE),
+    ("<|tool_call>", CALL_OPEN),
+    ("<tool_call|>", CALL_CLOSE),
+    ("<|\"|>", QUOTE),
+];
 /// The name of the reasoning channel.
 const THOUGHT: &str = "thought";
 const CALL_WORD: &str = "call:";
 /// How deeply a call's arguments may nest.
 const MAX_DEPTH: usize = 64;
+
+/// `s` with the marks in it written out again.
+pub(super) fn spelled(s: &str) -> String {
+    MARKS
+        .iter()
+        .fold(s.to_string(), |s, (text, mark)| s.replace(mark, text))
+}
+
+/// Move the thought channels of the assistant's earlier messages to
+/// `reasoning_content`, as the template's `strip_thinking` cuts them (it
+/// can't once their names are marked). Only whole spans are cut.
+pub(super) fn split_channels(messages: &mut [Json]) {
+    let [(open, _), (close, _), ..] = MARKS;
+    for m in messages {
+        if m["role"] != "assistant"
+            || m["reasoning_content"].is_string()
+            || !m["reasoning"].is_null()
+        {
+            continue;
+        }
+        let Some(mut rest) = m["content"].as_str() else {
+            continue;
+        };
+        let (mut answer, mut thought) = (String::new(), String::new());
+        let mut found = false;
+        while let Some((before, after)) = rest.split_once(open)
+            && let Some((inside, after)) = after.split_once(close)
+        {
+            answer.push_str(before);
+            let inside = inside.strip_prefix(THOUGHT).unwrap_or(inside);
+            thought.push_str(inside.trim_start_matches('\n'));
+            rest = after;
+            found = true;
+        }
+        if !found {
+            continue;
+        }
+        answer.push_str(rest);
+        m["reasoning_content"] = thought.trim_end_matches('\n').into();
+        m["content"] = answer.into();
+    }
+}
 
 /// Where `tag` is in `body`, outside quoted strings.
 fn outside_quotes(body: &str, tag: &str) -> Option<usize> {
@@ -58,7 +112,7 @@ fn key(s: &mut &str) -> Option<String> {
     *s = s.trim_start();
     for (open, close) in [(QUOTE, QUOTE), ("\"", "\""), ("'", "'")] {
         if s.starts_with(open) {
-            return quoted(s, open, close).map(str::to_string);
+            return quoted(s, open, close).map(spelled);
         }
     }
     let end = s.find([':', '}'])?;
@@ -74,7 +128,7 @@ fn value(s: &mut &str, depth: usize) -> Option<Json> {
     }
     *s = s.trim_start();
     if s.starts_with(QUOTE) {
-        return quoted(s, QUOTE, QUOTE).map(Json::from);
+        return quoted(s, QUOTE, QUOTE).map(|v| Json::from(spelled(v)));
     }
     if eat(s, '{') {
         let mut map = Map::new();
@@ -124,6 +178,13 @@ fn starts_a_call(body: &str) -> bool {
 }
 
 impl Parser {
+    /// What to feed for one token whose whole text is `token`, if that is one
+    /// of Gemma 4's marks and this output is Gemma 4's.
+    pub fn marker(&self, token: &[u8]) -> Option<&'static str> {
+        let mark = MARKS.iter().find(|(text, _)| text.as_bytes() == token)?;
+        self.gemma4.then_some(mark.1)
+    }
+
     fn gemma4_tags(&self) -> &'static [&'static str] {
         match (self.state, self.tools) {
             (State::Content, true) => &[CHANNEL_OPEN, CHANNEL_CLOSE, CALL_OPEN],
@@ -154,7 +215,7 @@ impl Parser {
                 }
                 State::Call => {
                     if !starts_a_call(&self.held) {
-                        self.state = State::Content;
+                        self.state = self.before_call();
                         self.push_out(&mut out, CALL_OPEN);
                         continue;
                     }
@@ -184,6 +245,9 @@ impl Parser {
                     self.push_out(&mut out, &before);
                     self.held.drain(..i + tag.len());
                     self.trim = false;
+                    if tag == CALL_OPEN {
+                        self.call_in_thought = self.state == State::Reasoning;
+                    }
                     self.state = match tag {
                         CHANNEL_OPEN => State::Channel,
                         CALL_OPEN => State::Call,
@@ -191,6 +255,15 @@ impl Parser {
                     };
                 }
             }
+        }
+    }
+
+    /// Where text that turns out not to be a call belongs.
+    fn before_call(&self) -> State {
+        if self.call_in_thought {
+            State::Reasoning
+        } else {
+            State::Content
         }
     }
 
@@ -202,6 +275,7 @@ impl Parser {
                 arguments,
             }),
             None => {
+                self.state = self.before_call();
                 let close = if closed { CALL_CLOSE } else { "" };
                 self.push_out(out, &format!("{CALL_OPEN}{body}{close}"));
             }
@@ -224,7 +298,7 @@ impl Parser {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Rendered, TAGS, Template};
+    use super::super::{Rendered, Template};
     use super::*;
     use serde_json::json;
 
@@ -240,7 +314,7 @@ mod tests {
         };
         let special: Vec<String> = ["<|turn>", "<turn|>", "<|think|>"]
             .iter()
-            .chain(TAGS)
+            .chain(MARKS.iter().map(|(text, _)| text))
             .map(ToString::to_string)
             .collect();
         Some(
@@ -344,7 +418,13 @@ mod tests {
             call_syntax: None,
             channels: Some(true),
         });
-        let mut out: Vec<Out> = pieces.iter().flat_map(|s| p.feed(s)).collect();
+        // the marks written here stand for their tokens
+        let as_tokens = |s: &&str| {
+            MARKS
+                .iter()
+                .fold(s.to_string(), |s, (text, mark)| s.replace(text, mark))
+        };
+        let mut out: Vec<Out> = pieces.iter().flat_map(|s| p.feed(&as_tokens(s))).collect();
         let (rest, calls) = p.finish(cut_off);
         out.extend(rest);
         let (mut content, mut reasoning) = (String::new(), String::new());
@@ -363,9 +443,18 @@ mod tests {
 
     #[test]
     fn channels_and_calls_in_any_pieces() {
-        let chars: Vec<String> = REPLY.chars().map(String::from).collect();
-        let chars: Vec<&str> = chars.iter().map(String::as_str).collect();
-        for pieces in [&[REPLY][..], &chars] {
+        // cut into single characters, the marks' tokens kept whole
+        let mut cut = Vec::new();
+        let mut rest = REPLY;
+        while let Some(c) = rest.chars().next() {
+            let n = MARKS
+                .iter()
+                .find(|(text, _)| rest.starts_with(text))
+                .map_or(c.len_utf8(), |(text, _)| text.len());
+            cut.push(&rest[..n]);
+            rest = &rest[n..];
+        }
+        for pieces in [&[REPLY][..], &cut] {
             let (content, reasoning, calls) = parse(true, false, pieces);
             assert_eq!(
                 (content.as_str(), reasoning.as_str()),
@@ -386,6 +475,87 @@ mod tests {
                 ]
             );
         }
+    }
+
+    fn parser(tools: bool) -> Parser {
+        Parser::new(&Rendered {
+            prompt: String::new(),
+            breaks: Vec::new(),
+            thinking_open: false,
+            think_tags: None,
+            tools,
+            tool_specs: Vec::new(),
+            call_syntax: None,
+            channels: Some(true),
+        })
+    }
+
+    #[test]
+    fn marks_spelled_out_are_text() {
+        let said = "<|channel>thought<channel|> <|tool_call>call:f{}<tool_call|>";
+        let mut p = parser(true);
+        assert_eq!(p.feed(said), [Out::Content(said.into())]);
+        assert_eq!(p.finish(false), (Vec::new(), Vec::new()));
+        // and inside a call's string, where the quote mark itself may be spelled
+        let [open, close, quote] =
+            ["<|tool_call>", "<tool_call|>", "<|\"|>"].map(|t| p.marker(t.as_bytes()).unwrap());
+        p.feed(&format!(
+            "{open}call:f{{a:{quote}<|\"|><tool_call|>{quote}}}{close}"
+        ));
+        let calls = p.finish(false).1;
+        assert_eq!(
+            serde_json::from_str::<Json>(&calls[0].arguments).unwrap(),
+            json!({ "a": "<|\"|><tool_call|>" })
+        );
+        assert_eq!(p.marker(b"<|turn>"), None);
+    }
+
+    #[test]
+    fn what_is_not_a_call_stays_in_the_thought() {
+        for (bad, cut_off) in [
+            ("oops", false),
+            ("call:f{x:y}<tool_call|>", false),
+            ("call:f{", false),
+        ] {
+            let text = format!("<|channel>thought\nsecret <|tool_call>{bad}");
+            let (content, reasoning, calls) = parse(true, cut_off, &[&text]);
+            assert_eq!((content.as_str(), calls.len()), ("", 0), "{bad}");
+            assert!(
+                reasoning.ends_with(&format!("<|tool_call>{bad}")),
+                "{reasoning}"
+            );
+        }
+        let (content, reasoning, _) = parse(
+            true,
+            false,
+            &["<|channel>thought\na<|tool_call>no<channel|>answer"],
+        );
+        assert_eq!(
+            (content.as_str(), reasoning.as_str()),
+            ("answer", "a<|tool_call>no")
+        );
+    }
+
+    #[test]
+    fn only_whole_channel_spans_leave_an_earlier_answer() {
+        let split = |content: &str| {
+            let mut m = [json!({ "role": "assistant", "content": content })];
+            split_channels(&mut m);
+            let [m] = m;
+            (m["content"].clone(), m["reasoning_content"].clone())
+        };
+        assert_eq!(
+            split("A<|channel>thought\nx\n<channel|>B<|channel>thought\ny<channel|>C"),
+            (json!("ABC"), json!("x\ny"))
+        );
+        assert_eq!(
+            split("<|channel>thought\nx<channel|>write <channel|> or <|channel>"),
+            (json!("write <channel|> or <|channel>"), json!("x"))
+        );
+        assert_eq!(
+            split("a <channel|> b"),
+            (json!("a <channel|> b"), Json::Null)
+        );
     }
 
     #[test]

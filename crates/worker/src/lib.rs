@@ -703,7 +703,14 @@ impl RequestStream {
         };
         let model = &llm.model;
         let mut piece = model.piece(t, false);
-        if self.chat.is_some() && piece.is_empty() {
+        // Gemma 4's marks are told by their token, not by their text
+        let marker = self
+            .chat
+            .as_ref()
+            .and_then(|c| c.parser.marker(&model.piece(t, true)));
+        if let Some(m) = marker {
+            piece = m.into();
+        } else if self.chat.is_some() && piece.is_empty() {
             let special = model.piece(t, true);
             if chat::TAGS
                 .iter()
@@ -1578,15 +1585,10 @@ impl Worker for Service {
             _ => None,
         };
         let start = shape.start;
-        // a schema would hold the output from its first token, and so take
-        // the thought channel away
         if req.json_schema.is_some()
-            && shape.channels
-            && start == (aie_constrain::Start::Answer { may_think: true })
+            && let Some(why) = shape.refuses_schema()
         {
-            return Err(Status::invalid_argument(
-                "structured output with thinking on is not supported for this model",
-            ));
+            return Err(Status::invalid_argument(why));
         }
         // a forced call leaves no answer for a JSON schema to hold
         let constraint = match (calls, &req.json_schema) {
@@ -1734,6 +1736,21 @@ struct Shape {
 }
 
 impl Shape {
+    /// Why a JSON schema can't hold this answer, if it can't: it would hold
+    /// Gemma 4's output from the first token, taking away the thought channel
+    /// or any tool call.
+    fn refuses_schema(&self) -> Option<&'static str> {
+        if !self.channels {
+            None
+        } else if self.start == (aie_constrain::Start::Answer { may_think: true }) {
+            Some("structured output with thinking on is not supported for this model")
+        } else if self.tools {
+            Some("structured output with tools is not supported for this model")
+        } else {
+            None
+        }
+    }
+
     fn of_chat(r: &chat::Rendered) -> Shape {
         let start = if let Some(may_think) = r.channels {
             aie_constrain::Start::Answer { may_think }
@@ -2251,6 +2268,27 @@ fn reuses_cache(owner: Option<u64>, key: Option<u64>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_schema_is_refused_where_it_would_silence_gemma4() {
+        let refusal = |channels, tools| {
+            let r = chat::Rendered {
+                prompt: String::new(),
+                breaks: Vec::new(),
+                thinking_open: false,
+                think_tags: None,
+                tools,
+                tool_specs: Vec::new(),
+                call_syntax: None,
+                channels,
+            };
+            super::Shape::of_chat(&r).refuses_schema()
+        };
+        assert!(refusal(Some(true), false).unwrap().contains("thinking"));
+        assert!(refusal(Some(false), true).unwrap().contains("tools"));
+        assert_eq!(refusal(Some(false), false), None);
+        assert_eq!(refusal(None, true), None);
+    }
+
     #[test]
     fn host_buffer_weights_are_those_in_process_memory() {
         use aie_llama::verify::{Report, Where};
