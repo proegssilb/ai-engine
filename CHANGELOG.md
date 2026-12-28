@@ -10,9 +10,14 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
-- Gemma 4's dense models (12B, 31B), text only, on the candle engine, with
-  thinking and tool calls. Tested on a tiny random model, not yet run with
-  real weights. With thinking on, or with tools, a JSON schema is refused.
+- Gemma 4's dense models (12B, 31B) on the candle engine, with thinking and
+  tool calls. Tested on a tiny random model, not yet run with real weights.
+  With thinking on, or with tools, a JSON schema is refused.
+- Audio in chats for Gemma 4 12B (with its `mmproj` file): OpenAI
+  `input_audio` (wav, mp3) and an `audio` list in ollama's `/api/chat`, up to
+  30 s each. `/api/show` lists `audio`; OpenAI usage counts `audio_tokens`.
+  Tested on a tiny random model, not yet run with the real one. See the
+  README.
 - Speech to text with NVIDIA Parakeet TDT (`parakeet_tdt` safetensors
   bundles, such as `hf.co/nvidia/parakeet-tdt-0.6b-v3`: 25 European
   languages, CC-BY-4.0), on the same audio routes as Whisper, with segment and

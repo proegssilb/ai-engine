@@ -95,7 +95,8 @@ it, and on **llama.cpp** otherwise. The choice is made before each load:
   `qwen3moe`, `qwen4exp`, `llama`, `gemma3` and `gemma4`, when it computes
   everything their files describe. A tensor it would leave out, or a type a
   GPU can't take, means llama.cpp. Of Gemma 4 that is the dense 12B and 31B,
-  text only (not yet run with real weights); E2B, E4B (per-layer embeddings,
+  text, and [audio](#audio-input) for the 12B, but no images (not yet run with
+  real weights); E2B, E4B (per-layer embeddings,
   shared KV) and 26B-A4B (mixture of experts) run on llama.cpp. With thinking
   on, or with tools, a JSON schema is refused.
 - With a saved placement, candle runs it if it can in the free memory, and
@@ -297,6 +298,27 @@ where it supports the model), and `max_batch` must be 1 or more.
   (256 MiB), so a long chat doesn't encode them at every turn.
 - `/api/show` lists the `vision` capability for a model that takes images.
   A vision file that fails to load is only known once the model is loaded.
+
+### Audio input
+
+Gemma 4 12B takes recordings in chats, on the candle backend with its `mmproj`
+file (the same file, fetched and added the same way, as for
+[images](#image-input)) and `max_batch` 1 or more. **Not yet run with the real
+model.**
+
+- **Sending audio.** In `user` messages only. OpenAI
+  `/v1/chat/completions`: `input_audio` parts, `data` in base64 and `format`
+  `wav` or `mp3`; they stay where they are among the text. Ollama `/api/chat`:
+  `audio`, a list of base64 files beside `images` (our addition; ollama has no
+  such field), in any format a [transcription](#speech-to-text) takes; they go
+  before the text. Anthropic's API has no audio, and `/api/generate` takes
+  none.
+- **Limits.** 30 s per recording, 16 per request (every turn sends the earlier
+  ones again), 64 MiB for the whole request. A recording is 25 tokens a
+  second of the prompt (`usage.prompt_tokens_details.audio_tokens`).
+- Anything else (another kind of model, llama.cpp, no `mmproj` file) is a 400
+  that says why. `/api/show` lists the `audio` capability for a model that
+  takes it; a transcription model has `audio` without `completion`.
 
 ### Embeddings
 
@@ -699,8 +721,8 @@ These apply to the Anthropic, OpenAI (`/v1/chat/completions`,
 Refused with a 400, because following them would change the answer and nothing
 here does:
 
-- Documents, audio and video; images by URL or file id, or for a model that
-  can't take them ([image input](#image-input)).
+- Documents and video; images by URL or file id; images or
+  [audio](#audio-input) for a model or an API that can't take them.
 - Server tools (`web_search`, ...), OpenAI `web_search_options` and custom
   tools, `mcp_servers`, `container`, OpenAI `functions` (use `tools`).
 - A `strict` tool whose schema can't be enforced, and a structured-output
