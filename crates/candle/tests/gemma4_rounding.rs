@@ -14,11 +14,16 @@
 //!     cargo test --release -p aie-candle --test gemma4_rounding real -- --ignored --nocapture
 //! ```
 //!
-//! `gelu,rms,q` must be within 1e-5 there. What the other columns explain:
-//! f16 keys and values round a last-bit difference up to a whole f16 step
-//! here and there ("+ f32 kv" takes that away, on both sides), and ggml
-//! computes the RoPE angles in f32, we in f64, which shows at long positions
-//! (no switch for that one).
+//! What is left must be of the size of our own difference after moving the
+//! input by one ulp (`SENSITIVITY`), in the "+ f32 kv" column: f16 keys and
+//! values round a last-bit difference up to a whole f16 step here and there,
+//! so they are f32 there on both sides. ggml also computes the RoPE angles in
+//! f32, we in f64, which shows at long positions (no switch for that one).
+//!
+//! Gemma 4 12B, all 48 layers, 2026-12-28: at most 2.4 times the one-ulp
+//! difference, and below it in 154 of 169 rows. With its quantised weights
+//! `real_models.rs` can still fail on it: one switch of the three moves the
+//! widest miss of the Q8_0 file from 2.8 logits to 0.
 //!
 //! For Q8_0 weights on AVX-512 VNNI or AVX-VNNI, candle's repacked kernel
 //! quantises the activations in blocks of 256 values where llama.cpp takes 32.
@@ -333,9 +338,12 @@ fn ggml_rounding_explains_the_gap() {
     }
 }
 
-/// With F32 weights and llama.cpp's rounding, more than this is not the order
-/// of sums.
+/// With F32 weights and llama.cpp's rounding, less than this is the order of
+/// sums.
 const LIMIT: f32 = 1e-5;
+/// Deeper layers amplify that. How much is measured, by moving our own input
+/// by one ulp; llama.cpp may be this many times as far from us.
+const SENSITIVITY: f32 = 4.0;
 /// Layers to a file: of Gemma 4 12B about 16 GB in F32.
 const CHUNK: usize = 12;
 /// Logits compared: at the last prompt token and after forced ones.
@@ -433,7 +441,7 @@ struct Theirs {
     runs: [Run; 2],
 }
 
-/// A difference `gelu,rms,q` leaves over `LIMIT`.
+/// A difference that rounding doesn't explain.
 #[derive(Debug)]
 #[allow(dead_code)] // read through `Debug`
 struct Over {
@@ -441,12 +449,12 @@ struct Over {
     /// Of the whole model; `None` for the logits.
     layer: Option<usize>,
     gap: f32,
-    /// The same with f32 keys and values on both sides.
-    f32_kv: f32,
+    /// Ours against ours, one ulp apart.
+    one_ulp: f32,
 }
 
 /// llama.cpp against ours on one chunk, whose first layer is `first` of the
-/// whole model. Returns what `gelu,rms,q` leaves over the limit.
+/// whole model. Returns what is over the limits.
 fn compare_chunk(path: &Path, first: usize, prompts: &[(&str, Vec<Token>)]) -> Vec<Over> {
     let llama = Llama::load(path, false);
     let theirs: Vec<Theirs> = prompts
@@ -522,14 +530,14 @@ fn compare_chunk(path: &Path, first: usize, prompts: &[(&str, Vec<Token>)]) -> V
         let [a, b, c, d] = [0, 1, 2, 3].map(|r| rows[r].widest);
         eprintln!("  {:>9}  {a:.4}    {b:.4}      {c:.4}    {d:.4}", "widest");
         let of = |r: &Gap| [r.layers.as_slice(), &[r.logits]].concat();
-        let (hooks, f32_kv) = (of(&rows[1]), of(&rows[2]));
-        for (i, (&v, &f32_kv)) in hooks.iter().zip(&f32_kv).enumerate() {
-            if v.is_nan() || v > LIMIT {
+        let (gaps, one_ulp) = (of(&rows[2]), of(&rows[3]));
+        for (i, (&gap, &one_ulp)) in gaps.iter().zip(&one_ulp).enumerate() {
+            if gap.is_nan() || gap > LIMIT.max(SENSITIVITY * one_ulp) {
                 over.push(Over {
                     prompt: name.to_string(),
-                    layer: (i + 1 < hooks.len()).then(|| first + i.saturating_sub(1)),
-                    gap: v,
-                    f32_kv,
+                    layer: (i + 1 < gaps.len()).then(|| first + i.saturating_sub(1)),
+                    gap,
+                    one_ulp,
                 });
             }
         }
@@ -572,21 +580,15 @@ fn f32_chunks(source: &Path, tmp: &Path, long_prompt: bool) -> Vec<Over> {
     over
 }
 
-/// The chunks of the random Q4_K model: the first layer of each is
-/// llama.cpp's. Deeper, this model amplifies a difference in the last bit
-/// (the last column), so nothing more is asked of it. Without the long prompt,
-/// which takes minutes in a debug build.
+/// The chunks of the random Q4_K model. Without the long prompt, which takes
+/// minutes in a debug build.
 #[test]
 fn f32_chunks_of_the_random_model_match_llama_cpp() {
     let _serial = serial();
     let source = write(GgmlType::Q4_K);
     let _remove = Remove(source.clone());
     let over = f32_chunks(&source, &std::env::temp_dir(), false);
-    let shallow: Vec<_> = over
-        .iter()
-        .filter(|o| o.layer.is_some_and(|il| il % CHUNK == 0))
-        .collect();
-    assert!(shallow.is_empty(), "{shallow:?}");
+    assert!(over.is_empty(), "{over:#?}");
 }
 
 #[test]
@@ -599,5 +601,5 @@ fn f32_chunks_of_a_real_model_match_llama_cpp() {
         Path::new(&var("AIE_GEMMA4_TMP")),
         true,
     );
-    assert!(over.is_empty(), "over {LIMIT:e}: {over:#?}");
+    assert!(over.is_empty(), "{over:#?}");
 }
