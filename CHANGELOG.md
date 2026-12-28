@@ -18,6 +18,14 @@ stage of [docs/vision.md](docs/vision.md)).
   `"language": "unknown"`. It is best in English; in French it can garble or
   drop speech, so prefer Whisper there. See the README.
 
+### Changed
+
+- Q8_0 models on the candle backend run about three times as fast on CPUs with
+  AVX2 but no VNNI (such as AMD Zen 2 and Zen 3), embedding models most of all:
+  candle has no fast matrix product for those, so there is now one of our own,
+  in safe Rust, with the same results bit for bit (#151).
+  `AIE_CANDLE_Q8=candle` turns it off.
+
 ## [0.2.0] - 2026-12-27
 
 This release adds a second backend, candle, written in Rust beside llama.cpp,

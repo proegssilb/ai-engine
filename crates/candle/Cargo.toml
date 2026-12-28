@@ -23,6 +23,9 @@ candle-nn = "0.11"
 candle-transformers = "0.11"
 # candle's f16, to build the F16 matrix an IQ4_NL embedding is loaded as.
 half = "2"
+# Runtime-detected x86 vector instructions without `unsafe`, for the Q8_0
+# matrix product on AVX2 (src/q8.rs).
+pulp = "0.22"
 # candle runs its CPU kernels on rayon's pool; a pool of our own sets the thread count.
 rayon = "1"
 
