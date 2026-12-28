@@ -595,7 +595,7 @@ This has not yet been run with the real weights.
   while it was a text model is refused if it splits the model; its context
   size is ignored. On a GPU the token embeddings stay in RAM. `ai-engine ps`
   shows both parts.
-- A CPU is likely too slow for live speech.
+- Speed and memory have not been measured with the real model.
 
 **Licence.** The Orpheus page says Apache-2.0. Its base is Llama 3.2 3B
 Instruct, so Meta's Llama 3.2 Community License also binds whoever uses or
