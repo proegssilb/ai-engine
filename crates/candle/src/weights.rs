@@ -2251,6 +2251,7 @@ impl Weights {
             }
         }
         h = self.residual.start(h)?;
+        crate::testhooks::capture(&h, row, None)?;
         // where `h` is now
         let mut at = self.embd_place;
 
@@ -2285,6 +2286,7 @@ impl Weights {
             if let Some(s) = &layer.out_scale {
                 h = h.broadcast_mul(s)?;
             }
+            crate::testhooks::capture(&h, row, Some(il))?;
         }
 
         // the lengths, and the recurrent state, are now at the end of the
