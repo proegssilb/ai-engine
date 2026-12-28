@@ -161,10 +161,13 @@ enum PresetCmd {
 }
 
 fn main() {
-    // Exit quietly when a pipe closes (`ai-engine list | head`) instead of
-    // panicking on the failed write, as command-line tools do.
-    let _ = aie_sys::sigpipe_default();
     let cli = Cli::parse();
+    // Exit quietly when a pipe closes (`ai-engine list | head`) instead of
+    // panicking on the failed write, as command-line tools do. Not the server
+    // or its workers: a connection that closes during a write would end them.
+    if !matches!(cli.cmd, Cmd::Serve | Cmd::Worker { .. }) {
+        let _ = aie_sys::sigpipe_default();
+    }
     // Threads the runtime starts later (the blocking pool runs the model) get
     // the worker's socket pinning; before a worker applies one this does nothing.
     let rt = tokio::runtime::Builder::new_multi_thread()

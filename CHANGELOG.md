@@ -32,6 +32,12 @@ stage of [docs/vision.md](docs/vision.md)).
   `"default": true`, and has `default_voice` only if every listed model has
   the same one (so none when no text-to-speech model is installed).
 
+### Fixed
+
+- The server or a worker could be killed (by SIGPIPE) when the other end of a
+  connection closed just as it wrote to it, for example while a model was being
+  unloaded.
+
 ## [0.2.0] - 2026-12-27
 
 This release adds a second backend, candle, written in Rust beside llama.cpp,

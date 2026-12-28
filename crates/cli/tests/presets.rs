@@ -260,6 +260,14 @@ async fn a_request_switches_presets_only_on_request_and_cuts_no_reply() {
     d.activate("a").await;
     assert_eq!(d.loaded().await, sorted(&[&a, &shared]));
     let kept = d.worker(&shared);
+    // a connection that closes during a write must not end either process
+    for pid in [d.child.id(), kept] {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let ignored = status.lines().find_map(|l| l.strip_prefix("SigIgn:"));
+        let ignored = u64::from_str_radix(ignored.unwrap().trim(), 16).unwrap();
+        // SIGPIPE is signal 13
+        assert_ne!(ignored & (1 << 12), 0, "{status}");
+    }
 
     // without on_request the model loads beside the preset's
     let first = d.worker(&a);
