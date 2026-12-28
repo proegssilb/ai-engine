@@ -29,7 +29,8 @@ pub fn from_base64(data: &str) -> Result<Value, ApiError> {
     }
     // the start is enough to tell a broken one; the rest is checked when
     // it is decoded
-    let start = &data[..data.floor_char_boundary(64) / 4 * 4];
+    // (bytes: the client's text may be anything)
+    let start = &data.as_bytes()[..data.len().min(64) / 4 * 4];
     if IMAGE_BASE64.decode(start).is_err() {
         return Err(bad("a recording's data isn't valid base64"));
     }
@@ -48,7 +49,7 @@ pub fn from_input_audio(audio: &Value) -> Result<Value, ApiError> {
     }
     let part = from_base64(data)?;
     let data = part["data"].as_str().unwrap_or_default();
-    let start = &data[..data.floor_char_boundary(16) / 4 * 4];
+    let start = &data.as_bytes()[..data.len().min(16) / 4 * 4];
     let start = IMAGE_BASE64.decode(start).unwrap_or_default();
     let is = match format {
         Some("wav") => start.starts_with(b"RIFF") && start.get(8..12) == Some(b"WAVE"),
@@ -114,6 +115,19 @@ mod tests {
             from_input_audio(&json!({ "data": wav })).unwrap_err().0,
             400
         );
+    }
+
+    #[test]
+    fn text_that_is_not_base64_is_refused_wherever_it_is_cut() {
+        for data in ["é", "aé€é€é€é€é€", &format!("{}€€", "A".repeat(62))] {
+            // (no panic; what is too short to check here fails the decoder)
+            let _ = from_base64(data);
+            let audio = json!({ "data": data, "format": "wav" });
+            assert_eq!(from_input_audio(&audio).unwrap_err().0, 400, "{data}");
+        }
+        let cut_later = format!("{}€", "A".repeat(15));
+        let audio = json!({ "data": cut_later, "format": "wav" });
+        assert_eq!(from_input_audio(&audio).unwrap_err().0, 400);
     }
 
     #[test]
