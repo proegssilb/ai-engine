@@ -44,8 +44,14 @@ pub(crate) fn on_kernels(decode: bool, x: &Tensor) -> bool {
 /// `w * x[r]` for each row of `x`, `(rows, cols)`. With `kernels`, by the
 /// owned path's launches (see `aie_kernels::qwen4::matvec`) instead of
 /// candle's matmul or cuBLAS; candle's for the matrices they don't take.
+/// Q8_0 on a CPU with AVX2 and no VNNI is ours ([`crate::q8`]).
 pub(crate) fn matvec(w: &QMatMul, x: &Tensor, kernels: bool) -> Result<Tensor> {
     if kernels && let Some(y) = aie_kernels::qwen4::matvec(w, &x.contiguous()?)? {
+        return Ok(y);
+    }
+    if let QMatMul::QTensor(t) = w
+        && let Some(y) = crate::q8::matmul(t, x)?
+    {
         return Ok(y);
     }
     w.forward(x)

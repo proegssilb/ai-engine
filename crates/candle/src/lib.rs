@@ -66,6 +66,7 @@ mod kv;
 mod moe;
 mod nudge;
 mod ops;
+mod q8;
 #[doc(hidden)]
 pub use blocks::qsa::set_qsa_prefill_test;
 #[doc(hidden)]

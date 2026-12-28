@@ -31,6 +31,11 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Changed
 
+- Embedding with Q8_0 models on CPUs with AVX2 but no VNNI (such as AMD Zen 2
+  and Zen 3) takes about a third of the time. candle has no fast matrix product
+  for those CPUs, so there is now one of our own, in safe Rust, with the same
+  results bit for bit (#151). Chat models use it too for what they keep in RAM
+  as Q8_0, except routed experts. `AIE_CANDLE_Q8=candle` turns it off.
 - `ai-engine place` shows for a speech model that isn't loaded what it may
   take on each device, working memory and CUDA context included.
 - A pull that brings new weights for a loaded model unloads it once it is idle,

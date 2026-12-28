@@ -96,6 +96,7 @@ dependencies = [
  "candle-nn",
  "candle-transformers",
  "half",
+ "pulp",
  "rayon",
  "serde_json",
 ]
