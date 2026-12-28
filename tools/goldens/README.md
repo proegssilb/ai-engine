@@ -19,7 +19,7 @@ llama.cpp tool. llama.cpp is used only for its converter
 | `convert_tiny.py` | runs the vendored converter (f32) with one patch: it declares the BPE pre-tokenizer `qwen2`, since the converter identifies it by a hash of a probe text that a toy vocabulary can't match |
 | `dump_goldens.py` | runs transformers on fixed token ids and writes the goldens |
 | `dump_image_goldens.py` | runs the tiny Qwen4 text model with two pictures in the prompt and writes their goldens |
-| `gemma4_goldens.py` | the tiny text-only `gemma4_unified`: checkpoint, GGUF (`tiny-gemma4.gguf`, 210 KB) and goldens (`tiny-gemma4.goldens.safetensors`, 300 KB) |
+| `gemma4_goldens.py` | the tiny `gemma4_unified`: GGUF and goldens for text (`tiny-gemma4.*`), and GGUF, `mmproj` and goldens for audio (`tiny-gemma4-audio*`) |
 | `regenerate.sh` | all of the above, into `fixtures/goldens/` (default venv `~/.cache/aie-goldens-venv`, override with `GOLDENS_VENV`) |
 
 Output, all under `fixtures/goldens/`: `tiny-qwen3.gguf` (572 KB),

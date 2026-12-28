@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Build the tiny random Gemma 4 (`gemma4_unified`, text) and its goldens.
+"""Build the tiny random Gemma 4 (`gemma4_unified`, text and audio) and its
+goldens.
 
     python gemma4_goldens.py <work-dir> <fixtures-dir>
 
 Writes `tiny-gemma4.gguf` (the vendored llama.cpp converter, f32) and
-`tiny-gemma4.goldens.safetensors` (transformers, float32, eager attention).
+`tiny-gemma4.goldens.safetensors` (transformers, float32, eager attention),
+and for audio `tiny-gemma4-audio.gguf`, its `tiny-gemma4-audio-mmproj.gguf`
+and `tiny-gemma4-audio.goldens.safetensors`: a model of the same shapes whose
+vocabulary also has the audio tokens.
 The shapes differ between the two layer kinds as they do in the real models:
 full layers have wider heads, fewer KV heads, no `v_proj` of their own,
 proportional RoPE; sliding layers rotate the whole head.
@@ -13,6 +17,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 from safetensors.torch import save_file
@@ -20,6 +25,10 @@ from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_toke
 
 import transformers
 from transformers import Gemma4UnifiedConfig, Gemma4UnifiedForConditionalGeneration
+from transformers.models.gemma4_unified.feature_extraction_gemma4_unified import (
+    Gemma4UnifiedAudioFeatureExtractor,
+)
+from transformers.models.gemma4_unified.processing_gemma4_unified import Gemma4UnifiedProcessor
 
 from make_tiny import CORPUS, randomize
 
@@ -27,13 +36,23 @@ SEED = 20260401
 WINDOW = 8
 N_PREFILL = 44  # several windows
 N_DECODE = 4
+# enough of Gemma 4's template for a chat with a recording
+TEMPLATE = (
+    "{{ bos_token }}{% for m in messages %}<|turn>{{ m.role }}\n"
+    "{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}"
+    "{% if p.type == 'audio' %}<|audio|>{% else %}{{ p.text }}{% endif %}{% endfor %}{% endif %}"
+    "<turn|>\n{% endfor %}{% if add_generation_prompt %}<|turn>model\n{% endif %}"
+)
+FRAME = 160  # samples per audio token (640 in the real models)
+SAMPLES = 1000  # not a whole number of frames
+AUDIO = ["<|audio>", "<|audio|>", "<audio|>"]
 SPECIALS = ["<pad>", "<eos>", "<bos>", "<unk>"]
 MARKS = ["<|turn>", "<turn|>", "<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>",
          "<|tool_response>", "<|think|>", "<|\"|>"]
 SUPPRESSED = [3]
 
 
-def build_tokenizer(out: Path) -> int:
+def build_tokenizer(out: Path, marks: list) -> int:
     """A toy of Gemma 4's kind of BPE: "▁" for spaces, byte tokens."""
     tok = Tokenizer(models.BPE(byte_fallback=True))
     tok.normalizer = normalizers.Replace(" ", "▁")
@@ -52,21 +71,25 @@ def build_tokenizer(out: Path) -> int:
     spec = json.loads(tok.to_str())
     spec["added_tokens"] = [t for t in spec["added_tokens"] if t["content"] in SPECIALS]
     tok = Tokenizer.from_str(json.dumps(spec))
-    tok.add_special_tokens(MARKS)
+    tok.add_special_tokens(marks)
     out.mkdir(parents=True, exist_ok=True)
     tok.save(str(out / "tokenizer.json"))
     (out / "tokenizer_config.json").write_text(json.dumps({
         "tokenizer_class": "PreTrainedTokenizerFast",
         "bos_token": "<bos>", "eos_token": "<eos>", "pad_token": "<pad>", "unk_token": "<unk>",
-        "additional_special_tokens": MARKS,
+        "additional_special_tokens": marks,
         "model_max_length": 4096,
         "clean_up_tokenization_spaces": False,
     }))
     return tok.get_vocab_size(with_added_tokens=True)
 
 
-def make(out: Path) -> None:
-    vocab = build_tokenizer(out)
+def audio_ids(vocab: int) -> tuple:
+    return tuple(vocab - len(AUDIO) + i for i in range(len(AUDIO)))
+
+
+def make(out: Path, audio: bool = False) -> None:
+    vocab = build_tokenizer(out, MARKS + AUDIO if audio else MARKS)
     text = dict(
         vocab_size=vocab,
         hidden_size=32,
@@ -86,15 +109,30 @@ def make(out: Path) -> None:
         bos_token_id=2,
         pad_token_id=0,
     )
-    cfg = Gemma4UnifiedConfig(
-        text_config=text,
-        vision_config=dict(mm_embed_dim=16, output_proj_dims=16, mm_posemb_size=8),
-        audio_config=dict(audio_embed_dim=16),
-        tie_word_embeddings=True,
+    ids = dict(
         image_token_id=vocab - 1, boi_token_id=vocab - 1, eoi_token_id=vocab - 1,
         audio_token_id=vocab - 1, boa_token_id=vocab - 1, eoa_token_index=vocab - 1,
         video_token_id=vocab - 1,
     )
+    towers = dict(
+        vision_config=dict(mm_embed_dim=16, output_proj_dims=16, mm_posemb_size=8),
+        audio_config=dict(audio_embed_dim=16),
+    )
+    if audio:
+        boa, mark, eoa = audio_ids(vocab)
+        ids = dict(
+            audio_token_id=mark, boa_token_id=boa, eoa_token_id=eoa,
+            image_token_id=0, boi_token_id=0, eoi_token_id=0, video_token_id=0,
+        )
+        # the converter writes the vision half too: keep it small
+        towers = dict(
+            vision_config=dict(
+                mm_embed_dim=16, output_proj_dims=16, mm_posemb_size=8,
+                patch_size=2, pooling_kernel_size=2,
+            ),
+            audio_config=dict(audio_embed_dim=FRAME),
+        )
+    cfg = Gemma4UnifiedConfig(text_config=text, tie_word_embeddings=True, **towers, **ids)
     torch.manual_seed(SEED)
     model = Gemma4UnifiedForConditionalGeneration(cfg)
     randomize(model, SEED)
@@ -105,6 +143,12 @@ def make(out: Path) -> None:
         # (tied, and randomized as an embedding)
         model.get_input_embeddings().weight.mul_(0.5)
     model.save_pretrained(out, safe_serialization=True)
+    if audio:
+        (out / "chat_template.jinja").write_text(TEMPLATE)
+    # what the converter wants for the mmproj file's vision half
+    (out / "preprocessor_config.json").write_text(
+        json.dumps({"image_mean": [0.0, 0.0, 0.0], "image_std": [1.0, 1.0, 1.0]})
+    )
     (out / "generation_config.json").write_text(
         json.dumps({"eos_token_id": 1, "do_sample": False, "suppress_tokens": SUPPRESSED})
     )
@@ -160,15 +204,74 @@ def dump(src: Path, dst: Path) -> None:
     save_file(dict(sorted(out.items())), str(dst), metadata=meta)
 
 
-def main() -> None:
-    work, fixtures = Path(sys.argv[1]) / "tiny-gemma4", Path(sys.argv[2])
-    torch.set_num_threads(1)
-    make(work)
-    here = Path(__file__).parent
-    subprocess.run(
-        [sys.executable, here / "convert_tiny.py", work, fixtures / "tiny-gemma4.gguf"], check=True
+def dump_audio(src: Path, dst: Path) -> None:
+    """A prompt with a recording in its middle: the features and embeddings
+    of the reference, the logits, and a greedy reply."""
+    model = Gemma4UnifiedForConditionalGeneration.from_pretrained(
+        src, dtype=torch.float32, attn_implementation="eager"
+    ).eval()
+    out: dict[str, torch.Tensor] = {}
+    vocab = model.config.text_config.vocab_size
+    boa, audio, eoa = audio_ids(vocab)
+    samples = (torch.rand(SAMPLES, generator=torch.Generator().manual_seed(2)) - 0.5) * 0.8
+    features = Gemma4UnifiedAudioFeatureExtractor(feature_size=FRAME, audio_samples_per_token=FRAME)(
+        [samples.numpy()], return_tensors="pt"
     )
-    dump(work, fixtures / "tiny-gemma4.goldens.safetensors")
+    frames, mask = features["input_features"], features["input_features_mask"]
+    n = frames.shape[1]
+    # the processor's own layout of a clip
+    layout = Gemma4UnifiedProcessor.replace_audio_token(
+        SimpleNamespace(boa_token="B", audio_token="A", eoa_token="E"), features, 0
+    )
+    assert layout == "B" + "A" * n + "E"
+
+    gen = torch.Generator().manual_seed(3)
+    text = torch.randint(4, vocab - len(MARKS) - len(AUDIO), (13,), generator=gen).tolist()
+    ids = [2, *text[:7], boa, *[audio] * n, eoa, *text[7:]]
+    ids = torch.tensor(ids)
+    with torch.no_grad():
+        embeddings = model.model.get_audio_features(frames, mask, return_dict=True).pooler_output
+
+        def logits(ids):
+            return model(
+                input_ids=ids[None], input_features=frames, input_features_mask=mask, use_cache=False
+            ).logits[0]
+
+        full = logits(ids)
+        out["audio.logits"] = full[len(ids) - 1 :].clone()
+        reply = []
+        for _ in range(N_DECODE):
+            step = logits(torch.cat([ids, torch.tensor(reply, dtype=ids.dtype)]))[-1].clone()
+            step[SUPPRESSED] = -torch.inf
+            reply.append(int(step.argmax()))
+    out["audio.samples"] = samples
+    out["audio.frames"] = frames[0].clone()
+    out["audio.embeddings"] = embeddings[0].clone()
+    out["audio.input_ids"] = ids.clone()
+    out["audio.reply"] = torch.tensor(reply)
+    out["config.vocab"] = torch.tensor([vocab])
+    meta = {"model": "tiny-gemma4-audio", "transformers": transformers.__version__,
+            "torch": torch.__version__}
+    save_file(dict(sorted(out.items())), str(dst), metadata=meta)
+
+
+def convert(src: Path, dst: Path, *extra: str) -> None:
+    script = Path(__file__).parent / "convert_tiny.py"
+    subprocess.run([sys.executable, script, src, dst, *extra], check=True)
+
+
+def main() -> None:
+    work, fixtures = Path(sys.argv[1]), Path(sys.argv[2])
+    torch.set_num_threads(1)
+    text = work / "tiny-gemma4"
+    make(text)
+    convert(text, fixtures / "tiny-gemma4.gguf")
+    dump(text, fixtures / "tiny-gemma4.goldens.safetensors")
+    audio = work / "tiny-gemma4-audio"
+    make(audio, audio=True)
+    convert(audio, fixtures / "tiny-gemma4-audio.gguf")
+    convert(audio, fixtures / "tiny-gemma4-audio-mmproj.gguf", "--mmproj")
+    dump_audio(audio, fixtures / "tiny-gemma4-audio.goldens.safetensors")
 
 
 if __name__ == "__main__":
