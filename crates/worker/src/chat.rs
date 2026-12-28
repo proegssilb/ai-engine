@@ -6,14 +6,17 @@
 //! parsed back into answer, reasoning and tool calls by [`Parser`], which
 //! knows `<think>` blocks and the `<tool_call>` formats of the Qwen and
 //! Hermes families: a JSON object, or Qwen3-Coder's XML-style
-//! `<function=NAME><parameter=KEY>VALUE</parameter></function>`. Other
-//! models' tool-call formats come back as plain text.
+//! `<function=NAME><parameter=KEY>VALUE</parameter></function>`. It also
+//! knows Gemma 4's channels and calls (see [`gemma4`]). Other models'
+//! tool-call formats come back as plain text.
 //!
 //! No llama.cpp here: nothing to carry over when the backend changes.
 
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
+
+mod gemma4;
 
 use aie_constrain::{
     CALL_CLOSE, CALL_OPEN, CallSyntax, FUNCTION_OPEN, PARAMETER_CLOSE, PARAMETER_OPEN, XmlValue,
@@ -67,7 +70,17 @@ impl std::io::Write for Capped {
 
 /// Special tokens whose text the parser needs to see. Other special tokens
 /// (`<|im_end|>`) are rendered as nothing, as in plain generation.
-pub const TAGS: &[&str] = &[THINK_OPEN, THINK_CLOSE, CALL_OPEN, CALL_CLOSE];
+pub const TAGS: &[&str] = &[
+    THINK_OPEN,
+    THINK_CLOSE,
+    CALL_OPEN,
+    CALL_CLOSE,
+    gemma4::CHANNEL_OPEN,
+    gemma4::CHANNEL_CLOSE,
+    gemma4::CALL_OPEN,
+    gemma4::CALL_CLOSE,
+    gemma4::QUOTE,
+];
 
 /// The special tokens' texts, as client text is searched for them: a tree of
 /// their characters, case folded, so that a template that changes a text's
@@ -254,6 +267,8 @@ pub struct Template {
     /// How the template writes a tool call, if it is a way [`Parser`]
     /// reads.
     call_syntax: Option<CallSyntax>,
+    /// The template is Gemma 4's (told as llama.cpp tells it).
+    gemma4: bool,
 }
 
 /// A rendered conversation.
@@ -276,6 +291,9 @@ pub struct Rendered {
     pub tool_specs: Vec<Json>,
     /// How the model writes a tool call, where that is known.
     pub call_syntax: Option<CallSyntax>,
+    /// The output is in Gemma 4's format; with `true`, thinking is on and
+    /// the model opens its thought channel itself.
+    pub channels: Option<bool>,
 }
 
 /// The call syntax a template's source describes. XML-style templates name
@@ -757,6 +775,7 @@ impl Template {
         let effort_off = source.contains("reasoning_effort")
             && (source.contains("'off'") || source.contains("\"off\""));
         let efforts = named_efforts(source);
+        let gemma4 = source.contains("<|tool_call>call:");
         let mut t = Template {
             env,
             bos: bos.into(),
@@ -764,9 +783,14 @@ impl Template {
             effort_off,
             efforts,
             think_tags: None,
-            reasoning_tags: inline_reasoning_tags(source),
+            reasoning_tags: if gemma4 {
+                Some(("<|channel>thought", gemma4::CHANNEL_CLOSE))
+            } else {
+                inline_reasoning_tags(source)
+            },
             markup: Markup::default(),
             call_syntax: call_syntax(source),
+            gemma4,
         };
         if source.contains(THINK_CLOSE) {
             t.think_tags = Some(t.think_layout());
@@ -856,6 +880,12 @@ impl Template {
         let effort = top("reasoning_effort")
             .or_else(|| ctx.get("reasoning_effort").cloned())
             .and_then(|v| v.as_str().map(str::to_string));
+        // Gemma 4's template has a switch and no efforts: an effort that
+        // isn't off turns it on
+        let asked = effort
+            .as_deref()
+            .is_some_and(|e| !matches!(e, "none" | "off"));
+        let enable = enable.or((self.gemma4 && asked).then_some(true));
         let off = match enable {
             Some(b) => !b,
             None => matches!(effort.as_deref(), Some("none" | "off")),
@@ -869,7 +899,9 @@ impl Template {
                 ctx.insert("reasoning_effort".into(), json!("off"));
             }
         } else {
-            if let Some(e) = effort.filter(|e| !matches!(e.as_str(), "none" | "off")) {
+            if let Some(e) = effort.filter(|e| !matches!(e.as_str(), "none" | "off"))
+                && !self.gemma4
+            {
                 ctx.insert("reasoning_effort".into(), json!(self.nearest_effort(&e)?));
             }
             if let Some(b) = enable {
@@ -906,7 +938,13 @@ impl Template {
             prompt.push_str(part);
         }
         let thinking_open = prompt.trim_end().ends_with(THINK_OPEN);
+        // as llama.cpp: after an answer that both said something and called
+        // a tool, Gemma 4's template doesn't open the model's next turn
+        if self.gemma4 && prompt.ends_with("<turn|>\n") {
+            prompt.push_str("<|turn>model\n");
+        }
         Ok(Rendered {
+            channels: self.gemma4.then_some(enable == Some(true)),
             prompt,
             breaks,
             thinking_open,
@@ -936,6 +974,8 @@ pub enum Out {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
+    /// Right after Gemma 4's `<|channel>`, before the channel's name.
+    Channel,
     Content,
     Reasoning,
     Call,
@@ -956,6 +996,8 @@ pub struct Parser {
     /// ended): `<think>` opens reasoning only at the very start, so an
     /// answer that mentions the tag isn't swallowed.
     started: bool,
+    /// The output is in Gemma 4's format.
+    gemma4: bool,
 }
 
 /// The length of the longest suffix of `s` that is a proper prefix of one
@@ -1048,6 +1090,7 @@ impl Parser {
             calls: Vec::new(),
             trim: r.thinking_open,
             started: r.thinking_open,
+            gemma4: r.channels.is_some(),
         }
     }
 
@@ -1055,6 +1098,7 @@ impl Parser {
         match (self.state, self.tools, self.started) {
             (State::Reasoning, _, _) => &[THINK_CLOSE],
             (State::Call, _, _) => &[CALL_CLOSE],
+            (State::Channel, _, _) => &[],
             (State::Content, true, false) => &[THINK_OPEN, CALL_OPEN],
             (State::Content, true, true) => &[CALL_OPEN],
             (State::Content, false, false) => &[THINK_OPEN],
@@ -1074,13 +1118,16 @@ impl Parser {
         match self.state {
             State::Reasoning => out.push(Out::Reasoning(text.into())),
             State::Content => out.push(Out::Content(text.into())),
-            State::Call => unreachable!("call bodies are buffered"),
+            State::Call | State::Channel => unreachable!("buffered"),
         }
     }
 
     /// Feed more generated text; what can be released now.
     pub fn feed(&mut self, text: &str) -> Vec<Out> {
         self.held.push_str(text);
+        if self.gemma4 {
+            return self.feed_gemma4();
+        }
         let mut out = Vec::new();
         loop {
             // a tag that no call follows is only mentioned: it is text, and
@@ -1167,6 +1214,10 @@ impl Parser {
     pub fn finish(&mut self, cut_off: bool) -> (Vec<Out>, Vec<ToolCall>) {
         let held = std::mem::take(&mut self.held);
         let mut out = Vec::new();
+        if self.gemma4 {
+            self.finish_gemma4(held, cut_off, &mut out);
+            return (out, std::mem::take(&mut self.calls));
+        }
         match self.state {
             State::Call
                 if cut_off
@@ -1617,6 +1668,7 @@ mod tests {
             tools,
             tool_specs: Vec::new(),
             call_syntax: None,
+            channels: None,
         }
     }
 
