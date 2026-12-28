@@ -143,29 +143,45 @@ pub trait Session: Send {
     }
 }
 
-/// An image in a prompt, already turned into embeddings by the model's vision
-/// tower. It stands at a run of `rows * cols` placeholder tokens of
-/// [`Request::prompt`], which the engine replaces with `embeddings`.
+/// Part of a prompt that is already embeddings (a picture through the vision
+/// tower, a recording through the audio embedder). It stands at a run of
+/// [`tokens`](Self::tokens) placeholder tokens of [`Request::prompt`], which
+/// the engine replaces with `embeddings`.
 #[derive(Clone)]
-pub struct ImageSpan {
+pub struct EmbedSpan {
     /// Index in the prompt of the first placeholder token.
     pub start: usize,
-    /// The image's tokens, as a grid (row by row). The model's position ids
-    /// follow it.
-    pub rows: usize,
-    pub cols: usize,
-    /// Names the picture's content: two spans with the same `id` and grid
-    /// have the same embeddings, whatever the tokens (which are the same for
-    /// every image). The prompt cache compares it.
+    pub kind: SpanKind,
+    /// Names the content: two spans with the same `id` and kind have the same
+    /// embeddings, whatever the tokens (which are the same for every picture
+    /// or recording). The prompt cache compares it.
     pub id: [u8; 32],
-    /// `rows * cols` rows of the model's embedding width.
+    /// [`tokens`](Self::tokens) rows of the model's embedding width.
     pub embeddings: Arc<[f32]>,
 }
 
-impl ImageSpan {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpanKind {
+    /// A grid of tokens (row by row), which the model's position ids follow.
+    Image { rows: usize, cols: usize },
+    /// A row of tokens at ordinary positions.
+    Audio { tokens: usize },
+}
+
+impl SpanKind {
+    /// How many prompt tokens it stands for; `None` if that overflows.
+    pub fn tokens(self) -> Option<usize> {
+        match self {
+            SpanKind::Image { rows, cols } => rows.checked_mul(cols),
+            SpanKind::Audio { tokens } => Some(tokens),
+        }
+    }
+}
+
+impl EmbedSpan {
     /// How many prompt tokens it stands for.
     pub fn tokens(&self) -> usize {
-        self.rows * self.cols
+        self.kind.tokens().unwrap_or(usize::MAX)
     }
 }
 
@@ -181,9 +197,9 @@ pub struct Request {
     /// The prompt, in tokens. Must not be empty, and must be shorter than
     /// [`Engine::n_ctx`].
     pub prompt: Vec<Token>,
-    /// The images in the prompt, in order, not overlapping. Usually none. An
-    /// engine that can't take them refuses the request.
-    pub images: Vec<ImageSpan>,
+    /// The pictures and recordings in the prompt, in order, not overlapping.
+    /// Usually none. An engine that can't take them refuses the request.
+    pub spans: Vec<EmbedSpan>,
     pub max_tokens: usize,
     pub sampling: Sampling,
     /// Keeps the output within a structure; `None` leaves it free.

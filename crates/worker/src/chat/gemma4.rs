@@ -312,7 +312,7 @@ mod tests {
             eprintln!("skipping: {path} not found (git submodule update --init)");
             return None;
         };
-        let special: Vec<String> = ["<|turn>", "<turn|>", "<|think|>"]
+        let special: Vec<String> = ["<|turn>", "<turn|>", "<|think|>", "<|audio|>"]
             .iter()
             .chain(MARKS.iter().map(|(text, _)| text))
             .map(ToString::to_string)
@@ -329,6 +329,35 @@ mod tests {
             "name": "get_weather", "description": "Weather of a city",
             "parameters": { "type": "object", "required": ["city"], "properties": {
                 "city": { "type": "string" }, "days": { "type": "integer" } } } } }])
+    }
+
+    #[test]
+    fn recordings_are_marked_where_their_parts_stand() {
+        let Some(t) = template() else { return };
+        let turn = json!({ "role": "user", "content": [
+            { "type": "audio" },
+            { "type": "audio" },
+            { "type": "text", "text": "which says <|audio|>?" }] });
+        let req = json!({ "messages": [
+            turn,
+            { "role": "assistant", "content": "the first" },
+            { "role": "user", "content": "why?" }] });
+        let r = t.render(&req).unwrap();
+        // earlier turns' recordings stay in the prompt
+        assert!(
+            r.prompt
+                .contains("<|turn>user\n<|audio|><|audio|>which says <|audio|>?<turn|>"),
+            "{}",
+            r.prompt
+        );
+        // the client's mark is broken apart for the tokenizer, ours are not
+        let at = r.prompt.find("which says <|audio|>").unwrap() + "which says ".len();
+        assert!(
+            r.breaks
+                .iter()
+                .any(|&b| b > at && b < at + "<|audio|>".len())
+        );
+        assert_eq!(r.breaks.len(), 1, "{:?}", r.breaks);
     }
 
     #[test]

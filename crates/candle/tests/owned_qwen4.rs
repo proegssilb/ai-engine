@@ -500,10 +500,9 @@ mod gpu {
         let _remove = Remove(path.clone());
         let model = load_gpu(&path);
         let mut rng = Rng(7);
-        let mut picture = |start: usize, rows: usize, cols: usize| aie_backend::ImageSpan {
+        let mut picture = |start: usize, rows: usize, cols: usize| aie_backend::EmbedSpan {
             start,
-            rows,
-            cols,
+            kind: aie_backend::SpanKind::Image { rows, cols },
             id: [start as u8; 32],
             embeddings: (0..rows * cols * N).map(|_| rng.next(1.0)).collect(),
         };

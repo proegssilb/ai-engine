@@ -91,8 +91,8 @@ pub fn file_type_name(ft: u64) -> Option<&'static str> {
 /// only when the template has it *and* it is in this list, so clients never
 /// get a plain completion back for a feature they were told works. Tool
 /// calls and thinking are handled by the chat endpoints (#11); `insert`
-/// needs `suffix` on `/api/generate`. `vision` isn't here: it depends on a
-/// vision file, not on the template (see [`sees`]).
+/// needs `suffix` on `/api/generate`. `vision` and `audio` aren't here: they
+/// depend on the `mmproj` file, not on the template (see [`sees`], [`hears`]).
 const SERVED: &[&str] = &["completion", "tools", "thinking"];
 
 /// ollama's `capabilities`, from what the chat templates can do (the
@@ -124,14 +124,40 @@ async fn sees(d: &crate::Daemon, res: &crate::Resolved) -> Result<bool, ApiError
     if let Some(w) = loaded.iter().find(|w| w.name == res.name) {
         return Ok(w.status.vision);
     }
-    Ok(res.vision.is_some() && takes_pictures(d, &res.name, &res.path)?)
+    let Some(file) = &res.vision else {
+        return Ok(false);
+    };
+    Ok(takes_pictures(d, &res.name, &res.path)? && aie_worker::mmproj_has_pictures(file))
+}
+
+/// Whether recordings can be sent to a model, as ollama's `audio` capability
+/// says (transcription models have it too, without `completion`). As
+/// [`sees`] for a model that isn't loaded.
+async fn hears(d: &crate::Daemon, res: &crate::Resolved) -> Result<bool, ApiError> {
+    let loaded = d.workers.list().await;
+    if let Some(w) = loaded.iter().find(|w| w.name == res.name) {
+        return Ok(w.status.audio);
+    }
+    let Some(file) = &res.vision else {
+        return Ok(false);
+    };
+    Ok(runs_batched_on_candle(d, &res.name, &res.path)?
+        && aie_gguf::open_shards(&res.path, false).is_ok_and(|s| aie_worker::takes_audio(&s, file)))
 }
 
 /// Whether a model with a vision file, loaded now, would take pictures:
 /// pictures are on, and it would run on the candle backend, batched.
 fn takes_pictures(d: &crate::Daemon, name: &str, path: &std::path::Path) -> Result<bool, ApiError> {
+    Ok(d.cfg.max_image_tokens != 0 && runs_batched_on_candle(d, name, path)?)
+}
+
+fn runs_batched_on_candle(
+    d: &crate::Daemon,
+    name: &str,
+    path: &std::path::Path,
+) -> Result<bool, ApiError> {
     use aie_plan::Backend;
-    if d.cfg.max_image_tokens == 0 || d.cfg.max_batch == 0 {
+    if d.cfg.max_batch == 0 {
         return Ok(false);
     }
     let saved = d.saved_intent(name)?;
@@ -255,6 +281,7 @@ fn gen_options(
         windowed: true,
     };
     Ok(GenOptions {
+        audio: Vec::new(),
         sampling: s,
         max_tokens: o
             .num_predict
@@ -441,9 +468,11 @@ pub async fn chat(
         return Ok(Json(json!({ "model": res.name, "created_at": rfc3339(SystemTime::now()), "message": { "role": "assistant", "content": "" }, "done": true, "done_reason": if ka == Some(Duration::ZERO) { "unload" } else { "load" } })).into_response());
     }
     // The model's own template, with tools and thinking (issue #11).
-    let req = super::chat::from_ollama(&r.messages, r.tools.as_ref(), r.think.as_ref())?;
+    let mut req = super::chat::from_ollama(&r.messages, r.tools.as_ref(), r.think.as_ref())?;
+    let audio = super::clips::take(&mut req)?;
     let ka = if may_keep { r.keep_alive } else { None };
     let mut o = gen_options(&st.0, r.options, &ka)?;
+    o.audio = audio;
     o.session = super::session_header(&headers);
     o.json_schema = super::chat::ollama_format(r.format.as_ref())?;
     let wrap: Wrap = |model, parts, done| {
@@ -719,6 +748,9 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
         let mut c = capabilities(chat_templates(&g));
         if sees(&st.0, &res).await? {
             c.push("vision");
+        }
+        if hears(&st.0, &res).await? {
+            c.push("audio");
         }
         c
     };

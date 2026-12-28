@@ -152,6 +152,9 @@ pub struct Started {
 
 /// How a request wants to generate.
 pub struct GenOptions {
+    /// The chat's recordings, base64 files in the order the request's
+    /// `{"type": "audio"}` parts stand.
+    pub audio: Vec<String>,
     /// What the request set; the rest comes from the model ([`sampling`]).
     pub sampling: sampling::Requested,
     pub max_tokens: u32,
@@ -528,6 +531,8 @@ impl Daemon {
         // an omitted stop list takes the model's; an explicit [] means none
         let stop = o.stop.unwrap_or_else(|| defaults.stop());
         let spec = self.load_spec(&r, o.n_ctx)?;
+        let clips =
+            speech::decode_clips(&self.audio, o.audio, api::clips::MAX_CLIP_SECONDS).await?;
         let lease_one = async || {
             self.workers
                 .lease_for(&spec, o.keep_alive, o.session.as_deref())
@@ -555,7 +560,10 @@ impl Daemon {
             json_schema: o.json_schema,
             thinking_budget,
             thinking_budget_requested,
+            audio: clips.samples,
         };
+        // the samples count against the audio budget until the reply ends
+        let audio_held = clips.held;
         let unload_after = o.keep_alive == Some(Duration::ZERO);
         let mut answer = lease.client().generate(req.clone()).await;
         if let Err(s) = &answer
@@ -597,7 +605,10 @@ impl Daemon {
                 name: r.name,
                 prompt_tokens,
             },
-            guarded.map(|item| item.map_err(|s| ApiError::from_worker(&s))),
+            guarded.map(move |item| {
+                let _ = &audio_held;
+                item.map_err(|s| ApiError::from_worker(&s))
+            }),
         ))
     }
 
@@ -1006,6 +1017,7 @@ mod tests {
         use super::{GenOptions, Input, thinking_budget};
         let of = |input: &Input, asked, required, config: Option<u64>| {
             let o = GenOptions {
+                audio: Vec::new(),
                 sampling: Default::default(),
                 max_tokens: 0,
                 stop: None,

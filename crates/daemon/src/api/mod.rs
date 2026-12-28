@@ -5,6 +5,7 @@ pub mod anthropic;
 pub mod audio;
 pub mod auth;
 pub mod chat;
+pub mod clips;
 pub mod embeddings;
 pub mod images;
 pub mod ollama;
@@ -205,7 +206,10 @@ pub fn content_text(v: &serde_json::Value) -> Result<String, ApiError> {
 pub fn unsupported_part(kind: &str) -> ApiError {
     let why = match kind {
         "image_url" => "; send images in this API's own form",
-        "input_audio" | "audio" | "audio_url" => "; audio isn't taken, send its transcript as text",
+        "input_audio" | "audio" | "audio_url" => {
+            "; audio is taken only in user messages of /v1/chat/completions (input_audio) and \
+             /api/chat (audio)"
+        }
         "video" | "video_url" => "; video isn't taken, send frames as images",
         "file" | "document" => "; documents aren't taken, send their text (or pages as images)",
         _ => "",

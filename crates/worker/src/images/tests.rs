@@ -80,7 +80,15 @@ async fn places_are_widened_and_spans_point_at_them() {
     .concat();
     assert_eq!(layout.tokens, want);
     let spans = images.encode(layout).await.unwrap();
-    let got: Vec<_> = spans.iter().map(|s| (s.start, s.rows, s.cols)).collect();
+    let got: Vec<_> = spans
+        .iter()
+        .map(|s| {
+            let aie_backend::SpanKind::Image { rows, cols } = s.kind else {
+                panic!("not a picture")
+            };
+            (s.start, rows, cols)
+        })
+        .collect();
     assert_eq!(got, [(1, 2, 3), (8, 1, 4), (12, 2, 3)]);
     assert_eq!(spans[1].embeddings[..], [1.0; 4]);
     // the third is the first again, and so is every picture of the next turn

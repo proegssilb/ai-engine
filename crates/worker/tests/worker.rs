@@ -27,6 +27,7 @@ fn model_path() -> Option<PathBuf> {
 
 fn chat(text: &str, max: u32, stop: Vec<String>) -> GenerateRequest {
     GenerateRequest {
+        audio: Vec::new(),
         input: Some(Input::Chat(Chat {
             messages: vec![ChatMessage {
                 role: "user".into(),

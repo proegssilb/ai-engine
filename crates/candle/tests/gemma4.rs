@@ -9,8 +9,9 @@ mod goldens;
 #[path = "common/llama_logits.rs"]
 mod llama_logits;
 
-use aie_backend::{Sampling, Session as _, Token};
-use aie_candle::{BatchSeq, Devices, LoadOptions, Model, Place, Placement, predict};
+use aie_backend::{EmbedSpan, Engine as _, Request, Sampling, Session as _, SpanKind, Token};
+use aie_candle::audio::Embedder;
+use aie_candle::{BatchOptions, BatchSeq, Devices, LoadOptions, Model, Place, Placement, predict};
 use common::{argmax, serial};
 use goldens::{Goldens, Tol, compare, compare_logits};
 use std::path::PathBuf;
@@ -204,4 +205,113 @@ fn split_placement_and_the_estimate() {
         assert_eq!(logits(&model), want);
         assert_eq!(&predict(model.config(), &shards, &p), model.allocated());
     }
+}
+
+fn audio_file(name: &str) -> PathBuf {
+    goldens::dir().join(format!("tiny-gemma4-audio{name}"))
+}
+
+fn mmproj() -> PathBuf {
+    audio_file("-mmproj.gguf")
+}
+
+/// The golden recording's span, embedded by us, in the golden prompt.
+fn recording(g: &Goldens, embedder: &Embedder, samples: &[f32]) -> EmbedSpan {
+    let ids = tokens(g, "audio.input_ids");
+    let tokens = embedder.tokens(samples.len());
+    // the first of its run of placeholders: after `<|audio>`
+    let placeholder = (g.config("vocab") - 2) as Token;
+    let start = ids.iter().position(|&t| t == placeholder).unwrap();
+    EmbedSpan {
+        start,
+        kind: SpanKind::Audio { tokens },
+        id: [samples[0].to_bits() as u8; 32],
+        embeddings: embedder.embed(samples).unwrap().into(),
+    }
+}
+
+#[test]
+fn a_recording_matches_transformers() {
+    let _serial = serial();
+    let g = Goldens::load(&audio_file(".goldens.safetensors"));
+    let opts = LoadOptions {
+        devices: Devices::all_cpu(),
+        ..LoadOptions::with_threads(2)
+    };
+    let model = Model::load(&audio_file(".gguf"), &opts).unwrap();
+    let embedder = Embedder::load(&mmproj(), &model).unwrap();
+    let header = aie_gguf::Gguf::open_header(mmproj()).unwrap();
+    assert!(aie_candle::audio::in_file(&header));
+    assert_eq!(
+        aie_candle::audio::weight_bytes(&header),
+        Some(embedder.host_bytes())
+    );
+
+    // the reference's extractor pads the last frame with zeros
+    let samples = g.f32("audio.samples");
+    let n = embedder.tokens(samples.len());
+    assert_eq!(n, 7);
+    assert_eq!(g.f32("audio.frames").len(), embedder.frames(&samples).len());
+    let span = recording(&g, &embedder, &samples);
+    compare(
+        "audio embeddings",
+        &span.embeddings,
+        &g.f32("audio.embeddings"),
+        Tol::new(1e-5, 1e-4),
+    );
+
+    let vocab = g.config("vocab");
+    let ids = tokens(&g, "audio.input_ids");
+    let mut pool = model.new_batch_pool(256).unwrap();
+    let mut seq = BatchSeq::new();
+    seq.set_images(vec![span.clone()]);
+    let mut work = [(&mut seq, &ids[..], true)];
+    let logits = model.forward_batch_logits(&mut pool, &mut work).unwrap();
+    compare_logits(
+        "audio prompt",
+        logits[0].as_ref().unwrap(),
+        &g.f32("audio.logits"),
+        vocab,
+        TOL,
+    );
+
+    // and served, where the same clip is reused and another one of the same
+    // length is not
+    let engine = model
+        .batcher(BatchOptions {
+            n_ctx: 256,
+            ..BatchOptions::default()
+        })
+        .unwrap();
+    let reply = tokens(&g, "audio.reply");
+    let run = |span: &EmbedSpan| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        engine
+            .submit(Request {
+                prompt: ids.clone(),
+                spans: vec![span.clone()],
+                max_tokens: reply.len(),
+                sampling: Sampling::greedy(),
+                constraint: None,
+                cache_key: Some(1),
+                retain: true,
+                cancel: Arc::default(),
+                on_token: Box::new(|_| true),
+                done: Box::new(move |r| {
+                    let _ = tx.send(r);
+                }),
+            })
+            .unwrap();
+        rx.recv().unwrap().unwrap()
+    };
+    assert_eq!(run(&span).tokens, reply);
+    let again = run(&span);
+    assert_eq!(again.tokens, reply);
+    assert_eq!(again.reused_tokens, ids.len() - 1);
+
+    let quieter: Vec<f32> = samples.iter().rev().copied().collect();
+    let other = recording(&g, &embedder, &quieter);
+    assert_eq!(other.kind, span.kind);
+    assert_ne!(other.id, span.id);
+    assert_eq!(run(&other).reused_tokens, span.start);
 }

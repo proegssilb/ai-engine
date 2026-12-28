@@ -8,7 +8,7 @@ mod common;
 #[path = "common/goldens.rs"]
 mod goldens;
 
-use aie_backend::{Engine as _, Generation, ImageSpan, Request, Sampling, Token};
+use aie_backend::{EmbedSpan, Engine as _, Generation, Request, Sampling, SpanKind, Token};
 use aie_candle::{BatchOptions, BatchSeq, Batcher, LoadOptions, Model};
 use common::serial;
 use goldens::{Goldens, Tol, compare, compare_logits};
@@ -28,7 +28,7 @@ struct Setup {
     vocab: usize,
     prompt: Vec<Token>,
     decode: Vec<Token>,
-    images: Vec<ImageSpan>,
+    images: Vec<EmbedSpan>,
 }
 
 fn ids(g: &Goldens, name: &str) -> Vec<Token> {
@@ -43,10 +43,12 @@ fn setup() -> Setup {
     let images = (0..2)
         .map(|i| {
             let span = g.i64(&format!("image.{i}.span"));
-            ImageSpan {
+            EmbedSpan {
                 start: span[0] as usize,
-                rows: span[1] as usize,
-                cols: span[2] as usize,
+                kind: SpanKind::Image {
+                    rows: span[1] as usize,
+                    cols: span[2] as usize,
+                },
                 id: [i + 1; 32],
                 embeddings: g.f32(&format!("image.{i}.embeddings")).into(),
             }
@@ -63,8 +65,8 @@ fn setup() -> Setup {
 }
 
 /// Another picture in the same place: other values, another id.
-fn other(image: &ImageSpan) -> ImageSpan {
-    ImageSpan {
+fn other(image: &EmbedSpan) -> EmbedSpan {
+    EmbedSpan {
         id: [99; 32],
         embeddings: image.embeddings.iter().map(|x| -x).collect(),
         ..image.clone()
@@ -80,7 +82,7 @@ fn worst(a: &[f32], b: &[f32]) -> f32 {
 
 /// The logits after each chunk of `tokens`, cut at `ends`, fed to a fresh
 /// sequence that has `images`.
-fn feed(s: &Setup, images: &[ImageSpan], tokens: &[Token], ends: &[usize]) -> Vec<Vec<f32>> {
+fn feed(s: &Setup, images: &[EmbedSpan], tokens: &[Token], ends: &[usize]) -> Vec<Vec<f32>> {
     let mut pool = s.model.new_batch_pool(256).unwrap();
     let mut seq = BatchSeq::new();
     seq.set_images(images.to_vec());
@@ -211,7 +213,7 @@ fn batcher(model: &Arc<Model>, step_tokens: usize) -> Arc<Batcher> {
 
 struct Ask {
     prompt: Vec<Token>,
-    images: Vec<ImageSpan>,
+    images: Vec<EmbedSpan>,
     key: u64,
     max_tokens: usize,
     /// Stop from the token callback after this many tokens.
@@ -219,7 +221,7 @@ struct Ask {
 }
 
 impl Ask {
-    fn new(prompt: &[Token], images: &[ImageSpan]) -> Ask {
+    fn new(prompt: &[Token], images: &[EmbedSpan]) -> Ask {
         Ask {
             prompt: prompt.to_vec(),
             images: images.to_vec(),
@@ -237,7 +239,7 @@ fn submit(engine: &Batcher, ask: Ask) -> aie_backend::Result<Answer> {
     let (stop_after, mut seen) = (ask.stop_after, 0);
     engine.submit(Request {
         prompt: ask.prompt,
-        images: ask.images,
+        spans: ask.images,
         max_tokens: ask.max_tokens,
         sampling: Sampling::greedy(),
         constraint: None,
@@ -331,13 +333,18 @@ fn the_prompt_cache_tells_pictures_apart() {
 
     // only the id differs, or only the grid: the same
     for image in [
-        ImageSpan {
+        EmbedSpan {
             id: [7; 32],
             ..changed[1].clone()
         },
-        ImageSpan {
-            rows: changed[1].cols,
-            cols: changed[1].rows,
+        EmbedSpan {
+            kind: match changed[1].kind {
+                SpanKind::Image { rows, cols } => SpanKind::Image {
+                    rows: cols,
+                    cols: rows,
+                },
+                other => other,
+            },
             ..changed[1].clone()
         },
     ] {
@@ -451,15 +458,14 @@ fn submit_refuses_images_that_do_not_fit_the_prompt() {
     let n = s.prompt.len();
     let span = |start: usize, rows: usize, cols: usize| {
         let values = rows.saturating_mul(cols).min(1000) * width;
-        ImageSpan {
+        EmbedSpan {
             start,
-            rows,
-            cols,
+            kind: SpanKind::Image { rows, cols },
             id: [0; 32],
             embeddings: vec![0.0; values].into(),
         }
     };
-    let refused = |images: Vec<ImageSpan>, why: &str| {
+    let refused = |images: Vec<EmbedSpan>, why: &str| {
         let kept: Vec<_> = images.iter().map(|i| i.embeddings.clone()).collect();
         let e = submit(&engine, Ask::new(&s.prompt, &images))
             .err()

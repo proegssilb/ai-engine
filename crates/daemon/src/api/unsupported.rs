@@ -68,6 +68,7 @@ pub fn openai(body: &Value) -> Result<(), ApiError> {
 pub fn ollama(rest: &serde_json::Map<String, Value>) -> Result<(), ApiError> {
     for (field, why) in [
         ("images", "put them in a message of `messages`"),
+        ("audio", "put it in a message of `messages`"),
         ("suffix", "there is no fill-in-the-middle"),
         ("template", "the model's own template is used"),
         ("context", "send the conversation as messages to /api/chat"),

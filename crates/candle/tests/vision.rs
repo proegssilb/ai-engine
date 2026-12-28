@@ -6,7 +6,7 @@ mod common;
 #[path = "common/goldens.rs"]
 mod goldens;
 
-use aie_backend::{Engine, Error, ImageSpan, Request, Sampling};
+use aie_backend::{EmbedSpan, Engine, Error, Request, Sampling, SpanKind};
 use aie_candle::vision::{Trace, Vision, token_limit};
 use aie_candle::{BatchOptions, LoadOptions, Model};
 use aie_gguf::write::Writer;
@@ -142,10 +142,9 @@ fn a_picture_file_reaches_the_answer() {
         engine
             .submit(Request {
                 prompt,
-                images: vec![ImageSpan {
+                spans: vec![EmbedSpan {
                     start: 3,
-                    rows,
-                    cols,
+                    kind: SpanKind::Image { rows, cols },
                     id: picture.id,
                     embeddings: vision.encode(&picture).unwrap().into(),
                 }],

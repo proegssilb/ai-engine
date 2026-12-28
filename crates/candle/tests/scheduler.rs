@@ -93,7 +93,7 @@ fn try_submit(engine: &Batcher, s: Spec) -> aie_backend::Result<Handle> {
     let (seen2, mut hook, stop_after) = (seen.clone(), s.hook, s.stop_after);
     engine.submit(Request {
         prompt: s.prompt,
-        images: Vec::new(),
+        spans: Vec::new(),
         max_tokens: s.max_tokens,
         sampling: Sampling::greedy(),
         constraint: None,
@@ -649,7 +649,7 @@ fn raw(
 ) -> Request {
     Request {
         prompt: prompt(model, 10, salt),
-        images: Vec::new(),
+        spans: Vec::new(),
         max_tokens,
         sampling: Sampling::greedy(),
         constraint: None,
@@ -862,7 +862,7 @@ fn a_dead_end_ends_the_answer_as_cut_off() {
     engine
         .submit(Request {
             prompt: p,
-            images: Vec::new(),
+            spans: Vec::new(),
             max_tokens: 8,
             sampling: Sampling::greedy(),
             constraint: Some(Box::new(DeadEnd)),
@@ -905,7 +905,7 @@ fn penalties_are_the_same_batched_and_alone() {
                 let (tx, rx) = mpsc::channel();
                 let request = Request {
                     prompt: prompt.to_vec(),
-                    images: Vec::new(),
+                    spans: Vec::new(),
                     max_tokens: 12,
                     sampling: sampling.clone(),
                     constraint: None,
@@ -1013,7 +1013,7 @@ fn oom_between(n: u32, constrained: bool) {
             engine
                 .submit(Request {
                     prompt: p.to_vec(),
-                    images: Vec::new(),
+                    spans: Vec::new(),
                     max_tokens: max,
                     sampling: Sampling::greedy(),
                     constraint: constrained

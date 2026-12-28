@@ -15,6 +15,7 @@ mod engine;
 mod images;
 pub mod numa;
 pub mod profile;
+mod recordings;
 /// llama.cpp's dry-run memory row, for callers of [`dry_run`].
 pub use aie_llama::fit::Measured;
 pub mod ram_tier;
@@ -37,6 +38,21 @@ pub fn chat_support(shards: &[aie_gguf::Shard]) -> Result<(), String> {
 }
 
 use aie_backend::{PenaltyScope, Sampling};
+/// Whether an `mmproj` file may hold pictures a worker can take: not Gemma
+/// 4's. One that doesn't read is only found out at load.
+pub fn mmproj_has_pictures(mmproj: &std::path::Path) -> bool {
+    !aie_gguf::Gguf::open_header(mmproj).is_ok_and(|g| candle_backend::gemma4_mmproj(&g))
+}
+
+/// Whether the model and its `mmproj` file are ones whose audio candle runs.
+pub fn takes_audio(shards: &[aie_gguf::Shard], mmproj: &std::path::Path) -> bool {
+    shards
+        .first()
+        .is_some_and(|s| s.gguf.architecture() == Some("gemma4"))
+        && chat_support(shards).is_ok()
+        && aie_gguf::Gguf::open_header(mmproj).is_ok_and(|g| aie_candle::audio::in_file(&g))
+}
+
 pub use aie_backend::{Stop, Utf8Stream};
 pub use aie_llama::ContextParams;
 pub use aie_llama::pinned::PinOptions;
@@ -482,6 +498,8 @@ struct Llm {
     /// The vision tower and its cache of encoded pictures, or why pictures
     /// can't be taken.
     images: images::Images,
+    /// The same for recordings.
+    recordings: recordings::Recordings,
 }
 
 impl Loaded {
@@ -512,6 +530,8 @@ struct ChatMeta {
     bos: Option<aie_backend::Token>,
     /// The token a picture's place is marked with, if the model has one.
     image_pad: Option<aie_backend::Token>,
+    /// The tokens around and in a recording's place, if the model has them.
+    audio_marks: Option<recordings::Marks>,
     /// For llama.cpp, whose tokenizer can't be told where a client's text is:
     /// ours, which reads text the same. `None` with candle (it has this one
     /// already) or if it doesn't support the model's.
@@ -527,6 +547,7 @@ impl ChatMeta {
                 .get_u64("tokenizer.ggml.bos_token_id")
                 .and_then(|id| aie_backend::Token::try_from(id).ok()),
             image_pad: image_pad(meta),
+            audio_marks: audio_marks(meta),
             tokenizer: None,
         }
     }
@@ -543,6 +564,20 @@ fn image_pad(meta: &aie_gguf::Gguf) -> Option<aie_backend::Token> {
         u64::try_from(at).ok()
     })?;
     aie_backend::Token::try_from(id).ok()
+}
+
+/// Gemma 4's audio marks, by their texts in the vocabulary.
+fn audio_marks(meta: &aie_gguf::Gguf) -> Option<recordings::Marks> {
+    let tokens = meta.get("tokenizer.ggml.tokens")?.as_array()?;
+    let id = |text: &str| {
+        let at = tokens.iter().position(|t| t.as_str() == Some(text))?;
+        aie_backend::Token::try_from(at).ok()
+    };
+    Some(recordings::Marks {
+        begin: id("<|audio>")?,
+        placeholder: id("<|audio|>")?,
+        end: id("<audio|>")?,
+    })
 }
 
 /// A chat template from a GGUF's metadata, with its BOS and EOS texts: the
@@ -651,6 +686,8 @@ struct RequestStream {
     one_call_made: bool,
     /// Set while a thinking budget writes the end of the reasoning.
     forced: Option<Arc<AtomicBool>>,
+    /// Of the prompt's tokens, the recordings' frames, for [`pb::Done`].
+    audio_tokens: u32,
 }
 
 impl RequestStream {
@@ -671,6 +708,7 @@ impl RequestStream {
             cancelled: false,
             one_call_made: false,
             forced,
+            audio_tokens: 0,
         }
     }
 
@@ -784,6 +822,7 @@ impl RequestStream {
             completion_tokens: g.tokens.len() as u32,
             prefill_ns: g.prefill.as_nanos() as u64,
             decode_ns: g.decode.as_nanos() as u64,
+            audio_tokens: self.audio_tokens,
         }
     }
 }
@@ -1164,6 +1203,9 @@ fn load_llama(cfg: &Config) -> Result<Loaded, String> {
             images: images::Images::unavailable(
                 "images need the candle backend: set \"backend\": \"candle\" in this model's placement",
             ),
+            recordings: recordings::Recordings::unavailable(
+                "audio needs the candle backend: set \"backend\": \"candle\" in this model's placement",
+            ),
         })),
         in_flight: Default::default(),
         status,
@@ -1359,6 +1401,7 @@ impl Worker for Service {
                 Ok(()) => st.vision = true,
                 Err(e) => st.vision_unavailable = e.message().to_string(),
             }
+            st.audio = llm.recordings.check().is_ok();
             match &llm.serving {
                 Serving::Embed(e) => {
                     // one group is computed at a time
@@ -1500,6 +1543,13 @@ impl Worker for Service {
         let mut calls = Grammar::Free;
         // a chat's pictures, in the order the template marks their places
         let mut pictures = Vec::new();
+        let clips = req.audio;
+        if !clips.is_empty() {
+            if !matches!(req.input, Some(Input::ChatJson(_))) {
+                return Err(Status::invalid_argument("audio needs a chat request"));
+            }
+            llm.recordings.check()?;
+        }
         let (text, breaks) = match req.input {
             // used as is: whoever sends it writes the template's markup too
             Some(Input::Prompt(p)) => (p, Vec::new()),
@@ -1561,6 +1611,14 @@ impl Worker for Service {
                 Some(layout)
             }
         };
+        let mut spans = Vec::new();
+        let mut audio_tokens = 0;
+        if !clips.is_empty() {
+            let taken = std::mem::take(&mut prompt);
+            let n_ctx = self.0.status.n_ctx;
+            (prompt, spans) = llm.recordings.place(taken, clips, n_ctx).await?;
+            audio_tokens = spans.iter().map(|s| s.tokens() as u32).sum();
+        }
         // Refuse an oversized prompt here, before the stream starts, so the
         // daemon can answer with a client error instead of a stream that
         // fails (issue #13). Context::generate keeps its own check.
@@ -1617,7 +1675,8 @@ impl Worker for Service {
 
         let job = Job {
             prompt,
-            images: Vec::new(),
+            spans,
+            audio_tokens,
             max,
             sampling,
             constraint,
@@ -1668,7 +1727,7 @@ impl Service {
                 _ = tx.closed() => return,
             };
             let served = encoded.and_then(|images| {
-                job.images = images;
+                job.spans = images;
                 service.serve(job)
             });
             // `serve` counts the request itself
@@ -1950,7 +2009,8 @@ async fn constraint(
 struct Job {
     prompt: Vec<aie_backend::Token>,
     /// The pictures at their places in `prompt`; only the batch path takes any.
-    images: Vec<aie_backend::ImageSpan>,
+    spans: Vec<aie_backend::EmbedSpan>,
+    audio_tokens: u32,
     /// `max_tokens`, with 0 (no limit) already turned into a big number.
     max: usize,
     sampling: Sampling,
@@ -2032,6 +2092,7 @@ impl Service {
                 *lock() = job.cache_key;
                 let send = move |e: Event| tx2.blocking_send(event(e)).is_ok();
                 let mut stream = RequestStream::new(loaded, job.stops, job.chat, job.forced, send);
+                stream.audio_tokens = job.audio_tokens;
                 let g = ctx.generate_constrained(
                     &job.prompt,
                     job.max,
@@ -2070,13 +2131,9 @@ impl Service {
             let utx = utx.clone();
             move |e: Event| utx.send(event(e)).is_ok()
         };
-        let stream = Arc::new(std::sync::Mutex::new(Some(RequestStream::new(
-            self.0.clone(),
-            job.stops,
-            job.chat,
-            job.forced,
-            send,
-        ))));
+        let mut stream = RequestStream::new(self.0.clone(), job.stops, job.chat, job.forced, send);
+        stream.audio_tokens = job.audio_tokens;
+        let stream = Arc::new(std::sync::Mutex::new(Some(stream)));
         let on_token = {
             let stream = stream.clone();
             Box::new(move |t| {
@@ -2112,7 +2169,7 @@ impl Service {
         );
         let request = aie_backend::Request {
             prompt: job.prompt,
-            images: job.images,
+            spans: job.spans,
             max_tokens: job.max,
             sampling: job.sampling,
             constraint: job.constraint,

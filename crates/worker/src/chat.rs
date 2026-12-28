@@ -580,7 +580,7 @@ fn template_messages(messages: &[Json]) -> Result<Vec<Json>, String> {
             if let Some(parts) = m.get("content").and_then(Json::as_array) {
                 let mut text = String::new();
                 let mut list = Vec::new();
-                let mut pictures = false;
+                let mut media = false;
                 for p in parts {
                     match p["type"].as_str() {
                         Some("text") => {
@@ -588,9 +588,9 @@ fn template_messages(messages: &[Json]) -> Result<Vec<Json>, String> {
                             text.push_str(t);
                             list.push(json!({ "type": "text", "text": t }));
                         }
-                        Some("image") => {
-                            pictures = true;
-                            list.push(json!({ "type": "image" }));
+                        Some(kind @ ("image" | "audio")) => {
+                            media = true;
+                            list.push(json!({ "type": kind }));
                         }
                         other => {
                             return Err(format!(
@@ -600,7 +600,7 @@ fn template_messages(messages: &[Json]) -> Result<Vec<Json>, String> {
                         }
                     }
                 }
-                m["content"] = if pictures { json!(list) } else { json!(text) };
+                m["content"] = if media { json!(list) } else { json!(text) };
             }
             if m.get("content").is_none_or(Json::is_null) {
                 m["content"] = json!("");

@@ -107,6 +107,7 @@ fn greedy() -> Option<Sampling> {
 
 fn request(input: Input, max: u32, stop: Vec<String>, key: Option<u64>) -> GenerateRequest {
     GenerateRequest {
+        audio: Vec::new(),
         input: Some(input),
         sampling: greedy(),
         max_tokens: max,
@@ -1312,4 +1313,110 @@ async fn only_embedding_models_on_candle_embed() {
     let cfg = config(file.0.clone(), candle_intent(4096));
     let d = aie_worker::dry_run(&cfg).unwrap();
     assert_eq!(d.measured[0].context, 1024 * 2 * 2 * 16 * 2 * 4);
+}
+
+/// A recording through the whole worker: the tiny Gemma 4 with its audio
+/// `mmproj` (`tools/goldens/gemma4_goldens.py`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recording_is_served_counted_and_cached_by_content() {
+    let _serial = serial();
+    let file = |name: &str| {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/goldens")
+            .join(format!("tiny-gemma4-audio{name}"))
+    };
+    let audio_config = || {
+        let mut cfg = batched(file(".gguf"), 512, 2);
+        cfg.candle.vision = Some(file("-mmproj.gguf"));
+        cfg.candle.model_name = "local/g4".into();
+        cfg
+    };
+    // 1000 samples: 7 frames of the tiny model's 160
+    let clip = |level: f32| -> Vec<u8> {
+        (0..1000)
+            .flat_map(|i| (level * (i as f32 * 0.07).sin()).to_le_bytes())
+            .collect()
+    };
+    let chat = |parts: serde_json::Value| {
+        let messages = serde_json::json!({ "messages": [{ "role": "user", "content": parts }] });
+        Input::ChatJson(messages.to_string())
+    };
+    let heard =
+        || chat(serde_json::json!([{ "type": "audio" }, { "type": "text", "text": "what?" }]));
+    let ask = |clips: Vec<Vec<u8>>, input: Input| {
+        let mut r = request(input, 4, vec![], Some(7));
+        r.audio = clips;
+        r
+    };
+
+    let dry = aie_worker::dry_run(&audio_config()).unwrap();
+    let (mut c, _socket) = start(audio_config(), "audio").await;
+    let status = c.status(StatusRequest {}).await.unwrap().into_inner();
+    assert!(status.audio && !status.vision, "{status:?}");
+    assert!(status.vision_unavailable.contains("Gemma 4"), "{status:?}");
+    // the dry run's prediction is what the load counted, the audio weights
+    // with it
+    let memory: Vec<aie_worker::Measured> = serde_json::from_str(&status.memory_json).unwrap();
+    assert_eq!(memory, dry.measured);
+    let mut without = audio_config();
+    without.candle.vision = None;
+    let without = aie_worker::dry_run(&without).unwrap().measured;
+    let host = |rows: &[aie_worker::Measured]| rows.iter().map(|r| r.compute).sum::<u64>();
+    assert_eq!(host(&memory) - host(&without), 160 * 32 * 4);
+
+    let text = collect(&mut c, ask(vec![], chat(serde_json::json!("what?"))))
+        .await
+        .1;
+    let first = collect(&mut c, ask(vec![clip(0.5)], heard())).await.1;
+    assert_eq!(first.audio_tokens, 7);
+    // the frames between their two marks
+    assert_eq!(first.prompt_tokens, text.prompt_tokens + 7 + 2);
+    assert_eq!(text.audio_tokens, 0);
+    let again = collect(&mut c, ask(vec![clip(0.5)], heard())).await.1;
+    assert_eq!(again.cached_tokens, first.prompt_tokens - 1);
+    let other = collect(&mut c, ask(vec![clip(0.25)], heard())).await.1;
+    assert_eq!(other.prompt_tokens, first.prompt_tokens);
+    assert!(other.cached_tokens < again.cached_tokens - 7, "{other:?}");
+
+    // a mark written as text is text
+    let spelled = collect(&mut c, ask(vec![], chat(serde_json::json!("<|audio|>"))))
+        .await
+        .1;
+    assert_eq!(spelled.audio_tokens, 0);
+
+    for (req, why) in [
+        (ask(vec![], heard()), None),
+        (
+            ask(vec![clip(0.5)], chat(serde_json::json!("hi"))),
+            Some("marked 0 places"),
+        ),
+        (
+            ask(vec![clip(0.5)], Input::Prompt("hi".into())),
+            Some("chat request"),
+        ),
+    ] {
+        match why {
+            // parts without samples can't come from the daemon
+            None => drop(c.generate(req).await),
+            Some(why) => {
+                let e = c.generate(req).await.unwrap_err();
+                assert_eq!(e.code(), tonic::Code::InvalidArgument, "{e}");
+                assert!(e.message().contains(why), "{e}");
+            }
+        }
+    }
+    let pictured = chat(serde_json::json!([{ "type": "image", "data": "AQ==" }]));
+    let e = c.generate(ask(vec![], pictured)).await.unwrap_err();
+    assert!(e.message().contains("don't take pictures"), "{e}");
+
+    // without the file, the reason says how to get it
+    let mut cfg = audio_config();
+    cfg.candle.vision = None;
+    let (mut c, _socket) = start(cfg, "audio-none").await;
+    assert!(!c.status(StatusRequest {}).await.unwrap().into_inner().audio);
+    let e = c.generate(ask(vec![clip(0.5)], heard())).await.unwrap_err();
+    assert_eq!(e.code(), tonic::Code::InvalidArgument, "{e}");
+    for part in ["local/g4", "mmproj", "add --vision"] {
+        assert!(e.message().contains(part), "{e}");
+    }
 }
