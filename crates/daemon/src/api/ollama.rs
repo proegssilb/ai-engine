@@ -577,6 +577,21 @@ fn bundle_details(dir: &std::path::Path) -> (Value, u64) {
     (details, params)
 }
 
+/// The tensors' values in every file of a GGUF model; 0 if it can't be read.
+fn parameter_count(path: &std::path::Path) -> u64 {
+    aie_gguf::open_shards(path, false).map_or(0, |shards| {
+        let tensors = shards.iter().flat_map(|s| &s.gguf.tensors);
+        tensors.map(|t| t.elements()).sum()
+    })
+}
+
+/// Not ollama's: where an installed codec is from.
+fn list_codec(shown: &mut Value, res: &crate::Resolved) {
+    if let Some(codec) = res.manifest.as_ref().and_then(|m| m.codec.as_ref()) {
+        shown["codec"] = json!({ "repo": codec.repo, "revision": codec.revision });
+    }
+}
+
 /// ollama's `details` for a model, from its GGUF header.
 pub fn details(path: &std::path::Path) -> Value {
     // a safetensors bundle's model is a folder
@@ -655,6 +670,9 @@ pub struct ModelReq {
     /// Pull only: a voices repo (`hf.co/OWNER/REPO`) whose voices to install
     /// into the model.
     voices: Option<String>,
+    /// Pull only: a codec repo (`hf.co/OWNER/REPO`) to install into a GGUF
+    /// model that writes audio tokens.
+    codec: Option<String>,
 }
 
 pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, ApiError> {
@@ -667,7 +685,11 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
         .or_else(|| std::fs::metadata(&res.path).ok()?.modified().ok())
         .unwrap_or(SystemTime::UNIX_EPOCH);
     if let Some(bundle) = crate::speech::bundle(&res)? {
-        let (details, params) = bundle_details(&res.path);
+        // a bundle is a folder; a GGUF with a codec, a file
+        let (details, params) = match res.path.is_dir() {
+            true => bundle_details(&res.path),
+            false => (details(&res.path), parameter_count(&res.path)),
+        };
         let mut shown = json!({
             "modelfile": "",
             "parameters": "",
@@ -686,6 +708,7 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
             shown["capabilities"] = json!(["speech"]);
             shown["voices"] = json!(crate::speech::voices(&res, family)?.names);
         }
+        list_codec(&mut shown, &res);
         return Ok(Json(shown));
     }
     let g =
@@ -721,7 +744,7 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
         }
         c
     };
-    Ok(Json(json!({
+    let mut shown = json!({
         "modelfile": "",
         "parameters": parameters,
         "template": template,
@@ -729,21 +752,23 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
         "model_info": info,
         "capabilities": capabilities,
         "modified_at": rfc3339(modified),
-    })))
+    });
+    list_codec(&mut shown, &res);
+    Ok(Json(shown))
 }
 
-/// The `voices` of a pull: a Hugging Face repo, without a tag.
-fn voices_repo(s: &str) -> Result<aie_store::HfRef, ApiError> {
+/// The `voices` or `codec` of a pull: a Hugging Face repo, without a tag.
+fn side_repo(field: &str, s: &str) -> Result<aie_store::HfRef, ApiError> {
     match ModelRef::parse(s) {
         Ok(ModelRef::Hf(r)) if r.tag.is_none() => Ok(r),
         _ => Err(ApiError::bad_request(format!(
-            "voices: {s:?} isn't a Hugging Face repo (hf.co/OWNER/REPO, without a tag)"
+            "{field}: {s:?} isn't a Hugging Face repo (hf.co/OWNER/REPO, without a tag)"
         ))),
     }
 }
 
 /// The root of the store that has the model a pull of `target` with voices
-/// is for.
+/// or a codec is for.
 fn holder(d: &crate::Daemon, target: &ModelRef) -> Option<String> {
     let mut r = target.clone();
     if let ModelRef::Hf(h) = &mut r {
@@ -759,10 +784,29 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
         .voices
         .as_deref()
         .filter(|v| !v.is_empty())
-        .map(voices_repo)
+        .map(|v| side_repo("voices", v))
         .transpose()?;
-    // a model added from a folder can be given voices
-    let added = matches!(target, ModelRef::Added(_)) && voices.is_none();
+    let codec = r
+        .codec
+        .as_deref()
+        .filter(|c| !c.is_empty())
+        .map(|c| side_repo("codec", c))
+        .transpose()?;
+    if voices.is_some() && codec.is_some() {
+        return Err(ApiError::bad_request("give voices or codec, not both"));
+    }
+    // a codec for a name without a tag goes where that name's requests do
+    let target = match (&codec, target) {
+        (Some(_), ModelRef::Hf(h)) if h.tag.is_none() => match st.0.resolve(&r.model) {
+            Ok(res) => ModelRef::parse(&res.name).map_err(|e| ApiError::internal(e.to_string()))?,
+            // not installed: the pull chooses the tag
+            Err(e) if e.0 == 404 => ModelRef::Hf(h),
+            Err(e) => return Err(e),
+        },
+        (_, target) => target,
+    };
+    // a model added from a folder can be given voices or a codec
+    let added = matches!(target, ModelRef::Added(_)) && voices.is_none() && codec.is_none();
     if added || matches!(target, ModelRef::Local(_)) {
         return Err(ApiError::bad_request(
             "local files don't need pulling; serve one by its path, or add it to the store with `ai-engine add PATH`",
@@ -787,20 +831,33 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
         };
         // to see afterwards what the pull changed
         let before = d.stores.list().unwrap_or_default();
-        // voices go to the store that has the model, unless one is named
-        let holder = match (&voices, store.as_deref()) {
-            (Some(_), None | Some("")) => holder(&d, &target),
-            _ => None,
+        // voices and a codec go to the store that has the model
+        let holder = match voices.as_ref().or(codec.as_ref()) {
+            Some(_) => holder(&d, &target),
+            None => None,
         };
+        if let Some(holder) = &holder
+            && let Some(named) = store.as_deref().filter(|s| !s.is_empty())
+            && d.stores.pick(Some(named)).map(|s| s.root()).ok()
+                != Some(std::path::Path::new(holder))
+        {
+            let e = format!(
+                "{name} is already in the store at {holder}; add to it there, or remove it first",
+                name = r.model
+            );
+            let _ = tx.send(json!({ "error": e })).await;
+            return;
+        }
         let into = d
             .stores
             .pick(holder.as_deref().or(store.as_deref()))
             .expect("store checked before the pull started");
-        let result = match (&target, &voices) {
-            (_, Some(v)) => into.pull_voices(&d.hub, &target, v, &mut progress).await,
-            (ModelRef::Hf(h), None) => into.pull(&d.hub, h, &mut progress).await,
-            (ModelRef::Oci(o), None) => into.pull_oci(o, &mut progress).await,
-            (ModelRef::Local(_) | ModelRef::Added(_), None) => unreachable!(),
+        let result = match (&target, &voices, &codec) {
+            (_, Some(v), _) => into.pull_voices(&d.hub, &target, v, &mut progress).await,
+            (_, None, Some(c)) => into.pull_codec(&d.hub, &target, c, &mut progress).await,
+            (ModelRef::Hf(h), None, None) => into.pull(&d.hub, h, &mut progress).await,
+            (ModelRef::Oci(o), None, None) => into.pull_oci(o, &mut progress).await,
+            (ModelRef::Local(_) | ModelRef::Added(_), None, None) => unreachable!(),
         };
         let _ = match result {
             Ok(m) => {
@@ -809,18 +866,29 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
                 // a pull never cuts off a reply.
                 let name = &m.manifest.name;
                 let old = before.iter().find(|b| &b.manifest.name == name);
-                // likewise for voices, which are read at load
-                let new_voices = old.is_some_and(|o| o.manifest.voices != m.manifest.voices);
+                // likewise for voices and a codec, which are read at load
+                let new_voices = old.is_some_and(|o| {
+                    o.manifest.voices != m.manifest.voices || o.manifest.codec != m.manifest.codec
+                });
                 // and for new weights
                 let sums = |m: &aie_store::Manifest| -> Vec<String> {
                     m.files.iter().map(|f| f.sha256.clone()).collect()
                 };
                 let new_files = old.is_some_and(|o| sums(&o.manifest) != sums(&m.manifest));
+                if codec.is_none()
+                    && old.is_some_and(|o| o.manifest.codec.is_some())
+                    && m.manifest.codec.is_none()
+                {
+                    let why = "the new model file doesn't take the codec: it was removed";
+                    let _ = tx.send(json!({ "status": why })).await;
+                }
                 if new_voices
                     || new_files
                     || (new_vision(old, &m.manifest)
                         && takes_pictures(&d, name, &m.path).unwrap_or(false))
                 {
+                    // after a load under way, which may read the old files
+                    let _loading = d.workers.hold_loading().await;
                     for w in d.workers.copies(name).await {
                         d.workers.unload_outdated_if_idle(&w).await;
                     }
@@ -854,6 +922,9 @@ pub struct AddReq {
     /// The model's vision file (`mmproj` GGUF) on the daemon's machine;
     /// without one, a single `mmproj*.gguf` beside `path` is taken.
     vision: Option<String>,
+    /// The folder of the model's audio codec (`config.json` and weights) on
+    /// the daemon's machine.
+    codec: Option<String>,
     /// `NAME` or `NAME:TAG`; the model is then `local/NAME:TAG`.
     name: String,
     /// Copy the file even when it could be hard-linked.
@@ -879,7 +950,8 @@ pub async fn add(st: State, Body(r): Body<AddReq>) -> Result<Response, ApiError>
     .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let path = std::path::PathBuf::from(&r.path);
     let vision = r.vision.as_ref().map(std::path::PathBuf::from);
-    if !path.is_absolute() || vision.as_ref().is_some_and(|v| !v.is_absolute()) {
+    let codec = r.codec.as_ref().map(std::path::PathBuf::from);
+    if !path.is_absolute() || vision.iter().chain(&codec).any(|p| !p.is_absolute()) {
         return Err(ApiError::bad_request(
             "path must be absolute (it is read by the daemon, not the client)",
         ));
@@ -928,7 +1000,14 @@ pub async fn add(st: State, Body(r): Body<AddReq>) -> Result<Response, ApiError>
             .stores
             .pick(store.as_deref())
             .expect("store checked before the add started")
-            .add_with_vision(&path, vision.as_deref(), &target, mode, &mut progress)
+            .add_with_codec(
+                &path,
+                vision.as_deref(),
+                codec.as_deref(),
+                &target,
+                mode,
+                &mut progress,
+            )
             .await;
         let _ = match result {
             Ok(m) => {
@@ -1081,6 +1160,7 @@ pub async fn verify(st: State, Body(r): Body<VerifyReq>) -> Result<Response, Api
                 // only an idle one is unloaded
                 for r in &reports {
                     if r.findings.iter().any(|f| f.repaired) {
+                        let _loading = d.workers.hold_loading().await;
                         for w in d.workers.copies(&r.model).await {
                             d.workers.unload_outdated_if_idle(&w).await;
                         }
@@ -1179,7 +1259,7 @@ pub async fn ps(st: State) -> Json<Value> {
 mod tests {
     #[test]
     fn voices_name_a_hugging_face_repo() {
-        let repo = super::voices_repo("hf.co/o/r").map(|r| r.repo);
+        let repo = super::side_repo("voices", "hf.co/o/r").map(|r| r.repo);
         assert_eq!(repo.ok().as_deref(), Some("o/r"));
         for bad in [
             "hf.co/o/r:main",
@@ -1187,7 +1267,7 @@ mod tests {
             "/tmp/voices",
             "registry.ollama.ai/a/b",
         ] {
-            assert!(super::voices_repo(bad).is_err(), "{bad}");
+            assert!(super::side_repo("codec", bad).is_err(), "{bad}");
         }
     }
 
@@ -1462,6 +1542,7 @@ mod tests {
                 format: Default::default(),
                 architecture: None,
                 voices: None,
+                codec: None,
                 vision: vision.map(|sha| aie_store::FileEntry {
                     path: "mmproj.gguf".into(),
                     sha256: sha.into(),
@@ -1472,6 +1553,7 @@ mod tests {
                 manifest,
                 path: "m.gguf".into(),
                 vision: vision.map(|_| "mmproj.gguf".into()),
+                codec: None,
             }
         };
         let (none, a, b) = (stored(None), stored(Some("a")), stored(Some("b")));

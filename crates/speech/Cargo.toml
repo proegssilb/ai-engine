@@ -1,6 +1,6 @@
 [package]
 name = "aie-speech"
-description = "Speech to text (Whisper, Parakeet) and text to speech (Phonon) from Hugging Face safetensors on candle, on the CPU and (with `cuda`) on NVIDIA GPUs"
+description = "Speech to text (Whisper, Parakeet) and text to speech (Phonon, Orpheus) from Hugging Face safetensors and GGUF on candle, on the CPU and (with `cuda`) on NVIDIA GPUs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,9 +8,13 @@ publish.workspace = true
 
 [features]
 # candle on CUDA (needs nvcc and a CUDA toolkit; see crates/candle).
-cuda = ["candle-core/cuda", "candle-nn/cuda"]
+cuda = ["candle-core/cuda", "candle-nn/cuda", "aie-candle/cuda"]
 
 [dependencies]
+# Orpheus: its GGUF runs on the chat engine.
+aie-backend = { path = "../backend" }
+aie-candle = { path = "../candle" }
+aie-gguf = { path = "../gguf" }
 candle-core = "0.11"
 candle-nn = "0.11"
 # zlib's compression ratio is Whisper's repetition check; miniz_oxide backend.
@@ -22,6 +26,8 @@ icu_properties = "2"
 # candle runs its CPU kernels on rayon's pool; the logits are split over it.
 rayon = "1"
 realfft = "3"
+# PyTorch checkpoints are zip files (candle-core reads them with it too).
+zip = { version = "9", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # fancy-regex instead of the default onig: pure Rust, no C regex library.
