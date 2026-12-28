@@ -5,7 +5,7 @@
 // Models and subsystem kinds the backend can't run (speech) exist only here.
 
 import type { Catalog, CatalogEntry } from './view'
-import type { CheckResult } from './api'
+import type { CheckResult, Presets } from './api'
 import { anatomyCatalog, GiB } from './view'
 import type { HostReport, Machine, MachineModel, Measured, MemBox, ModelTag, Placement, RamTier, Spread, Stats } from './api'
 
@@ -326,4 +326,16 @@ export function fakeCheck(machine: Machine, models: FakeModel[]): CheckResult {
     devices,
     models: Object.fromEntries(models.map((m) => [m.name, { planned: m.planned, need: {}, error: null }])),
   }
+}
+
+/** Three presets: one active, one being switched to, and a last switch with a model that failed. */
+export const demoPresets: Presets = {
+  active: 'coding',
+  switching: 'voice',
+  last: { preset: 'coding', kept: [B], loaded: [], unloaded: [D], failed: [{ model: A, error: 'CUDA0: out of memory while loading' }] },
+  presets: [
+    { name: 'coding', on_request: true, models: [{ model: A, intent: demoPlacements[A].intent }, { model: B, n_ctx: 16384 }] },
+    { name: 'voice', on_request: false, models: [{ model: C }, { model: D }] },
+    { name: 'review', on_request: false, models: [{ model: B }] },
+  ],
 }

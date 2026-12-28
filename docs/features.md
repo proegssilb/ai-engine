@@ -48,6 +48,7 @@ Draft: stages marked **?** are open questions, not decisions.
 |---|---|
 | OpenAI-compatible API: chat, completions, streaming | MVP |
 | Several models loaded at once, each with its own placement | MVP |
+| Presets: named sets of models with placements, switched by hand or, if a preset allows it, by a request for one of its models | v1 |
 | Load on first request, unload after idle (keep-alive) | MVP |
 | One request at a time per model copy; others queue in arrival order, and a request whose client hangs up while waiting is dropped without running. `ps` and `/api/aie/stats` show how many are waiting (`queued`). An MVP-only shortcut until batching (#19): nothing else may depend on it | MVP |
 | Several requests at once per model | v1 |
@@ -56,7 +57,7 @@ Draft: stages marked **?** are open questions, not decisions.
 | Speech to text: Whisper and Parakeet TDT bundles on candle, OpenAI `/v1/audio/transcriptions` and `/v1/audio/translations` (text, subtitle and timestamped formats, streaming), in RAM or whole on one GPU. Parakeet has no translation, prompt or sampling. No speaker labels, voice-activity chunking or realtime | v1 |
 | ollama-compatible API, so existing ollama clients work unchanged | MVP |
 | Embeddings: Ollama `/api/embed` and `/api/embeddings`, OpenAI `/v1/embeddings`, on the candle backend. Text only, causal models with last-token pooling (Qwen3-Embedding style); no BERT-family models, EmbeddingGemma, rerankers, or image and audio embeddings (#54) | v1 |
-| Listens on localhost by default; the listen address is an ordinary setting. Optional second address for the web UI and model management (`management_listen`, `AIE_MANAGEMENT_HOST`): set, the main address serves only inference and model listing (for a gateway), and the management address serves everything; unset, everything is on one address. Optional API keys (`api_keys`, `AIE_API_KEY`): once one is set, the endpoints that pull, add or delete models or change placements need `Authorization: Bearer <key>` (the CLI sends `AIE_API_KEY`), and without one ollama's `keep_alive` can't unload or pin models. Access control for inference belongs in a gateway in front (as with vLLM, TGI and ollama deployments) | MVP |
+| Listens on localhost by default; the listen address is an ordinary setting. Optional second address for the web UI and model management (`management_listen`, `AIE_MANAGEMENT_HOST`): set, the main address serves only inference and model listing (for a gateway), and the management address serves everything; unset, everything is on one address. Optional API keys (`api_keys`, `AIE_API_KEY`): once one is set, the endpoints that pull, add or delete models or change placements or presets need `Authorization: Bearer <key>` (the CLI sends `AIE_API_KEY`), and without one ollama's `keep_alive` can't unload or pin models. Access control for inference belongs in a gateway in front (as with vLLM, TGI and ollama deployments) | MVP |
 | API keys for inference too, several users with their own keys | later, if users ask |
 | Text-to-speech: Gradium Phonon (English) on candle, OpenAI `/v1/audio/speech` (streamed `mp3`, `opus`, `flac`, `wav`, `pcm`, or `sse`) and `/v1/audio/voices`. No speed or style control, no voice cloning (the mockup showed Kokoro) | v1 |
 | Image input for models with a vision file (`mmproj`), candle backend: Ollama, OpenAI and Anthropic forms, images sent in the request (nothing is fetched) (#62) | v1 |
@@ -98,7 +99,7 @@ Draft: stages marked **?** are open questions, not decisions.
 
 | Feature | Stage |
 |---|---|
-| CLI: `pull`, `list`, `rm`, `ps`, `place`, and a bare-bones `run` (one streamed reply to a prompt, or a line-by-line chat that keeps its history) | MVP |
+| CLI: `pull`, `list`, `rm`, `ps`, `place`, `preset`, and a bare-bones `run` (one streamed reply to a prompt, or a line-by-line chat that keeps its history) | MVP |
 | Web UI: the placement view from the mockup, plus model list and status | MVP |
 | Interactive chat polish in the CLI (`run`): line editing and history, slash commands, system prompts, sampling options | v1 |
 | Chat in the web UI, for trying a model | v1 **?** |

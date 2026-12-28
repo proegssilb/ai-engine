@@ -10,6 +10,7 @@ pub mod embeddings;
 pub mod images;
 pub mod ollama;
 pub mod openai;
+pub mod presets;
 pub mod speak;
 pub mod ui;
 mod unsupported;
@@ -119,6 +120,11 @@ fn management_routes() -> Router<Arc<Daemon>> {
         )
         .route("/api/aie/placement/check", post(aie::check_edits))
         .route("/api/aie/placement/apply", post(aie::apply_edits))
+        .route(
+            "/api/aie/presets",
+            get(presets::list).put(presets::put).delete(presets::delete),
+        )
+        .route("/api/aie/presets/activate", post(presets::activate))
         .route("/api/aie/add", post(ollama::add))
         .route("/api/aie/verify", post(ollama::verify))
         .route("/api/aie/machine", get(aie::machine))

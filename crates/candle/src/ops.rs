@@ -2,9 +2,11 @@
 //! embeddings, attention, activations.
 
 use crate::config::Activation;
+use crate::testhooks::{ggml, ggml_rounding};
 use candle_core::Module;
 use candle_core::quantized::QMatMul;
 use candle_core::{DType, Device, Result, Tensor};
+use half::f16;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// RMS normalization over the last axis, times the weight `w`:
@@ -12,6 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub fn rms_norm(x: &Tensor, w: &Tensor, eps: f32) -> Result<Tensor> {
     // candle's fused kernel needs a contiguous input
     let x = x.contiguous()?;
+    if ggml_rounding(ggml::RMS) {
+        return ggml_rms_norm(&x, w, eps);
+    }
     let out = aie_kernels::probe::run("rms_norm", &[&x, w, &eps], || {
         candle_nn::ops::rms_norm(&x, w, eps).map(Some)
     })?;
@@ -73,8 +78,48 @@ pub fn activate(x: &Tensor, act: Activation) -> Result<Tensor> {
     match act {
         Activation::Silu => candle_nn::ops::silu(x),
         // candle's `gelu` is the tanh approximation (`gelu_erf` is the exact one)
+        Activation::GeluTanh if ggml_rounding(ggml::GELU) => ggml_gelu(x),
         Activation::GeluTanh => x.gelu(),
     }
+}
+
+/// ggml's `ggml_rms_norm` then `ggml_mul` by `w`, on the host
+/// ([`ggml::RMS`]).
+fn ggml_rms_norm(x: &Tensor, w: &Tensor, eps: f32) -> Result<Tensor> {
+    let (shape, device) = (x.shape().clone(), x.device().clone());
+    let dtype = x.dtype();
+    let mut values = x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+    let w = w.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+    for row in values.chunks_mut(w.len()) {
+        let sum: f64 = row.iter().map(|&v| f64::from(v * v)).sum();
+        let mean = (sum / w.len() as f64) as f32;
+        let scale = 1.0 / (mean + eps).sqrt();
+        for (v, w) in row.iter_mut().zip(&w) {
+            *v = *v * scale * w;
+        }
+    }
+    Tensor::from_vec(values, shape, &device)?.to_dtype(dtype)
+}
+
+/// ggml's `ggml_vec_gelu_f32` with `GGML_GELU_FP16`, on the host
+/// ([`ggml::GELU`]).
+fn ggml_gelu(x: &Tensor) -> Result<Tensor> {
+    let (shape, device) = (x.shape().clone(), x.device().clone());
+    let dtype = x.dtype();
+    let mut values = x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+    for v in &mut values {
+        *v = if *v <= -10.0 {
+            0.0
+        } else if *v >= 10.0 {
+            *v
+        } else {
+            let x = f16::from_f32(*v).to_f32();
+            let s = (2.0 / std::f32::consts::PI).sqrt();
+            let y = 0.5 * x * (1.0 + (s * x * (1.0 + 0.044715 * x * x)).tanh());
+            f16::from_f32(y).to_f32()
+        };
+    }
+    Tensor::from_vec(values, shape, &device)?.to_dtype(dtype)
 }
 
 /// The cosines and sines of one position (`head_dim / 2` of each): one row

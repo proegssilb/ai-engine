@@ -8,7 +8,7 @@
 
 use super::step::StepCx;
 use super::{Block, StateNeed};
-use crate::ops;
+use crate::{ops, testhooks};
 use candle_core::quantized::QMatMul;
 use candle_core::{Result, Tensor, bail};
 use std::any::Any;
@@ -174,15 +174,21 @@ impl Block for Attention {
         } else {
             (q, f64::from(self.attn_scale))
         };
-        // llama.cpp keeps its cache in f16, and its CPU attention kernel
-        // (flash attention, on by default) rounds the queries to f16 too.
-        // Round the same way, so that the two engines see the same numbers
-        // and pick the same token when two are nearly tied.
-        let (q, k, v) = (
-            ops::round_f16(&q)?,
-            ops::round_f16(&k)?,
-            ops::round_f16(&v)?,
-        );
+        // llama.cpp keeps its cache in f16 (and casts an f32 one for flash
+        // attention). Round the same way, so that the two engines see the same
+        // numbers and pick the same token when two are nearly tied. The
+        // queries the vendored CPU code leaves in f32, unlike this
+        // (`ggml::F32_QUERIES` does as it does).
+        let round = |t: Tensor, unless| {
+            if testhooks::ggml_rounding(unless) {
+                Ok(t)
+            } else {
+                ops::round_f16(&t)
+            }
+        };
+        let q = round(q, testhooks::ggml::F32_QUERIES)?;
+        let k = round(k, testhooks::ggml::F32_CACHE)?;
+        let v = round(v, testhooks::ggml::F32_CACHE)?;
 
         let mut outs = Vec::with_capacity(spans.len());
         let batched = tables.decode.as_ref().map_or(&[][..], |d| &d.spans);

@@ -84,7 +84,7 @@ pub mod scratch;
 mod support;
 mod testhooks;
 #[doc(hidden)]
-pub use testhooks::StateBits;
+pub use testhooks::{StateBits, capture_layers, captured_layers, ggml, set_ggml_rounding};
 mod upstream;
 pub mod usage;
 pub mod vision;
