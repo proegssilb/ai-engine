@@ -549,8 +549,7 @@ field not listed above:
 
 Also different from OpenAI: `json` answers and stream events carry no `usage`
 (`verbose_json` has the audio's duration), the stream has no `[DONE]` line,
-and `text` answers end without a newline. There is no realtime API, and no
-Ollama-style audio input to chat. A speech-to-text model only transcribes:
+and `text` answers end without a newline. There is no realtime API. A speech-to-text model only transcribes:
 chat, completion, messages, embedding and speech requests for one are
 refused, as is audio for any other model. `/api/show` lists the `audio`
 capability.
@@ -1001,9 +1000,9 @@ models on V100s with both backends. Against the MVP list in [features.md](docs/f
 
 | Area | Done | Not yet |
 |---|---|---|
-| Install | one binary (daemon, worker, CLI); config file; CUDA build; systemd unit (`contrib/systemd`); portable CPU builds (x86-64 v2/v3/v4, `AIE_CPU_TARGET`); `tools/release.sh` and `install.sh` (see below for what is verified) | CUDA release builds not yet run on a GPU; v4 build compiled but not run (no AVX-512 here) |
+| Install | one binary (daemon, worker, CLI); config file; CUDA build; systemd unit (`contrib/systemd`); portable CPU builds (x86-64 v2/v3/v4, `AIE_CPU_TARGET`); `tools/release.sh` and `install.sh` (see below for what is verified) | v4 build compiled but not run (no AVX-512 here) |
 | Models | pull by Hugging Face shorthand and from OCI registries (verified, resumable, split models); local GGUF files; Whisper, Parakeet and Phonon safetensors folders (pulled or added); an audio codec beside an Orpheus GGUF; list, verify and repair, remove; several stores, one per disk, chosen at pull (`--store`) | registry credentials (v1) |
-| Serving | ollama and OpenAI APIs with streaming; several models at once; presets; keep-alive; one request at a time per model copy on llama.cpp, continuous batching on candle, with optional copies per model (#17); image input for models with a vision file, candle backend (#62); text embeddings, candle backend (#54); speech to text with Whisper and Parakeet; English text to speech with Phonon and Orpheus | image input on llama.cpp; realtime audio and audio input to chat; video |
+| Serving | ollama and OpenAI APIs with streaming; several models at once; presets; keep-alive; one request at a time per model copy on llama.cpp, continuous batching on candle, with optional copies per model (#17); image input for models with a vision file, candle backend (#62); text embeddings, candle backend (#54); speech to text with Whisper and Parakeet; English text to speech with Phonon and Orpheus; audio input in chats for Gemma 4 12B, candle backend (#135) | image input on llama.cpp; image input for Gemma 4; realtime audio; video |
 | Placement | anatomy; auto-place (candle's layout, or llama.cpp's fit); intents by share per tier; fit check by our estimate, then llama.cpp's dry run before loading; apply on reload; every load verified weight by weight; web UI with machine view and placement editor (`/ui/`) | KV cache placement (v1) |
 | Monitoring | per model: requests, tokens, prompt and generation speed, disk-tier residency (`/api/aie/stats`, UI); per device: used and free memory, and what each model holds as measured by NVML and the kernel (`/api/ps`, `ai-engine ps`, `/api/aie/machine`; see "Memory usage"); the machine view's RAM bar shows the last minute of host memory (ours, free, other, disk cache; blurred by how much each border moved), per NUMA node on multi-socket machines (verified on a one-node machine only); placement panel shows per-device weights/KV/scratch, expert cache split and disk-tier residency | Prometheus (v1) |
 
@@ -1014,8 +1013,8 @@ smoke-tests the CPU binaries, and publishes them with `SHA256SUMS` and the
 changelog section as release notes. Pull requests that change the release
 tooling run the same builds without publishing. `install.sh` is
 shellcheck-clean and tested against a local mirror (detection, checksum,
-upgrade in place). Not verified: the `--service` path on a real systemd host,
-running the CUDA builds made in CI on a GPU, and running the v4 build.
+upgrade in place). The published v3 CUDA build of 0.2.0 runs on a V100. Not
+verified: the `--service` path on a real systemd host, and running the v4 build.
 CI (`.github/workflows/ci.yml`: fmt, clippy, tests, UI check and build) runs
 on every push to main and every PR. The tests that need a real model skip
 themselves there, so CI doesn't exercise inference.

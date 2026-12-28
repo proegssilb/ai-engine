@@ -221,8 +221,8 @@ Where the first implementation refined the design above:
   bundle is placed whole, in RAM or on one GPU; its memory rows come from the
   speech crate's own figures.
 - **Text to speech** is the same kind of worker, behind one interface,
-  `TextToSpeech`: text in, mono samples out. Phonon implements it, and only the
-  `Talker` table names it by `model_type`; the table also lists a model's
+  `TextToSpeech`: text in, mono samples out. Phonon and Orpheus implement it, and
+  only the `Talker` table names them by `model_type`; the table also lists a model's
   voices from its files and caps its CPU threads. `Speak` streams 32-bit float
   samples as the model makes them, then one `done` with the token and frame
   counts. One request computes at a time. The daemon takes the samples as they
