@@ -1,5 +1,6 @@
 //! API keys for the endpoints that change what the server holds: pulling,
-//! adding, verifying and deleting models, and saving or applying placements. With no
+//! adding, verifying and deleting models, saving or applying placements, and
+//! saving, deleting or activating presets. With no
 //! key configured they are open, as in ollama; once at least one key is set
 //! (`api_keys` in config.toml, or `AIE_API_KEY`), each of them needs
 //! `Authorization: Bearer <key>` or `x-api-key: <key>`. Reading and inference endpoints stay open,
@@ -25,6 +26,9 @@ pub fn protected(method: &Method, path: &str) -> bool {
             | ("POST", "/api/aie/verify")
             | ("PUT", "/api/aie/placement")
             | ("POST", "/api/aie/placement/apply")
+            | ("PUT", "/api/aie/presets")
+            | ("DELETE", "/api/aie/presets")
+            | ("POST", "/api/aie/presets/activate")
     )
 }
 
@@ -106,6 +110,10 @@ mod tests {
         assert!(protected(&Method::POST, "/api/aie/verify"));
         assert!(protected(&Method::PUT, "/api/aie/placement"));
         assert!(protected(&Method::POST, "/api/aie/placement/apply"));
+        assert!(protected(&Method::PUT, "/api/aie/presets"));
+        assert!(protected(&Method::DELETE, "/api/aie/presets"));
+        assert!(protected(&Method::POST, "/api/aie/presets/activate"));
+        assert!(!protected(&Method::GET, "/api/aie/presets"));
         assert!(!protected(&Method::GET, "/api/aie/placement"));
         assert!(!protected(&Method::POST, "/api/aie/placement/check"));
         assert!(!protected(&Method::POST, "/api/chat"));
