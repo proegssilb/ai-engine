@@ -10,6 +10,11 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Added
 
+- Text to speech with Orpheus 3B: a GGUF of it plus the SNAC 24 kHz codec,
+  installed with `ai-engine pull MODEL --codec REPO` (`codec` in `/api/pull`)
+  or `ai-engine add FILE.gguf --codec DIR`. It has 8 English voices and
+  emotion tags, runs in RAM or on one GPU, and speaks two requests at once. It
+  has not yet been run with the real weights. See the README.
 - Speech to text with NVIDIA Parakeet TDT (`parakeet_tdt` safetensors
   bundles, such as `hf.co/nvidia/parakeet-tdt-0.6b-v3`: 25 European
   languages, CC-BY-4.0), on the same audio routes as Whisper, with segment and

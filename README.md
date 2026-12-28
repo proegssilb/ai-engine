@@ -353,7 +353,8 @@ A safetensors model folder already on disk (`config.json`, `tokenizer.json`,
 `model.safetensors` or its index and shards) is added with
 `ai-engine add DIR --name NAME`, as `local/NAME`. Such a folder is called a
 bundle. Three `model_type`s are taken: `whisper`, `parakeet_tdt`, and
-`gradium_phonon_tts` ([text to speech](#text-to-speech)). A repo's bundle has one tag,
+`gradium_phonon_tts` ([text to speech](#text-to-speech)). A GGUF with an audio
+codec is a speech model too ([Orpheus](#orpheus)). A repo's bundle has one tag,
 `latest`; `verify`, `rm` and `ls` work as for other models.
 
 **Speed and memory.** The model runs in RAM unless its placement puts it on a
@@ -482,8 +483,9 @@ English matters.
 
 ### Text to speech
 
-Gradium Phonon, a 31M model for **English only**, behind OpenAI's speech
-route. The model and its voices are two repos:
+Two models, behind OpenAI's speech route: Phonon, small enough for a CPU, and
+[Orpheus](#orpheus). Gradium Phonon, a 31M model for **English only**. The model and its
+voices are two repos:
 
 ```sh
 ai-engine pull hf.co/gradium/phonon-31m-en --voices hf.co/gradium/phonon-voices
@@ -497,7 +499,7 @@ Without `--voices` the model has its `default` voice alone; a later pull with
 it adds the others. A model folder on disk is added with `ai-engine add DIR`,
 voices in its `voices/` folder. The model is placed and unloaded as a
 speech-to-text model is: in RAM unless placed whole on one GPU. One request
-at a time is spoken per model copy; a slow reader doesn't delay the next one,
+at a time is spoken per Phonon copy, two per Orpheus copy; a slow reader doesn't delay the next one,
 and a client that hangs up stops its request.
 
 **Speed and memory.** Measured with the real model on a Ryzen 5800X CPU:
@@ -512,14 +514,16 @@ there; the `threads` setting overrides that.
 
 - `model`, and `input`: 1 to 4096 characters. Numbers, prices, dates, e-mail
   addresses and the like are read out; emoji are skipped.
-- `voice`: a voice's name, ignoring case and accents. `default` if omitted.
+- `voice`: a voice's name, ignoring case and accents. Phonon's `default` or
+  Orpheus's `tara` if omitted.
 - `response_format`: `mp3` (default, as OpenAI; 64 kb/s), `opus` (Ogg,
   32 kb/s), `flac`, `wav`, `pcm`. All are mono at 24 kHz, the last two
   16-bit; a streamed WAV header says the largest length it can, not the true
   one.
 - `stream_format`: `audio` (default), or `sse`: `speech.audio.delta` events
   with base64 pieces of the encoded audio, then `speech.audio.done` with
-  `usage` (`input_tokens` of text, `output_tokens` as 80 ms audio frames).
+  `usage` (`input_tokens` of text, `output_tokens` of audio: Phonon's 80 ms
+  frames, or Orpheus's audio tokens, seven for about 85 ms).
 - `speed`: 1 only. `stream`: `true` or `false`, either way the audio streams.
 
 **Response.** The audio is sent in chunks as it is made. A failure before the
@@ -537,7 +541,7 @@ the voices of every installed text-to-speech model, each with its `model`,
 and `"default": true` on each model's default voice. The top-level
 `default_voice` is then there only if every listed model has the same one.
 `/api/show` lists the `speech` capability and `voices`. Neither loads the
-model.
+model. Orpheus's default voice is `tara`.
 
 **Not supported.** These are refused with a 400 that names the field:
 
@@ -558,6 +562,47 @@ not be. So the audio a request holds in the server until its client takes it
 is at most 86 MB, and 2.8 GB over 32 requests. A response whose client takes
 nothing for 60 s is given up: its place and its audio are freed, and the
 response breaks off if it is read again.
+
+#### Orpheus
+
+Orpheus 3B is a Llama model (GGUF) that writes audio tokens. The SNAC codec,
+from a second repo, turns them into sound:
+
+```sh
+ai-engine pull hf.co/lex-au/Orpheus-3b-FT-Q8_0.gguf --codec hf.co/hubertsiuzdak/snac_24khz
+curl http://127.0.0.1:11435/v1/audio/speech \
+  -H 'content-type: application/json' \
+  -d '{"model": "hf.co/lex-au/Orpheus-3b-FT-Q8_0.gguf", "input": "Well <sigh> here we are.", "voice": "leo"}' \
+  -o hello.mp3
+```
+
+This has not yet been run with the real weights.
+
+- If the model is already installed, only the codec is downloaded. For local
+  files: `ai-engine add FILE.gguf --codec DIR`, with the codec's `config.json`
+  and `model.safetensors` or `pytorch_model.bin` in `DIR`. The `/api/pull`
+  field is `codec`.
+- The model is recognised by its tokens, not its name. With a codec it speaks
+  and no longer chats. Without one it is an ordinary text model. `verify`,
+  `rm` and a new `pull` take care of the codec's files too.
+- Voices: `tara` (default), `leah`, `jess`, `leo`, `dan`, `mia`, `zac`, `zoe`.
+  These are the English model's.
+- Emotion tags can be written in the text: `<laugh>`, `<chuckle>`, `<sigh>`,
+  `<cough>`, `<sniffle>`, `<groan>`, `<yawn>`, `<gasp>`.
+- Long text is spoken in groups of whole sentences of up to 240 characters,
+  each generated on its own.
+- It runs in one place: RAM or one GPU. It cannot be split. A placement saved
+  while it was a text model is refused if it splits the model; its context
+  size is ignored. On a GPU the token embeddings stay in RAM. `ai-engine ps`
+  shows both parts.
+- A CPU is likely too slow for live speech.
+
+**Licence.** The Orpheus page says Apache-2.0. Its base is Llama 3.2 3B
+Instruct, so Meta's Llama 3.2 Community License also binds whoever uses or
+passes on the model: its acceptable-use policy, and "Built with Llama" and a
+copy of the licence when offering or distributing it. ai-engine ships no
+weights. The original repo is gated: you accept its terms on Hugging Face. The
+SNAC codec is MIT.
 
 ### Verifying a model
 
@@ -821,8 +866,8 @@ models on V100s with both backends. Against the MVP list in [features.md](docs/f
 | Area | Done | Not yet |
 |---|---|---|
 | Install | one binary (daemon, worker, CLI); config file; CUDA build; systemd unit (`contrib/systemd`); portable CPU builds (x86-64 v2/v3/v4, `AIE_CPU_TARGET`); `tools/release.sh` and `install.sh` (see below for what is verified) | CUDA release builds not yet run on a GPU; v4 build compiled but not run (no AVX-512 here) |
-| Models | pull by Hugging Face shorthand and from OCI registries (verified, resumable, split models); local GGUF files; Whisper, Parakeet and Phonon safetensors folders (pulled or added); list, verify and repair, remove; several stores, one per disk, chosen at pull (`--store`) | registry credentials (v1) |
-| Serving | ollama and OpenAI APIs with streaming; several models at once; keep-alive; one request at a time per model copy on llama.cpp, continuous batching on candle, with optional copies per model (#17); image input for models with a vision file, candle backend (#62); text embeddings, candle backend (#54); speech to text with Whisper and Parakeet; English text to speech with Phonon | image input on llama.cpp; realtime audio and audio input to chat; video |
+| Models | pull by Hugging Face shorthand and from OCI registries (verified, resumable, split models); local GGUF files; Whisper, Parakeet and Phonon safetensors folders (pulled or added); an audio codec beside an Orpheus GGUF; list, verify and repair, remove; several stores, one per disk, chosen at pull (`--store`) | registry credentials (v1) |
+| Serving | ollama and OpenAI APIs with streaming; several models at once; keep-alive; one request at a time per model copy on llama.cpp, continuous batching on candle, with optional copies per model (#17); image input for models with a vision file, candle backend (#62); text embeddings, candle backend (#54); speech to text with Whisper and Parakeet; English text to speech with Phonon and Orpheus (Orpheus not yet run with real weights) | image input on llama.cpp; realtime audio and audio input to chat; video |
 | Placement | anatomy; auto-place (candle's layout, or llama.cpp's fit); intents by share per tier; fit check by our estimate, then llama.cpp's dry run before loading; apply on reload; every load verified weight by weight; web UI with machine view and placement editor (`/ui/`) | KV cache placement (v1) |
 | Monitoring | per model: requests, tokens, prompt and generation speed, disk-tier residency (`/api/aie/stats`, UI); per device: used and free memory, and what each model holds as measured by NVML and the kernel (`/api/ps`, `ai-engine ps`, `/api/aie/machine`; see "Memory usage"); the machine view's RAM bar shows the last minute of host memory (ours, free, other, disk cache; blurred by how much each border moved), per NUMA node on multi-socket machines (verified on a one-node machine only); placement panel shows per-device weights/KV/scratch, expert cache split and disk-tier residency | Prometheus (v1) |
 
@@ -846,7 +891,7 @@ crates/
   gguf/        GGUF header reader (cross-checked against llama.cpp's)
   anatomy/     model -> subsystems with sizes
   audio/       decode uploaded recordings; encode spoken audio
-  speech/      Whisper, Parakeet and Phonon on candle
+  speech/      Whisper, Parakeet, Phonon and Orpheus on candle
   plan/        intent -> plan -> fit check -> llama.cpp settings
   store/       model store: Hugging Face pulls into content-addressed blobs, safetensors bundles
   llama/       llama.cpp backend: static build, placement, verification, generation
