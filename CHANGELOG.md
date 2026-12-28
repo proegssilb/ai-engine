@@ -51,9 +51,6 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Fixed
 
-- The server or a worker could be killed (by SIGPIPE) when the other end of a
-  connection closed just as it wrote to it, for example while a model was being
-  unloaded.
 - Models with sliding-window layers (Gemma 3, Gemma 4) on candle kept the keys
   and values of the whole context in those layers, which took much more GPU
   memory than needed, and read all of them for every token. They now keep the
@@ -62,6 +59,9 @@ stage of [docs/vision.md](docs/vision.md)).
   whole prompt again. The memory for reading a long prompt is limited too. On
   a V100, Gemma 4 12B with 4 contexts of 8,192 tokens now takes at most
   10.9 GiB instead of 19.3, and contexts up to 131,072 fit.
+- The server or a worker could be killed (by SIGPIPE) when the other end of a
+  connection closed just as it wrote to it, for example while a model was being
+  unloaded.
 
 ## [0.2.0] - 2026-12-27
 
