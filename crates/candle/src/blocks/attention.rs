@@ -10,7 +10,7 @@ use super::step::StepCx;
 use super::{Block, StateNeed};
 use crate::ops;
 use candle_core::quantized::QMatMul;
-use candle_core::{Result, Tensor};
+use candle_core::{Result, Tensor, bail};
 use std::any::Any;
 
 /// The query, key and value projections: three matrices, or one with their
@@ -21,7 +21,9 @@ pub(crate) enum Qkv {
     Split {
         wq: QMatMul,
         wk: QMatMul,
-        wv: QMatMul,
+        /// `None`: the values are the key projection's output (Gemma 4's
+        /// `attention_k_eq_v`).
+        wv: Option<QMatMul>,
     },
     Fused {
         w: QMatMul,
@@ -35,7 +37,14 @@ impl Qkv {
     pub(crate) fn forward(&self, x: &Tensor, kernels: bool) -> Result<(Tensor, Tensor, Tensor)> {
         let mul = |w: &QMatMul| ops::matvec(w, x, kernels);
         match self {
-            Qkv::Split { wq, wk, wv } => Ok((mul(wq)?, mul(wk)?, mul(wv)?)),
+            Qkv::Split { wq, wk, wv } => {
+                let (q, k) = (mul(wq)?, mul(wk)?);
+                let v = match wv {
+                    Some(wv) => mul(wv)?,
+                    None => k.clone(),
+                };
+                Ok((q, k, v))
+            }
             Qkv::Fused { w, q_dim, kv_dim } => {
                 let y = mul(w)?;
                 // one row is a contiguous run, so its slices are views
@@ -66,6 +75,8 @@ pub(crate) struct Attention {
     /// Per-head RMS norms of the queries and keys (Qwen 3, Gemma 3).
     pub(crate) q_norm: Option<Tensor>,
     pub(crate) k_norm: Option<Tensor>,
+    /// A per-head RMS norm without weights on the values (Gemma 4).
+    pub(crate) value_norm: bool,
     pub(crate) n_head: usize,
     pub(crate) n_kv_head: usize,
     pub(crate) head_dim: usize,
@@ -138,6 +149,12 @@ impl Block for Attention {
         let k = match &self.k_norm {
             Some(w) => ops::rms_norm(&k, w, self.rms_eps)?,
             None => k,
+        };
+        let v = if self.value_norm {
+            let ones = Tensor::ones(self.head_dim, v.dtype(), v.device())?;
+            ops::rms_norm(&v, &ones, self.rms_eps)?
+        } else {
+            v
         };
         // (1, rows, heads, d) -> (1, heads, rows, d)
         let q = q.transpose(1, 2)?.contiguous()?;
@@ -221,7 +238,11 @@ impl Block for Attention {
             };
             let qd = pick(&q)?.transpose(0, 2)?.contiguous()?;
             let store = |t: &Tensor| pick(t)?.squeeze(0)?.transpose(0, 1)?.contiguous();
-            pool.write_rows(il, &d.write, &store(&k)?, &store(&v)?)?;
+            let shape = (self.n_kv_head, self.head_dim);
+            let Some((_, write)) = d.write.iter().find(|(s, _)| *s == shape) else {
+                bail!("layer {il}: no rows were planned for keys and values of {shape:?}");
+            };
+            pool.write_rows(il, write, &store(&k)?, &store(&v)?)?;
             for &i in &d.spans {
                 let end = spans[i].start + 1;
                 pool.mark_written(work[i].kv, end);
@@ -303,7 +324,7 @@ mod tests {
         let split = Qkv::Split {
             wq: QMatMul::from_qtensor(q).unwrap(),
             wk: QMatMul::from_qtensor(k).unwrap(),
-            wv: QMatMul::from_qtensor(v).unwrap(),
+            wv: Some(QMatMul::from_qtensor(v).unwrap()),
         };
         let fused = Qkv::Fused {
             w: QMatMul::from_qtensor(all).unwrap(),

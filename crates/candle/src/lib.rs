@@ -4,7 +4,8 @@
 //! whole model on one GPU, or layers split across several.
 //!
 //! It implements [`aie_backend::Model`] and [`aie_backend::Session`] for
-//! four architectures: `qwen3`, `qwen3moe`, `llama` and `gemma3`.
+//! these architectures: `qwen3`, `qwen3moe`, `qwen4exp`, `llama`, `gemma3`
+//! and `gemma4` (the dense 12B and 31B).
 //!
 //! # Whose model code runs
 //!
@@ -25,6 +26,7 @@
 //! | `qwen3` | our own | block KV cache with rollback; `quantized_qwen3` stays selectable |
 //! | `llama` | our own | block KV cache with rollback; `quantized_llama` stays selectable, but it ignores `rope_freqs.weight` (Llama 3.1 and later) |
 //! | `gemma3` | our own | upstream's `quantized_gemma3` uses SiLU in the feed-forward block where Gemma 3 uses GELU; still unfixed on candle main as of 2026-12-13 |
+//! | `gemma4` | our own | upstream has no Gemma 4 |
 //! | `qwen3moe` | our own on the CPU (one-job expert chunks, `moe.rs`), upstream (`quantized_qwen3_moe`) on one CUDA device | upstream's fused expert kernel exists on CUDA only; forcing upstream on the CPU is an error. Our own code on a CUDA layer runs the same fused expert kernel (`moe_gemm_gguf`, via `fused.rs`, with `aie-kernels` routing) |
 //!
 //! Upstream models can only use **one device and one file**. A model in
@@ -208,6 +210,8 @@ pub fn default_model_code(arch: Arch, single: bool) -> ModelCode {
         // upstream's quantized_gemma3 has SiLU in its MLP, Gemma 3 has GELU
         // (still so on candle main, 2026-12-13)
         Arch::Gemma3 => ModelCode::Own,
+        // upstream candle has no Gemma 4
+        Arch::Gemma4 => ModelCode::Own,
         // Our own code on every device. On the CPU, upstream's FusedMoeGGUF /
         // moe_gemm_gguf doesn't run at all (CUDA only). On a V100 with
         // Qwen3-30B-A3B Q4_K_M (2026-12-14), upstream's model prefilled at
@@ -347,6 +351,7 @@ pub struct Model {
     /// The tokens no penalty touches: those that end generation and the
     /// special ones, so a reply can end, thinking close and a call start.
     unpenalised: Arc<HashSet<Token>>,
+    suppressed: Arc<Vec<Token>>,
     /// Our own thread pool when a thread count was asked for.
     pool: Option<rayon::ThreadPool>,
     /// [`LoadOptions::prefill_chunk_tokens`].
@@ -475,6 +480,7 @@ impl Model {
             .collect();
         Ok(Arc::new(Model {
             unpenalised: Arc::new(unpenalised),
+            suppressed: Arc::new(tokenizer.suppressed().to_vec()),
             engine,
             cfg,
             device: main_device,
@@ -606,6 +612,7 @@ impl Model {
             Arch::Qwen3Moe => "qwen3moe",
             Arch::Llama => "llama",
             Arch::Gemma3 => "gemma3",
+            Arch::Gemma4 => "gemma4",
             Arch::Qwen4Exp => "qwen4exp",
         };
         format!("{arch}, {} layers, candle", self.cfg.n_layer)
@@ -1294,7 +1301,8 @@ impl aie_backend::Session for Session {
         let reused = self.keep(reused);
 
         let model = self.model.clone();
-        let mut sampler = Sampler::new(sampling, prompt, &model.unpenalised);
+        let mut sampler =
+            Sampler::new(sampling, prompt, &model.unpenalised).suppressing(&model.suppressed);
         let t0 = Instant::now();
         let mut logits = if model.has_recurrent_state() {
             // The snapshot is taken one token before the end of the prompt:

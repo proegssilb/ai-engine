@@ -894,7 +894,8 @@ impl Scheduler {
                 snapshot(&mut self.pool, &self.shared, &mut seq);
             }
             self.running.push(Active {
-                sampler: Sampler::new(&r.sampling, &r.prompt, &self.model.unpenalised),
+                sampler: Sampler::new(&r.sampling, &r.prompt, &self.model.unpenalised)
+                    .suppressing(&self.model.suppressed),
                 constraint: r.constraint,
                 max_tokens: r.max_tokens,
                 key: r.cache_key,

@@ -181,7 +181,7 @@ pub struct BlockPool {
 }
 
 impl BlockPool {
-    #[cfg_attr(not(test), allow(dead_code))] // the model builds its pools with `with_kv_layers`
+    #[cfg_attr(not(test), allow(dead_code))] // the model builds its pools with `with_layer_shapes`
     /// A pool of `n_blocks` blocks, with one layer on each of `devices`.
     /// Storage is [`storage_dtype`] of the layer's device (f16 on a GPU, f32
     /// on the CPU); what is read back for candle's operations is f32 again.
@@ -200,6 +200,7 @@ impl BlockPool {
     /// Like [`new`](Self::new), but a layer whose entry is `None` keeps no
     /// keys and values (its block keeps recurrent state, or nothing): it gets
     /// no storage, and must never be written or read.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_kv_layers(
         n_blocks: usize,
         block_size: usize,
@@ -217,6 +218,16 @@ impl BlockPool {
         )
     }
 
+    /// Like [`with_kv_layers`](Self::with_kv_layers) for layers that differ
+    /// in shape: each entry is `(device, n_kv_head, head_dim)`.
+    pub(crate) fn with_layer_shapes(
+        n_blocks: usize,
+        block_size: usize,
+        layers: &[Option<(&Device, usize, usize)>],
+    ) -> Result<BlockPool> {
+        Self::from_shapes(n_blocks, block_size, layers, storage_dtype)
+    }
+
     /// [`new`](Self::new) with the storage type chosen by `dtype`, per device.
     fn with_dtype(
         n_blocks: usize,
@@ -226,11 +237,24 @@ impl BlockPool {
         devices: &[Option<&Device>],
         dtype: impl Fn(&Device) -> DType,
     ) -> Result<BlockPool> {
-        let shape = (n_blocks * block_size, n_kv_head, head_dim);
-        let layers = devices
+        let layers: Vec<_> = devices
             .iter()
-            .map(|d| {
-                d.map(|d| {
+            .map(|d| d.map(|d| (d, n_kv_head, head_dim)))
+            .collect();
+        Self::from_shapes(n_blocks, block_size, &layers, dtype)
+    }
+
+    fn from_shapes(
+        n_blocks: usize,
+        block_size: usize,
+        layers: &[Option<(&Device, usize, usize)>],
+        dtype: impl Fn(&Device) -> DType,
+    ) -> Result<BlockPool> {
+        let layers = layers
+            .iter()
+            .map(|l| {
+                l.map(|(d, n_kv_head, head_dim)| {
+                    let shape = (n_blocks * block_size, n_kv_head, head_dim);
                     Ok(LayerPool {
                         k: Tensor::zeros(shape, dtype(d), d)?,
                         v: Tensor::zeros(shape, dtype(d), d)?,

@@ -14,7 +14,7 @@
 //! | weight matrix, embeddings, experts | its size in the file (IQ4_NL embeddings: 2 bytes a value, as F16) | its place |
 //! | norm weight | `elements * 4` (it is turned into f32) | its place |
 //! | router (`ffn_gate_inp`) | `elements * 4`; on the CPU twice: the tensor and a plain `Vec<f32>` copy for one-token steps | its place (and the copy, if the place is the CPU) |
-//! | `rope_freqs.weight` (Llama) | `elements * 4`, as a `Vec<f32>` | the CPU |
+//! | `rope_freqs.weight` (Llama, Gemma 4) | `elements * 4`, as a `Vec<f32>` | the CPU |
 //! | PLE n-gram table (`qwen4exp`) | its size in the file, in [`Allocated::table_disk`]: never loaded, read row by row | the file |
 //! | the output head of a tied model, float embeddings (F32, F16, BF16, IQ4_NL) | `elements * 4`, candle's f32 copy | the output place |
 //! | the output head of a tied model, quantized embeddings on another place than the head | the embedding matrix again | the output place |
@@ -193,7 +193,9 @@ pub(crate) fn role(cfg: &Config, name: &str) -> Option<Role> {
     match name {
         "token_embd.weight" | "output.weight" => return Some(Role::Matrix),
         "output_norm.weight" => return (cfg.arch != Arch::Qwen4Exp).then_some(Role::Norm),
-        "rope_freqs.weight" => return (cfg.arch == Arch::Llama).then_some(Role::HostTable),
+        "rope_freqs.weight" => {
+            return matches!(cfg.arch, Arch::Llama | Arch::Gemma4).then_some(Role::HostTable);
+        }
         _ => {}
     }
     if cfg.arch == Arch::Qwen4Exp {
@@ -204,8 +206,11 @@ pub(crate) fn role(cfg: &Config, name: &str) -> Option<Role> {
     if layer.parse::<usize>().ok()? >= cfg.n_layer {
         return None;
     }
-    let qk_norms = matches!(cfg.arch, Arch::Qwen3 | Arch::Qwen3Moe | Arch::Gemma3);
-    let gemma = cfg.arch == Arch::Gemma3;
+    let qk_norms = matches!(
+        cfg.arch,
+        Arch::Qwen3 | Arch::Qwen3Moe | Arch::Gemma3 | Arch::Gemma4
+    );
+    let gemma = matches!(cfg.arch, Arch::Gemma3 | Arch::Gemma4);
     match base {
         "attn_q.weight" | "attn_k.weight" | "attn_v.weight" | "attn_output.weight" => {
             Some(Role::Matrix)
@@ -213,6 +218,7 @@ pub(crate) fn role(cfg: &Config, name: &str) -> Option<Role> {
         "attn_norm.weight" | "ffn_norm.weight" => Some(Role::Norm),
         "attn_q_norm.weight" | "attn_k_norm.weight" => qk_norms.then_some(Role::Norm),
         "post_attention_norm.weight" | "post_ffw_norm.weight" => gemma.then_some(Role::Norm),
+        "layer_output_scale.weight" => (cfg.arch == Arch::Gemma4).then_some(Role::Norm),
         "ffn_gate_inp.weight" => (cfg.arch == Arch::Qwen3Moe).then_some(Role::Router),
         "ffn_gate_exps.weight" | "ffn_up_exps.weight" | "ffn_down_exps.weight" => {
             (cfg.arch == Arch::Qwen3Moe).then_some(Role::Matrix)
@@ -240,6 +246,7 @@ const BLOCK_TENSORS: &[&str] = &[
     "ffn_gate.weight",
     "ffn_up.weight",
     "ffn_down.weight",
+    "layer_output_scale.weight",
     "ffn_gate_inp.weight",
     "ffn_gate_exps.weight",
     "ffn_up_exps.weight",
@@ -274,7 +281,8 @@ const BLOCK_TENSORS: &[&str] = &[
 ];
 
 /// The tensors a model of this config can't load without: [`role`]'s, less
-/// the optional `output.weight` and `rope_freqs.weight`.
+/// the optional ones: `output.weight`, Llama's `rope_freqs.weight`, and
+/// Gemma 4's `attn_v` and `layer_output_scale`.
 pub(crate) fn required_tensors(cfg: &Config) -> impl Iterator<Item = String> + '_ {
     let top = [
         "token_embd.weight",
@@ -284,12 +292,19 @@ pub(crate) fn required_tensors(cfg: &Config) -> impl Iterator<Item = String> + '
         "output_hc_up.weight",
         "per_layer_token_embd.weight",
     ];
+    let gemma4 = cfg.arch == Arch::Gemma4;
+    let rope_freqs =
+        (gemma4 && (0..cfg.n_layer).any(|il| !cfg.is_sliding(il))).then_some("rope_freqs.weight");
+    let optional =
+        move |base: &str| gemma4 && matches!(base, "attn_v.weight" | "layer_output_scale.weight");
     top.into_iter()
+        .chain(rope_freqs)
         .map(str::to_string)
         // lazy, so a file that claims a billion layers costs nothing
-        .chain((0..cfg.n_layer).flat_map(|il| {
+        .chain((0..cfg.n_layer).flat_map(move |il| {
             BLOCK_TENSORS
                 .iter()
+                .filter(move |base| !optional(base))
                 .map(move |base| format!("blk.{il}.{base}"))
         }))
         .filter(|name| role(cfg, name).is_some())
@@ -598,17 +613,34 @@ pub fn scratch_bytes(cfg: &Config, n_ctx: u64, chunk: usize, flash_gpu: bool) ->
     let n = (chunk as u64).min(n_ctx.max(1));
     let scores = match cfg.arch {
         Arch::Qwen4Exp => qsa_scratch_bytes(cfg, n_ctx, chunk),
-        _ if on_kernel(cfg, flash_gpu) => kernel_attention_bytes(cfg, n_ctx, n),
+        _ if on_kernel(cfg, flash_gpu, false) => kernel_attention_bytes(cfg, n_ctx, n),
         _ => score_bytes(cfg, n_ctx, n),
     };
     let ff = (4 * cfg.n_embd).max(cfg.n_ff_exp) as u64;
     let ffn = 3 * n * ff * 4;
-    let attn = 4 * n * (cfg.n_head * cfg.head_dim) as u64 * 4;
+    let attn = 4 * n * cfg.n_head as u64 * widest(cfg).1 * 4;
     scores + ffn + attn
 }
 
-fn on_kernel(cfg: &Config, flash_gpu: bool) -> bool {
-    prefill_on_kernel(flash_gpu, cfg.n_head, cfg.n_head_kv, cfg.head_dim)
+/// Whether the kernel takes every layer's prefill, or (`any`) some layer's.
+fn on_kernel(cfg: &Config, flash_gpu: bool, any: bool) -> bool {
+    let takes = |(n_kv, dim)| prefill_on_kernel(flash_gpu, cfg.n_head, n_kv, dim);
+    let mut shapes = cfg.kv_shapes().into_iter();
+    if any {
+        shapes.any(takes)
+    } else {
+        shapes.all(takes)
+    }
+}
+
+/// The most values of one key (KV heads times head width) and the widest
+/// head of any layer: layers run one after the other, so the widest counts.
+fn widest(cfg: &Config) -> (u64, u64) {
+    cfg.kv_shapes()
+        .into_iter()
+        .fold((0, 0), |(kv, d), (n, dim)| {
+            (kv.max((n * dim) as u64), d.max(dim as u64))
+        })
 }
 
 /// candle's own attention of `n` queries: the f32 scores, twice.
@@ -631,9 +663,9 @@ fn score_bytes(cfg: &Config, n_ctx: u64, n: u64) -> u64 {
 /// A Qwen 3 MoE model also has the owned decode path's attention buffers,
 /// which are kept, sized by that path's longest context and not by `n_ctx`.
 fn kernel_attention_bytes(cfg: &Config, n_ctx: u64, n: u64) -> u64 {
-    let (n_kv, dim) = (cfg.n_head_kv as u64, cfg.head_dim as u64);
+    let (kv_values, dim) = widest(cfg);
     let pad = n_ctx.max(1).next_multiple_of(KV_PAD);
-    let gathered = 12 * n_kv * pad * dim;
+    let gathered = 12 * kv_values * pad;
     let masks = 1 + u64::from(cfg.sliding_window.is_some());
     let mask = |n: u64| masks * n * n_ctx * 4;
     let kernel = if n >= PREFILL_ATTN_MIN_TOKENS as u64 {
@@ -646,7 +678,7 @@ fn kernel_attention_bytes(cfg: &Config, n_ctx: u64, n: u64) -> u64 {
     let owned = if cfg.arch == Arch::Qwen3Moe {
         let keys = (owned_max_keys(None) as u64).next_multiple_of(KV_PAD);
         // k and v in f16, and the partial results of up to 512 blocks
-        4 * n_kv * keys * dim + cfg.n_head as u64 * (keys / 64).max(2) * (dim + 2) * 4
+        4 * kv_values * keys + cfg.n_head as u64 * (keys / 64).max(2) * (dim + 2) * 4
     } else {
         0
     };
@@ -667,16 +699,16 @@ pub fn decode_scratch_bytes(
     seqs: u64,
     flash_gpu: bool,
 ) -> u64 {
-    if cfg.arch == Arch::Qwen4Exp || !on_kernel(cfg, flash_gpu) {
+    if cfg.arch == Arch::Qwen4Exp || !on_kernel(cfg, flash_gpu, true) {
         return 0;
     }
-    let (n_head, n_kv) = (cfg.n_head as u64, cfg.n_head_kv as u64);
-    let dim = cfg.head_dim as u64;
+    let n_head = cfg.n_head as u64;
+    let (kv_values, dim) = widest(cfg);
     let keys = seqs
         .saturating_mul(n_ctx.max(1).next_multiple_of(KV_PAD))
         .min(tokens.saturating_mul(2).saturating_add(seqs * KV_PAD));
     // per key: k and v in f16, the f16 mask, the gather index and two masks
-    let per_key = 4 * n_kv * dim + 2 + 3 * 4;
+    let per_key = 4 * kv_values + 2 + 3 * 4;
     // per sequence: the partial results of up to 32 blocks, and the output
     let per_seq = n_head * 32 * (dim + 2) * 4 + n_head * dim * 4;
     keys.saturating_mul(per_key)
@@ -884,6 +916,8 @@ mod tests {
             n_head: 4,
             n_head_kv: 2,
             head_dim: 8,
+            head_dim_swa: 8,
+            n_head_kv_layers: Vec::new(),
             rms_eps: 1e-6,
             act: crate::config::Activation::Silu,
             rope_interleaved: false,
