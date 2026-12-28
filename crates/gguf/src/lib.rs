@@ -12,11 +12,13 @@
 #![forbid(unsafe_code)]
 
 mod read;
+mod snac;
 pub mod split;
 mod types;
 pub mod write;
 
 pub use read::Error;
+pub use snac::{SnacConfig, snac_config};
 pub use split::{Shard, open_shards};
 pub use types::GgmlType;
 
@@ -187,6 +189,40 @@ pub fn embeds(g: &Gguf) -> bool {
     g.architecture()
         .and_then(|arch| g.get(&format!("{arch}.pooling_type")))
         .is_some_and(|v| v.as_u64() != Some(0))
+}
+
+/// The id of Orpheus's `<custom_token_0>`: its first audio control token.
+pub const ORPHEUS_CUSTOM_TOKEN_0: usize = 128_256;
+/// The custom tokens Orpheus uses: 10 of control, then 4096 codes for each of
+/// the seven places of an audio frame.
+pub const ORPHEUS_CUSTOM_TOKENS: usize = 10 + 7 * 4096;
+
+/// Whether the file is a model with Orpheus's token layout, which writes
+/// audio as tokens: the `llama` architecture, with `<custom_token_N>` at id
+/// 128256 + N for every N it uses. If not, the reason.
+pub fn orpheus_layout(g: &Gguf) -> Result<(), String> {
+    match g.architecture() {
+        Some("llama") => {}
+        a => {
+            return Err(format!(
+                "its architecture is {}, not llama",
+                a.unwrap_or("unnamed")
+            ));
+        }
+    }
+    let tokens = g
+        .get("tokenizer.ggml.tokens")
+        .and_then(Value::as_array)
+        .ok_or("it has no token list")?;
+    for n in 0..ORPHEUS_CUSTOM_TOKENS {
+        let id = ORPHEUS_CUSTOM_TOKEN_0 + n;
+        if tokens.get(id).and_then(Value::as_str) != Some(format!("<custom_token_{n}>").as_str()) {
+            return Err(format!(
+                "it hasn't Orpheus's audio tokens: token {id} isn't <custom_token_{n}>"
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn pad(x: u64, align: u64) -> u64 {

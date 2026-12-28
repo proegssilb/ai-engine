@@ -40,6 +40,7 @@ fn llama_intent(n_ctx: u64) -> Intent {
 fn config(model: std::path::PathBuf, intent: Intent) -> Config {
     Config {
         bundle: None,
+        codec: None,
         reclaim: Default::default(),
         candle: Default::default(),
         model,

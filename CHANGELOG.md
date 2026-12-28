@@ -15,6 +15,12 @@ stage of [docs/vision.md](docs/vision.md)).
   prompt, 22 after 4,000 tokens, 12.5 GB with a 4,096-token context and 18 GB
   with 8,192. 31B has not been tried. With thinking on, or with tools, a JSON
   schema is refused.
+- Text to speech with Orpheus 3B: a GGUF of it plus the SNAC 24 kHz codec,
+  installed with `ai-engine pull MODEL --codec REPO` (`codec` in `/api/pull`)
+  or `ai-engine add FILE.gguf --codec DIR`. It has 8 English voices and
+  emotion tags, runs in RAM or on one GPU, and speaks one request at a time. It
+  needs a GPU to keep up with playback: on a V100 a second of audio takes 0.75
+  to 0.8 s, on a Ryzen 5800X CPU about 12 s. See the README.
 - Presets: named sets of models, each with a placement. `ai-engine preset use`
   (or the web UI) makes the machine hold exactly that set and keeps it loaded;
   a preset saved with `on_request` is also switched to when a request asks for
@@ -30,6 +36,8 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Changed
 
+- `ai-engine place` shows for a speech model that isn't loaded what it may
+  take on each device, working memory and CUDA context included.
 - A pull that brings new weights for a loaded model unloads it once it is idle,
   so that its next request uses them. It used to keep the old ones until its
   keep-alive ran out.
