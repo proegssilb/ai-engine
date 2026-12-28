@@ -34,9 +34,9 @@ def save(name, models, on_request=False):
     code, v = call("PUT", "/api/aie/presets", {"name": name, "on_request": on_request, "models": models})
     if code != 200: sys.exit(f"saving {name}: {code} {v}")
 
-def chat(model, n=8):
-    return call("POST", "/api/chat", {"model": model, "stream": False, "options": {"num_predict": n, "temperature": 0},
-                "messages": [{"role": "user", "content": "Count from one to ten."}]})
+def chat(model, n=8, ask="Count from one to ten."):
+    return call("POST", "/api/chat", {"model": model, "stream": False, "think": False, "options": {"num_predict": n, "temperature": 0},
+                "messages": [{"role": "user", "content": ask}]})
 
 def ps(): return {m["name"]: m for m in call("GET", "/api/ps")[1]["models"]}
 
@@ -102,9 +102,9 @@ try:
     print("-- a request switches presets while a long reply runs")
     save("only-a", [entry(A, G)]); save("only-b", [entry(B, G)], True); use("only-a"); on_gpu(A)
     long = {}
-    t = threading.Thread(target=lambda: long.update(r=chat(A, 1500))); t.start(); time.sleep(0.5)
+    t = threading.Thread(target=lambda: long.update(r=chat(A, 1800, "Count from 1 to 500, one number per line, and leave none out."))); t.start(); time.sleep(0.5)
     t0 = time.time(); code, _ = chat(B); took = time.time() - t0; busy = t.is_alive(); t.join()
-    check(code == 200, f"B answered after {took:.1f} s (A's reply still running: {busy})")
+    check(code == 200 and busy, f"B answered after {took:.1f} s, while A's reply was still running: {busy}")
     check(long["r"][0] == 200 and long["r"][1].get("done"), f"A's reply finished: {long['r'][1].get('eval_count')} tokens")
     for _ in range(100):
         if call("GET", "/api/aie/presets")[1]["active"] == "only-b": break
