@@ -484,7 +484,10 @@ fn list_voices(st: &State, model: Option<String>) -> Result<Value, Refusal> {
         else {
             continue;
         };
-        match family.voices(&m.path) {
+        match family.voices(aie_speech::Files {
+            model: &m.path,
+            codec: None,
+        }) {
             Ok(voices) => models.push((m.manifest.name, voices)),
             // one broken model doesn't hide the others' voices
             Err(e) => eprintln!("voices of {}: {e}", m.manifest.name),

@@ -203,6 +203,9 @@ name = "aie-speech"
 version = "0.2.0"
 dependencies = [
  "aie-audio",
+ "aie-backend",
+ "aie-candle",
+ "aie-gguf",
  "candle-core",
  "candle-nn",
  "half",
@@ -214,6 +217,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokenizers",
+ "zip",
 ]
 
 [[package]]

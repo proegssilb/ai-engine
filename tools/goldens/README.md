@@ -159,3 +159,4 @@ own wrapper, which makes the Python environment it needs.
 | `regenerate_whisper.sh` | `fixtures/goldens/whisper/` |
 | `regenerate_parakeet.sh` | `fixtures/goldens/parakeet/`: a tiny random `ParakeetForTDT` and transformers' features, layer outputs, tokens, durations and timestamps |
 | `regenerate_phonon.sh` | the Phonon goldens |
+| `regenerate_orpheus.sh` | `fixtures/goldens/orpheus/`: a tiny random SNAC codec, the samples the `snac` package decodes, and a token stream with the codes the publisher's rule reads |
