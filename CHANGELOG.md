@@ -11,8 +11,10 @@ stage of [docs/vision.md](docs/vision.md)).
 ### Added
 
 - Gemma 4's dense models (12B, 31B), text only, on the candle engine, with
-  thinking and tool calls. Tested on a tiny random model, not yet run with
-  real weights. With thinking on, or with tools, a JSON schema is refused.
+  thinking and tool calls. 12B was run on a V100: 47 tokens/s after a short
+  prompt, 22 after 4,000 tokens, 12.5 GB with a 4,096-token context and 18 GB
+  with 8,192. 31B has not been tried. With thinking on, or with tools, a JSON
+  schema is refused.
 - Presets: named sets of models, each with a placement. `ai-engine preset use`
   (or the web UI) makes the machine hold exactly that set and keeps it loaded;
   a preset saved with `on_request` is also switched to when a request asks for
