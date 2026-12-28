@@ -11,13 +11,15 @@ stage of [docs/vision.md](docs/vision.md)).
 ### Added
 
 - Gemma 4's dense models (12B, 31B) on the candle engine, with thinking and
-  tool calls. Tested on a tiny random model, not yet run with real weights.
-  With thinking on, or with tools, a JSON schema is refused.
+  tool calls. 12B was run on a V100: 47 tokens/s after a short prompt, 22
+  after 4,000 tokens, 12.5 GB with a 4,096-token context and 18 GB with 8,192.
+  31B has not been tried. With thinking on, or with tools, a JSON schema is
+  refused.
 - Audio in chats for Gemma 4 12B (with its `mmproj` file): OpenAI
   `input_audio` (wav, mp3) and an `audio` list in ollama's `/api/chat`, up to
   30 s each. `/api/show` lists `audio`; OpenAI usage counts `audio_tokens`.
-  Tested on a tiny random model, not yet run with the real one. See the
-  README.
+  It answers spoken questions and transcribes well, but translates speech
+  poorly. See the README.
 - Presets: named sets of models, each with a placement. `ai-engine preset use`
   (or the web UI) makes the machine hold exactly that set and keeps it loaded;
   a preset saved with `on_request` is also switched to when a request asks for

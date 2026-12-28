@@ -160,8 +160,9 @@ it, and on **llama.cpp** otherwise. The choice is made before each load:
   `qwen3moe`, `qwen4exp`, `llama`, `gemma3` and `gemma4`, when it computes
   everything their files describe. A tensor it would leave out, or a type a
   GPU can't take, means llama.cpp. Of Gemma 4 that is the dense 12B and 31B,
-  text, and [audio](#audio-input) for the 12B, but no images (not yet run with
-  real weights); E2B, E4B (per-layer embeddings,
+  text, and [audio](#audio-input) for the 12B, but no images (12B run on a
+  V100, 31B not tried yet; both keep the whole context in their KV cache,
+  about 1.3 GiB per 1,000 tokens for 12B); E2B, E4B (per-layer embeddings,
   shared KV) and 26B-A4B (mixture of experts) run on llama.cpp. With thinking
   on, or with tools, a JSON schema is refused.
 - With a saved placement, candle runs it if it can in the free memory, and
@@ -368,19 +369,24 @@ where it supports the model), and `max_batch` must be 1 or more.
 
 Gemma 4 12B takes recordings in chats, on the candle backend with its `mmproj`
 file (the same file, fetched and added the same way, as for
-[images](#image-input)) and `max_batch` 1 or more. **Not yet run with the real
-model.**
+[images](#image-input)) and `max_batch` 1 or more.
 
 - **Sending audio.** In `user` messages only. OpenAI
   `/v1/chat/completions`: `input_audio` parts, `data` in base64 and `format`
   `wav` or `mp3`; they stay where they are among the text. Ollama `/api/chat`:
   `audio`, a list of base64 files beside `images` (our addition; ollama has no
   such field), in any format a [transcription](#speech-to-text) takes; they go
-  after the text, as the model card advises. Anthropic's API has no audio, and `/api/generate` takes
-  none.
+  after the text, as the model card advises. Anthropic's API has no audio, and
+  `/api/generate` takes none.
 - **Limits.** 30 s per recording, 16 per request (every turn sends the earlier
   ones again), 64 MiB for the whole request. A recording is 25 tokens a
   second of the prompt (`usage.prompt_tokens_details.audio_tokens`).
+- **What to expect.** With the real model on a V100: spoken questions answered,
+  tools called from speech, English transcribed with 0 to 7% of the words wrong
+  (Whisper turbo: 0 to 5% on the same clips). Speech translation mostly fails,
+  and with thinking off it says it can't hear sounds that aren't speech;
+  llama.cpp gives the same kind of replies. The first token took 0.2 s for a
+  5 s clip and 1 s for 28 s.
 - Anything else (another kind of model, llama.cpp, no `mmproj` file) is a 400
   that says why. `/api/show` lists the `audio` capability for a model that
   takes it; a transcription model has `audio` without `completion`.
