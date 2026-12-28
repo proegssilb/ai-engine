@@ -1978,6 +1978,7 @@ mod tests {
             candle: Default::default(),
             reclaim: Default::default(),
             bundle: None,
+            codec: None,
         }
     }
 
@@ -1994,6 +1995,7 @@ mod tests {
             reclaim: Default::default(),
             candle: Default::default(),
             bundle: None,
+            codec: None,
         };
         cfg.candle.model_name = "hf.co/o/r:Q4_K_M".into();
         let why = |cfg: &Config| no_vision(cfg, true).unwrap_or_default();

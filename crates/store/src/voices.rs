@@ -138,7 +138,7 @@ impl Store {
             return self.add_voices(hub, have.manifest, voices, progress).await;
         }
         match model {
-            ModelRef::Hf(h) => self.pull_with(hub, h, Some(voices), progress).await,
+            ModelRef::Hf(h) => self.pull_with(hub, h, Some(voices), false, progress).await,
             ModelRef::Oci(o) => Err(no_voices(&o.to_string(), "registry's GGUF")),
             _ => Err(Error::NotFound(format!("not installed: {model:?}"))),
         }
@@ -376,13 +376,21 @@ impl Store {
     }
 
     /// Remove the blobs of voices `old` that `now` replaced and no model
-    /// uses. A failure only leaves unused blobs for a later collection.
+    /// uses.
     pub(crate) fn drop_voices(&self, old: Option<&Voices>, now: &Manifest) {
+        self.drop_replaced(old.into_iter().flat_map(|v| &v.files).map(|v| &v.file), now);
+    }
+
+    /// Remove the blobs of files `old` that `now` replaced and no model
+    /// uses. A failure only leaves unused blobs for a later collection.
+    pub(crate) fn drop_replaced<'a>(
+        &self,
+        old: impl Iterator<Item = &'a FileEntry>,
+        now: &Manifest,
+    ) {
         let kept: HashSet<&str> = now.blobs().map(|f| f.sha256.as_str()).collect();
         let gone: HashSet<&str> = old
-            .into_iter()
-            .flat_map(|v| &v.files)
-            .map(|v| v.file.sha256.as_str())
+            .map(|f| f.sha256.as_str())
             .filter(|s| is_sha256(s) && !kept.contains(s))
             .collect();
         if gone.is_empty() {
@@ -392,7 +400,7 @@ impl Store {
         let models = match self.scan(true) {
             Ok(m) => m,
             Err(e) => {
-                eprintln!("{}: removing replaced voices: {e}", now.name);
+                eprintln!("{}: removing replaced files: {e}", now.name);
                 return;
             }
         };
