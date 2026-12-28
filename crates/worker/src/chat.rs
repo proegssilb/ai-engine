@@ -17,6 +17,8 @@
 use std::collections::{HashMap, HashSet};
 
 mod gemma4;
+/// The token with which Gemma 4 opens a channel.
+pub(crate) const GEMMA4_CHANNEL: &str = gemma4::MARKS[0].0;
 
 use aie_constrain::{
     CALL_CLOSE, CALL_OPEN, CallSyntax, FUNCTION_OPEN, PARAMETER_CLOSE, PARAMETER_OPEN, XmlValue,
@@ -988,6 +990,8 @@ pub struct Parser {
     gemma4: bool,
     /// Gemma 4: the call being read began inside the thought channel.
     call_in_thought: bool,
+    /// Gemma 4 opened its thought channel again: the name is still to drop.
+    reopened: bool,
 }
 
 /// The length of the longest suffix of `s` that is a proper prefix of one
@@ -1082,6 +1086,7 @@ impl Parser {
             started: r.thinking_open,
             gemma4: r.channels.is_some(),
             call_in_thought: false,
+            reopened: false,
         }
     }
 
