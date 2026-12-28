@@ -279,6 +279,12 @@ pub struct LoadOptions {
     /// in one forward pass ([`MIN_PREFILL_CHUNK`] to [`MAX_PREFILL_CHUNK`]).
     /// A batcher has its own: [`BatchOptions::step_tokens`].
     pub prefill_chunk_tokens: usize,
+    /// Sample as vLLM does, for a model that was made to be run with it
+    /// (Orpheus): penalties take every token, the special and end ones too
+    /// (its audio tokens are user-defined, so otherwise none of them would
+    /// be), and temperature comes before top-p and min-p, not after them as
+    /// in llama.cpp.
+    pub sample_as_vllm: bool,
 }
 
 /// How a mixture-of-experts layer runs on the CPU. Chosen when loading,
@@ -309,6 +315,7 @@ impl Default for LoadOptions {
             usage_seed: None,
             state_probe: false,
             prefill_chunk_tokens: DEFAULT_PREFILL_CHUNK,
+            sample_as_vllm: false,
         }
     }
 }
@@ -353,6 +360,8 @@ pub struct Model {
     /// special ones, so a reply can end, thinking close and a call start.
     unpenalised: Arc<HashSet<Token>>,
     suppressed: Arc<Vec<Token>>,
+    /// [`LoadOptions::sample_as_vllm`].
+    temperature_first: bool,
     /// Our own thread pool when a thread count was asked for.
     pool: Option<rayon::ThreadPool>,
     /// [`LoadOptions::prefill_chunk_tokens`].
@@ -476,12 +485,17 @@ impl Model {
             ),
             None => None,
         };
-        let unpenalised = (0..tokenizer.n_vocab() as Token)
-            .filter(|&t| tokenizer.is_eog(t) || tokenizer.is_special(t))
-            .collect();
+        let unpenalised = if opts.sample_as_vllm {
+            HashSet::new()
+        } else {
+            (0..tokenizer.n_vocab() as Token)
+                .filter(|&t| tokenizer.is_eog(t) || tokenizer.is_special(t))
+                .collect()
+        };
         Ok(Arc::new(Model {
             unpenalised: Arc::new(unpenalised),
             suppressed: Arc::new(tokenizer.suppressed().to_vec()),
+            temperature_first: opts.sample_as_vllm,
             engine,
             cfg,
             device: main_device,
@@ -1350,8 +1364,9 @@ impl aie_backend::Session for Session {
         }
 
         let model = self.model.clone();
-        let mut sampler =
-            Sampler::new(sampling, prompt, &model.unpenalised).suppressing(&model.suppressed);
+        let mut sampler = Sampler::new(sampling, prompt, &model.unpenalised)
+            .suppressing(&model.suppressed)
+            .temperature_first(model.temperature_first);
         let t0 = Instant::now();
         let mut logits = if model.has_recurrent_state() {
             // The snapshot is taken one token before the end of the prompt:

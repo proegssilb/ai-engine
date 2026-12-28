@@ -125,6 +125,8 @@ pub struct Resolved {
     pub manifest: Option<aie_store::Manifest>,
     /// The model's vision file, if it has one.
     pub vision: Option<PathBuf>,
+    /// The folder of its audio codec, which makes a GGUF a speech model.
+    pub codec: Option<PathBuf>,
 }
 
 /// How a request wants its inputs embedded.
@@ -228,6 +230,7 @@ impl Daemon {
                     },
                     path: p,
                     manifest: None,
+                    codec: None,
                 })
             }
             r @ (ModelRef::Oci(_) | ModelRef::Added(_)) => {
@@ -242,6 +245,7 @@ impl Daemon {
                     name: m.manifest.name.clone(),
                     path: m.path,
                     vision: m.vision,
+                    codec: m.codec,
                     manifest: Some(m.manifest),
                 })
             }
@@ -285,6 +289,7 @@ impl Daemon {
                     name: m.manifest.name.clone(),
                     path: m.path,
                     vision: m.vision,
+                    codec: m.codec,
                     manifest: Some(m.manifest),
                 })
             }
@@ -484,6 +489,7 @@ impl Daemon {
             n_ctx,
             sharing: self.sharing(r),
             bundle: None,
+            codec: None,
             generation: None,
         })
     }
@@ -1086,6 +1092,7 @@ mod tests {
                 name: name.into(),
                 path: "/x".into(),
                 manifest: None,
+                codec: None,
                 vision: None,
             })
         };

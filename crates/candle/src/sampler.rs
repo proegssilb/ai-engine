@@ -167,6 +167,8 @@ pub struct Sampler {
     penalties: Option<Penalties>,
     /// Tokens that are never chosen (the file's `suppress_tokens`).
     suppressed: Arc<Vec<Token>>,
+    /// Temperature scales the logits before the filters see them.
+    temperature_first: bool,
 }
 
 impl Sampler {
@@ -178,6 +180,7 @@ impl Sampler {
             rng: Rng::new(cfg.seed),
             penalties: Penalties::new(cfg, prompt, exempt),
             suppressed: Arc::default(),
+            temperature_first: false,
         }
     }
 
@@ -202,6 +205,11 @@ impl Sampler {
         out
     }
 
+    pub(crate) fn temperature_first(mut self, on: bool) -> Sampler {
+        self.temperature_first = on;
+        self
+    }
+
     /// The next token, given the logits of the last position.
     pub fn sample(&mut self, logits: &[f32]) -> Token {
         let adjusted = self.adjusted(logits);
@@ -223,15 +231,27 @@ impl Sampler {
         if s.temperature <= 0.0 {
             return argmax(logits);
         }
-        let cand = candidates(s, logits);
+        let cand = self.filtered(logits);
         self.draw(cand)
+    }
+
+    /// What the filters leave of `logits`; above temperature 0 only.
+    fn filtered(&self, logits: &[f32]) -> Candidates {
+        if !self.temperature_first {
+            return candidates(&self.cfg, logits);
+        }
+        let t = self.cfg.temperature;
+        let tempered: Vec<f32> = logits.iter().map(|l| l / t).collect();
+        candidates(&self.cfg, &tempered)
     }
 
     /// Temperature and the random draw, over what the filters left.
     fn draw(&mut self, mut cand: Candidates) -> Token {
         let s = &self.cfg;
-        for c in &mut cand {
-            c.1 /= s.temperature;
+        if !self.temperature_first {
+            for c in &mut cand {
+                c.1 /= s.temperature;
+            }
         }
         let probs = softmax(&cand);
         let r = self.rng.next_f64() * probs.iter().map(|&p| f64::from(p)).sum::<f64>();
@@ -318,7 +338,7 @@ impl Sampler {
         if greedy {
             return Some(ids[argmax(&kept) as usize]);
         }
-        let cand = candidates(&self.cfg, &kept);
+        let cand = self.filtered(&kept);
         Some(ids[self.draw(cand) as usize])
     }
 }
@@ -802,6 +822,23 @@ mod penalty_tests {
     /// The logits `s` would choose from, `logits` being the model's.
     fn after(s: &Sampler, logits: &[f32]) -> Vec<f32> {
         s.penalties.as_ref().expect("penalties").apply(logits)
+    }
+
+    /// vLLM's order: with a temperature below 1, top-p keeps fewer tokens.
+    #[test]
+    fn temperature_before_top_p() {
+        let cfg = Sampling {
+            temperature: 0.5,
+            top_k: 0,
+            top_p: 0.65,
+            min_p: 0.0,
+            ..Sampling::default()
+        };
+        // probabilities 0.6 and 0.4; at temperature 0.5, 0.69 and 0.31
+        let logits = [0.6f32.ln(), 0.4f32.ln()];
+        assert_eq!(sampler(&cfg, &[], &[]).filtered(&logits).len(), 2);
+        let first = sampler(&cfg, &[], &[]).temperature_first(true);
+        assert_eq!(first.filtered(&logits).len(), 1);
     }
 
     #[test]

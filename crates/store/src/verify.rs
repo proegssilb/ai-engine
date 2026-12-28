@@ -115,6 +115,8 @@ enum Kind {
     Vision,
     /// Added from a voices repo.
     Voice,
+    /// The audio codec's.
+    Codec,
 }
 
 struct Origin {
@@ -132,6 +134,7 @@ impl Manifest {
             Kind::Weights => self.files.contains(file),
             Kind::Vision => self.vision.as_ref() == Some(file),
             Kind::Voice => self.voice_files().any(|f| f == file),
+            Kind::Codec => self.codec_files().any(|f| f == file),
         }
     }
 }
@@ -285,26 +288,37 @@ impl Store {
         Ok(out)
     }
 
-    /// Check the voices added from a voices repo against that repo at the
-    /// commit they came from, and list them in `wanted`.
-    async fn check_voices(
+    /// Check the files added from another repo, voices or a codec, against
+    /// that repo at the commit they came from, and list them in `wanted`.
+    async fn check_added(
         &self,
         hub: &hf::Hub,
-        m: &Manifest,
+        added: Added<'_>,
         quick: bool,
         report: &mut Report,
         wanted: &mut Vec<Wanted>,
         progress: &mut (dyn FnMut(Progress) + Send),
     ) -> Result<(), Error> {
-        let Some(voices) = &m.voices else {
-            return Ok(());
+        let Added {
+            kind,
+            repo,
+            revision,
+            files,
+        } = added;
+        let (what, max) = match kind {
+            Kind::Codec => ("codec", crate::codec::MAX_WEIGHTS),
+            _ => ("voices", bundle::MAX_VOICE),
         };
-        let (repo, revision) = (&voices.repo, &voices.revision);
-        let listed = hub.files(repo, revision).await;
+        // a codec added from a folder has no repo to be compared with
+        let folder = revision.is_empty();
+        let listed = match folder {
+            true => Ok(Vec::new()),
+            false => hub.files(repo, revision).await,
+        };
         if let Err(e) = &listed {
             report.complete = false;
             report.notes.push(format!(
-                "couldn't list the voices repo {repo} at {revision}: {e}"
+                "couldn't list the {what} repo {repo} at {revision}: {e}"
             ));
         }
         let listed = listed.map(|files| {
@@ -313,13 +327,13 @@ impl Store {
                 .map(|f| (f.path.clone(), f))
                 .collect::<HashMap<_, _>>()
         });
-        for voice in &voices.files {
-            let mut file = voice.file.clone();
+        for (had, source) in files {
+            let mut file = had.clone();
             let at_commit = listed
                 .as_ref()
                 .ok()
-                .and_then(|l| l.get(&voice.source))
-                .filter(|_| bundle::url_safe(&voice.source));
+                .and_then(|l| l.get(source))
+                .filter(|_| bundle::url_safe(source));
             let mut git = None;
             if let Some(f) = at_commit {
                 match &f.sha256 {
@@ -333,14 +347,14 @@ impl Store {
                         if other {
                             file.sha256 = String::new();
                         }
-                        git = Some(f.clone()).filter(|f| f.size <= bundle::MAX_VOICE);
+                        git = Some(f.clone()).filter(|f| f.size <= bundle::MAX_SMALL.min(max));
                     }
                 }
                 file.size = f.size;
             }
             let problem = self.check_blob(&file, quick, progress).await?;
             let stored = problem.is_none();
-            let finding = if file != voice.file {
+            let finding = if file != *had {
                 Some(report.find(
                     Problem::Damaged,
                     &file.path,
@@ -349,7 +363,7 @@ impl Store {
             } else {
                 problem.map(|(p, d)| report.find(p, &file.path, d))
             };
-            let downloadable = at_commit.is_some_and(|f| f.size <= bundle::MAX_VOICE)
+            let downloadable = at_commit.is_some_and(|f| f.size <= max)
                 && (is_sha256(&file.sha256) || git.is_some());
             if let Some(i) = finding {
                 report.findings[i].size = file.size;
@@ -358,27 +372,30 @@ impl Store {
                         report.findings[i].download = file.size;
                     } else {
                         report.findings[i].unavailable = Some(match &listed {
+                            Ok(_) if folder => format!(
+                                "it was added from a folder; add the model again (from {repo})"
+                            ),
                             Ok(_) => {
                                 "the commit it was installed from doesn't have this file".into()
                             }
-                            Err(e) => format!("couldn't list the voices repo: {e}"),
+                            Err(e) => format!("couldn't list the {what} repo: {e}"),
                         });
                     }
                 }
-            } else if listed.is_ok() && at_commit.is_none() {
+            } else if !folder && listed.is_ok() && at_commit.is_none() {
                 report.find(
                     Problem::Extra,
                     &file.path,
-                    "in the manifest, but not a file of the voices repo at its commit",
+                    format!("in the manifest, but not a file of the {what} repo at its commit"),
                 );
             }
             wanted.push(Wanted {
                 file,
-                kind: Kind::Voice,
+                kind,
                 from: Some(Origin {
-                    repo: repo.clone(),
-                    revision: revision.clone(),
-                    path: voice.source.clone(),
+                    repo: repo.to_string(),
+                    revision: revision.to_string(),
+                    path: source.to_string(),
                     git,
                 }),
                 finding,
@@ -596,8 +613,10 @@ impl Store {
             });
         }
 
-        self.check_voices(hub, &m, opts.quick, &mut report, &mut wanted, progress)
-            .await?;
+        for added in added(&m) {
+            self.check_added(hub, added, opts.quick, &mut report, &mut wanted, progress)
+                .await?;
+        }
 
         // installed and listed, but not the model's
         if want.is_some() {
@@ -622,11 +641,12 @@ impl Store {
             .iter()
             .chain(m.voice_files())
             .map(|f| m.link_name(&f.path).to_string())
+            .chain(m.codec_files().map(|f| f.path.clone()))
             .chain(m.vision.iter().map(|v| vision_name(&m, v)))
             // a file the model should have isn't extra, listed or not
             .chain(wanted.iter().map(|w| link_name(&m, w)))
             .collect();
-        for name in folder_names(&dir, m.format)? {
+        for name in folder_names(&dir, &m)? {
             if !names.contains(&name) {
                 report.find(Problem::Extra, &name, "in the model's folder");
             }
@@ -701,6 +721,16 @@ impl Store {
                 .find(|v| v.file.path == w.file.path)
             {
                 v.file = w.file.clone();
+            }
+        }
+        for w in wanted.iter().filter(|w| w.kind == Kind::Codec && !w.bad) {
+            if let Some(f) = m
+                .codec
+                .iter_mut()
+                .flat_map(|c| &mut c.files)
+                .find(|f| f.path == w.file.path)
+            {
+                *f = w.file.clone();
             }
         }
         // A file the manifest didn't take isn't repaired. If it was
@@ -853,15 +883,49 @@ impl Store {
 }
 
 fn link_name(m: &Manifest, w: &Wanted) -> String {
-    if w.kind == Kind::Vision {
-        vision_name(m, &w.file)
-    } else {
-        m.link_name(&w.file.path).to_string()
+    match w.kind {
+        Kind::Vision => vision_name(m, &w.file),
+        Kind::Codec => w.file.path.clone(),
+        _ => m.link_name(&w.file.path).to_string(),
     }
 }
 
-/// What is in a model's folder, looking into a bundle's `voices` folder.
-fn folder_names(dir: &Path, format: Format) -> Result<Vec<String>, Error> {
+/// The files a model has from another repo, or folder.
+struct Added<'a> {
+    kind: Kind,
+    repo: &'a str,
+    revision: &'a str,
+    /// Each file, and its path where it came from.
+    files: Vec<(&'a FileEntry, &'a str)>,
+}
+
+fn added(m: &Manifest) -> impl Iterator<Item = Added<'_>> {
+    let voices = m.voices.as_ref().map(|v| Added {
+        kind: Kind::Voice,
+        repo: &v.repo,
+        revision: &v.revision,
+        files: v
+            .files
+            .iter()
+            .map(|f| (&f.file, f.source.as_str()))
+            .collect(),
+    });
+    let codec = m.codec.as_ref().map(|c| Added {
+        kind: Kind::Codec,
+        repo: &c.repo,
+        revision: &c.revision,
+        files: c
+            .files
+            .iter()
+            .map(|f| (f, f.path.rsplit('/').next().unwrap_or(&f.path)))
+            .collect(),
+    });
+    voices.into_iter().chain(codec)
+}
+
+/// What is in a model's folder, looking into a bundle's `voices` folder and
+/// a model's `codec` folder.
+fn folder_names(dir: &Path, m: &Manifest) -> Result<Vec<String>, Error> {
     let read = |d: &Path| -> Result<Vec<(String, bool)>, Error> {
         let entries = match std::fs::read_dir(d) {
             Ok(e) => e,
@@ -878,7 +942,9 @@ fn folder_names(dir: &Path, format: Format) -> Result<Vec<String>, Error> {
     };
     let mut names = Vec::new();
     for (name, is_dir) in read(dir)? {
-        if is_dir && name == bundle::VOICES_DIR && format == Format::Safetensors {
+        let looked_into = (name == bundle::VOICES_DIR && m.format == Format::Safetensors)
+            || (name == crate::codec::DIR && m.codec.is_some());
+        if is_dir && looked_into {
             let inside = read(&dir.join(&name))?;
             names.extend(inside.into_iter().map(|(n, _)| format!("{name}/{n}")));
         } else {

@@ -1,0 +1,2 @@
+# the tiny model and its goldens are committed (see tools/goldens)
+!*.safetensors

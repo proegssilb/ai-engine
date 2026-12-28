@@ -28,6 +28,8 @@ pub struct Worker {
     /// The placement it was loaded with, to keep a model's copies alike.
     placement: String,
     pub model_path: PathBuf,
+    /// See [`LoadSpec::codec`].
+    pub codec: Option<PathBuf>,
     pub status: StatusReply,
     pub loaded_at: SystemTime,
     pub n_ctx: u32,
@@ -160,8 +162,10 @@ pub struct LoadSpec {
     pub placement: Placement,
     pub n_ctx: u32,
     pub sharing: Sharing,
-    /// Set when `path` is a safetensors bundle's directory.
+    /// Set for a speech model.
     pub bundle: Option<aie_worker::Bundle>,
+    /// The folder of a GGUF speech model's codec.
+    pub codec: Option<PathBuf>,
     /// The presets' generation the spec was made in: a load that was queued
     /// while a preset switch began is [`LoadError::Stale`]. `None`: not checked.
     pub generation: Option<u64>,
@@ -662,7 +666,7 @@ impl Manager {
         let _c = self.claims.lock().unwrap();
         let open: Vec<&Arc<Worker>> = live
             .iter()
-            .filter(|w| !w.retired.load(Ordering::SeqCst))
+            .filter(|w| !w.retired.load(Ordering::SeqCst) && !w.outdated.load(Ordering::SeqCst))
             .collect();
         let free = open.iter().filter(|w| !w.is_full()).min_by_key(|w| w.copy);
         let pick = match free {
@@ -679,7 +683,7 @@ impl Manager {
     }
 
     /// Claim copy `copy` of the model, busy or not, if it runs, can take the
-    /// request's context and isn't being unloaded.
+    /// request's context and isn't being unloaded or outdated.
     async fn claim_copy(&self, spec: &LoadSpec, copy: u32) -> Option<Arc<Worker>> {
         let w = self
             .open(&spec.name)
@@ -687,7 +691,7 @@ impl Manager {
             .into_iter()
             .find(|w| w.copy == copy && w.n_ctx >= spec.n_ctx)?;
         let _c = self.claims.lock().unwrap();
-        if w.retired.load(Ordering::SeqCst) {
+        if w.retired.load(Ordering::SeqCst) || w.outdated.load(Ordering::SeqCst) {
             return None;
         }
         w.active.fetch_add(1, Ordering::SeqCst);
@@ -731,6 +735,29 @@ impl Manager {
         crate::usage::measure(workers).await
     }
 
+    /// Whether a copy waits to go because its files were replaced.
+    async fn has_outdated(&self, name: &str) -> bool {
+        let live = self.open(name).await;
+        live.iter().any(|w| w.outdated.load(Ordering::SeqCst))
+    }
+
+    /// Unload the model's outdated copies, each as soon as it is idle. Gives
+    /// up when a preset switch begins.
+    async fn drop_outdated(&self, spec: &LoadSpec) -> Result<(), LoadError> {
+        while self.has_outdated(&spec.name).await {
+            if spec.generation.is_some_and(|g| g != self.generation()) {
+                return Err(LoadError::Stale);
+            }
+            for w in self.open(&spec.name).await {
+                if w.outdated.load(Ordering::SeqCst) {
+                    self.unload_outdated_if_idle(&w).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
     /// A copy of the model for one request, claimed for it (see `Lease`).
     async fn get_or_load(&self, spec: &LoadSpec) -> Result<Arc<Worker>, LoadError> {
         let copies = spec.copies().count();
@@ -744,15 +771,23 @@ impl Manager {
         // a switch holds the lock to its end, and may have the model up long
         // before: a load that queues when one begins gives up at once
         let mut generation = self.generation.subscribe();
-        let _one = tokio::select! {
-            biased;
-            _ = async {
-                match spec.generation {
-                    Some(g) => drop(generation.wait_for(|now| *now != g).await),
-                    None => std::future::pending().await,
-                }
-            } => return Err(LoadError::Stale),
-            one = self.loading.lock() => one,
+        // Outdated copies finish their requests and go before the model is
+        // loaded anew. Waited for without the lock, so other models load.
+        let _one = loop {
+            self.drop_outdated(spec).await?;
+            let one = tokio::select! {
+                biased;
+                _ = async {
+                    match spec.generation {
+                        Some(g) => drop(generation.wait_for(|now| *now != g).await),
+                        None => std::future::pending().await,
+                    }
+                } => return Err(LoadError::Stale),
+                one = self.loading.lock() => one,
+            };
+            if !self.has_outdated(&spec.name).await {
+                break one;
+            }
         };
         if spec.generation.is_some_and(|g| g != self.generation()) {
             return Err(LoadError::Stale);
@@ -834,6 +869,7 @@ impl Manager {
         };
         aie_worker::Config {
             bundle: spec.bundle,
+            codec: spec.codec.clone(),
             reclaim: Default::default(),
             model: spec.path.clone(),
             placement: spec.placement.clone(),
@@ -1036,6 +1072,7 @@ impl Manager {
             gpus,
             placement: placement_key(&spec.placement),
             model_path: spec.path.clone(),
+            codec: spec.codec.clone(),
             n_ctx: status.n_ctx,
             status,
             loaded_at: SystemTime::now(),
@@ -1519,6 +1556,7 @@ pub(crate) mod tests {
             n_ctx: 512,
             sharing: Sharing::default(),
             bundle: None,
+            codec: None,
             generation: None,
         };
         let mut cfg = Config::new(home.clone());
@@ -1693,6 +1731,7 @@ pub(crate) mod tests {
             gpus: None,
             placement: String::new(),
             model_path: PathBuf::new(),
+            codec: None,
             status: StatusReply {
                 max_batch,
                 ..Default::default()
@@ -1737,6 +1776,7 @@ pub(crate) mod tests {
             n_ctx,
             sharing: Sharing::default(),
             bundle: None,
+            codec: None,
             generation: None,
         }
     }
@@ -1835,6 +1875,26 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_worker_loaded_from_other_files_is_replaced_once_idle() {
+        let m = manager();
+        let spec = spec("m", 0);
+        // serving a request when a pull replaces what it loaded from
+        let old = insert_fake(&m, &spec, 0).await;
+        old.active.store(1, Ordering::SeqCst);
+        m.unload_outdated_if_idle(&old).await;
+        assert!(m.claim_copy(&spec, 0).await.is_none());
+        assert!(m.claim_running("m", 0, None, None).await.is_none());
+        let wait = Duration::from_millis(200);
+        let replaced = tokio::time::timeout(wait, m.drop_outdated(&spec)).await;
+        assert!(replaced.is_err(), "it was busy");
+        assert!(!old.is_retired());
+        old.active.store(0, Ordering::SeqCst);
+        m.drop_outdated(&spec).await.unwrap();
+        assert!(old.is_retired());
+        assert!(m.alive("m").await.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_copy_runs_as_many_requests_as_its_batch_and_queues_the_rest() {
         // llama.cpp says 1; an old or silent worker counts as 1 too
         for max_batch in [0, 1] {
@@ -1909,6 +1969,7 @@ pub(crate) mod tests {
             n_ctx: 0,
             sharing: Sharing::default(),
             bundle: None,
+            codec: None,
             generation: None,
         };
         let got = m.claim_copy(&spec, 1).await.unwrap();
