@@ -66,8 +66,8 @@ fn sampling(seed: u64) -> Sampling {
     }
 }
 
-/// The token cap of a part of `chars` characters: speech runs at about 15 a
-/// second, so this is half as long again, and 5 s.
+/// The token cap of a part that weighs `chars` ([`text::spoken`]): speech runs
+/// at about 15 a second, so this is half as long again, and 5 s.
 fn token_cap(chars: usize) -> usize {
     let seconds = chars as f64 / 10.0 + 5.0;
     let frames = (seconds * f64::from(SAMPLE_RATE) / 2048.0).ceil() as usize;
@@ -275,7 +275,7 @@ impl Orpheus {
         }
         let frames: usize = texts
             .iter()
-            .map(|t| token_cap(t.chars().count()) / SLOTS)
+            .map(|t| token_cap(text::spoken(t)) / SLOTS)
             .sum();
         if frames * self.codec.frame_samples() > MAX_AUDIO_SECONDS * SAMPLE_RATE as usize {
             return Err(Error::Request(format!(
@@ -299,7 +299,7 @@ impl Orpheus {
                 }
                 Ok(Part {
                     text_tokens: text.len(),
-                    max_tokens: token_cap(t.chars().count()).min(room),
+                    max_tokens: token_cap(text::spoken(t)).min(room),
                     prompt,
                 })
             })

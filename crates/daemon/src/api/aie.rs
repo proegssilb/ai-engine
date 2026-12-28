@@ -643,6 +643,7 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
                     sharing: st.0.sharing(&r),
                     bundle: None,
                     codec: None,
+                    added: String::new(),
                 }
             }
         };

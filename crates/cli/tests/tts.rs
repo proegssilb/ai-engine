@@ -655,7 +655,11 @@ async fn serve_orpheus() {
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(
         home.join("config.toml"),
-        format!("stores = [{:?}]\nthreads = 2\n", home.join("store")),
+        format!(
+            "stores = [{:?}, {:?}]\nthreads = 2\n",
+            home.join("store"),
+            home.join("second")
+        ),
     )
     .unwrap();
     let codec = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/goldens/orpheus/bin");
@@ -792,4 +796,13 @@ async fn serve_orpheus() {
         "stream": false });
     let (code, v) = s.post("/api/pull", both).await;
     assert_eq!(code, 400, "{v}");
+    // the model is in the first store: nothing goes into another
+    for field in ["codec", "voices"] {
+        let mut into =
+            json!({ "model": "local/bare", "store": home.join("second"), "stream": false });
+        into[field] = json!("hf.co/o/c");
+        let (_, out) = s.post("/api/pull", into).await;
+        let why = format!("already in the store at {}", home.join("store").display());
+        assert!(out.to_string().contains(&why), "{out}");
+    }
 }

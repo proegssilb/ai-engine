@@ -466,6 +466,7 @@ impl Daemon {
             sharing: self.sharing(r),
             bundle: None,
             codec: None,
+            added: String::new(),
         })
     }
 

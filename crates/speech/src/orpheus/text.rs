@@ -1,8 +1,34 @@
 //! Cutting a long text into parts the model can speak: groups of whole
 //! sentences, each generated on its own.
 
-/// The most characters of a part: about 16 s of speech.
+/// The most a part may weigh ([`spoken`]): about 16 s of speech.
 pub(super) const PART_CHARS: usize = 240;
+
+/// How long `c` takes to say, in letters: a digit or a symbol is read as a
+/// word.
+fn weight(c: char) -> usize {
+    match c {
+        '@' | '#' | '$' | '%' | '&' | '+' | '=' | '*' | '/' | '\\' | '^' | '~' | '|' | '€'
+        | '£' | '¥' | '°' | '§' | '×' | '÷' | '±' => 8,
+        c if c.is_numeric() => 5,
+        _ => 1,
+    }
+}
+
+/// The estimate of how long `text` takes to say, in letters.
+pub(super) fn spoken(text: &str) -> usize {
+    text.chars().map(weight).sum()
+}
+
+/// Where `text` passes [`PART_CHARS`], if it does.
+fn over(text: &str) -> Option<usize> {
+    let mut total = 0;
+    let past = text.char_indices().find(|&(_, c)| {
+        total += weight(c);
+        total > PART_CHARS
+    });
+    past.map(|(at, _)| at)
+}
 
 const SENTENCE: [char; 7] = ['.', '!', '?', '…', '。', '！', '？'];
 const CLAUSE: [char; 7] = [',', ';', ':', '—', '，', '；', '：'];
@@ -37,17 +63,17 @@ fn cut<'a>(text: &'a str, marks: &[char]) -> Vec<&'a str> {
     out
 }
 
-/// Pieces of at most [`PART_CHARS`] characters: a sentence, or what a long
+/// Pieces that weigh at most [`PART_CHARS`]: a sentence, or what a long
 /// one is cut into at clauses, then spaces, then anywhere.
 fn pieces<'a>(text: &'a str, out: &mut Vec<&'a str>) {
     for sentence in cut(text, &SENTENCE) {
-        if sentence.chars().count() <= PART_CHARS {
+        if over(sentence).is_none() {
             out.push(sentence);
             continue;
         }
         for clause in cut(sentence, &CLAUSE) {
             let mut rest = clause;
-            while let Some((end, _)) = rest.char_indices().nth(PART_CHARS) {
+            while let Some(end) = over(rest) {
                 let at = rest[..end]
                     .rfind(char::is_whitespace)
                     .filter(|&at| at > 0)
@@ -68,7 +94,7 @@ pub(super) fn parts(text: &str) -> Vec<String> {
     let mut length = 0;
     let mut part = String::new();
     for piece in all {
-        let n = piece.chars().count();
+        let n = spoken(piece);
         if length + n > PART_CHARS && !part.is_empty() {
             parts.push(std::mem::take(&mut part));
             length = 0;
@@ -104,6 +130,17 @@ mod tests {
             assert!(part.starts_with("It costs") && part.ends_with("\"really.\""));
         }
         assert_eq!(got.join(" "), sentence.repeat(20).trim());
+    }
+
+    #[test]
+    fn digits_and_symbols_weigh_as_the_words_they_are_read_as() {
+        assert_eq!(spoken("ab 12%"), 3 + 5 + 5 + 8);
+        // without a space to cut at, too
+        for text in ["555-0142, ".repeat(24), "7".repeat(500), "a$%".repeat(100)] {
+            let got = parts(&text);
+            assert!(got.len() >= 4, "{got:?}");
+            assert!(got.iter().all(|p| spoken(p) <= PART_CHARS), "{got:?}");
+        }
     }
 
     #[test]

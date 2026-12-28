@@ -223,6 +223,16 @@ pub fn voices(r: &Resolved, family: Talker) -> Result<Voices, ApiError> {
         .map_err(|e| ApiError::internal(format!("{}: {e}", r.name)))
 }
 
+/// The hashes of the voices and codec installed into the model.
+fn added(r: &Resolved) -> String {
+    let Some(m) = &r.manifest else {
+        return String::new();
+    };
+    let voices = m.voices.iter().flat_map(|v| &v.files).map(|v| &v.file);
+    let codec = m.codec.iter().flat_map(|c| &c.files);
+    voices.chain(codec).map(|f| f.sha256.as_str()).collect()
+}
+
 /// The error for speech whose worker went away.
 const SPEECH_CUT_OFF: &str = "the model process stopped before the text was spoken; try again";
 
@@ -248,6 +258,7 @@ impl Daemon {
             sharing: Sharing::default(),
             bundle: Some(bundle),
             codec: r.codec.clone(),
+            added: added(r),
         })
     }
 

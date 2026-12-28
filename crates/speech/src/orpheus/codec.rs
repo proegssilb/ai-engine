@@ -19,9 +19,9 @@
 use crate::error::{Result, check, model_err};
 use crate::rng::Rng;
 use crate::weights::{Weights, read_json};
+use aie_gguf::SnacConfig;
 use candle_core::{DType, Device, Tensor};
 use rayon::prelude::*;
-use serde_json::Value;
 use std::path::Path;
 
 use super::pickle::Checkpoint;
@@ -35,69 +35,11 @@ const STEPS: usize = 4;
 const DILATIONS: [usize; 3] = [1, 3, 9];
 const KERNEL: usize = 7;
 
-struct Config {
-    decoder_dim: usize,
-    rates: Vec<usize>,
-    latent: usize,
-    codebook_dim: usize,
-    noise: bool,
-}
-
-impl Config {
-    fn load(dir: &Path) -> Result<Config> {
-        let Some(json) = read_json(&dir.join("config.json"))? else {
-            return model_err("the codec has no config.json");
-        };
-        let number = |v: &Value, max: usize| {
-            v.as_u64()
-                .filter(|&n| n >= 1 && n <= max as u64)
-                .map(|n| n as usize)
-        };
-        let field = |key: &str, max: usize| {
-            json.get(key)
-                .and_then(|v| number(v, max))
-                .map_or_else(|| model_err(format!("config.json: bad {key}")), Ok)
-        };
-        let list = |key: &str| {
-            json.get(key)
-                .and_then(Value::as_array)
-                .filter(|a| !a.is_empty() && a.len() <= 6)
-                .and_then(|a| a.iter().map(|v| number(v, 16)).collect::<Option<Vec<_>>>())
-                .map_or_else(|| model_err(format!("config.json: bad {key}")), Ok)
-        };
-        let is = |key: &str, want: Value| {
-            if json.get(key) == Some(&want) {
-                Ok(())
-            } else {
-                model_err(format!("config.json: {key} must be {want}"))
-            }
-        };
-        is("sampling_rate", SAMPLE_RATE.into())?;
-        is("codebook_size", CODES.into())?;
-        is("vq_strides", serde_json::json!([4, 2, 1]))?;
-        is("attn_window_size", Value::Null)?;
-        is("depthwise", true.into())?;
-        let (encoder, rates) = (list("encoder_rates")?, list("decoder_rates")?);
-        let decoder_dim = field("decoder_dim", 2048)?;
-        let latent = field("encoder_dim", 256)? << encoder.len();
-        let hop = |r: &[usize]| r.iter().try_fold(1usize, |p, &r| p.checked_mul(r));
-        if hop(&rates) != hop(&encoder) || hop(&rates).is_none_or(|h| h > 4096) {
-            return model_err("config.json: the encoder's and decoder's rates differ");
-        }
-        if latent > 4096 || !decoder_dim.is_multiple_of(1 << rates.len()) {
-            return model_err("config.json: unsupported widths");
-        }
-        let Some(noise) = json.get("noise").and_then(Value::as_bool) else {
-            return model_err("config.json: bad noise");
-        };
-        Ok(Config {
-            decoder_dim,
-            rates,
-            latent,
-            codebook_dim: field("codebook_dim", 64)?,
-            noise,
-        })
-    }
+fn config(dir: &Path) -> Result<SnacConfig> {
+    let Some(json) = read_json(&dir.join("config.json"))? else {
+        return model_err("the codec has no config.json");
+    };
+    aie_gguf::snac_config(&json).or_else(|why| model_err(format!("config.json: {why}")))
 }
 
 enum File {
@@ -538,7 +480,7 @@ pub(super) struct Codec {
 }
 
 pub(super) fn build(dir: &Path, device: &Device, plan: bool, native: bool) -> Result<(Codec, u64)> {
-    let cfg = Config::load(dir)?;
+    let cfg = config(dir)?;
     let safetensors = dir.join("model.safetensors");
     let file = if safetensors.exists() {
         File::Safetensors(Weights::open_file(&safetensors)?)

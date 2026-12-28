@@ -28,6 +28,8 @@ pub struct Worker {
     /// The placement it was loaded with, to keep a model's copies alike.
     placement: String,
     pub model_path: PathBuf,
+    /// [`serves_key`] of what it was loaded from.
+    key: String,
     /// See [`LoadSpec::codec`].
     pub codec: Option<PathBuf>,
     pub status: StatusReply,
@@ -164,6 +166,9 @@ pub struct LoadSpec {
     pub bundle: Option<aie_worker::Bundle>,
     /// The folder of a GGUF speech model's codec.
     pub codec: Option<PathBuf>,
+    /// The content of what a speech model reads at load besides its own
+    /// weights (voices, codec): it changes under the same paths.
+    pub added: String,
 }
 
 /// How a candle model shares its time while it reads one request's prompt and
@@ -177,7 +182,18 @@ pub struct Sharing {
     pub chunk_tokens: Option<usize>,
 }
 
+/// What a worker must have been loaded as to serve a spec, whatever its
+/// placement: a language model or a speech model, and with which codec and
+/// voices.
+fn serves_key(bundle: Option<aie_worker::Bundle>, codec: Option<&Path>, added: &str) -> String {
+    format!("{bundle:?} {codec:?} {added}")
+}
+
 impl LoadSpec {
+    fn key(&self) -> String {
+        serves_key(self.bundle, self.codec.as_deref(), &self.added)
+    }
+
     /// The copies the placement asks for (one for automatic placement).
     pub fn copies(&self) -> aie_plan::Copies {
         match &self.placement {
@@ -559,7 +575,7 @@ impl Manager {
             .alive(&spec.name)
             .await
             .into_iter()
-            .find(|w| w.copy == copy && w.n_ctx >= spec.n_ctx)?;
+            .find(|w| w.copy == copy && w.key == spec.key() && w.n_ctx >= spec.n_ctx)?;
         let _c = self.claims.lock().unwrap();
         if w.retired.load(Ordering::SeqCst) {
             return None;
@@ -600,16 +616,43 @@ impl Manager {
         crate::usage::measure(workers).await
     }
 
+    /// Unload the model's copies that can't serve `spec`, each as soon as
+    /// it is idle.
+    async fn drop_outdated(&self, spec: &LoadSpec) {
+        let key = spec.key();
+        loop {
+            let live = self.alive(&spec.name).await;
+            let outdated: Vec<_> = live.iter().filter(|w| w.key != key).collect();
+            if outdated.is_empty() {
+                return;
+            }
+            for w in outdated {
+                self.unload_if_idle(w).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// A copy of the model for one request, claimed for it (see `Lease`).
     async fn get_or_load(&self, spec: &LoadSpec) -> Result<Arc<Worker>, String> {
         let copies = spec.copies().count();
+        let key = spec.key();
         let live = self.alive(&spec.name).await;
-        if live.iter().all(|w| w.n_ctx >= spec.n_ctx)
+        if live.iter().all(|w| w.key == key && w.n_ctx >= spec.n_ctx)
             && let Some(w) = self.claim(&live, copies)
         {
             return Ok(w);
         }
-        let _one = self.loading.lock().await;
+        // Copies loaded from other files finish their requests and go, before
+        // the model is loaded as it is now. Waited for without the lock, so
+        // other models still load.
+        let _one = loop {
+            self.drop_outdated(spec).await;
+            let one = self.loading.lock().await;
+            if self.alive(&spec.name).await.iter().all(|w| w.key == key) {
+                break one;
+            }
+        };
         // while nothing is loading, which a probe could starve
         crate::usage::fill_pci(&self.cfg.worker_exe).await;
         let live = self.alive(&spec.name).await;
@@ -889,6 +932,7 @@ impl Manager {
             placement: placement_key(&spec.placement),
             model_path: spec.path.clone(),
             codec: spec.codec.clone(),
+            key: spec.key(),
             n_ctx: status.n_ctx,
             status,
             loaded_at: SystemTime::now(),
@@ -1334,6 +1378,7 @@ mod tests {
             sharing: Sharing::default(),
             bundle: None,
             codec: None,
+            added: String::new(),
         };
         let mut cfg = Config::new(home.clone());
         let on = Manager::new(cfg.clone()).worker_config(&spec);
@@ -1508,6 +1553,7 @@ mod tests {
             placement: String::new(),
             model_path: PathBuf::new(),
             codec: None,
+            key: serves_key(None, None, ""),
             status: StatusReply {
                 max_batch,
                 ..Default::default()
@@ -1529,6 +1575,43 @@ mod tests {
 
     fn manager() -> Arc<Manager> {
         Manager::new(Config::new(std::env::temp_dir().join("aie-workers-test")))
+    }
+
+    #[tokio::test]
+    async fn a_worker_loaded_from_other_files_is_replaced_once_idle() {
+        let m = manager();
+        // a language model's worker, serving a request
+        let old = fake("m", 0, 1, 1).await;
+        m.workers.lock().await.insert("m".into(), vec![old.clone()]);
+        let spec = LoadSpec {
+            name: "m".into(),
+            path: PathBuf::new(),
+            vision: None,
+            placement: Placement::Auto {
+                n_ctx_min: 0,
+                margin: 0,
+            },
+            n_ctx: 0,
+            sharing: Sharing::default(),
+            bundle: Some(aie_worker::Bundle::Speak(aie_speech::Talker::Orpheus)),
+            codec: Some("/codec".into()),
+            added: "1".into(),
+        };
+        assert!(m.claim_copy(&spec, 0).await.is_none());
+        let wait = Duration::from_millis(200);
+        let replaced = tokio::time::timeout(wait, m.drop_outdated(&spec)).await;
+        assert!(replaced.is_err(), "it was busy");
+        assert!(!old.retired.load(Ordering::SeqCst));
+        old.active.store(0, Ordering::SeqCst);
+        m.drop_outdated(&spec).await;
+        assert!(old.retired.load(Ordering::SeqCst));
+        assert!(m.alive("m").await.is_empty());
+        // the same codec folder with other content
+        let changed = LoadSpec {
+            added: "2".into(),
+            ..spec.clone()
+        };
+        assert_ne!(spec.key(), changed.key());
     }
 
     #[tokio::test]
@@ -1607,6 +1690,7 @@ mod tests {
             sharing: Sharing::default(),
             bundle: None,
             codec: None,
+            added: String::new(),
         };
         let got = m.claim_copy(&spec, 1).await.unwrap();
         assert_eq!((got.copy, got.queued()), (1, 1));

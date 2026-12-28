@@ -557,7 +557,10 @@ fn orpheus(tag: &str) -> Vec<u8> {
     gguf("llama", tokens, tag)
 }
 
-const SNAC: &[u8] = br#"{"sampling_rate":24000,"codebook_size":4096,"vq_strides":[4,2,1]}"#;
+const SNAC: &[u8] =
+    br#"{"sampling_rate":24000,"encoder_dim":48,"encoder_rates":[2,4,8,8],"decoder_dim":1024,
+    "decoder_rates":[8,8,4,2],"attn_window_size":null,"codebook_size":4096,"codebook_dim":8,
+    "vq_strides":[4,2,1],"noise":false,"depthwise":true}"#;
 const CODEC: Files = &[("config.json", SNAC), ("pytorch_model.bin", &[3; 500])];
 
 async fn pull_codec(store: &Store, hub: &Hub, name: &str, codec: &str) -> Result<Model, Error> {
@@ -605,6 +608,19 @@ async fn installs_keeps_repairs_and_removes_a_codec() {
     assert!(m.codec.is_some() && m.manifest.codec.is_some());
     assert_eq!(repos.take(), ["tts/tts-Q8_0.gguf"]);
 
+    // unless the new file doesn't take one
+    repos.commit("tts", &[("tts-Q8_0.gguf", &gguf("llama", 3, "plain"))]);
+    let plain = pull(&store, &hub, "hf.co/o/tts:Q8_0").await.unwrap();
+    assert!(plain.codec.is_none() && plain.manifest.codec.is_none());
+    assert_eq!(plain.manifest.schema, 1);
+    repos.commit("tts", &[("tts-Q8_0.gguf", &changed)]);
+    pull(&store, &hub, "hf.co/o/tts:Q8_0").await.unwrap();
+    let m = pull_codec(&store, &hub, "hf.co/o/tts:Q8_0", "hf.co/o/snac")
+        .await
+        .unwrap();
+    store.gc().unwrap();
+    repos.take();
+
     // a damaged codec file is found and downloaded again
     let weights = m.codec.as_ref().unwrap().join("pytorch_model.bin");
     let blob = std::fs::canonicalize(&weights).unwrap();
@@ -637,7 +653,7 @@ async fn installs_keeps_repairs_and_removes_a_codec() {
     assert_eq!(repos.take(), ["snac2/model.safetensors"]);
     assert!(!weights.exists());
     // the old weights go; the config both have stays
-    assert_eq!(blobs(&store), 3 + 1, "the replaced GGUF waits for gc");
+    assert_eq!(blobs(&store), 3);
     assert!(m.codec.is_some());
     store.remove(&target("hf.co/o/tts:Q8_0")).unwrap();
     store.gc().unwrap();
@@ -667,6 +683,16 @@ async fn refuses_codecs_that_cannot_be_installed() {
         "bad-config",
         &[("config.json", other_rate), ("pytorch_model.bin", b"w")],
     );
+    // what the decoder can't load doesn't install
+    let grouped =
+        String::from_utf8_lossy(SNAC).replace(r#""depthwise":true"#, r#""depthwise":false"#);
+    repos.commit(
+        "not-depthwise",
+        &[
+            ("config.json", grouped.as_bytes()),
+            ("pytorch_model.bin", b"w"),
+        ],
+    );
     repos.commit("no-weights", &[("config.json", SNAC)]);
     // names that lead elsewhere are never taken for the weights
     repos.commit(
@@ -682,7 +708,8 @@ async fn refuses_codecs_that_cannot_be_installed() {
     repos.take();
 
     for (model, codec, why) in [
-        ("tts", "bad-config", "24 kHz"),
+        ("tts", "bad-config", "sampling_rate must be 24000"),
+        ("tts", "not-depthwise", "depthwise must be true"),
         ("tts", "no-weights", "neither"),
         ("tts", "traversal", "neither"),
         ("tts", "snac:main", "without a tag"),

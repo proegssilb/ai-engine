@@ -46,29 +46,11 @@ fn path_of(name: &str) -> String {
     format!("{DIR}/{name}")
 }
 
-/// Whether `config.json` is that of the SNAC codec a model's audio tokens are
-/// for: 24 kHz, three codebooks of 4096 at strides 4, 2 and 1.
+/// Refuse a `config.json` the decoder couldn't load.
 fn check_config(data: &[u8], of: &str) -> Result<(), Error> {
     let bad = |why: &str| Error::Invalid(format!("{of}: {CONFIG}: {why}"));
     let v: serde_json::Value = serde_json::from_slice(data).map_err(|_| bad("isn't JSON"))?;
-    if v["sampling_rate"].as_u64() != Some(24_000) {
-        return Err(bad("not a SNAC codec of 24 kHz"));
-    }
-    let strides: Option<Vec<u64>> = v["vq_strides"]
-        .as_array()
-        .and_then(|a| a.iter().map(serde_json::Value::as_u64).collect());
-    if strides.as_deref() != Some(&[4, 2, 1]) {
-        return Err(bad("not a SNAC codec with vq_strides 4, 2, 1"));
-    }
-    let size = &v["codebook_size"];
-    let fits = |v: &serde_json::Value| v.as_u64() == Some(4096);
-    if !(fits(size)
-        || size
-            .as_array()
-            .is_some_and(|a| a.len() == 3 && a.iter().all(fits)))
-    {
-        return Err(bad("not a SNAC codec with codebooks of 4096"));
-    }
+    aie_gguf::snac_config(&v).map_err(|why| bad(&why))?;
     Ok(())
 }
 
@@ -276,6 +258,19 @@ impl Store {
         let model = self.commit(&m)?;
         self.drop_replaced(old.iter().flat_map(|c| &c.files), &model.manifest);
         Ok(model)
+    }
+
+    /// `m`, without the codec [`Store::keep_codec`] carried over if its new
+    /// files don't take one.
+    pub(crate) async fn fit_codec(&self, mut m: Manifest) -> Manifest {
+        if m.codec.is_some()
+            && let Err(e) = self.check_takes_codec(&m).await
+        {
+            eprintln!("removing the codec: {e}");
+            m.codec = None;
+            m.schema = 1;
+        }
+        m
     }
 
     /// The codec of the model already under `r`, for a new pull of it to

@@ -832,11 +832,23 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
         };
         // to see afterwards what the pull changed
         let before = d.stores.list().unwrap_or_default();
-        // voices go to the store that has the model, unless one is named
-        let holder = match (voices.as_ref().or(codec.as_ref()), store.as_deref()) {
-            (Some(_), None | Some("")) => holder(&d, &target),
-            _ => None,
+        // voices and a codec go to the store that has the model
+        let holder = match voices.as_ref().or(codec.as_ref()) {
+            Some(_) => holder(&d, &target),
+            None => None,
         };
+        if let Some(holder) = &holder
+            && let Some(named) = store.as_deref().filter(|s| !s.is_empty())
+            && d.stores.pick(Some(named)).map(|s| s.root()).ok()
+                != Some(std::path::Path::new(holder))
+        {
+            let e = format!(
+                "{name} is already in the store at {holder}; add to it there, or remove it first",
+                name = r.model
+            );
+            let _ = tx.send(json!({ "error": e })).await;
+            return;
+        }
         let into = d
             .stores
             .pick(holder.as_deref().or(store.as_deref()))
@@ -859,6 +871,13 @@ pub async fn pull(st: State, Body(r): Body<ModelReq>) -> Result<Response, ApiErr
                 let new_voices = old.is_some_and(|o| {
                     o.manifest.voices != m.manifest.voices || o.manifest.codec != m.manifest.codec
                 });
+                if codec.is_none()
+                    && old.is_some_and(|o| o.manifest.codec.is_some())
+                    && m.manifest.codec.is_none()
+                {
+                    let why = "the new model file doesn't take the codec: it was removed";
+                    let _ = tx.send(json!({ "status": why })).await;
+                }
                 if new_voices
                     || (new_vision(old, &m.manifest)
                         && takes_pictures(&d, name, &m.path).unwrap_or(false))

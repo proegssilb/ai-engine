@@ -12,11 +12,13 @@
 #![forbid(unsafe_code)]
 
 mod read;
+mod snac;
 pub mod split;
 mod types;
 pub mod write;
 
 pub use read::Error;
+pub use snac::{SnacConfig, snac_config};
 pub use split::{Shard, open_shards};
 pub use types::GgmlType;
 

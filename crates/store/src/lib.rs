@@ -598,6 +598,7 @@ impl Store {
             codec,
             pulled_at: now(),
         };
+        let manifest = self.fit_codec(manifest).await;
         self.commit(&manifest)
     }
 
@@ -688,6 +689,7 @@ impl Store {
             codec,
             pulled_at: now(),
         };
+        let manifest = self.fit_codec(manifest).await;
         self.commit(&manifest)
     }
 
