@@ -228,7 +228,7 @@ pub(crate) fn git_blob_id(content: &[u8]) -> String {
     hex(&h.finalize())
 }
 
-fn sha256_of(content: &[u8]) -> String {
+pub(crate) fn sha256_of(content: &[u8]) -> String {
     hex(&Sha256::digest(content))
 }
 
@@ -541,6 +541,7 @@ impl Store {
             format: Format::Safetensors,
             architecture: Some(family.model_type.into()),
             voices,
+            codec: None,
         })?;
         self.drop_voices(old.as_ref(), &model.manifest);
         Ok(model)
@@ -655,6 +656,7 @@ impl Store {
                 format: Format::Safetensors,
                 architecture: Some(family.model_type.into()),
                 voices: None,
+                codec: None,
             })
         }
         .await;

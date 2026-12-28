@@ -105,6 +105,7 @@ impl Transcriber {
         Ok(Memory {
             weights_bytes: weights_bytes(&cfg, &weights, dtype)?,
             working_bytes: working_bytes(&cfg, dtype),
+            ..Memory::default()
         })
     }
 

@@ -4,6 +4,7 @@
 //! Copyright (c) Ollama; the notice is in `phonon/text/mod.rs`).
 
 use crate::error::Result;
+use crate::orpheus::{self, Orpheus};
 use crate::phonon::{self, Speaker};
 use crate::weights::Memory;
 use candle_core::Device;
@@ -60,10 +61,35 @@ pub struct Spoken {
     pub timings: SpeakTimings,
 }
 
+/// Where a model's files are.
+#[derive(Debug, Clone, Copy)]
+pub struct Files<'a> {
+    /// The model's directory, or its GGUF file.
+    pub model: &'a Path,
+    /// The codec installed beside a GGUF: a directory with `config.json` and
+    /// its weights.
+    pub codec: Option<&'a Path>,
+}
+
 /// A loaded text-to-speech model.
 pub trait TextToSpeech: Send + Sync {
     /// Samples a second of the audio [`TextToSpeech::speak`] makes.
     fn sample_rate(&self) -> u32;
+
+    /// How many requests it computes at once.
+    fn parallel(&self) -> usize {
+        1
+    }
+
+    /// What it holds, where the engine that placed the weights can say.
+    fn held(&self) -> Option<Memory> {
+        None
+    }
+
+    /// Why it can compute nothing more, if so: only a new process helps.
+    fn failed(&self) -> Option<String> {
+        None
+    }
 
     /// The [`Error::Request`](crate::Error::Request)s
     /// [`TextToSpeech::speak`] would give, without running the model.
@@ -88,10 +114,14 @@ pub struct Voices {
     pub default: String,
 }
 
-/// The families of text-to-speech models, by `config.json`'s `model_type`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The families of text-to-speech models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Talker {
     Phonon,
+    /// A GGUF with a SNAC codec beside it, known by the two and not by a
+    /// `config.json`.
+    Orpheus,
 }
 
 impl Talker {
@@ -105,35 +135,39 @@ impl Talker {
     pub fn model_type(self) -> &'static str {
         match self {
             Talker::Phonon => "gradium_phonon_tts",
+            Talker::Orpheus => "orpheus",
         }
     }
 
-    /// What `dir`'s model takes in RAM or, with `on_gpu`, on a GPU. Fails as
+    /// What the model takes in RAM or, with `on_gpu`, on a GPU. Fails as
     /// [`Talker::load`] would on a missing or misshapen tensor or voice.
-    pub fn memory(self, dir: &Path, on_gpu: bool) -> Result<Memory> {
+    pub fn memory(self, files: Files, on_gpu: bool) -> Result<Memory> {
         match self {
-            Talker::Phonon => Speaker::memory(dir, on_gpu),
+            Talker::Phonon => Speaker::memory(files.model, on_gpu),
+            Talker::Orpheus => Orpheus::memory(files, on_gpu),
         }
     }
 
     /// Whether its weights are F16 on a GPU; else F32, as they are in RAM.
     pub fn f16_on_gpu(self) -> bool {
         match self {
-            Talker::Phonon => false,
+            // Orpheus's codec is F32; its GGUF is as quantised as it is
+            Talker::Phonon | Talker::Orpheus => false,
         }
     }
 
-    pub fn load(self, dir: &Path, device: &Device) -> Result<Box<dyn TextToSpeech>> {
+    pub fn load(self, files: Files, device: &Device) -> Result<Box<dyn TextToSpeech>> {
         Ok(match self {
-            Talker::Phonon => Box::new(Speaker::load(dir, device)?),
+            Talker::Phonon => Box::new(Speaker::load(files.model, device)?),
+            Talker::Orpheus => Box::new(Orpheus::load(files, device)?),
         })
     }
 
-    /// The voices of the model in `dir`, from its files alone: the model
-    /// isn't loaded.
-    pub fn voices(self, dir: &Path) -> Result<Voices> {
+    /// The voices of the model, from its files alone: it isn't loaded.
+    pub fn voices(self, files: Files) -> Result<Voices> {
         match self {
-            Talker::Phonon => phonon::voices(dir),
+            Talker::Phonon => phonon::voices(files.model),
+            Talker::Orpheus => Ok(orpheus::voices()),
         }
     }
 
@@ -146,6 +180,7 @@ impl Talker {
             // with the real model, the real-time factor was 0.136 with 4
             // threads, 0.174 with 8 and 0.177 with 1.
             Talker::Phonon => Some(4),
+            Talker::Orpheus => None,
         }
     }
 }
