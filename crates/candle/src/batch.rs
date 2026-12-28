@@ -43,6 +43,15 @@
 //! which is run again for its logits) and prefills the rest. When a request
 //! needs blocks, the retained sequences are given up oldest first.
 //!
+//! # Sliding windows
+//!
+//! The layers with a sliding window have a smaller space in the pool (see
+//! [`crate::kv`]), whose blocks come and go as a sequence runs, so none are
+//! taken ahead. Admission counts instead what the running requests and the
+//! new one can hold there at most, and gives up retained sequences until
+//! that and what they hold fit. A request's prompt is pinned when it is
+//! admitted: a later request with its key can go back to near its end.
+//!
 //! # Images
 //!
 //! A request's [`EmbedSpan`](aie_backend::EmbedSpan)s go with its sequence:
@@ -128,7 +137,7 @@
 //! new engine (or session) dies at its first step, with "the scheduler
 //! panicked"; only restarting the process helps.
 
-use crate::kv::BLOCK_SIZE;
+use crate::kv::{BLOCK_SIZE, sliding_chunk_blocks, sliding_seq_blocks};
 use crate::{BatchPool, BatchSeq, Model, Sampler, scratch};
 use aie_backend::{Engine, EngineStats, Error, Generation, Request, Result, SpanKind, Stop, Token};
 use std::collections::{HashMap, VecDeque};
@@ -224,6 +233,8 @@ struct Shared {
     retained: AtomicUsize,
     snapshots: AtomicUsize,
     total_blocks: usize,
+    free_sliding: AtomicUsize,
+    total_sliding: usize,
     /// The width of an image embedding, for a model that takes images.
     image_width: Option<usize>,
     /// The same for a recording's.
@@ -344,8 +355,20 @@ impl Model {
                 "max_batch, kv_tokens, step_tokens must be above 0 and n_ctx above 1".into(),
             ));
         }
-        let pool = self.new_batch_pool_for(opts.kv_tokens, max_state_seqs(opts.max_batch))?;
+        let sliding = crate::sliding_pool_tokens(
+            self.config(),
+            opts.kv_tokens as u64,
+            u64::from(opts.n_ctx),
+            opts.step_tokens,
+            opts.max_batch,
+        );
+        let pool = self.new_batch_pool_with(
+            opts.kv_tokens,
+            sliding as usize,
+            max_state_seqs(opts.max_batch),
+        )?;
         let total_blocks = blocks_for(opts.kv_tokens);
+        let total_sliding = pool.sliding_blocks().map_or(0, |(total, _)| total);
         let shared = Arc::new(Shared {
             inbox: Mutex::new(Inbox::default()),
             wake: Condvar::new(),
@@ -355,6 +378,8 @@ impl Model {
             retained: AtomicUsize::new(0),
             snapshots: AtomicUsize::new(0),
             total_blocks,
+            free_sliding: AtomicUsize::new(total_sliding),
+            total_sliding,
             image_width: self.image_width(),
             audio_width: self.audio_width(),
             fault: AtomicU8::new(0),
@@ -515,6 +540,8 @@ impl Engine for Batcher {
             queued: in_inbox + sh.waiting.load(Ordering::SeqCst),
             kv_blocks_total: sh.total_blocks,
             kv_blocks_free: sh.free_blocks.load(Ordering::SeqCst),
+            sliding_blocks_total: sh.total_sliding,
+            sliding_blocks_free: sh.free_sliding.load(Ordering::SeqCst),
             retained: sh.retained.load(Ordering::SeqCst),
             snapshots: sh.snapshots.load(Ordering::SeqCst),
         }
@@ -783,6 +810,8 @@ impl Scheduler {
         sh.waiting.store(self.waiting.len(), Ordering::SeqCst);
         sh.free_blocks
             .store(self.pool.free_blocks(), Ordering::SeqCst);
+        let sliding = self.pool.sliding_blocks().map_or(0, |(_, free)| free);
+        sh.free_sliding.store(sliding, Ordering::SeqCst);
         sh.retained.store(self.retained.len(), Ordering::SeqCst);
         let seqs = self.running.iter().map(|a| &a.seq);
         let seqs = seqs.chain(self.retained.values().map(|e| &e.seq));
@@ -871,7 +900,10 @@ impl Scheduler {
                 .filter(|(k, _)| **k != r.cache_key)
                 .map(|(_, e)| e.seq.n_blocks())
                 .sum();
-            if need > self.pool.free_blocks() + own_tail + others {
+            let worst = worst_len(r, n_ctx);
+            if need > self.pool.free_blocks() + own_tail + others
+                || self.sliding_need(worst) > self.sliding_total()
+            {
                 break; // first come, first served: the rest waits too
             }
             let mut r = self.waiting.pop_front().expect("peeked above");
@@ -882,7 +914,10 @@ impl Scheduler {
             // (shorter than asked if restoring the snapshot failed)
             let lcp = self.pool.truncate(&mut seq, lcp);
             seq.set_images(std::mem::take(&mut r.spans));
-            while self.pool.free_blocks() < need_total.saturating_sub(seq.n_blocks()) {
+            self.pool.pin(&mut seq, r.prompt.len() - 1);
+            while self.pool.free_blocks() < need_total.saturating_sub(seq.n_blocks())
+                || self.sliding_need(worst) + self.sliding_retained() > self.sliding_total()
+            {
                 let oldest = self
                     .retained
                     .iter()
@@ -920,6 +955,35 @@ impl Scheduler {
             });
         }
         Ok(())
+    }
+
+    /// The blocks of the sliding space (0 for a model without one).
+    fn sliding_total(&self) -> usize {
+        self.pool.sliding_blocks().map_or(0, |(total, _)| total)
+    }
+
+    /// The blocks of the sliding space that the running requests and one of
+    /// `worst` tokens at most can hold: each its window and the pinned one,
+    /// and one prompt piece beside them. None can hold more than it is long.
+    fn sliding_need(&self, worst: usize) -> usize {
+        let Some(window) = self.pool.window() else {
+            return 0;
+        };
+        let each = sliding_seq_blocks(window, BLOCK_SIZE);
+        let n_ctx = self.shared.opts.n_ctx as usize;
+        let lens = self.running.iter().map(|a| a.worst_len(n_ctx));
+        let (mut capped, mut long) = (0, 0);
+        for blocks in lens.chain([worst]).map(blocks_for) {
+            capped += blocks.min(each);
+            long += blocks;
+        }
+        long.min(capped + sliding_chunk_blocks(self.shared.opts.step_tokens, BLOCK_SIZE))
+    }
+
+    /// The blocks of the sliding space that retained sequences hold.
+    fn sliding_retained(&self) -> usize {
+        let held = self.retained.values().map(|e| e.seq.n_sliding_blocks());
+        held.sum()
     }
 
     /// [`plan`](Self::plan) a step. A piece of a prompt needs its turn at the
@@ -1182,7 +1246,7 @@ impl Scheduler {
             }
             // rolling back gave reserved blocks away: take them again, before
             // anyone else can (there is room, as they were this request's)
-            let worst = a.prompt.len().saturating_add(a.max_tokens).min(n_ctx);
+            let worst = a.worst_len(n_ctx);
             self.pool.reserve(&mut a.seq, worst)?;
         }
         eprintln!(
@@ -1281,6 +1345,12 @@ impl Scheduler {
 }
 
 impl Active {
+    /// As [`worst_len`] of its request.
+    fn worst_len(&self, n_ctx: usize) -> usize {
+        let all = self.prompt.len().saturating_add(self.max_tokens);
+        all.min(n_ctx)
+    }
+
     /// Account for a step this request took part in, which fed `fed` tokens
     /// and gave `logits` if it asked. Returns why the request ends, if it does.
     fn advance(

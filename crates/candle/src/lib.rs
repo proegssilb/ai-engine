@@ -101,7 +101,7 @@ use std::time::Instant;
 
 pub use accounting::{
     Allocated, decode_scratch_bytes, disk_scratch_bytes, expert_cache_bytes, kv_per_token, predict,
-    scratch_bytes,
+    scratch_bytes, sliding_pool_tokens,
 };
 pub use batch::{
     BatchOptions, Batcher, DEFAULT_REPLY_SHARE, DEFAULT_SHARED_CHUNK, MAX_REPLY_SHARE,
@@ -674,10 +674,22 @@ impl Model {
     /// state of `state_seqs` sequences (for a model that has any).
     #[doc(hidden)]
     pub fn new_batch_pool_for(&self, n_tokens: usize, state_seqs: usize) -> Result<BatchPool> {
+        self.new_batch_pool_with(n_tokens, n_tokens, state_seqs)
+    }
+
+    /// [`new_batch_pool_for`](Self::new_batch_pool_for) whose sliding layers
+    /// hold `sliding_tokens` positions ([`sliding_pool_tokens`]).
+    pub(crate) fn new_batch_pool_with(
+        &self,
+        n_tokens: usize,
+        sliding_tokens: usize,
+        state_seqs: usize,
+    ) -> Result<BatchPool> {
+        let blocks = |n: usize| n.div_ceil(kv::BLOCK_SIZE);
         match &self.engine {
             Engine::Own(w) => Ok(BatchPool {
                 pool: w
-                    .new_pool(n_tokens.div_ceil(kv::BLOCK_SIZE), state_seqs)
+                    .new_pool_with(blocks(n_tokens), blocks(sliding_tokens), state_seqs)
                     .map_err(err)?,
             }),
             Engine::Upstream(_) => Err(Error("batching needs the engine's own model code".into())),
@@ -904,7 +916,9 @@ impl Model {
                 // the whole pool at once: a session that was given its
                 // memory can't run out of it halfway through a conversation
                 let n_blocks = max_len.div_ceil(kv::BLOCK_SIZE);
-                match w.new_pool(n_blocks, 1) {
+                let n = max_len as u64;
+                let sliding = sliding_pool_tokens(&self.cfg, n, n, size, 1) as usize;
+                match w.new_pool_with(n_blocks, sliding / kv::BLOCK_SIZE, 1) {
                     Ok(p) => session.pool = Some(p),
                     Err(e) => return Err(err(e)),
                 }
@@ -1021,9 +1035,22 @@ impl BatchPool {
         seq.0.images.reusable(images)
     }
 
-    /// Make sure `seq` has blocks for `n` positions.
+    /// Make sure `seq` has blocks for `n` positions, apart from those of
+    /// the sliding layers, which each step takes.
     pub(crate) fn reserve(&mut self, seq: &mut BatchSeq, n: usize) -> Result<()> {
-        self.pool.reserve(&mut seq.0, n).map_err(err)
+        self.pool.reserve_full(&mut seq.0, n).map_err(err)
+    }
+
+    /// See [`kv::BlockPool::pin`].
+    pub(crate) fn pin(&mut self, seq: &mut BatchSeq, at: usize) {
+        self.pool.pin(&mut seq.0, at);
+    }
+
+    /// The size of the sliding layers' space in blocks and how many are
+    /// free, if the model has such layers.
+    #[doc(hidden)]
+    pub fn sliding_blocks(&self) -> Option<(usize, usize)> {
+        self.pool.sliding_blocks()
     }
 
     /// Roll `seq` back to its first `n` positions. Returns how many it
@@ -1037,6 +1064,11 @@ impl BatchPool {
     /// How many positions `truncate(seq, n)` would keep.
     pub(crate) fn reusable_len(&self, seq: &BatchSeq, n: usize) -> usize {
         self.pool.reusable_len(&seq.0, n)
+    }
+
+    /// The window of the sliding layers, if the model has any.
+    pub(crate) fn window(&self) -> Option<usize> {
+        self.pool.window()
     }
 
     /// Whether the model keeps recurrent state (see [`Model::has_recurrent_state`]).
@@ -1180,6 +1212,11 @@ impl BatchSeq {
         self.0.n_blocks()
     }
 
+    /// How many blocks of the sliding layers' space it holds.
+    pub(crate) fn n_sliding_blocks(&self) -> usize {
+        self.0.n_sliding_blocks()
+    }
+
     /// Whether it holds nothing.
     pub fn is_empty(&self) -> bool {
         self.0.len() == 0
@@ -1319,8 +1356,13 @@ impl aie_backend::Session for Session {
             // least the last prompt token is run again, for its logits.
             shared.min(prompt.len() - 1)
         };
-        // a model with recurrent state may keep less than asked
+        // a model with recurrent state or sliding layers may keep less
         let reused = self.keep(reused);
+        // where the next turn will want to go back to
+        match &mut self.pool {
+            Some(pool) => pool.pin(&mut self.seq, prompt.len() - 1),
+            None => self.seq.set_pin(prompt.len() - 1),
+        }
 
         let model = self.model.clone();
         let mut sampler = Sampler::new(sampling, prompt, &model.unpenalised)

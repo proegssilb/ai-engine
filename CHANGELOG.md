@@ -11,10 +11,9 @@ stage of [docs/vision.md](docs/vision.md)).
 ### Added
 
 - Gemma 4's dense models (12B, 31B) on the candle engine, with thinking and
-  tool calls. 12B was run on a V100: 47 tokens/s after a short prompt, 22
-  after 4,000 tokens, 12.5 GB with a 4,096-token context and 18 GB with 8,192.
-  31B has not been tried. With thinking on, or with tools, a JSON schema is
-  refused.
+  tool calls. 12B was run on a V100: 46 tokens/s after a short prompt,
+  about 30 after 4,000 to 16,000 tokens. 31B has not been tried. With thinking on, or with tools,
+  a JSON schema is refused.
 - Audio in chats for Gemma 4 12B (with its `mmproj` file): OpenAI
   `input_audio` (wav, mp3) and an `audio` list in ollama's `/api/chat`, up to
   30 s each. `/api/show` lists `audio`; OpenAI usage counts `audio_tokens`.
@@ -57,6 +56,14 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Fixed
 
+- Models with sliding-window layers (Gemma 3, Gemma 4) on candle kept the keys
+  and values of the whole context in those layers, which took much more GPU
+  memory than needed, and read all of them for every token. They now keep the
+  window (and, for the next turn of a chat, the window near the end of the
+  prompt). A request that changes something further back than that reads its
+  whole prompt again. The memory for reading a long prompt is limited too. On
+  a V100, Gemma 4 12B with 4 contexts of 8,192 tokens now takes at most
+  10.9 GiB instead of 19.3, and contexts up to 131,072 fit.
 - The server or a worker could be killed (by SIGPIPE) when the other end of a
   connection closed just as it wrote to it, for example while a model was being
   unloaded.

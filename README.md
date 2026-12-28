@@ -161,10 +161,9 @@ it, and on **llama.cpp** otherwise. The choice is made before each load:
   everything their files describe. A tensor it would leave out, or a type a
   GPU can't take, means llama.cpp. Of Gemma 4 that is the dense 12B and 31B,
   text, and [audio](#audio-input) for the 12B, but no images (12B run on a
-  V100, 31B not tried yet; both keep the whole context in their KV cache,
-  about 1.3 GiB per 1,000 tokens for 12B); E2B, E4B (per-layer embeddings,
-  shared KV) and 26B-A4B (mixture of experts) run on llama.cpp. With thinking
-  on, or with tools, a JSON schema is refused.
+  V100, 31B not tried yet); E2B, E4B (per-layer embeddings, shared KV) and
+  26B-A4B (mixture of experts) run on llama.cpp. With thinking on, or with
+  tools, a JSON schema is refused.
 - With a saved placement, candle runs it if it can in the free memory, and
   the placement doesn't set `expert_cache_bytes` (a llama.cpp cache).
 - With none saved, candle lays the model out itself: GPUs first, then RAM.
@@ -183,6 +182,24 @@ moving part of it to RAM. Requests then share the pool and wait for room: each
 reserves its prompt plus `max_tokens`, or a whole context when `max_tokens`
 isn't set, so with a pool of one context such requests run one at a time. Set
 `max_batch` or `kv_tokens` to fix the pool; it is then used as it is.
+
+Layers with a sliding window (Gemma 3 and 4) take less of it: they keep the
+last 1,024 tokens, and the same again from near the end of the prompt so that
+the next turn can reuse it. That is at most about 2,100 positions for each
+conversation, plus one prompt piece (1,024 by default), whatever the context;
+there is room for `max_batch` of them, or for as many as `kv_tokens` holds
+whole contexts if that is more. A later request that changes something further
+back reads its whole prompt again. Gemma 4 12B (Q4_K_M) on a V100 with the
+default 4 contexts, in GPU memory, weights included:
+
+| `n_ctx` | 4,096 | 8,192 | 32,768 | 131,072 |
+|---|---|---|---|---|
+| After loading | 10.1 GiB | 10.3 GiB | 11.8 GiB | 17.8 GiB |
+| Most seen under load | 10.6 GiB | 10.9 GiB | 12.6 GiB | 19.2 GiB |
+
+The KV cache is reserved when the model loads. What grows with a chat is the
+memory for reading its prompt: about 0.5 GiB at first, then 7 to 10 MiB for
+every 1,000 tokens.
 
 A model with a vision file is given room for pictures by the same means. Where
 keeping them would move more of the model off the GPUs, it loads without them,

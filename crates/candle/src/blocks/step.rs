@@ -75,6 +75,9 @@ pub(crate) struct SeqTables {
     pub(crate) mask_full: Option<Tensor>,
     pub(crate) mask_swa: Option<Tensor>,
     pub(crate) blocks: Option<Vec<(usize, usize)>>,
+    /// The same for the sliding layers, from where their window starts
+    /// (`mask_swa` covers these keys).
+    pub(crate) blocks_swa: Option<Vec<(usize, usize)>>,
 }
 
 /// What a group of decoding sequences of similar length needs on one place,
@@ -88,16 +91,23 @@ pub(crate) struct DecodeGroup {
     /// order.
     pub(crate) rows: Option<Tensor>,
     /// Pool rows to write (see `BlockPool::row_index`), one index for each
-    /// of `Config::kv_shapes`, keyed by it.
-    pub(crate) write: Vec<((usize, usize), Tensor)>,
+    /// kind of layer, keyed by (sliding, KV heads, head width).
+    pub(crate) write: Vec<((bool, usize, usize), Tensor)>,
+    /// What the full layers read, and the sliding ones if the model has any.
+    pub(crate) full: DecodeKeys,
+    pub(crate) swa: Option<DecodeKeys>,
+}
+
+/// The keys a [`DecodeGroup`] reads in one of the two spaces of the pool.
+pub(crate) struct DecodeKeys {
     /// Pool rows to read, padded (see `BlockPool::gather_index`).
     pub(crate) gather: Tensor,
-    /// Each sequence's length, the new position included (U32), and the
-    /// longest: what `aie_kernels::decode_attention` reads `gather` with.
+    /// How many keys each sequence has there, the new position included
+    /// (U32), and the most: what `aie_kernels::decode_attention` reads
+    /// `gather` with.
     pub(crate) lens: Tensor,
     pub(crate) max_len: usize,
-    pub(crate) mask_full: Option<Tensor>,
-    pub(crate) mask_swa: Option<Tensor>,
+    pub(crate) mask: Option<Tensor>,
 }
 
 /// The sequences that add one token each (decoding), in groups whose longest

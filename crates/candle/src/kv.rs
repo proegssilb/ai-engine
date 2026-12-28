@@ -29,9 +29,22 @@
 //! their state can only go back to a snapshot, so `truncate` may keep fewer
 //! positions than asked, and says how many it kept.
 //!
-//! Layers with a sliding window never give back their old blocks: all layers
-//! share the block list, and the attention mask is what hides positions that
-//! have slid out of the window.
+//! # Sliding windows
+//!
+//! A layer with a sliding window attends only to the last `window` positions,
+//! so the pool keeps a second, smaller space of blocks for those layers, and a
+//! sequence a second list, indexed like the first one but with holes: after a
+//! step, [`BlockPool::give_back`] frees the blocks that no later position can
+//! see. The exception is what a sequence has pinned ([`BlockPool::pin`]): the
+//! window as it was a little before the end of its prompt ([`PIN_TAIL`]),
+//! which is where the next turn of a chat goes back to (the reply's thinking
+//! is stripped, the template adds its marks). So a model with sliding layers
+//! can't be cut at any length either: `truncate` keeps the longest one not
+//! past `n` whose window is still there.
+//!
+//! [`sliding_pool_blocks`] says how big that second space is. A sequence's
+//! worst need is [`sliding_seq_blocks`]: the window it decodes in and the one
+//! it has pinned. Models without sliding layers have neither space nor list.
 
 use crate::images::Images;
 use crate::recurrent::{Buf, SeqState, StateLayout, StateSlabs};
@@ -54,8 +67,59 @@ pub(crate) fn pooled_stride(block_size: usize, ratio: usize) -> usize {
 /// filled one; a smaller one makes longer block lists and more, smaller copies.
 pub const BLOCK_SIZE: usize = 16;
 
-/// The number of a block, the same in every layer.
+/// The number of a block, the same in every layer (of one of the two spaces).
 pub type BlockId = u32;
+
+/// How far before its pin a sequence can still be cut.
+pub const PIN_TAIL: usize = 64;
+
+/// The position a sliding layer reads keys from, for a token after which the
+/// sequence has `len`: the start of the block its window starts in.
+pub(crate) fn window_start(len: usize, window: usize) -> usize {
+    len.saturating_sub(window) / BLOCK_SIZE * BLOCK_SIZE
+}
+
+/// The most blocks of the sliding space one sequence holds between steps, or
+/// while it adds one token: its window, and the pinned one.
+pub(crate) fn sliding_seq_blocks(window: usize, block_size: usize) -> usize {
+    // one more each, as neither starts at a block border
+    let live = window.div_ceil(block_size) + 1;
+    let pinned = (window - 1 + PIN_TAIL).div_ceil(block_size) + 1;
+    live + pinned
+}
+
+/// The blocks a step of `chunk` prompt tokens can hold on top of that.
+pub(crate) fn sliding_chunk_blocks(chunk: usize, block_size: usize) -> usize {
+    chunk.div_ceil(block_size) + 1
+}
+
+/// The size of the sliding space, for a pool of `n_blocks` blocks used by
+/// `seqs` sequences of at most `n_ctx` tokens at a time, one of which may be
+/// adding a prompt chunk of `chunk` tokens: never more than `n_blocks`.
+/// Sequences that are only retained live in what is left
+/// ([`crate::sliding_pool_tokens`] picks `seqs` to leave them room).
+pub(crate) fn sliding_pool_blocks(
+    window: usize,
+    block_size: usize,
+    n_blocks: usize,
+    n_ctx: usize,
+    chunk: usize,
+    seqs: usize,
+) -> usize {
+    sliding_seq_blocks(window, block_size)
+        .min(n_ctx.div_ceil(block_size))
+        .saturating_mul(seqs.max(1))
+        .saturating_add(sliding_chunk_blocks(chunk, block_size))
+        .min(n_blocks)
+}
+
+/// The sliding space of a pool to be made.
+pub(crate) struct Slide<'a> {
+    pub window: usize,
+    pub n_blocks: usize,
+    /// Index = layer: whether it keeps its keys and values there.
+    pub layers: &'a [bool],
+}
 
 /// The pool has no free block left for what was asked.
 #[derive(Debug, PartialEq, Eq)]
@@ -87,6 +151,11 @@ impl From<PoolFull> for Error {
 #[derive(Debug, Default)]
 pub struct SeqKv {
     blocks: Vec<BlockId>,
+    /// The blocks of the sliding layers, indexed as `blocks` is; `None` where
+    /// one was given back.
+    sliding: Vec<Option<BlockId>>,
+    /// The position whose window [`BlockPool::give_back`] leaves alone.
+    pin: Option<usize>,
     len: usize,
     /// Recurrent state; `None` until the sequence first runs on a pool that
     /// has any, and again after it is released.
@@ -116,9 +185,20 @@ impl SeqKv {
         self.state.is_some()
     }
 
-    /// How many blocks it holds (reserved ones included).
+    /// How many blocks it holds (reserved ones included), those of the
+    /// sliding layers not counted.
     pub fn n_blocks(&self) -> usize {
         self.blocks.len()
+    }
+
+    /// [`BlockPool::pin`] for a sequence that has no pool yet.
+    pub(crate) fn set_pin(&mut self, at: usize) {
+        self.pin = Some(at);
+    }
+
+    /// How many blocks of the sliding space it holds.
+    pub(crate) fn n_sliding_blocks(&self) -> usize {
+        self.sliding.iter().flatten().count()
     }
 }
 
@@ -137,6 +217,8 @@ struct LayerPool {
     /// Aux-wide rows that summarize runs of positions (the indexer's pooled
     /// keys), and how many pool rows share one ([`pooled_stride`]).
     pooled: Option<(Tensor, usize)>,
+    /// Its rows are in the sliding space.
+    sliding: bool,
 }
 
 /// The type the cache stores keys and values in on `device`: f16 on a GPU,
@@ -165,6 +247,10 @@ pub struct BlockPool {
     /// Free block ids. The last one is handed out first, so a block that was
     /// just given back (and is likely still in a cache) is reused first.
     free: Vec<BlockId>,
+    /// The sliding space: its window (0 without one), size and free blocks.
+    window: usize,
+    n_sliding: usize,
+    free_sliding: Vec<BlockId>,
     /// Index = layer; `None` for a layer that keeps no keys and values.
     layers: Vec<Option<LayerPool>>,
     /// What recurrent state each layer keeps per sequence (empty for a
@@ -219,13 +305,15 @@ impl BlockPool {
     }
 
     /// Like [`with_kv_layers`](Self::with_kv_layers) for layers that differ
-    /// in shape: each entry is `(device, n_kv_head, head_dim)`.
+    /// in shape: each entry is `(device, n_kv_head, head_dim)`. The layers
+    /// `slide` names keep theirs in the sliding space.
     pub(crate) fn with_layer_shapes(
         n_blocks: usize,
         block_size: usize,
         layers: &[Option<(&Device, usize, usize)>],
+        slide: Option<Slide>,
     ) -> Result<BlockPool> {
-        Self::from_shapes(n_blocks, block_size, layers, storage_dtype)
+        Self::from_shapes(n_blocks, block_size, layers, slide, storage_dtype)
     }
 
     /// [`new`](Self::new) with the storage type chosen by `dtype`, per device.
@@ -241,25 +329,31 @@ impl BlockPool {
             .iter()
             .map(|d| d.map(|d| (d, n_kv_head, head_dim)))
             .collect();
-        Self::from_shapes(n_blocks, block_size, &layers, dtype)
+        Self::from_shapes(n_blocks, block_size, &layers, None, dtype)
     }
 
     fn from_shapes(
         n_blocks: usize,
         block_size: usize,
         layers: &[Option<(&Device, usize, usize)>],
+        slide: Option<Slide>,
         dtype: impl Fn(&Device) -> DType,
     ) -> Result<BlockPool> {
+        let (window, n_sliding) = slide.as_ref().map_or((0, 0), |s| (s.window, s.n_blocks));
         let layers = layers
             .iter()
-            .map(|l| {
+            .enumerate()
+            .map(|(il, l)| {
                 l.map(|(d, n_kv_head, head_dim)| {
-                    let shape = (n_blocks * block_size, n_kv_head, head_dim);
+                    let sliding = slide.as_ref().is_some_and(|s| s.layers[il]);
+                    let blocks = if sliding { n_sliding } else { n_blocks };
+                    let shape = (blocks * block_size, n_kv_head, head_dim);
                     Ok(LayerPool {
                         k: Tensor::zeros(shape, dtype(d), d)?,
                         v: Tensor::zeros(shape, dtype(d), d)?,
                         aux: None,
                         pooled: None,
+                        sliding,
                     })
                 })
                 .transpose()
@@ -272,6 +366,9 @@ impl BlockPool {
             block_size,
             // reversed, so that block 0 is handed out first
             free: (0..n_blocks as BlockId).rev().collect(),
+            window,
+            n_sliding,
+            free_sliding: (0..n_sliding as BlockId).rev().collect(),
             layers,
             state: StateSlabs::default(),
             state_copies: 0,
@@ -337,16 +434,64 @@ impl BlockPool {
         self.free.len()
     }
 
-    /// Make sure `seq` has blocks for `new_len` positions, taking free ones
-    /// as needed. All or nothing: if there are not enough, nothing is taken.
-    /// Does not change the length; [`write`](Self::write) does that.
+    /// The size of the sliding space and its free blocks, if there is one.
+    pub(crate) fn sliding_blocks(&self) -> Option<(usize, usize)> {
+        (self.window > 0).then_some((self.n_sliding, self.free_sliding.len()))
+    }
+
+    /// The window of the sliding space, if there is one.
+    pub(crate) fn window(&self) -> Option<usize> {
+        (self.window > 0).then_some(self.window)
+    }
+
+    /// Make sure `seq` has blocks for positions up to `new_len`, taking free
+    /// ones as needed: in the sliding space for those past its length (what
+    /// is before is there, or was given back). All or nothing: if there are
+    /// not enough, nothing is taken. Does not change the length;
+    /// [`write`](Self::write) does that.
     pub fn reserve(
         &mut self,
         seq: &mut SeqKv,
         new_len: usize,
     ) -> std::result::Result<(), PoolFull> {
         let want = self.blocks_for(new_len);
-        let needed = want.saturating_sub(seq.blocks.len());
+        let from = seq.len / self.block_size;
+        let missing = if self.window > 0 {
+            (from..want)
+                .filter(|&j| seq.sliding.get(j).is_none_or(Option::is_none))
+                .count()
+        } else {
+            0
+        };
+        if missing > self.free_sliding.len() {
+            return Err(PoolFull {
+                needed: missing,
+                free: self.free_sliding.len(),
+            });
+        }
+        self.reserve_full(seq, new_len)?;
+        if missing > 0 {
+            if seq.sliding.len() < want {
+                seq.sliding.resize(want, None);
+            }
+            for slot in &mut seq.sliding[from..want] {
+                if slot.is_none() {
+                    *slot = self.free_sliding.pop();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// [`reserve`](Self::reserve) without the sliding space, whose blocks come
+    /// and go as the sequence runs: for taking the room of a whole request
+    /// ahead of time.
+    pub(crate) fn reserve_full(
+        &mut self,
+        seq: &mut SeqKv,
+        new_len: usize,
+    ) -> std::result::Result<(), PoolFull> {
+        let needed = self.blocks_for(new_len).saturating_sub(seq.blocks.len());
         if needed > self.free.len() {
             return Err(PoolFull {
                 needed,
@@ -360,17 +505,71 @@ impl BlockPool {
         Ok(())
     }
 
+    /// Keep the window of position `at` of `seq` from now on, instead of what
+    /// was pinned before (see the module docs), and give back what that
+    /// frees. `at` may be ahead of the length: nothing of its window is given
+    /// back as it is written.
+    pub(crate) fn pin(&mut self, seq: &mut SeqKv, at: usize) {
+        seq.pin = Some(at);
+        self.give_back(seq);
+    }
+
+    /// Free the blocks of the sliding space that no position from the length
+    /// of `seq` on can see, except those of the pinned window. Only after a
+    /// step that succeeded: one rolled back needs the window it started with.
+    pub(crate) fn give_back(&mut self, seq: &mut SeqKv) {
+        if self.window == 0 {
+            return;
+        }
+        let b = self.block_size;
+        // blocks before this one are wholly out of the next position's window
+        let dead = seq.len.saturating_sub(self.window - 1) / b;
+        let pinned = match seq.pin {
+            Some(p) => p.saturating_sub(PIN_TAIL + self.window - 1) / b..p.div_ceil(b),
+            None => 0..0,
+        };
+        for (j, slot) in seq.sliding.iter_mut().enumerate().take(dead) {
+            if !pinned.contains(&j)
+                && let Some(block) = slot.take()
+            {
+                self.free_sliding.push(block);
+            }
+        }
+    }
+
+    /// The longest length not past `n` whose window the sliding layers of
+    /// `seq` still have (0 if none).
+    fn windowed_len(&self, seq: &SeqKv, mut n: usize) -> usize {
+        if self.window == 0 {
+            return n;
+        }
+        let b = self.block_size;
+        while n > 0 {
+            let first = n.saturating_sub(self.window - 1) / b;
+            let hole = (first..n.div_ceil(b))
+                .rev()
+                .find(|&j| seq.sliding.get(j).is_none_or(Option::is_none));
+            match hole {
+                Some(j) => n = j * b,
+                None => break,
+            }
+        }
+        n
+    }
+
     /// How many positions of `seq` [`truncate`](Self::truncate) would keep
     /// if asked for `n`: `n` (or the length, if shorter), except that a
     /// sequence with recurrent state can only go back to a snapshot (see
     /// [`crate::recurrent`]). That is the longest one not past `n`, and 0
-    /// (start over) if there is none.
+    /// (start over) if there is none. And one of a model with sliding layers
+    /// only to a length whose window it still has (see the module docs).
     pub fn reusable_len(&self, seq: &SeqKv, n: usize) -> usize {
         let n = n.min(seq.len);
-        match &seq.state {
+        let n = match &seq.state {
             Some(st) if n < st.len => st.snapshot_lens().rev().find(|&l| l <= n).unwrap_or(0),
             _ => n,
-        }
+        };
+        self.windowed_len(seq, n)
     }
 
     /// Keep the first `n` positions of `seq` (rolling it back), and give
@@ -379,8 +578,9 @@ impl BlockPool {
     ///
     /// Returns how many positions are kept, which is
     /// [`reusable_len`](Self::reusable_len): less than `n` for a sequence
-    /// with recurrent state and no snapshot at `n`. The caller must feed the
-    /// tokens after the returned length again.
+    /// with recurrent state and no snapshot at `n`, or with sliding layers
+    /// that no longer have its window. The caller must feed the tokens after
+    /// the returned length again.
     pub fn truncate(&mut self, seq: &mut SeqKv, n: usize) -> usize {
         let kept = self.reusable_len(seq, n);
         let kept = self.roll_back_state(seq, kept);
@@ -388,9 +588,7 @@ impl BlockPool {
         let cut = if kept < n.min(seq.len) { kept } else { n };
         seq.len = seq.len.min(kept);
         seq.images.cut(seq.len);
-        let keep = self.blocks_for(cut).min(seq.blocks.len());
-        // pushed in reverse, so the lowest of them comes out first again
-        self.free.extend(seq.blocks.drain(keep..).rev());
+        self.free_past(seq, cut);
         seq.len
     }
 
@@ -417,8 +615,7 @@ impl BlockPool {
             Some(at) => {
                 seq.len = at;
                 seq.images.cut(at);
-                let keep = self.blocks_for(at).min(seq.blocks.len());
-                self.free.extend(seq.blocks.drain(keep..).rev());
+                self.free_past(seq, at);
                 at
             }
             None => {
@@ -426,10 +623,21 @@ impl BlockPool {
                 self.drop_state(seq);
                 seq.len = 0;
                 seq.images.cut(0);
-                self.free.extend(seq.blocks.drain(..).rev());
+                self.free_past(seq, 0);
                 0
             }
         }
+    }
+
+    /// Free the blocks of `seq` that hold no position before `n`.
+    fn free_past(&mut self, seq: &mut SeqKv, n: usize) {
+        let want = self.blocks_for(n);
+        let keep = want.min(seq.blocks.len());
+        // pushed in reverse, so the lowest of them comes out first again
+        self.free.extend(seq.blocks.drain(keep..).rev());
+        let keep = want.min(seq.sliding.len());
+        self.free_sliding
+            .extend(seq.sliding.drain(keep..).rev().flatten());
     }
 
     /// Give back all of `seq`'s blocks and its recurrent state, and forget
@@ -438,6 +646,7 @@ impl BlockPool {
         self.truncate(seq, 0);
         self.drop_state(seq);
         seq.images = Images::default();
+        seq.pin = None;
     }
 
     /// Put the state of `seq` back at `kept` positions, which
@@ -681,10 +890,16 @@ impl BlockPool {
         v: &Tensor,
     ) -> Result<()> {
         let n = k.dim(2)?;
-        if seq.blocks.len() * self.block_size < start + n {
+        let pool = self.kv(layer);
+        let reserved = if pool.sliding {
+            (start / self.block_size..self.blocks_for(start + n))
+                .all(|j| seq.sliding.get(j).is_some_and(Option::is_some))
+        } else {
+            seq.blocks.len() * self.block_size >= start + n
+        };
+        if !reserved {
             return Err(Error::msg("write past the reserved blocks"));
         }
-        let pool = self.kv(layer);
         // (1, heads, n, d) -> (n, heads, d)
         // (the cast to the storage type happens once here, on the new rows)
         let rows = |t: &Tensor| {
@@ -697,10 +912,9 @@ impl BlockPool {
         let mut done = 0;
         while done < n {
             let pos = start + done;
-            let block = seq.blocks[pos / self.block_size] as usize;
             let offset = pos % self.block_size;
             let piece = (self.block_size - offset).min(n - done);
-            let first = block * self.block_size + offset;
+            let first = self.slot_in(pool.sliding, seq, pos) as usize;
             for (dst, src) in [(&pool.k, &k), (&pool.v, &v)] {
                 // rows of one block are consecutive, so a piece is one
                 // contiguous run of the destination
@@ -722,8 +936,10 @@ impl BlockPool {
             if w == 0 {
                 continue;
             }
-            let Some(l) = layer.as_mut() else {
-                return Err(Error::msg("an aux row needs a layer that keeps keys"));
+            let Some(l) = layer.as_mut().filter(|l| !l.sliding) else {
+                return Err(Error::msg(
+                    "an aux row needs a layer that keeps all its keys",
+                ));
             };
             l.aux = Some(Tensor::zeros((rows, w), l.k.dtype(), l.k.device())?);
         }
@@ -826,10 +1042,10 @@ impl BlockPool {
         pos: usize,
         ratios: &[usize],
     ) -> Result<Vec<(String, Tensor)>> {
-        let slot = self.slot(seq, pos) as usize;
         let mut rows = Vec::new();
         for (il, layer) in self.layers.iter().enumerate() {
             let Some(l) = layer else { continue };
+            let slot = self.slot_in(l.sliding, seq, pos) as usize;
             rows.push((format!("blk.{il} kv key"), l.k.narrow(0, slot, 1)?));
             rows.push((format!("blk.{il} kv value"), l.v.narrow(0, slot, 1)?));
             if let Some(aux) = &l.aux {
@@ -945,7 +1161,18 @@ impl BlockPool {
 
     /// The pool row of position `pos` of `seq`.
     fn slot(&self, seq: &SeqKv, pos: usize) -> u32 {
-        seq.blocks[pos / self.block_size] * self.block_size as u32 + (pos % self.block_size) as u32
+        self.slot_in(false, seq, pos)
+    }
+
+    /// [`slot`](Self::slot) in the sliding space or the other one.
+    fn slot_in(&self, sliding: bool, seq: &SeqKv, pos: usize) -> u32 {
+        let j = pos / self.block_size;
+        let block = if sliding {
+            seq.sliding[j].expect("the block of a position in the window")
+        } else {
+            seq.blocks[j]
+        };
+        block * self.block_size as u32 + (pos % self.block_size) as u32
     }
 
     /// The pool rows of the first `len` positions of `seq`, as runs
@@ -954,9 +1181,22 @@ impl BlockPool {
     /// that took its blocks from a fresh pool is a single run. Host-side
     /// only: nothing is uploaded, and every layer can use the same runs.
     pub fn runs(&self, seq: &SeqKv, len: usize) -> Vec<(usize, usize)> {
+        self.runs_of(seq.blocks.iter().copied(), len)
+    }
+
+    /// [`runs`](Self::runs) of positions `from..to` in the sliding space;
+    /// `from` is the first position of a block, and all of them must be there.
+    pub(crate) fn sliding_runs(&self, seq: &SeqKv, from: usize, to: usize) -> Vec<(usize, usize)> {
+        let blocks = seq.sliding[from / self.block_size..self.blocks_for(to)]
+            .iter()
+            .map(|b| b.expect("the blocks of the window"));
+        self.runs_of(blocks, to - from)
+    }
+
+    fn runs_of(&self, blocks: impl Iterator<Item = BlockId>, len: usize) -> Vec<(usize, usize)> {
         let mut runs: Vec<(usize, usize)> = Vec::new();
         let mut left = len;
-        for &b in &seq.blocks {
+        for b in blocks {
             if left == 0 {
                 break;
             }
@@ -998,8 +1238,21 @@ impl BlockPool {
     /// The pool rows that one new position of each of `seqs` goes to (its
     /// position `lens[i]`), as the index of [`write_rows`](Self::write_rows):
     /// `(seqs, n_kv_head, head_dim)`, every `head_dim` entry alike.
-    pub fn row_index(
+    #[cfg(test)]
+    pub(crate) fn row_index(
         &self,
+        seqs: &[&SeqKv],
+        n_kv_head: usize,
+        head_dim: usize,
+        device: &Device,
+    ) -> Result<Tensor> {
+        self.row_index_in(false, seqs, n_kv_head, head_dim, device)
+    }
+
+    /// [`row_index`](Self::row_index) for the layers of one of the two spaces.
+    pub(crate) fn row_index_in(
+        &self,
+        sliding: bool,
         seqs: &[&SeqKv],
         n_kv_head: usize,
         head_dim: usize,
@@ -1008,7 +1261,7 @@ impl BlockPool {
         // candle's `scatter_set` wants the index in the shape of its source
         let mut data = Vec::with_capacity(seqs.len() * n_kv_head * head_dim);
         for s in seqs {
-            let slot = self.slot(s, s.len);
+            let slot = self.slot_in(sliding, s, s.len);
             data.extend(std::iter::repeat_n(slot, n_kv_head * head_dim));
         }
         Tensor::from_vec(data, (seqs.len(), n_kv_head, head_dim), device)
@@ -1027,6 +1280,22 @@ impl BlockPool {
         for (s, len) in seqs {
             data.extend((0..*len).map(|p| self.slot(s, p)));
             data.resize(data.len() + (max_len - len), 0);
+        }
+        Tensor::from_vec(data, seqs.len() * max_len, device)
+    }
+
+    /// [`gather_index`](Self::gather_index) of the positions `from..to` of
+    /// each of `seqs` in the sliding space.
+    pub(crate) fn sliding_gather_index(
+        &self,
+        seqs: &[(&SeqKv, usize, usize)],
+        max_len: usize,
+        device: &Device,
+    ) -> Result<Tensor> {
+        let mut data = Vec::with_capacity(seqs.len() * max_len);
+        for &(s, from, to) in seqs {
+            data.extend((from..to).map(|p| self.slot_in(true, s, p)));
+            data.resize(data.len() + (max_len - (to - from)), 0);
         }
         Tensor::from_vec(data, seqs.len() * max_len, device)
     }
@@ -1358,5 +1627,149 @@ mod tests {
             p.write(0, &mut s, 0, &values(0, B + 1), &values(0, B + 1))
                 .is_err()
         );
+    }
+
+    /// A pool with one full layer (0) and one sliding one (1) of `window`.
+    fn sliding_pool(n_blocks: usize, n_sliding: usize, window: usize) -> BlockPool {
+        let cpu = Device::Cpu;
+        let layer = Some((&cpu, HEADS, DIM));
+        let slide = Slide {
+            window,
+            n_blocks: n_sliding,
+            layers: &[false, true],
+        };
+        BlockPool::with_layer_shapes(n_blocks, B, &[layer, layer], Some(slide)).unwrap()
+    }
+
+    /// Write positions up to `to`, `chunk` at a time, as steps do.
+    fn feed(p: &mut BlockPool, s: &mut SeqKv, to: usize, chunk: usize) {
+        while s.len() < to {
+            let (at, n) = (s.len(), chunk.min(to - s.len()));
+            p.reserve(s, at + n).unwrap();
+            for il in 0..2 {
+                p.write(il, s, at, &values(at, n), &values(at, n)).unwrap();
+            }
+            p.give_back(s);
+        }
+    }
+
+    /// The keys of the sliding layer that the token after `len` reads.
+    fn check_window(p: &BlockPool, s: &SeqKv, len: usize, window: usize) {
+        let from = (len + 1).saturating_sub(window) / B * B;
+        let (k, _) = p.gather(1, &p.sliding_runs(s, from, len)).unwrap();
+        let want = values(from, len - from);
+        assert_eq!(
+            k.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            want.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            "window of {len}"
+        );
+    }
+
+    #[test]
+    fn blocks_that_left_the_window_are_given_back() {
+        let (window, mut p) = (6, sliding_pool(64, 4, 6));
+        // only the sliding layer is the smaller one
+        assert_eq!(p.layer(0).0.dim(0).unwrap(), 64 * B);
+        assert_eq!(p.layer(1).0.dim(0).unwrap(), 4 * B);
+        let mut s = SeqKv::new();
+        for len in 1..=200 {
+            feed(&mut p, &mut s, len, 1);
+            check_window(&p, &s, len, window);
+            assert!(s.n_sliding_blocks() <= window.div_ceil(B) + 1, "at {len}");
+        }
+        assert_eq!(s.n_blocks(), 50);
+        assert_eq!(p.sliding_blocks(), Some((4, 4 - s.n_sliding_blocks())));
+        p.release(&mut s);
+        assert_eq!(p.sliding_blocks(), Some((4, 4)));
+        assert_eq!(p.n_free(), 64);
+    }
+
+    #[test]
+    fn a_pinned_window_stays_and_can_be_gone_back_to() {
+        let (window, mut p) = (6, sliding_pool(128, 64, 6));
+        let mut s = SeqKv::new();
+        // a prompt of 101 tokens, pinned before it is read, and a long reply
+        p.pin(&mut s, 100);
+        feed(&mut p, &mut s, 101, 13);
+        feed(&mut p, &mut s, 300, 1);
+        // its blocks: the pinned window and the last one
+        let pinned = (100 - PIN_TAIL - window + 1) / B..100_usize.div_ceil(B);
+        let held = pinned.len() + s.sliding.len() - (300 - window + 1) / B;
+        assert_eq!(s.n_sliding_blocks(), held);
+        // anywhere the last window reaches, or the pinned blocks do
+        assert_eq!(p.reusable_len(&s, 300), 300);
+        for n in 100 - PIN_TAIL..=100 {
+            assert_eq!(p.reusable_len(&s, n), n, "{n}");
+        }
+        // past the pinned blocks, short of the last window: back to their end
+        let end = pinned.end * B;
+        assert_eq!(p.reusable_len(&s, 250), end);
+        // before them: nothing is left
+        assert_eq!(p.reusable_len(&s, pinned.start * B), 0);
+        assert_eq!(p.truncate(&mut s, 98), 98);
+        assert_eq!(s.n_blocks(), p.blocks_for(98));
+        check_window(&p, &s, 98, window);
+        // and it goes on from there
+        feed(&mut p, &mut s, 140, 1);
+        check_window(&p, &s, 140, window);
+        // another pin lets the old one go
+        p.pin(&mut s, 139);
+        feed(&mut p, &mut s, 400, 7);
+        assert_eq!(p.reusable_len(&s, 60), 0);
+        assert_eq!(p.reusable_len(&s, 139), 139);
+        assert_eq!(p.truncate(&mut s, 30), 0);
+        assert_eq!((s.len(), s.n_sliding_blocks(), s.n_blocks()), (0, 0, 0));
+        assert_eq!(p.sliding_blocks(), Some((64, 64)));
+    }
+
+    #[test]
+    fn a_short_sequence_can_be_cut_anywhere() {
+        let mut p = sliding_pool(16, 16, 40);
+        let mut s = SeqKv::new();
+        feed(&mut p, &mut s, 40, 1);
+        for n in 0..=40 {
+            assert_eq!(p.reusable_len(&s, n), n);
+        }
+    }
+
+    #[test]
+    fn a_full_sliding_space_refuses_and_takes_nothing() {
+        let mut p = sliding_pool(16, 4, 6);
+        let (mut a, mut b) = (SeqKv::new(), SeqKv::new());
+        feed(&mut p, &mut a, 3 * B, 1);
+        p.reserve(&mut b, 2 * B).unwrap();
+        let free = p.n_free();
+        let held = a.n_sliding_blocks();
+        let e = p.reserve(&mut a, 3 * B + 2 * B).unwrap_err();
+        assert_eq!(e, PoolFull { needed: 2, free: 0 });
+        assert_eq!((p.n_free(), a.n_sliding_blocks()), (free, held));
+        // the room of a whole request is taken without any of it
+        p.reserve_full(&mut a, 8 * B).unwrap();
+        assert_eq!(a.n_sliding_blocks(), held);
+        p.release(&mut b);
+        p.reserve(&mut a, 3 * B + 2 * B).unwrap();
+    }
+
+    #[test]
+    fn one_sequence_stays_within_its_share() {
+        for (window, chunk) in [(6, 1), (6, 30), (100, 9), (64, 64)] {
+            let size = sliding_pool_blocks(window, B, 1000, 100_000, chunk, 1);
+            let mut p = sliding_pool(1000, size, window);
+            let mut s = SeqKv::new();
+            for turn in 1..20 {
+                let prompt = turn * 97;
+                p.pin(&mut s, prompt - 1);
+                feed(&mut p, &mut s, prompt, chunk);
+                feed(&mut p, &mut s, prompt + 3 * window, 1);
+                assert!(s.n_sliding_blocks() <= sliding_seq_blocks(window, B));
+            }
+        }
+        // never more than the pool, or than the context for each
+        assert_eq!(sliding_pool_blocks(1024, 16, 100, 100_000, 1024, 4), 100);
+        assert_eq!(
+            sliding_pool_blocks(1024, 16, 5000, 512, 512, 4),
+            4 * 32 + 33
+        );
+        assert_eq!(sliding_pool_blocks(1024, 16, 5000, 8192, 1024, 1), 199);
     }
 }

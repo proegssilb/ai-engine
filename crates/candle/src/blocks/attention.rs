@@ -6,6 +6,7 @@
 //! loader sets all of that when it builds the block; `forward` branches on
 //! the fields, never on the model's architecture.
 
+use super::qsa::QSA_SCORE_BYTES;
 use super::step::StepCx;
 use super::{Block, StateNeed};
 use crate::{ops, testhooks};
@@ -205,7 +206,8 @@ impl Block for Attention {
             let part = |t: &Tensor| t.narrow(2, span.row, span.n);
             let (qs, ks, vs) = (part(&q)?, part(&k)?, part(&v)?);
             pool.write(il, w.kv, span.start, &ks, &vs)?;
-            let index = st.blocks.as_ref().expect("a sequence that is not batched");
+            let index = if sliding { &st.blocks_swa } else { &st.blocks };
+            let index = index.as_ref().expect("a sequence that is not batched");
             let (k_all, v_all) = pool.gather(il, index)?;
             if span.n >= PREFILL_ATTN_MIN_TOKENS
                 && prefill_on_kernel(
@@ -226,12 +228,13 @@ impl Block for Attention {
                 continue;
             }
             let mask = if sliding { &st.mask_swa } else { &st.mask_full };
-            outs.push(ops::attention(
+            outs.push(ops::attention_in_pieces(
                 &qs,
                 &k_all,
                 &v_all,
                 mask.as_ref(),
                 score_scale,
+                QSA_SCORE_BYTES,
             )?);
         }
         for d in tables.decode.iter().flat_map(|t| &t.groups) {
@@ -245,7 +248,8 @@ impl Block for Attention {
             let qd = pick(&q)?.transpose(0, 2)?.contiguous()?;
             let store = |t: &Tensor| pick(t)?.squeeze(0)?.transpose(0, 1)?.contiguous();
             let shape = (self.n_kv_head, self.head_dim);
-            let Some((_, write)) = d.write.iter().find(|(s, _)| *s == shape) else {
+            let kind = (sliding, shape.0, shape.1);
+            let Some((_, write)) = d.write.iter().find(|(s, _)| *s == kind) else {
                 bail!("layer {il}: no rows were planned for keys and values of {shape:?}");
             };
             pool.write_rows(il, write, &store(&k)?, &store(&v)?)?;
@@ -256,27 +260,30 @@ impl Block for Attention {
             // our kernel gathers from the pool itself; otherwise gather and
             // attend
             let (k_pool, v_pool) = pool.layer(il);
+            let keys = match &d.swa {
+                Some(swa) if sliding => swa,
+                _ => &d.full,
+            };
             if let Some(o) = aie_kernels::decode_attention(
                 &qd.squeeze(2)?,
                 k_pool,
                 v_pool,
-                &d.gather,
-                &d.lens,
-                d.max_len,
+                &keys.gather,
+                &keys.lens,
+                keys.max_len,
                 score_scale as f32,
                 self.window,
             )? {
                 outs.push(o);
                 continue;
             }
-            let (k_all, v_all) = pool.gather_rows(il, &d.gather, n)?;
-            let mask = if sliding { &d.mask_swa } else { &d.mask_full };
+            let (k_all, v_all) = pool.gather_rows(il, &keys.gather, n)?;
             // (b, n_head * head_dim): one output row per sequence of the group
             outs.push(ops::attention(
                 &qd,
                 &k_all,
                 &v_all,
-                mask.as_ref(),
+                keys.mask.as_ref(),
                 score_scale,
             )?);
         }
