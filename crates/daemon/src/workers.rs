@@ -28,6 +28,8 @@ pub struct Worker {
     /// The placement it was loaded with, to keep a model's copies alike.
     placement: String,
     pub model_path: PathBuf,
+    /// See [`LoadSpec::codec`].
+    pub codec: Option<PathBuf>,
     pub status: StatusReply,
     pub loaded_at: SystemTime,
     pub n_ctx: u32,
@@ -158,8 +160,10 @@ pub struct LoadSpec {
     pub placement: Placement,
     pub n_ctx: u32,
     pub sharing: Sharing,
-    /// Set when `path` is a safetensors bundle's directory.
+    /// Set for a speech model.
     pub bundle: Option<aie_worker::Bundle>,
+    /// The folder of a GGUF speech model's codec.
+    pub codec: Option<PathBuf>,
 }
 
 /// How a candle model shares its time while it reads one request's prompt and
@@ -681,6 +685,7 @@ impl Manager {
         };
         aie_worker::Config {
             bundle: spec.bundle,
+            codec: spec.codec.clone(),
             reclaim: Default::default(),
             model: spec.path.clone(),
             placement: spec.placement.clone(),
@@ -883,6 +888,7 @@ impl Manager {
             gpus,
             placement: placement_key(&spec.placement),
             model_path: spec.path.clone(),
+            codec: spec.codec.clone(),
             n_ctx: status.n_ctx,
             status,
             loaded_at: SystemTime::now(),
@@ -1327,6 +1333,7 @@ mod tests {
             n_ctx: 512,
             sharing: Sharing::default(),
             bundle: None,
+            codec: None,
         };
         let mut cfg = Config::new(home.clone());
         let on = Manager::new(cfg.clone()).worker_config(&spec);
@@ -1500,6 +1507,7 @@ mod tests {
             gpus: None,
             placement: String::new(),
             model_path: PathBuf::new(),
+            codec: None,
             status: StatusReply {
                 max_batch,
                 ..Default::default()
@@ -1598,6 +1606,7 @@ mod tests {
             n_ctx: 0,
             sharing: Sharing::default(),
             bundle: None,
+            codec: None,
         };
         let got = m.claim_copy(&spec, 1).await.unwrap();
         assert_eq!((got.copy, got.queued()), (1, 1));

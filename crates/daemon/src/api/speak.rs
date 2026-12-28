@@ -179,12 +179,26 @@ fn speaker(st: &State, name: &str) -> Result<(Resolved, Talker), Refusal> {
     let about_model = |e: ApiError| Refusal(e, Some("model".into()));
     let model = st.0.resolve(name).map_err(about_model)?;
     let Some(Bundle::Speak(family)) = speech::bundle(&model).map_err(about_model)? else {
-        return Err(refuse(
-            "model",
-            format!("{} isn't a text-to-speech model", model.name),
-        ));
+        return Err(refuse("model", not_a_speaker(&model)));
     };
     Ok((model, family))
+}
+
+/// Why `model` can't speak, and for a GGUF that only lacks its codec, how to
+/// add one.
+fn not_a_speaker(model: &Resolved) -> String {
+    let name = &model.name;
+    let writes_audio = model.path.is_file()
+        && aie_gguf::Gguf::open_header(&model.path)
+            .is_ok_and(|g| aie_gguf::orpheus_layout(&g).is_ok());
+    if !writes_audio {
+        return format!("{name} isn't a text-to-speech model");
+    }
+    let how = match &model.manifest {
+        Some(_) => format!("`ai-engine pull {name} --codec REPO`"),
+        None => "`ai-engine add FILE.gguf --codec DIR`".into(),
+    };
+    format!("{name} has no audio codec, so it can't speak: add one with {how}")
 }
 
 /// Audio on its way out, or the end of it.
@@ -476,17 +490,16 @@ fn list_voices(st: &State, model: Option<String>) -> Result<Value, Refusal> {
             .map_err(|e| ApiError::internal(e.to_string()))?;
     let mut models = Vec::new();
     for m in installed {
-        let Some(Bundle::Speak(family)) = m
-            .manifest
-            .architecture
-            .as_deref()
-            .and_then(Bundle::from_model_type)
-        else {
-            continue;
+        let family = match (&m.codec, m.manifest.architecture.as_deref()) {
+            (Some(_), _) => Talker::Orpheus,
+            (None, architecture) => match architecture.and_then(Bundle::from_model_type) {
+                Some(Bundle::Speak(family)) => family,
+                _ => continue,
+            },
         };
         match family.voices(aie_speech::Files {
             model: &m.path,
-            codec: None,
+            codec: m.codec.as_deref(),
         }) {
             Ok(voices) => models.push((m.manifest.name, voices)),
             // one broken model doesn't hide the others' voices

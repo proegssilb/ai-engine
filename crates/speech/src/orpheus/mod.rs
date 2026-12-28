@@ -23,7 +23,7 @@ use crate::talk::{
 };
 use crate::weights::Memory;
 use aie_backend::{Engine, Generation, PenaltyScope, Request, Sampling, Stop, Token};
-use aie_candle::{Arch, BatchOptions, LoadOptions, Place, Placement};
+use aie_candle::{Allocated, BatchOptions, LoadOptions, Place, Placement};
 use candle_core::Device;
 use codec::{Codec, SAMPLE_RATE, derive_seed};
 use frames::{CUSTOM, Frames, GROUP, SLOTS, window};
@@ -119,6 +119,7 @@ pub(crate) struct Orpheus {
     engine: Arc<dyn Engine>,
     tokenize: Tokenize,
     codec: Codec,
+    held: Option<Memory>,
 }
 
 fn codec_dir<'a>(files: Files<'a>) -> Result<&'a Path> {
@@ -141,33 +142,16 @@ pub(crate) fn voices() -> Voices {
     }
 }
 
-/// The GGUF's header, checked to be a llama.
+/// The GGUF's header, checked to have Orpheus's tokens.
 fn header(model: &Path) -> Result<(Vec<aie_gguf::Shard>, aie_candle::Config, u32)> {
     let shards =
         aie_gguf::open_shards(model, true).or_else(|e| model_err(format!("the GGUF: {e}")))?;
     let Some(header) = shards.first().map(|s| &s.gguf) else {
         return model_err("the GGUF has no files");
     };
+    aie_gguf::orpheus_layout(header)
+        .or_else(|why| model_err(format!("not an Orpheus model: {why}")))?;
     let config = aie_candle::Config::from_gguf(header).or_else(model_err)?;
-    if config.arch != Arch::Llama {
-        return model_err("an Orpheus model is a llama");
-    }
-    // Orpheus's token layout: `<custom_token_N>` from 128256 up
-    let tokens = header
-        .get("tokenizer.ggml.tokens")
-        .and_then(aie_gguf::Value::as_array);
-    let last = 10 + SLOTS * codec::CODES - 1;
-    for n in [0, 1, 2, 3, 10, last] {
-        let id = CUSTOM as usize + n;
-        let name = tokens
-            .and_then(|t| t.get(id))
-            .and_then(aie_gguf::Value::as_str);
-        if name != Some(format!("<custom_token_{n}>").as_str()) {
-            return model_err(format!(
-                "token {id} is not <custom_token_{n}>: the GGUF hasn't Orpheus's token layout"
-            ));
-        }
-    }
     let context = header
         .arch_u64("context_length")
         .filter(|&n| n > 0)
@@ -177,10 +161,43 @@ fn header(model: &Path) -> Result<(Vec<aie_gguf::Shard>, aie_candle::Config, u32
     Ok((shards, config, context))
 }
 
+/// What the placed weights, the KV pool and the codec hold.
+fn held(allocated: &Allocated, on_gpu: bool, codec: u64, working: u64) -> Memory {
+    let ram = match on_gpu {
+        true => allocated.weights.get(&Place::Cpu).copied().unwrap_or(0),
+        false => 0,
+    };
+    Memory {
+        weights_bytes: allocated.total_weights() - ram + codec,
+        context_bytes: allocated.kv_pool_bytes(KV_TOKENS as u64).values().sum(),
+        ram_bytes: ram,
+        working_bytes: working,
+    }
+}
+
+/// The most a full batch adds while it runs.
+fn working_bytes(
+    config: &aie_candle::Config,
+    shards: &[aie_gguf::Shard],
+    context: u32,
+    window: u64,
+) -> u64 {
+    let context = u64::from(context);
+    let scratch = aie_candle::scratch_bytes(config, context, STEP_TOKENS, false).max(
+        aie_candle::decode_scratch_bytes(config, context, KV_TOKENS as u64, BATCH as u64, false),
+    );
+    let vocab = shards
+        .iter()
+        .find_map(|s| s.gguf.tensor("token_embd.weight"))
+        .and_then(|t| t.dims.get(1).copied())
+        .unwrap_or(0);
+    let logits = BATCH as u64 * vocab * 4;
+    scratch + logits + BATCH as u64 * window
+}
+
 impl Orpheus {
     /// The weights as the engine places them and its KV pool, the codec's
     /// weights; and what both requests of a full batch add while they run.
-    /// On a GPU the embeddings stay in RAM and aren't counted.
     pub fn memory(files: Files, on_gpu: bool) -> Result<Memory> {
         let dir = codec_dir(files)?;
         let (shards, config, context) = header(files.model)?;
@@ -192,42 +209,25 @@ impl Orpheus {
                 .insert("token_embd.weight".into(), Place::Cpu);
         }
         let allocated = aie_candle::predict(&config, &shards, &placement);
-        let at = |m: &std::collections::BTreeMap<Place, u64>| m.get(&place).copied().unwrap_or(0);
-        let kv = at(&allocated.kv_pool_bytes(KV_TOKENS as u64));
         let (codec, window) = Codec::plan(dir, GROUP)?;
-        let context = u64::from(context);
-        let scratch = aie_candle::scratch_bytes(&config, context, STEP_TOKENS, false).max(
-            aie_candle::decode_scratch_bytes(
-                &config,
-                context,
-                KV_TOKENS as u64,
-                BATCH as u64,
-                false,
-            ),
-        );
-        let vocab = shards
-            .iter()
-            .find_map(|s| s.gguf.tensor("token_embd.weight"))
-            .and_then(|t| t.dims.get(1).copied())
-            .unwrap_or(0);
-        let logits = BATCH as u64 * vocab * 4;
-        Ok(Memory {
-            weights_bytes: at(&allocated.weights) + kv + codec,
-            working_bytes: scratch + logits + BATCH as u64 * window,
-        })
+        let working = working_bytes(&config, &shards, context, window);
+        Ok(held(&allocated, on_gpu, codec, working))
     }
 
     pub fn load(files: Files, device: &Device) -> Result<Orpheus> {
         let dir = codec_dir(files)?;
-        let (_, _, context) = header(files.model)?;
+        let (shards, config, context) = header(files.model)?;
         // first: it is small, and fails fast
-        let codec = Codec::load(dir, device)?;
+        let (codec, codec_bytes) = Codec::load(dir, device)?;
+        let (_, window) = Codec::plan(dir, GROUP)?;
+        let working = working_bytes(&config, &shards, context, window);
         let options = LoadOptions {
             device: device.clone(),
             sample_as_vllm: true,
             ..LoadOptions::default()
         };
         let model = aie_candle::Model::load(files.model, &options).map_err(engine_error)?;
+        let held = held(model.allocated(), !device.is_cpu(), codec_bytes, working);
         let engine = model
             .batcher(BatchOptions {
                 max_batch: BATCH,
@@ -252,6 +252,7 @@ impl Orpheus {
             engine,
             tokenize: Box::new(tokenize),
             codec,
+            held: Some(held),
         })
     }
 
@@ -412,6 +413,14 @@ impl TextToSpeech for Orpheus {
 
     fn parallel(&self) -> usize {
         self.engine.max_batch()
+    }
+
+    fn held(&self) -> Option<Memory> {
+        self.held
+    }
+
+    fn failed(&self) -> Option<String> {
+        self.engine.failed()
     }
 
     fn check(&self, text: &str, options: &SpeakOptions) -> Result<()> {

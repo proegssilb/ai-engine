@@ -27,7 +27,7 @@ fn ints(g: &HashMap<String, candle_core::Tensor>, name: &str) -> Vec<u32> {
 }
 
 fn codec(part: &str) -> Codec {
-    Codec::load(&fixture(part), &Device::Cpu).unwrap()
+    Codec::load(&fixture(part), &Device::Cpu).unwrap().0
 }
 
 fn largest_difference(a: &[f32], b: &[f32]) -> f32 {
@@ -116,7 +116,7 @@ fn stream(codec: &Codec, codes: &[Vec<u32>; 3], seed: u64) -> Vec<f32> {
 
 #[test]
 fn streamed_audio_is_what_decoding_everything_gives() {
-    let codec = Codec::load(noisy_codec(), &Device::Cpu).unwrap();
+    let codec = Codec::load(noisy_codec(), &Device::Cpu).unwrap().0;
     let codes = some_codes(40);
     let whole = |seed| {
         codec
@@ -318,6 +318,7 @@ fn scripted(script: Script) -> (Orpheus, Arc<Mutex<Seen>>) {
     };
     let orpheus = Orpheus {
         engine: Arc::new(engine),
+        held: None,
         tokenize: Box::new(|text| Ok(text.bytes().map(Token::from).collect())),
         codec: codec("bin"),
     };
@@ -687,8 +688,9 @@ fn memory_is_what_loading_takes() {
     }
     assert_eq!(
         memory.weights_bytes,
-        allocated.total_weights() + kv + codec_bytes
+        allocated.total_weights() + codec_bytes
     );
+    assert_eq!((memory.context_bytes, memory.ram_bytes), (kv, 0));
     assert!(memory.working_bytes > 0);
 
     let no_codec = Files { model, codec: None };

@@ -81,6 +81,16 @@ pub trait TextToSpeech: Send + Sync {
         1
     }
 
+    /// What it holds, where the engine that placed the weights can say.
+    fn held(&self) -> Option<Memory> {
+        None
+    }
+
+    /// Why it can compute nothing more, if so: only a new process helps.
+    fn failed(&self) -> Option<String> {
+        None
+    }
+
     /// The [`Error::Request`](crate::Error::Request)s
     /// [`TextToSpeech::speak`] would give, without running the model.
     fn check(&self, text: &str, options: &SpeakOptions) -> Result<()>;

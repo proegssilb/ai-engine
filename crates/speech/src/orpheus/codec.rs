@@ -609,8 +609,9 @@ pub(super) fn build(dir: &Path, device: &Device, plan: bool, native: bool) -> Re
 }
 
 impl Codec {
-    pub fn load(dir: &Path, device: &Device) -> Result<Codec> {
-        Ok(build(dir, device, false, device.is_cpu())?.0)
+    /// The codec and the bytes its weights hold.
+    pub fn load(dir: &Path, device: &Device) -> Result<(Codec, u64)> {
+        build(dir, device, false, device.is_cpu())
     }
 
     /// The bytes [`Codec::load`] would hold, and the most that decoding a

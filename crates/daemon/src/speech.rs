@@ -155,8 +155,13 @@ pub async fn decode(limits: &Limits, upload: Upload) -> Result<Audio, ApiError> 
     })
 }
 
-/// The family of `r` if it is a safetensors bundle, `None` for a GGUF.
+/// The family of `r` if it is a speech model: a safetensors bundle, or a
+/// GGUF with an audio codec. `None` for any other GGUF.
 pub fn bundle(r: &Resolved) -> Result<Option<Bundle>, ApiError> {
+    // the store installs one only into a model that reads it
+    if r.codec.is_some() {
+        return Ok(Some(Bundle::Speak(Talker::Orpheus)));
+    }
     let model_type = match &r.manifest {
         Some(m) => match m.format {
             Format::Gguf => return Ok(None),
@@ -213,7 +218,7 @@ pub fn voices(r: &Resolved, family: Talker) -> Result<Voices, ApiError> {
     family
         .voices(Files {
             model: &r.path,
-            codec: None,
+            codec: r.codec.as_deref(),
         })
         .map_err(|e| ApiError::internal(format!("{}: {e}", r.name)))
 }
@@ -242,6 +247,7 @@ impl Daemon {
             n_ctx: 0,
             sharing: Sharing::default(),
             bundle: Some(bundle),
+            codec: r.codec.clone(),
         })
     }
 
@@ -457,6 +463,7 @@ mod tests {
             path: dir.clone(),
             manifest: None,
             vision: None,
+            codec: None,
         });
         std::fs::remove_dir_all(&dir).unwrap();
         let e = e.err().unwrap();

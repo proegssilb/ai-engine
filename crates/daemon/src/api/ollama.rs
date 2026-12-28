@@ -578,6 +578,21 @@ fn bundle_details(dir: &std::path::Path) -> (Value, u64) {
     (details, params)
 }
 
+/// The tensors' values in every file of a GGUF model; 0 if it can't be read.
+fn parameter_count(path: &std::path::Path) -> u64 {
+    aie_gguf::open_shards(path, false).map_or(0, |shards| {
+        let tensors = shards.iter().flat_map(|s| &s.gguf.tensors);
+        tensors.map(|t| t.elements()).sum()
+    })
+}
+
+/// Not ollama's: where an installed codec is from.
+fn list_codec(shown: &mut Value, res: &crate::Resolved) {
+    if let Some(codec) = res.manifest.as_ref().and_then(|m| m.codec.as_ref()) {
+        shown["codec"] = json!({ "repo": codec.repo, "revision": codec.revision });
+    }
+}
+
 /// ollama's `details` for a model, from its GGUF header.
 pub fn details(path: &std::path::Path) -> Value {
     // a safetensors bundle's model is a folder
@@ -671,7 +686,11 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
         .or_else(|| std::fs::metadata(&res.path).ok()?.modified().ok())
         .unwrap_or(SystemTime::UNIX_EPOCH);
     if let Some(bundle) = crate::speech::bundle(&res)? {
-        let (details, params) = bundle_details(&res.path);
+        // a bundle is a folder; a GGUF with a codec, a file
+        let (details, params) = match res.path.is_dir() {
+            true => bundle_details(&res.path),
+            false => (details(&res.path), parameter_count(&res.path)),
+        };
         let mut shown = json!({
             "modelfile": "",
             "parameters": "",
@@ -690,6 +709,7 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
             shown["capabilities"] = json!(["speech"]);
             shown["voices"] = json!(crate::speech::voices(&res, family)?.names);
         }
+        list_codec(&mut shown, &res);
         return Ok(Json(shown));
     }
     let g =
@@ -734,9 +754,7 @@ pub async fn show(st: State, Body(r): Body<ModelReq>) -> Result<Json<Value>, Api
         "capabilities": capabilities,
         "modified_at": rfc3339(modified),
     });
-    if let Some(codec) = res.manifest.as_ref().and_then(|m| m.codec.as_ref()) {
-        shown["codec"] = json!({ "repo": codec.repo, "revision": codec.revision });
-    }
+    list_codec(&mut shown, &res);
     Ok(Json(shown))
 }
 

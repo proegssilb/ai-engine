@@ -228,6 +228,7 @@ impl Speaker {
         Ok(Memory {
             weights_bytes: bytes + prefills,
             working_bytes: caches + prompt.max(decoder),
+            ..Memory::default()
         })
     }
 

@@ -1,9 +1,10 @@
-//! Speech models: a safetensors bundle (`aie-speech`) and its `Transcribe`
-//! (speech to text) or `Speak` (text to speech) call.
+//! Speech models (`aie-speech`), a safetensors bundle or a GGUF with an
+//! audio codec, and their `Transcribe` (speech to text) or `Speak` (text to
+//! speech) call.
 //!
-//! The model is placed as one piece, in RAM or on one GPU. One request
-//! computes at a time; the others wait their turn, in the order they
-//! arrived. A client that hangs up stops its request between two decoder
+//! The model is placed as one piece, in RAM or on one GPU. As many requests
+//! compute at once as the model says (most take one); the others wait their
+//! turn, in the order they arrived. A client that hangs up stops its request between two decoder
 //! steps, encoder layers or audio frames.
 
 use crate::embed::FailOnPanic;
@@ -36,9 +37,10 @@ pub const MAX_AUDIO_SECONDS: u32 = 2 * 60 * 60;
 /// The rate of the audio a `Transcribe` request carries.
 pub const SAMPLE_RATE: u32 = aie_speech::SAMPLE_RATE;
 
-/// The families of safetensors bundles a worker runs. Which one a model is
-/// comes from its `config.json` (`model_type`), never from its name; that
-/// string is also its serde form.
+/// The families of speech models a worker runs. A safetensors bundle's comes
+/// from its `config.json` (`model_type`), a GGUF's from the codec beside it,
+/// never from the model's name. The family's `model_type` is its serde
+/// form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "&'static str")]
 pub enum Bundle {
@@ -77,6 +79,10 @@ impl TryFrom<String> for Bundle {
     type Error = String;
 
     fn try_from(model_type: String) -> Result<Bundle, String> {
+        // no folder's `config.json` makes a model this: it takes a codec
+        if model_type == Talker::Orpheus.model_type() {
+            return Ok(Bundle::Speak(Talker::Orpheus));
+        }
         Bundle::from_model_type(&model_type)
             .ok_or_else(|| format!("unknown speech model_type {model_type:?}"))
     }
@@ -162,44 +168,93 @@ pub fn plan(tier: Tier, host_node: Option<u32>) -> Plan {
     }
 }
 
-/// A speech model that is a directory of its own.
-fn files(dir: &Path) -> Files<'_> {
-    Files {
-        model: dir,
-        codec: None,
-    }
-}
-
-/// What the model in `dir` takes on a GPU or in RAM.
-pub fn memory(dir: &Path, bundle: Bundle, on_gpu: bool) -> Result<Memory, String> {
+/// What the model of `files` takes on a GPU or in RAM.
+pub fn memory(files: Files, bundle: Bundle, on_gpu: bool) -> Result<Memory, String> {
     match bundle {
-        Bundle::Listen(family) => family.memory(dir, on_gpu),
-        Bundle::Speak(family) => family.memory(files(dir), on_gpu),
+        Bundle::Listen(family) => family.memory(files.model, on_gpu),
+        Bundle::Speak(family) => family.memory(files, on_gpu),
     }
     .map_err(|e| e.to_string())
 }
 
-/// The type a model's weights have where it runs.
-fn precision(bundle: Bundle, on_gpu: bool) -> aie_gguf::GgmlType {
+/// The type a model's weights have where it runs: for a GGUF, the one most
+/// of its bytes have.
+fn precision(files: Files, bundle: Bundle, on_gpu: bool) -> Result<aie_gguf::GgmlType, String> {
+    if files.model.is_file() {
+        let shards = aie_gguf::open_shards(files.model, false).map_err(|e| e.to_string())?;
+        let mut bytes = Vec::<(aie_gguf::GgmlType, u64)>::new();
+        for t in shards.iter().flat_map(|s| &s.gguf.tensors) {
+            match bytes.iter_mut().find(|(ty, _)| *ty == t.ty) {
+                Some((_, n)) => *n += t.size,
+                None => bytes.push((t.ty, t.size)),
+            }
+        }
+        let most = bytes.into_iter().max_by_key(|&(_, n)| n);
+        return most.map(|(ty, _)| ty).ok_or_else(|| "no tensors".into());
+    }
     let f16 = match bundle {
         Bundle::Listen(family) => family.f16_on_gpu(),
         Bundle::Speak(family) => family.f16_on_gpu(),
     };
-    match on_gpu && f16 {
+    Ok(match on_gpu && f16 {
         true => aie_gguf::GgmlType::F16,
         false => aie_gguf::GgmlType::F32,
-    }
+    })
 }
 
 /// The model as the placement views see it: one piece, of the size it has
 /// where it is.
-pub fn anatomy(dir: &Path, bundle: Bundle, on_gpu: bool) -> Result<Anatomy, String> {
-    let bytes = memory(dir, bundle, on_gpu)?.weights_bytes;
+pub fn anatomy(files: Files, bundle: Bundle, on_gpu: bool) -> Result<Anatomy, String> {
+    let memory = memory(files, bundle, on_gpu)?;
     Ok(Anatomy::whole(
         bundle.model_type(),
-        precision(bundle, on_gpu),
-        bytes,
+        precision(files, bundle, on_gpu)?,
+        memory.weights_bytes + memory.context_bytes,
     ))
+}
+
+/// The rows of the memory table: the host's, and the GPU's `(free, total)`
+/// if the model is on one.
+fn rows(memory: Memory, gpu: Option<(u32, u64, u64)>) -> Vec<Measured> {
+    let host = Measured {
+        name: "Host".into(),
+        kind: "host".into(),
+        total: 0,
+        free: 0,
+        model: 0,
+        context: 0,
+        compute: 0,
+        context_estimated: false,
+        compute_estimated: false,
+        soft: 0,
+    };
+    let on_it = |row: Measured| Measured {
+        model: memory.weights_bytes,
+        context: memory.context_bytes,
+        compute: memory.working_bytes,
+        // working memory comes and goes with each request
+        compute_estimated: gpu.is_some(),
+        ..row
+    };
+    match gpu {
+        Some((n, free, total)) => {
+            let device = Measured {
+                name: format!("CUDA{n}"),
+                kind: "device".into(),
+                total,
+                free,
+                // `prepare` refuses on it, so the daemon does too
+                soft: 0,
+                ..host.clone()
+            };
+            let beside = Measured {
+                model: memory.ram_bytes,
+                ..host
+            };
+            vec![beside, on_it(device)]
+        }
+        None => vec![on_it(host)],
+    }
 }
 
 /// What a load and a dry run start from.
@@ -207,6 +262,8 @@ struct Prepared {
     tier: Tier,
     plan: Plan,
     memory: Memory,
+    /// The GPU it goes to: its number, free and total bytes.
+    gpu: Option<(u32, u64, u64)>,
     rows: Vec<Measured>,
     choice: numa::Choice,
 }
@@ -222,9 +279,9 @@ fn prepare(cfg: &Config, bundle: Bundle) -> Result<Prepared, String> {
             return Err(format!("there is no GPU {n}: this machine has {count}"));
         }
     }
-    let memory = memory(&cfg.model, bundle, matches!(tier, Tier::Gpu(_)))?;
-    // weights and working memory; the audio of a request comes on top
-    let need = memory.weights_bytes + memory.working_bytes;
+    let memory = memory(files(cfg), bundle, matches!(tier, Tier::Gpu(_)))?;
+    // weights, caches and working memory; the audio of a request comes on top
+    let need = memory.weights_bytes + memory.context_bytes + memory.working_bytes;
     // the GPUs aren't listed here: that opens CUDA on every one of them, and
     // a model in RAM must not take GPU memory
     let host = aie_plan::fit::Machine {
@@ -232,20 +289,11 @@ fn prepare(cfg: &Config, bundle: Bundle) -> Result<Prepared, String> {
         ram: crate::ram(),
     };
     let ram = with_reclaimed(host, &cfg.reclaim).ram;
-    let mut rows = Vec::new();
-    let mut row = Measured {
-        name: "Host".into(),
-        kind: "host".into(),
-        total: 0,
-        free: 0,
-        model: 0,
-        context: 0,
-        compute: 0,
-        context_estimated: false,
-        compute_estimated: false,
-        soft: 0,
+    let fits_ram = |need: u64| match ram.total > 0 && need > ram.free {
+        true => Err(too_big(need, "RAM", ram.free)),
+        false => Ok(()),
     };
-    match tier {
+    let gpu = match tier {
         Tier::Gpu(n) => {
             let (free, total) = aie_candle::gpu::mem_info(n as usize).unwrap_or((0, 0));
             let name = format!("CUDA{n}");
@@ -253,31 +301,15 @@ fn prepare(cfg: &Config, bundle: Bundle) -> Result<Prepared, String> {
             if total > 0 && need > free_then.min(total) {
                 return Err(too_big(need, &format!("GPU {n}"), free_then));
             }
-            rows.push(row.clone());
-            rows.push(Measured {
-                name,
-                kind: "device".into(),
-                total,
-                free,
-                model: memory.weights_bytes,
-                context: 0,
-                compute: memory.working_bytes,
-                context_estimated: false,
-                // working memory comes and goes with each request
-                compute_estimated: true,
-                // `prepare` refuses on it, so the daemon does too
-                soft: 0,
-            });
+            fits_ram(memory.ram_bytes)?;
+            Some((n, free, total))
         }
         Tier::Ram | Tier::Disk => {
-            if ram.total > 0 && need > ram.free {
-                return Err(too_big(need, "RAM", ram.free));
-            }
-            row.model = memory.weights_bytes;
-            row.compute = memory.working_bytes;
-            rows.push(row);
+            fits_ram(need)?;
+            None
         }
-    }
+    };
+    let rows = rows(memory, gpu);
     let topo = numa::Topology::read(Path::new("/"));
     let plan = plan(tier, intent.host_node);
     let choice = candle_backend::choose_node(&topo, &plan, aie_candle::gpu::pci_address)?;
@@ -285,6 +317,7 @@ fn prepare(cfg: &Config, bundle: Bundle) -> Result<Prepared, String> {
         plan,
         tier,
         memory,
+        gpu,
         rows,
         choice,
     })
@@ -321,25 +354,30 @@ pub(crate) fn load(cfg: &Config, bundle: Bundle) -> Result<Loaded, String> {
     let t0 = Instant::now();
     let model = match bundle {
         Bundle::Listen(family) => family.load(&cfg.model, &device).map(Model::Listens),
-        Bundle::Speak(family) => family.load(files(&cfg.model), &device).map(Model::Speaks),
+        Bundle::Speak(family) => family.load(files(cfg), &device).map(Model::Speaks),
     }
     .map_err(|e| e.to_string())?;
     let load_ms = t0.elapsed().as_millis() as u64;
-    let model_files: Vec<PathBuf> = std::fs::read_dir(&cfg.model)
-        .map_err(|e| format!("{}: {e}", cfg.model.display()))?
-        .filter_map(|e| Some(e.ok()?.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "safetensors"))
-        .collect();
+    let model_files = model_files(files(cfg))?;
+    // what the engine really placed, where it can say
+    let (memory, rows) = match &model {
+        Model::Speaks(m) => match m.held() {
+            Some(held) => (held, rows(held, p.gpu)),
+            None => (p.memory, p.rows),
+        },
+        Model::Listens(_) => (p.memory, p.rows),
+    };
+    let parallel = match &model {
+        Model::Speaks(m) => m.parallel().max(1),
+        Model::Listens(_) => 1,
+    };
     let json = |v: &dyn erased::Json| v.json();
-    let precision = precision(bundle, matches!(p.tier, Tier::Gpu(_))).to_string();
+    let precision = precision(files(cfg), bundle, matches!(p.tier, Tier::Gpu(_)))?.to_string();
     // the working memory is a guess, so it isn't named
+    let in_host = || rows.iter().filter(|r| r.kind == "host");
     let host_alloc = numa::HostAlloc {
-        weights: p
-            .rows
-            .iter()
-            .filter(|r| r.kind == "host")
-            .map(|r| r.model)
-            .sum(),
+        weights: in_host().map(|r| r.model).sum(),
+        kv_cache: in_host().map(|r| r.context).sum(),
         ..Default::default()
     };
     let report = numa::report(&topo, &host, threads as i32, &model_files, host_alloc);
@@ -351,14 +389,14 @@ pub(crate) fn load(cfg: &Config, bundle: Bundle) -> Result<Loaded, String> {
             bundle.task(),
             precision.to_uppercase()
         ),
-        weight_bytes: p.memory.weights_bytes,
+        weight_bytes: memory.weights_bytes + memory.ram_bytes,
         placement_json: serde_json::json!({
             "weights": { Anatomy::WHOLE: aie_llama::verify::Where::Tier(p.tier) }
         })
         .to_string(),
         load_ms,
         plan_json: json(&p.plan)?,
-        memory_json: json(&p.rows)?,
+        memory_json: json(&rows)?,
         // the daemon reads the host parts of a copy's usage from here
         host_json: json(&report)?,
         // the whole model is where the plan says, or the load failed
@@ -374,7 +412,8 @@ pub(crate) fn load(cfg: &Config, bundle: Bundle) -> Result<Loaded, String> {
             bundle,
             model,
             name,
-            turn: Arc::new(Semaphore::new(1)),
+            turn: Arc::new(Semaphore::new(parallel)),
+            places: parallel,
             failed: AtomicBool::new(false),
         })),
         in_flight: Default::default(),
@@ -387,6 +426,35 @@ pub(crate) fn load(cfg: &Config, bundle: Bundle) -> Result<Loaded, String> {
         threads: threads as i32,
         host_alloc,
     })
+}
+
+/// Where the speech model of `cfg` has its files.
+fn files(cfg: &Config) -> Files<'_> {
+    Files {
+        model: &cfg.model,
+        codec: cfg.codec.as_deref(),
+    }
+}
+
+/// The weight files the model is loaded from.
+fn model_files(files: Files) -> Result<Vec<PathBuf>, String> {
+    let weights = |dir: &Path| -> Result<Vec<PathBuf>, String> {
+        Ok(std::fs::read_dir(dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?
+            .filter_map(|e| Some(e.ok()?.path()))
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|x| x == "safetensors" || x == "bin")
+            })
+            .collect())
+    };
+    let Some(codec) = files.codec else {
+        return weights(files.model);
+    };
+    let shards = aie_gguf::open_shards(files.model, false).map_err(|e| e.to_string())?;
+    let mut all: Vec<PathBuf> = shards.into_iter().map(|s| s.path).collect();
+    all.extend(weights(codec)?);
+    Ok(all)
 }
 
 /// `serde_json::to_string` with this crate's kind of error.
@@ -414,8 +482,10 @@ pub(crate) struct Speech {
     model: Model,
     /// The model's name, for errors.
     pub(crate) name: String,
-    /// Whose request is computed now; the others wait in order.
+    /// Whose requests are computed now; the others wait in order.
     pub(crate) turn: Arc<Semaphore>,
+    /// How many that is at most.
+    pub(crate) places: usize,
     /// A kernel panicked: nothing more can be computed in this process.
     failed: AtomicBool,
 }
@@ -647,6 +717,12 @@ async fn in_turn<E: Send + 'static, T: Send + 'static>(
         (out, t0.elapsed())
     })
     .await;
+    // as when a chat model's engine dies: only a new process recovers
+    if let Model::Speaks(m) = &speech.model
+        && let Some(why) = m.failed()
+    {
+        exit_soon(loaded, &format!("the {what} engine failed: {why}"));
+    }
     match result {
         Ok((Ok(made), took)) => {
             let mut s = loaded.stats.lock().unwrap_or_else(|e| e.into_inner());
@@ -826,8 +902,8 @@ mod tests {
 
     #[test]
     fn a_bundle_travels_as_its_model_type() {
-        for t in aie_store::BUNDLE_ARCHITECTURES {
-            let bundle = Bundle::from_model_type(t).unwrap();
+        for t in aie_store::BUNDLE_ARCHITECTURES.iter().chain(&["orpheus"]) {
+            let bundle = Bundle::try_from(t.to_string()).unwrap();
             let sent = serde_json::to_string(&bundle).unwrap();
             assert_eq!(sent, format!("{t:?}"));
             assert_eq!(serde_json::from_str::<Bundle>(&sent).unwrap(), bundle);

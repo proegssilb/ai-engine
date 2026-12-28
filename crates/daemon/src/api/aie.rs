@@ -23,18 +23,24 @@ pub struct ModelQuery {
 
 /// The anatomy of the model whose first (or only) file is `path`, with every
 /// file of a split model read (issue #8). A speech model (`path` is its
-/// folder) is one piece, whose size depends on whether it is `on_gpu`.
-fn anatomy(path: &std::path::Path, on_gpu: bool) -> Result<Anatomy, ApiError> {
-    if path.is_dir() {
+/// folder, or its GGUF with the `codec`) is one piece, whose size depends on whether it is `on_gpu`.
+fn anatomy(
+    path: &std::path::Path,
+    codec: Option<&std::path::Path>,
+    on_gpu: bool,
+) -> Result<Anatomy, ApiError> {
+    if codec.is_some() || path.is_dir() {
         let r = crate::Resolved {
             name: path.display().to_string(),
             path: path.to_path_buf(),
             manifest: None,
             vision: None,
+            codec: codec.map(Into::into),
         };
         let bundle =
             crate::speech::bundle(&r)?.ok_or_else(|| ApiError::internal("not a model folder"))?;
-        return aie_worker::speech::anatomy(path, bundle, on_gpu).map_err(ApiError::internal);
+        let files = aie_speech::Files { model: path, codec };
+        return aie_worker::speech::anatomy(files, bundle, on_gpu).map_err(ApiError::internal);
     }
     let shards =
         aie_gguf::open_shards(path, false).map_err(|e| ApiError::internal(e.to_string()))?;
@@ -141,7 +147,7 @@ fn speech_on_gpu(i: Option<&Intent>) -> bool {
 fn worker_anatomy(w: &Worker) -> Result<Anatomy, ApiError> {
     let on_gpu = serde_json::from_str::<Plan>(&w.status.plan_json)
         .is_ok_and(|p| p.layer_home.iter().any(|t| matches!(t, Tier::Gpu(_))));
-    anatomy(&w.model_path, on_gpu)
+    anatomy(&w.model_path, w.codec.as_deref(), on_gpu)
 }
 
 /// Bytes of the "other" subsystem that belong to no layer.
@@ -368,7 +374,7 @@ pub async fn get_placement(
     let saved = st.0.saved_intent(&r.name)?;
     let a = match st.0.workers.get(&r.name).await.filter(|_| speech) {
         Some(w) => worker_anatomy(&w)?,
-        None => anatomy(&r.path, speech_on_gpu(saved.as_ref()))?,
+        None => anatomy(&r.path, r.codec.as_deref(), speech_on_gpu(saved.as_ref()))?,
     };
     let subsystems: BTreeMap<String, u64> = a
         .subsystem_bytes()
@@ -494,7 +500,7 @@ pub async fn put_placement(st: State, Body(r): Body<PutReq>) -> Result<Json<Valu
             aie_worker::speech::usable_tier(i)
                 .map_err(|e| ApiError::bad_request(format!("{}: {e}", res.name)))?;
         } else {
-            let a = anatomy(&res.path, false)?;
+            let a = anatomy(&res.path, None, false)?;
             crate::plan_intent(&a, i, gpus).map_err(|e| ApiError::bad_request(e.to_string()))?;
         }
         i.copies.check(gpus).map_err(ApiError::bad_request)?;
@@ -562,7 +568,11 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
                 return p;
             }
         };
-        let a = match anatomy(&r.path, speech_on_gpu(e.intent.as_ref())) {
+        let a = match anatomy(
+            &r.path,
+            r.codec.as_deref(),
+            speech_on_gpu(e.intent.as_ref()),
+        ) {
             Ok(a) => a,
             Err(err) => {
                 p.need = Err(err.1);
@@ -632,6 +642,7 @@ async fn prepare(st: &State, edits: Vec<Edit>) -> Vec<Prepared> {
                     n_ctx,
                     sharing: st.0.sharing(&r),
                     bundle: None,
+                    codec: None,
                 }
             }
         };
