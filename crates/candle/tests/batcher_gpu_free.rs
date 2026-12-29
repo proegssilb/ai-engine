@@ -5,7 +5,7 @@
 mod common;
 
 use aie_backend::{Engine, Request, Sampling, Token};
-use aie_candle::{BatchOptions, Devices, LoadOptions, Model, ModelCode, Place, Placement};
+use aie_candle::{BatchOptions, LoadOptions, Model, ModelCode};
 use candle_core::Device;
 use common::{Kind, Remove, serial, tiny};
 use std::sync::{Arc, atomic::AtomicBool, mpsc};
@@ -21,16 +21,13 @@ fn stop_and_check(run_a_request: bool) {
             return;
         }
     };
-    let Some(path) = tiny(Kind::Qwen3Moe, Kind::Qwen3Moe.default_vocab()) else {
+    let Some(path) = tiny(Kind::Qwen3, Kind::Qwen3.default_vocab()) else {
         return;
     };
     let _remove = Remove(path.clone());
-    let devices = Devices::new();
-    devices.insert(Place::Cuda(0), device.clone());
     let opts = LoadOptions {
         model_code: Some(ModelCode::Own),
-        placement: Some(Placement::single(Place::Cuda(0))),
-        devices,
+        device: device.clone(),
         ..LoadOptions::with_threads(2)
     };
     let model = Model::load(&path, &opts).expect("tiny model loads");
