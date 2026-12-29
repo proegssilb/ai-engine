@@ -2177,6 +2177,16 @@ impl Weights {
         }
     }
 
+    /// See `Model::use_gpus_here`.
+    pub(crate) fn use_gpus_here(&self) -> Result<()> {
+        let mut places: BTreeSet<Place> = self.homes.iter().copied().collect();
+        places.insert(self.out_place);
+        for p in places {
+            self.device(p).synchronize()?;
+        }
+        Ok(())
+    }
+
     /// See `Model::free_for_retry`.
     pub(crate) fn free_for_retry(&self) -> Result<()> {
         #[cfg(feature = "cuda")]
