@@ -8,17 +8,58 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-29
+
+This release adds Gemma 4 12B on the candle engine, with recordings in chats;
+speech to text with Parakeet; text to speech with Orpheus; and presets, named
+sets of models that are loaded together. Q8_0 embedding models run about three
+times as fast on CPUs that have AVX2 but no VNNI.
+
+### Upgrading from 0.2.0
+
+- Saved placements, `config.toml` and installed models keep working, and the
+  CUDA builds need no new libraries.
+- Gemma 4 12B and 31B move from llama.cpp to candle, saved placements
+  included, where candle can run them as placed. That brings audio (12B) and
+  batching, but replies are written more slowly: on a V100, 12B Q4_K_M wrote
+  46 tokens/s after a short prompt and about 30 after 4,000 tokens, llama.cpp
+  67 and 62. On candle these are refused with a 400: thinking budgets,
+  `tool_choice` `required` or a named function, and a JSON schema together
+  with thinking or tools. To keep the model on llama.cpp, save its placement
+  with `"backend": "llama"`.
+- Going back to 0.2.0: it doesn't start with `preset_drain_timeout` or
+  `preset_min_uptime` in `config.toml`, and can't read a model installed with
+  a codec (Orpheus). Remove those first.
+
 ### Added
 
 - Gemma 4's dense models (12B, 31B) on the candle engine, with thinking and
   tool calls. 12B was run on a V100: 46 tokens/s after a short prompt,
-  about 30 after 4,000 to 16,000 tokens. 31B has not been tried. With thinking on, or with tools,
-  a JSON schema is refused.
+  about 30 after 4,000 to 16,000 tokens. With 4 contexts of 8,192 tokens it
+  takes at most 10.9 GiB of GPU memory, and contexts up to 131,072 fit in
+  32 GB. Known limits:
+  - 31B has not been tried;
+  - E2B, E4B and 26B-A4B still run on llama.cpp;
+  - no images;
+  - thinking budgets, `tool_choice` `required` or a named function, and a JSON
+    schema with thinking or tools are refused, and `strict` tools are accepted
+    but not enforced;
+  - the faster decode path (CUDA graphs) doesn't cover it.
 - Audio in chats for Gemma 4 12B (with its `mmproj` file): OpenAI
   `input_audio` (wav, mp3) and an `audio` list in ollama's `/api/chat`, up to
   30 s each. `/api/show` lists `audio`; OpenAI usage counts `audio_tokens`.
-  It answers spoken questions and transcribes well, but translates speech
-  poorly. See the README.
+  It answers spoken questions and transcribes English well. Known limits:
+  - a recording that comes after a lot of text isn't heard, and the model says
+    that none was sent. With one clip, Q4_K_M missed it from about 1,300
+    tokens of chat and Q8_0 from about 2,500; llama.cpp misses it at similar
+    lengths. For long spoken chats, transcribe the speech first and send the
+    text;
+  - translating speech mostly fails, and with thinking off it doesn't hear
+    sounds that aren't speech;
+  - recordings go in `user` messages, at most 16 per request, and not through
+    the Anthropic API or `/api/generate`.
+
+  See the README.
 - Text to speech with Orpheus 3B: a GGUF of it plus the SNAC 24 kHz codec,
   installed with `ai-engine pull MODEL --codec REPO` (`codec` in `/api/pull`)
   or `ai-engine add FILE.gguf --codec DIR`. It has 8 English voices and
@@ -29,7 +70,9 @@ stage of [docs/vision.md](docs/vision.md)).
   (or the web UI) makes the machine hold exactly that set and keeps it loaded;
   a preset saved with `on_request` is also switched to when a request asks for
   a model it has. Models in both presets keep running, and replies under way
-  finish (up to `preset_drain_timeout`). See the README.
+  finish (up to `preset_drain_timeout`). While a preset is active, a request
+  for more context than it gives is refused, as are placement changes that
+  conflict with it. See the README.
 - Speech to text with NVIDIA Parakeet TDT (`parakeet_tdt` safetensors
   bundles, such as `hf.co/nvidia/parakeet-tdt-0.6b-v3`: 25 European
   languages, CC-BY-4.0), on the same audio routes as Whisper, with segment and
@@ -56,14 +99,12 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ### Fixed
 
-- Models with sliding-window layers (Gemma 3, Gemma 4) on candle kept the keys
+- Models with sliding-window layers (Gemma 3) on candle kept the keys
   and values of the whole context in those layers, which took much more GPU
   memory than needed, and read all of them for every token. They now keep the
   window (and, for the next turn of a chat, the window near the end of the
   prompt). A request that changes something further back than that reads its
-  whole prompt again. The memory for reading a long prompt is limited too. On
-  a V100, Gemma 4 12B with 4 contexts of 8,192 tokens now takes at most
-  10.9 GiB instead of 19.3, and contexts up to 131,072 fit.
+  whole prompt again. The memory for reading a long prompt is limited too.
 - The server or a worker could be killed (by SIGPIPE) when the other end of a
   connection closed just as it wrote to it, for example while a model was being
   unloaded.
@@ -440,6 +481,7 @@ the llama.cpp backend.
   load and can't use their newer instructions; build from source with a newer
   toolkit for those.
 
-[Unreleased]: https://github.com/proegssilb/ai-engine/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/proegssilb/ai-engine/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/proegssilb/ai-engine/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/proegssilb/ai-engine/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/proegssilb/ai-engine/releases/tag/v0.1.0
