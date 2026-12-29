@@ -755,6 +755,9 @@ struct Scheduler {
 impl Scheduler {
     /// The thread: run the loop; if it fails or panics, fail everything.
     fn main(&mut self) {
+        // the steps run on the model's own threads, but what this one owns
+        // (the KV pool, maybe the last handle to the model) is freed here
+        self.model.use_gpus_here();
         match catch_unwind(AssertUnwindSafe(|| self.run())) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => self.die(&e.0),

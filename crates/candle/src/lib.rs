@@ -836,6 +836,18 @@ impl Model {
         w.run_head(h).map_err(err)
     }
 
+    /// Make the calling thread one that can free GPU memory. CUDA frees
+    /// memory only on a thread with a current context, and dropping a tensor
+    /// doesn't set one: the memory would stay allocated. Any call that uses
+    /// the GPU sets it; waiting for the GPU is the one that needs no memory.
+    pub(crate) fn use_gpus_here(&self) {
+        if let Engine::Own(w) = &self.engine
+            && let Err(e) = w.use_gpus_here()
+        {
+            eprintln!("aie-candle: the scheduler can't use the GPU: {e}");
+        }
+    }
+
     /// After a step ran out of GPU memory: free what a later step can make
     /// again (the owned decode path's graphs), and wait for the GPUs, so
     /// that memory already freed goes back to the driver's pool.

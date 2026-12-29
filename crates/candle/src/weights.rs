@@ -2177,6 +2177,18 @@ impl Weights {
         }
     }
 
+    /// See `Model::use_gpus_here`.
+    pub(crate) fn use_gpus_here(&self) -> Result<()> {
+        // not while another thread records a graph on the same stream
+        let _gate = GATE.read().unwrap_or_else(|e| e.into_inner());
+        let mut places: BTreeSet<Place> = self.homes.iter().copied().collect();
+        places.insert(self.out_place);
+        for p in places {
+            self.device(p).synchronize()?;
+        }
+        Ok(())
+    }
+
     /// See `Model::free_for_retry`.
     pub(crate) fn free_for_retry(&self) -> Result<()> {
         #[cfg(feature = "cuda")]
