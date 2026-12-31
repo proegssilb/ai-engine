@@ -316,8 +316,10 @@ fn accounting_is_the_sum_of_the_tensors_and_the_dry_run_agrees() {
         let one = load(&file.0, None, None);
         let cfg = one.config().clone();
         let mut placements = vec![Placement::single(Place::Cpu)];
-        // (the experts' layers run on the CPU only)
-        if !matches!(kind, Kind::Qwen3Moe) {
+        // (the experts' layers run on the CPU only: with the stand-in devices
+        // a router "placed" on a GPU still keeps its host copy in RAM, which
+        // `predict`, knowing no devices, cannot see)
+        if !matches!(kind, Kind::Qwen3Moe | Kind::Flint) {
             placements.push(mixed(&cfg, None));
             placements.push(mixed(&cfg, Some(Place::Cuda(0))));
         }

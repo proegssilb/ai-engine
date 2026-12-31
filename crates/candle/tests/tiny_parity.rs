@@ -142,6 +142,11 @@ fn gemma3_with_rope_scaling_matches_llama_cpp() {
     check(Kind::Gemma3Scaled, "llama-spm");
 }
 
+#[test]
+fn muse_glimmer_matches_llama_cpp() {
+    check(Kind::MuseGlimmer, Kind::MuseGlimmer.default_vocab());
+}
+
 /// The other pairings of architecture and vocabulary, for variety in token
 /// ids and in which tokens end generation.
 #[test]

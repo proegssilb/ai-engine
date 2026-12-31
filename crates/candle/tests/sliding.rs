@@ -19,14 +19,21 @@ fn options() -> LoadOptions {
     }
 }
 
-fn models() -> [(&'static str, Arc<Model>); 2] {
+fn models() -> [(&'static str, Arc<Model>); 3] {
     let path = tiny(Kind::Gemma3, "llama-spm").expect("vocabulary file");
     let _remove = Remove(path.clone());
     let gemma3 = Model::load(&path, &options()).expect("tiny gemma3");
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/goldens/tiny-gemma4.gguf");
     let gemma4 = Model::load(&path, &options()).expect("tiny gemma4");
-    [("gemma3", gemma3), ("gemma4", gemma4)]
+    let path = tiny(Kind::MuseGlimmer, Kind::MuseGlimmer.default_vocab()).expect("vocabulary file");
+    let _remove = Remove(path.clone());
+    let muse_glimmer = Model::load(&path, &options()).expect("tiny muse-glimmer");
+    [
+        ("gemma3", gemma3),
+        ("gemma4", gemma4),
+        ("muse-glimmer", muse_glimmer),
+    ]
 }
 
 fn prompt(model: &Model, n: usize, salt: usize) -> Vec<Token> {
@@ -42,15 +49,25 @@ fn whole(model: &Arc<Model>, tokens: &[Token]) -> Vec<f32> {
     model.forward_logits(&mut s, tokens).unwrap()
 }
 
+/// The widest relative logit difference two computations of the same logits
+/// may have: the rounding these random models take (the f16 KV cache above
+/// all). Muse-Glimmer's post-norms run at eps 1e-8, which makes its logits
+/// more sensitive to that rounding; greedy agreement with llama.cpp
+/// (`tiny_parity`) is what covers its math.
+fn tol(name: &str) -> f32 {
+    if name == "muse-glimmer" { 1e-3 } else { 3e-4 }
+}
+
 /// Two computations of the same logits: the same choice, and no further
-/// apart than rounding takes these random models.
-fn same(got: &[f32], want: &[f32], what: &str) {
+/// apart than rounding takes these random models. `name` picks the
+/// tolerance ([`tol`]); `what` names the case in the message.
+fn same(got: &[f32], want: &[f32], name: &str, what: &str) {
     let scale = want.iter().fold(1.0f32, |m, x| m.max(x.abs()));
     let diff = got
         .iter()
         .zip(want)
         .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
-    assert!(diff <= 3e-4 * scale, "{what}: {diff} of {scale}");
+    assert!(diff <= tol(name) * scale, "{what}: {diff} of {scale}");
     assert_eq!(argmax(got), argmax(want), "{what}");
 }
 
@@ -73,7 +90,12 @@ fn a_long_decode_reads_what_one_pass_does() {
             let got = model.forward_logits(&mut s, &ids[at..=at]).unwrap();
             at += 1;
             if at % 23 == 0 || at == ids.len() {
-                same(&got, &whole(&model, &ids[..at]), &format!("{name} {at}"));
+                same(
+                    &got,
+                    &whole(&model, &ids[..at]),
+                    name,
+                    &format!("{name} {at}"),
+                );
             }
         }
     }
@@ -113,7 +135,7 @@ fn batched_prompts_in_pieces_match_and_the_space_stays_flat() {
                     let l = l.expect("logits");
                     if step % 41 == 0 || step == 299 {
                         let what = format!("{name} sequence {i}, step {step}");
-                        same(&l, &whole(&model, &tokens[i]), &what);
+                        same(&l, &whole(&model, &tokens[i]), name, &what);
                     }
                     tokens[i].push(argmax(&l) as Token);
                 }

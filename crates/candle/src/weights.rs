@@ -5,9 +5,11 @@ use crate::accounting::{self, Allocated};
 use crate::blocks::attention::{Attention, Qkv, fused_qkv_enabled};
 use crate::blocks::delta_net::DeltaNet;
 use crate::blocks::dense_ffn::DenseFfn;
+use crate::blocks::gemma4_moe::Gemma4Moe;
 use crate::blocks::hyper::{HyperHead, HyperMix, Inject};
-use crate::blocks::moe::{FusedMoeFfn, MoeFfn};
+use crate::blocks::moe::{FusedMoeFfn, MoeFfn, MoePlusShared};
 use crate::blocks::moe_shared::MoeShared;
+use crate::blocks::per_layer_embd;
 use crate::blocks::ple::{IQ4_NL_BYTES, IQ4_NL_VALUES, Ple, PleTable, RowType, dequantize_iq4_nl};
 use crate::blocks::probe::StateProbe;
 use crate::blocks::qsa::{self, Indexer, Qsa};
@@ -184,7 +186,9 @@ fn candle_type(info: &TensorInfo) -> Result<GgmlDType> {
 /// things this engine would silently get wrong. `embeds` is
 /// [`aie_gguf::embeds`].
 pub(crate) fn refused_tensor(cfg: &Config, embeds: bool, name: &str) -> Option<String> {
-    let why = if name.starts_with("rope_factors_") {
+    let why = if name.ends_with("ffn_exp_probs_b.bias") {
+        "the router's bias (flint's `ffn_exp_probs_b.bias`) isn't supported"
+    } else if name.starts_with("rope_factors_") {
         "LongRoPE isn't supported"
     // (qwen4exp has a bias of its own, `ssm_dt.bias`, and a merged
     // `attn_qkv_gate`: only those are let through)
@@ -529,7 +533,7 @@ impl<'a> Loader<'a> {
         if v_may_lack && !self.has(&names[2]) {
             return Ok(Qkv::Split {
                 wq: self.matmul(&names[0], q_dim, n_embd)?,
-                wk: self.matmul(&names[1], kv_dim, n_embd)?,
+                wk: Some(self.matmul(&names[1], kv_dim, n_embd)?),
                 wv: None,
             });
         }
@@ -540,7 +544,7 @@ impl<'a> Loader<'a> {
         if !(fused_qkv_enabled() && same_place && same_type) {
             return Ok(Qkv::Split {
                 wq: self.matmul(&names[0], q_dim, n_embd)?,
-                wk: self.matmul(&names[1], kv_dim, n_embd)?,
+                wk: Some(self.matmul(&names[1], kv_dim, n_embd)?),
                 wv: Some(self.matmul(&names[2], kv_dim, n_embd)?),
             });
         }
@@ -685,6 +689,11 @@ impl<'a> Loader<'a> {
 ///   indexer's raw keys as an aux row of `indexer.head_dim` values a token).
 pub(crate) fn declared_state(c: &Config, il: usize) -> Vec<StateNeed> {
     let Some(q) = c.qwen4.as_ref() else {
+        // Gemma 4 E-series: a layer that shares another's keys and values
+        // keeps nothing of its own
+        if c.kv_source_of(il).is_some() {
+            return Vec::new();
+        }
         return vec![StateNeed::Kv {
             n_kv_head: c.n_head_kv_of(il),
             head_dim: c.head_dim_of(il),
@@ -778,6 +787,15 @@ pub struct Weights {
     output: QMatMul,
     /// Llama 3's per-frequency divisors, if the file has them.
     rope_freqs: Option<Vec<f32>>,
+    /// Gemma 4 E-series: the per-layer embedding table
+    /// `(n_vocab, n_embd_per_layer * n_layer)`, kept on the host and read a
+    /// token's row at a time, as [`embed`](Self::embed) reads the tokens'.
+    per_layer_table: Option<Arc<QTensor>>,
+    /// `per_layer_model_proj.weight`: the trunk's start embeddings projected
+    /// to all the layers' per-layer slices at once.
+    per_layer_proj: Option<QMatMul>,
+    /// `per_layer_proj_norm.weight`, for the projection's last multiply.
+    per_layer_norm_w: Option<Tensor>,
     layers: Vec<Layer>,
     /// How a sublayer's output joins the hidden state.
     residual: Residual,
@@ -819,16 +837,29 @@ struct LayerPlan {
     qk_norms: bool,
     /// Gemma normalizes each sublayer's output again before adding it back.
     post_norms: bool,
+    /// Muse-Glimmer gates the attention output with a sigmoid projection
+    /// before `o_proj`.
+    attn_gate: bool,
     /// Gemma 4 normalizes the values too, without weights.
     value_norm: bool,
     /// Gemma 4: `attn_v` may be absent, and a `layer_output_scale` the file
     /// has multiplies the hidden state after the layer.
     gemma4: bool,
+    /// Gemma 4 E-series: every layer carries a per-layer embedding block,
+    /// and the trailing layers read an earlier layer's keys and values.
+    per_layer_embd: bool,
     /// Gemma 3 scales the queries, the others the scores.
     scale_queries: bool,
     /// The feed-forward block is routed experts, run where the placement
     /// puts the layer's experts.
     moe_ffn: bool,
+    /// Flint: the first this many layers are plain dense; the rest route.
+    dense_lead: usize,
+    /// Flint: the routed layers add an ungated shared expert, summed with
+    /// the routed output in the one sublayer.
+    shared_expert: bool,
+    /// Flint: per-head attention-sink logits on the softmax denominator.
+    sinks: bool,
 }
 
 impl LayerPlan {
@@ -836,13 +867,23 @@ impl LayerPlan {
         LayerPlan {
             qk_norms: matches!(
                 c.arch,
-                Arch::Qwen3 | Arch::Qwen3Moe | Arch::Gemma3 | Arch::Gemma4
+                Arch::Qwen3
+                    | Arch::Qwen3Moe
+                    | Arch::Gemma3
+                    | Arch::Gemma4
+                    | Arch::MuseGlimmer
+                    | Arch::Flint
             ),
-            post_norms: matches!(c.arch, Arch::Gemma3 | Arch::Gemma4),
+            post_norms: matches!(c.arch, Arch::Gemma3 | Arch::Gemma4 | Arch::MuseGlimmer),
+            attn_gate: c.arch == Arch::MuseGlimmer,
             value_norm: c.arch == Arch::Gemma4,
             gemma4: c.arch == Arch::Gemma4,
+            per_layer_embd: c.arch == Arch::Gemma4 && c.n_embd_per_layer > 0,
             scale_queries: c.arch == Arch::Gemma3,
-            moe_ffn: c.arch == Arch::Qwen3Moe,
+            moe_ffn: matches!(c.arch, Arch::Qwen3Moe | Arch::Flint),
+            dense_lead: c.dense_lead,
+            shared_expert: c.arch == Arch::Flint,
+            sinks: c.arch == Arch::Flint,
         }
     }
 }
@@ -865,15 +906,29 @@ fn load_layer(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Layer> {
         })
     };
 
+    // a layer that shares another's keys and values computes queries only
+    let kv_source = c.kv_source_of(il);
     let attention = Attention {
-        qkv: l.qkv(il, q_dim, kv_dim, c.n_embd, plan.gemma4)?,
+        qkv: match kv_source {
+            Some(_) => Qkv::Split {
+                wq: l.matmul(&name("attn_q.weight"), q_dim, c.n_embd)?,
+                wk: None,
+                wv: None,
+            },
+            None => l.qkv(il, q_dim, kv_dim, c.n_embd, plan.gemma4)?,
+        },
         wo: l.matmul(&name("attn_output.weight"), c.n_embd, q_dim)?,
+        gate: if plan.attn_gate {
+            Some(l.matmul(&name("attn_gate.weight"), c.n_embd, q_dim)?)
+        } else {
+            None
+        },
         q_norm: if plan.qk_norms {
             Some(l.f32(&name("attn_q_norm.weight"), &[head_dim])?)
         } else {
             None
         },
-        k_norm: if plan.qk_norms {
+        k_norm: if plan.qk_norms && kv_source.is_none() {
             Some(l.f32(&name("attn_k_norm.weight"), &[head_dim])?)
         } else {
             None
@@ -888,11 +943,44 @@ fn load_layer(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Layer> {
         } else {
             None
         },
+        rope: c.has_rope(il),
         interleaved: c.rope_interleaved,
         scale_queries: plan.scale_queries,
         attn_scale: c.attn_scale,
+        sinks: if plan.sinks {
+            Some(l.f32(&name("attn_sinks.weight"), &[c.n_head])?)
+        } else {
+            None
+        },
+        kv_source,
     };
-    let (ffn, ffn_place): (Box<dyn Block>, Place) = if plan.moe_ffn {
+    // Flint routes past its leading dense layers; the routed layers sum a
+    // shared expert onto the routed output in this one sublayer (two
+    // sublayers would add the residual twice)
+    let routed = plan.moe_ffn && il >= plan.dense_lead;
+    // Gemma 4 routes a layer when its file carries a router; that layer sums a
+    // shared dense MLP and the routed experts in this one sublayer, each with
+    // its own norms, so the block carries the feed-forward norm itself
+    let gemma4_moe = plan.gemma4 && c.n_expert > 0 && l.has(&name("ffn_gate_inp.weight"));
+    let (ffn, ffn_place): (Box<dyn Block>, Place) = if gemma4_moe {
+        (
+            Box::new(gemma4_moe_block(l, env, il)?),
+            env.placement.home(il),
+        )
+    } else if routed && plan.shared_expert {
+        let ff = c.n_ff_shexp;
+        let block = MoePlusShared {
+            routed: moe_block(l, env, il)?,
+            routed_place: env.placement.experts_place(il),
+            shared: DenseFfn {
+                gate: l.matmul(&name("ffn_gate_shexp.weight"), ff, c.n_embd)?,
+                up: l.matmul(&name("ffn_up_shexp.weight"), ff, c.n_embd)?,
+                down: l.matmul(&name("ffn_down_shexp.weight"), c.n_embd, ff)?,
+                act: c.act,
+            },
+        };
+        (Box::new(block), env.placement.home(il))
+    } else if routed {
         (moe_block(l, env, il)?, env.placement.experts_place(il))
     } else {
         // the width is whatever the gate matrix says
@@ -909,7 +997,12 @@ fn load_layer(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Layer> {
         (Box::new(block), env.placement.home(il))
     };
     let attn_pre = norm(l, "attn_norm.weight")?;
-    let ffn_pre = norm(l, "ffn_norm.weight")?;
+    // the composite block carries the shared MLP's own norm
+    let ffn_pre = if gemma4_moe {
+        None
+    } else {
+        Some(norm(l, "ffn_norm.weight")?)
+    };
     let (attn_post, ffn_post) = if plan.post_norms {
         (
             Some(norm(l, "post_attention_norm.weight")?),
@@ -928,13 +1021,29 @@ fn load_layer(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Layer> {
             place: home,
         },
         Sublayer {
-            pre_norm: Some(ffn_pre),
+            pre_norm: ffn_pre,
             block: ffn,
             post_norm: ffn_post,
             hyper: None,
             place: ffn_place,
         },
     ];
+    // Gemma 4 E-series: the per-layer embedding joins after the feed-forward
+    // one, before the layer's output scale
+    if plan.per_layer_embd {
+        sublayers.push(Sublayer {
+            pre_norm: None,
+            block: Box::new(per_layer_embd::load(
+                l.matmul(&name("inp_gate.weight"), c.n_embd_per_layer, c.n_embd)?,
+                l.matmul(&name("proj.weight"), c.n_embd, c.n_embd_per_layer)?,
+                l.f32(&name("post_norm.weight"), &[c.n_embd])?,
+                c.act,
+            )),
+            post_norm: None,
+            hyper: None,
+            place: home,
+        });
+    }
     if env.probe {
         sublayers.push(Sublayer {
             pre_norm: None,
@@ -1262,6 +1371,73 @@ fn moe_block(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Box<dyn Block>
     })
 }
 
+/// The mixture-of-experts feed-forward block of a Gemma 4 layer whose file
+/// carries a router: the shared dense MLP and the routed experts, summed in
+/// this one sublayer (two sublayers would add the residual twice). The experts
+/// stay resident; the router reads the layer's attention output, normalized
+/// and scaled by `ffn_gate_inp.scale` (see [`Moe::with_router_input`]).
+fn gemma4_moe_block(l: &mut Loader, env: &LayerEnv, il: usize) -> Result<Gemma4Moe> {
+    let LayerEnv {
+        c,
+        devices,
+        moe,
+        usage,
+        ..
+    } = env;
+    let moe = *moe;
+    let name = |s: &str| format!("blk.{il}.{s}");
+    let norm = |l: &mut Loader, what: &str| -> Result<RmsNorm> {
+        Ok(RmsNorm {
+            weight: l.f32(&name(what), &[c.n_embd])?,
+        })
+    };
+    // the router and the scale of its input
+    let router = l.f32(&name("ffn_gate_inp.weight"), &[c.n_expert, c.n_embd])?;
+    let router_scale = l.f32(&name("ffn_gate_inp.scale"), &[c.n_embd])?;
+    // the router's host copy (see `Moe`)
+    l.alloc
+        .add_weights(Place::Cpu, 4 * router.elem_count() as u64);
+    let ff = c.n_ff_exp;
+    let (gate_dims, down_dims) = ([c.n_expert, ff, c.n_embd], [c.n_expert, c.n_embd, ff]);
+    let (gate, up, down) = {
+        let mut experts = |what: &str, dims: [usize; 3]| {
+            let (stack, place) = l.experts(&name(what), dims)?;
+            split_experts(stack, moe, &devices.get(place)?)
+        };
+        (
+            experts("ffn_gate_exps.weight", gate_dims)?,
+            experts("ffn_up_exps.weight", gate_dims)?,
+            experts("ffn_down_exps.weight", down_dims)?,
+        )
+    };
+    let moe = counted(
+        Moe::new(router, gate, up, down, c.n_expert_used)?
+            .with_router_input(router_scale, c.rms_eps),
+        il,
+        usage,
+    );
+    // the shared dense MLP, whose width the gate matrix states (as in a dense
+    // Gemma 4 layer)
+    let gate_info = l
+        .info(&name("ffn_gate.weight"))
+        .ok_or_else(|| Error::msg(format!("no tensor {:?}", name("ffn_gate.weight"))))?;
+    let shared_ff = *gate_info.dims.get(1).unwrap_or(&0) as usize;
+    let shared = DenseFfn {
+        gate: l.matmul(&name("ffn_gate.weight"), shared_ff, c.n_embd)?,
+        up: l.matmul(&name("ffn_up.weight"), shared_ff, c.n_embd)?,
+        down: l.matmul(&name("ffn_down.weight"), c.n_embd, shared_ff)?,
+        act: c.act,
+    };
+    Ok(Gemma4Moe {
+        norm_ffn: norm(l, "ffn_norm.weight")?,
+        shared,
+        post_norm_1: norm(l, "post_ffw_norm_1.weight")?,
+        pre_norm_2: norm(l, "pre_ffw_norm_2.weight")?,
+        moe,
+        post_norm_2: norm(l, "post_ffw_norm_2.weight")?,
+    })
+}
+
 /// The device gate, one for the whole process. The owned path captures CUDA
 /// graphs, and a capture can record, or be invalidated by, GPU work another
 /// thread queues meanwhile (on the same stream, or on a stream that
@@ -1373,13 +1549,15 @@ impl Weights {
         usage_opts: UsageOptions<'_>,
         state_probe: bool,
     ) -> Result<Weights> {
-        let usage = (cfg.arch == Arch::Qwen3Moe && cfg.n_expert > 0).then(|| {
-            let u = Usage::new(cfg.n_layer, cfg.n_expert, usage_opts.halflife);
-            if let Some(seed) = usage_opts.seed {
-                u.seed(seed);
-            }
-            Arc::new(u)
-        });
+        let usage = (matches!(cfg.arch, Arch::Qwen3Moe | Arch::Flint | Arch::Gemma4)
+            && cfg.n_expert > 0)
+            .then(|| {
+                let u = Usage::new(cfg.n_layer, cfg.n_expert, usage_opts.halflife);
+                if let Some(seed) = usage_opts.seed {
+                    u.seed(seed);
+                }
+                Arc::new(u)
+            });
         let expert_cache = Arc::new(match &usage {
             Some(u) => DiskCache::with_usage(disk.ram_cache_bytes, u.clone()),
             None => DiskCache::new(disk.ram_cache_bytes),
@@ -1527,6 +1705,33 @@ impl Weights {
             }
             None => None,
         };
+        // Gemma 4 E-series: the per-layer embedding table and its projection.
+        // The table stays on the host, read a token's row at a time (as the
+        // tokens' embeddings are), and the projection runs there too: the
+        // vendor forces this whole step into the host buffer.
+        let (per_layer_table, per_layer_proj, per_layer_norm_w) =
+            if c.arch == Arch::Gemma4 && c.n_embd_per_layer > 0 {
+                let table = l.embeddings("per_layer_token_embd.weight", Place::Cpu)?;
+                let (rows, width) = table.shape().dims2()?;
+                if width != c.n_embd_per_layer * c.n_layer || rows != n_vocab {
+                    bail!(
+                        "per_layer_token_embd.weight is {rows} by {width}, the model \
+                         {n_vocab} by {}",
+                        c.n_embd_per_layer * c.n_layer
+                    );
+                }
+                l.alloc
+                    .add_weights(Place::Cpu, table.storage_size_in_bytes() as u64);
+                let proj = l.matmul(
+                    "per_layer_model_proj.weight",
+                    c.n_embd_per_layer * c.n_layer,
+                    c.n_embd,
+                )?;
+                let norm_w = l.f32("per_layer_proj_norm.weight", &[c.n_embd_per_layer])?;
+                (Some(Arc::new(table)), Some(proj), Some(norm_w))
+            } else {
+                (None, None, None)
+            };
         let env = LayerEnv {
             c,
             placement,
@@ -1590,6 +1795,9 @@ impl Weights {
             hyper_head,
             output,
             rope_freqs,
+            per_layer_table,
+            per_layer_proj,
+            per_layer_norm_w,
             layers,
             residual,
             alloc,
@@ -1835,6 +2043,75 @@ impl Weights {
             .to_dtype(DType::F32)
     }
 
+    /// The hidden state the trunk starts from: [`embed`](Self::embed) of
+    /// `tokens`, normalized and scaled as the model says.
+    fn embedded(&self, tokens: &[u32]) -> Result<Tensor> {
+        let c = &self.cfg;
+        let mut h = self.embed(tokens)?;
+        // Muse-Glimmer: a weightless RMS norm of the raw embedding
+        if c.embed_norm {
+            let ones = Tensor::ones(c.n_embd, h.dtype(), h.device())?;
+            h = ops::rms_norm(&h, &ones, c.rms_eps)?;
+        }
+        if let Some(s) = c.embed_scale {
+            h = (h * f64::from(s))?;
+        }
+        Ok(h)
+    }
+
+    /// The Gemma 4 E-series table's rows for `ids`, `(rows, n_pl * n_layer)`
+    /// f32 on the host: each token's row is one contiguous run, read as
+    /// [`embed`](Self::embed) reads the tokens'.
+    fn per_layer_rows(&self, ids: &[u32]) -> Result<Tensor> {
+        let table = self
+            .per_layer_table
+            .as_ref()
+            .expect("loaded with the model");
+        let (n_vocab, width) = table.shape().dims2()?;
+        let dtype = table.dtype();
+        let row_bytes = width / dtype.block_size() * dtype.type_size();
+        let data = table.data()?;
+        let mut rows = Vec::with_capacity(ids.len() * row_bytes);
+        for &t in ids {
+            let t = t as usize;
+            if t >= n_vocab {
+                bail!("token {t} is outside the vocabulary of {n_vocab}");
+            }
+            rows.extend_from_slice(&data[t * row_bytes..(t + 1) * row_bytes]);
+        }
+        qtensor_from_ggml(dtype, &rows, vec![ids.len(), width], &Device::Cpu)?
+            .dequantize(&Device::Cpu)?
+            .to_dtype(DType::F32)
+    }
+
+    /// Gemma 4 E-series, `project_per_layer_inputs` (`gemma4.cpp`): the
+    /// per-layer slices every layer's block multiplies its gate with,
+    /// `(rows, n_layer, n_pl)` f32 on the host. The table's rows for `ids`
+    /// are scaled by `sqrt(n_pl)/sqrt(2)` and added to the projection of the
+    /// (substituted) trunk-start embeddings `h`, whose RMS runs at the
+    /// folded epsilon `rms_eps * n_embd` and is multiplied by the projection
+    /// norm at `1/sqrt(2)` — the vendor's four folded constants, in order.
+    fn project_per_layer(&self, ids: &[u32], h: &Tensor, from: Place) -> Result<Tensor> {
+        let c = &self.cfg;
+        let (n_pl, rows) = (c.n_embd_per_layer, h.dim(0)?);
+        let scale = (n_pl as f32).sqrt() / 2.0f32.sqrt();
+        let sel = self.per_layer_rows(ids)?;
+        let sel = (sel * f64::from(scale))?.reshape((rows, c.n_layer, n_pl))?;
+        let h = self.move_to(h.clone(), from, Place::Cpu)?;
+        let proj = self.per_layer_proj.as_ref().expect("loaded with the model");
+        let mut proj = ops::matvec(proj, &h, false)?.reshape((rows, c.n_layer, n_pl))?;
+        let ones = Tensor::ones(n_pl, DType::F32, &Device::Cpu)?;
+        proj = ops::rms_norm(&proj, &ones, c.rms_eps * c.n_embd as f32)?;
+        let w = self
+            .per_layer_norm_w
+            .as_ref()
+            .expect("loaded with the model");
+        // the projection norm at the scale the vendor folds into it
+        let w = w * f64::from(1.0f32 / 2.0f32.sqrt());
+        let proj = proj.broadcast_mul(&w?)?;
+        sel + proj
+    }
+
     /// The rotation tables and masks for the batch described by `spans`, on
     /// the device of `place`.
     fn tables(
@@ -1967,6 +2244,8 @@ impl Weights {
             let lens: Vec<usize> = g.iter().map(|&i| spans[i].start + 1).collect();
             let max_len = lens.iter().copied().max().unwrap_or(0);
             let mut shapes: Vec<(bool, usize, usize)> = (0..c.n_layer)
+                // shared layers write nothing: their source's shape covers them
+                .filter(|&il| c.kv_source_of(il).is_none())
                 .map(|il| (c.is_sliding(il), c.n_head_kv_of(il), c.head_dim_of(il)))
                 .collect();
             shapes.sort_unstable();
@@ -2291,10 +2570,11 @@ impl Weights {
         let _gate = GATE.read().unwrap_or_else(|e| e.into_inner());
         let mut timing = StepTiming::new();
         let tokens: Vec<u32> = work.iter().flat_map(|w| w.tokens.iter().copied()).collect();
-        let mut h = self.embed(&tokens)?;
-        if let Some(s) = c.embed_scale {
-            h = (h * f64::from(s))?;
-        }
+        let mut h = self.embedded(&tokens)?;
+        // the per-layer table lookups: a spliced row takes its embeddings and
+        // token 0's slice of the table (llama.cpp's mixed-batch rule), while
+        // the projection below reads the substituted embeddings
+        let mut ple_ids = self.per_layer_table.is_some().then(|| tokens.clone());
         // an image's rows take its embeddings (PLE still reads their token
         // ids, the placeholder's, as transformers and llama.cpp do)
         for (w, span) in work.iter().zip(spans) {
@@ -2310,8 +2590,19 @@ impl Weights {
                     parts.push(h.narrow(0, end, row - end)?);
                 }
                 h = Tensor::cat(&parts, 0)?;
+                if let Some(ids) = &mut ple_ids {
+                    for id in &mut ids[span.row..span.row + span.n] {
+                        *id = 0;
+                    }
+                }
             }
         }
+        // Gemma 4 E-series: the per-layer slices, projected before the trunk
+        // (the vendor forces this into the host buffer)
+        let per_layer = match (&self.per_layer_table, &ple_ids) {
+            (Some(_), Some(ids)) => Some(self.project_per_layer(ids, &h, self.embd_place)?),
+            _ => None,
+        };
         h = self.residual.start(h)?;
         crate::testhooks::capture(&h, row, None)?;
         // where `h` is now
@@ -2340,6 +2631,7 @@ impl Weights {
                 spans,
                 decode,
                 tables: &tables[&home],
+                per_layer: per_layer.as_ref(),
                 timing: &mut timing,
             };
             for sub in &layer.sublayers {
@@ -2399,6 +2691,10 @@ impl Weights {
             };
             if want == Want::Logits {
                 y = ops::matvec(&self.output, &y, kernels)?;
+                // Muse-Glimmer scales the logits before the softcap
+                if let Some(s) = c.logit_scale {
+                    y = (y * f64::from(s))?;
+                }
             }
             y = y.to_dtype(DType::F32)?;
             if want == Want::Logits
@@ -2463,6 +2759,13 @@ impl Weights {
         let spans = [Span { start, row: 0, n }];
         let tables = self.tables(home, &spans, &work, pool)?;
         let mut timing = StepTiming::new();
+        // the per-layer slices a PLE block reads, projected from `tokens`
+        let per_layer = if self.per_layer_table.is_some() {
+            let h = self.embedded(tokens)?;
+            Some(self.project_per_layer(tokens, &h, self.embd_place)?)
+        } else {
+            None
+        };
         let mut cx = StepCx {
             weights: self,
             il: layer,
@@ -2472,6 +2775,7 @@ impl Weights {
             spans: &spans,
             decode: n == 1,
             tables: &tables,
+            per_layer: per_layer.as_ref(),
             timing: &mut timing,
         };
         let x = self.move_to(x.to_dtype(DType::F32)?, Place::Cpu, sublayer.place)?;

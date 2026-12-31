@@ -24,6 +24,7 @@ use candle_core::quantized::ggml_file::qtensor_from_ggml;
 use candle_core::quantized::{GgmlDType, QMatMul, QTensor, QuantizedType};
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{Linear, Module};
+use half::f16;
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -163,11 +164,30 @@ fn run_job<F: Fn(usize) + Sync>(n_items: usize, f: F) {
 fn activate_f32(x: f32, act: Activation) -> f32 {
     match act {
         Activation::Silu => x / (1.0 + (-x).exp()),
-        // the tanh approximation, as candle's `gelu`
+        // the tanh approximation, as candle's `gelu`; under the GELU rounding
+        // switch, llama.cpp's CPU build computes it through an fp16 table
+        // ([`crate::testhooks::ggml::GELU`]), as [`ops::activate`] does
+        Activation::GeluTanh if crate::testhooks::ggml_rounding(crate::testhooks::ggml::GELU) => {
+            ggml_gelu_scalar(x)
+        }
         Activation::GeluTanh => {
             let c = (2.0 / std::f32::consts::PI).sqrt();
             0.5 * x * (1.0 + (c * (x + 0.044_715 * x * x * x)).tanh())
         }
+    }
+}
+
+/// [`ops`]'s `ggml_gelu`, per value: the input and the result rounded to fp16.
+fn ggml_gelu_scalar(x: f32) -> f32 {
+    if x <= -10.0 {
+        0.0
+    } else if x >= 10.0 {
+        x
+    } else {
+        let x = f16::from_f32(x).to_f32();
+        let s = (2.0 / std::f32::consts::PI).sqrt();
+        let y = 0.5 * x * (1.0 + (s * x * (1.0 + 0.044715 * x * x)).tanh());
+        f16::from_f32(y).to_f32()
     }
 }
 
@@ -347,6 +367,17 @@ fn top_experts(probs: &[f32], n_used: usize) -> Vec<(usize, f32)> {
     top.iter().map(|&e| (e, probs[e] / sum)).collect()
 }
 
+/// The router's input transform of a Gemma 4 mixture-of-experts layer: the
+/// router reads a weightless-RMS-normalized, then scaled, hidden state
+/// (`gemma4.cpp` scales by `1 / sqrt(n_embd)` and multiplies by
+/// `ffn_gate_inp.scale`), while the experts read their own normalized input.
+struct RouterInput {
+    /// `ffn_gate_inp.scale`, `(n_embd)`.
+    scale: Tensor,
+    /// The weightless RMS norm's epsilon.
+    eps: f32,
+}
+
 /// A mixture-of-experts feed-forward block, run on the CPU: each token goes
 /// to its top experts, and each expert that got tokens runs on just those
 /// tokens.
@@ -357,6 +388,9 @@ pub struct Moe {
     /// candle matmul that small would go through the thread pools, which
     /// costs more than the product).
     router_rows: Vec<f32>,
+    /// Gemma 4 normalizes and scales the router's input; `None` for the
+    /// other models, whose router reads the experts' input directly.
+    router_input: Option<RouterInput>,
     experts: Experts,
     n_used: usize,
     /// Where to count which experts get tokens: the layer's number and the
@@ -415,6 +449,7 @@ impl Moe {
         Ok(Moe {
             router: Linear::new(router, None),
             router_rows,
+            router_input: None,
             experts,
             n_used,
             usage: None,
@@ -434,6 +469,12 @@ impl Moe {
     /// builds both from one placement.
     pub(crate) fn with_gpu(mut self, gpu: Vec<GpuStack>) -> Moe {
         self.gpu = gpu;
+        self
+    }
+
+    /// Normalize and scale the router's input (Gemma 4): see [`RouterInput`].
+    pub(crate) fn with_router_input(mut self, scale: Tensor, eps: f32) -> Moe {
+        self.router_input = Some(RouterInput { scale, eps });
         self
     }
 
@@ -492,6 +533,7 @@ impl Moe {
         Ok(Moe {
             router: Linear::new(router, None),
             router_rows,
+            router_input: None,
             experts: Experts::Streamed(Box::new(Streamed {
                 stacks: [gate, up, down],
                 n_expert,
@@ -505,9 +547,27 @@ impl Moe {
         })
     }
 
+    /// The router's input: Gemma 4 normalizes it (weightless RMS) and scales
+    /// it by `1 / sqrt(n_embd)` and `ffn_gate_inp.scale`; the other models
+    /// read it as it is. In f32 either way, as the router runs on the host.
+    fn router_input<'a>(&self, x: &'a Tensor) -> Result<Cow<'a, Tensor>> {
+        let Some(ri) = &self.router_input else {
+            return Ok(Cow::Borrowed(x));
+        };
+        let (_, n_embd) = x.dims2()?;
+        let x = x.to_dtype(DType::F32)?;
+        let ones = Tensor::ones(n_embd, DType::F32, x.device())?;
+        let normed = ops::rms_norm(&x, &ones, ri.eps)?;
+        let inv = f64::from(1.0f32 / (n_embd as f32).sqrt());
+        let scaled = (normed.broadcast_mul(&ri.scale)? * inv)?;
+        Ok(Cow::Owned(scaled))
+    }
+
     /// The router's softmax over the experts, per token: `(n, n_expert)`.
     fn router_probs(&self, x: &Tensor) -> Result<Vec<Vec<f32>>> {
         let (n, n_embd) = x.dims2()?;
+        let x = self.router_input(x)?;
+        let x = &x;
         if n != 1 {
             return candle_nn::ops::softmax_last_dim(&self.router.forward(x)?)?.to_vec2();
         }
@@ -526,8 +586,16 @@ impl Moe {
 
     /// `x` is `(n, n_embd)`.
     pub fn forward(&self, x: &Tensor, act: Activation) -> Result<Tensor> {
+        self.forward_routed(x, x, act)
+    }
+
+    /// [`Moe::forward`] with the router's input given separately: Gemma 4
+    /// routes on the layer's attention output while the experts read their own
+    /// normalized input (`x`). The two are the same tensor for the other
+    /// models.
+    pub fn forward_routed(&self, x: &Tensor, router_x: &Tensor, act: Activation) -> Result<Tensor> {
         let (n, _) = x.dims2()?;
-        let probs = self.router_probs(x)?;
+        let probs = self.router_probs(router_x)?;
         // for each expert: the tokens sent to it and their weights
         let mut routed: Vec<(Vec<usize>, Vec<f32>)> = vec![(vec![], vec![]); self.experts.len()];
         for (token, p) in probs.iter().enumerate() {

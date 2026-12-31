@@ -157,13 +157,14 @@ when built with the `cuda` feature, tested on a V100) wherever candle supports
 it, and on **llama.cpp** otherwise. The choice is made before each load:
 
 - candle supports GGUF models, split files included, of architecture `qwen3`,
-  `qwen3moe`, `qwen4exp`, `llama`, `gemma3` and `gemma4`, when it computes
-  everything their files describe. A tensor it would leave out, or a type a
-  GPU can't take, means llama.cpp. Of Gemma 4 that is the dense 12B and 31B,
-  text, and [audio](#audio-input) for the 12B, but no images (12B run on a
-  V100, 31B not tried yet); E2B, E4B (per-layer embeddings, shared KV) and
-  26B-A4B (mixture of experts) run on llama.cpp. With thinking on, or with
-  tools, a JSON schema is refused.
+  `qwen3moe`, `qwen4exp`, `llama`, `gemma3`, `gemma4`, `muse-glimmer` and
+  `flint`, when it computes everything their files describe. A tensor it would
+  leave out, or a type a GPU can't take, means llama.cpp. Of Gemma 4 that is
+  the dense 12B and 31B, the 26B-A4B (mixture of experts) and E2B, E4B
+  (per-layer embeddings, shared KV), text, and [audio](#audio-input) for the
+  models whose `mmproj` file carries an audio projector (12B run on a V100,
+  the rest not tried yet), but no images; Qwen 4 takes images, not audio. With
+  thinking on, or with tools, a JSON schema is refused.
 - With a saved placement, candle runs it if it can in the free memory, and
   the placement doesn't set `expert_cache_bytes` (a llama.cpp cache).
 - With none saved, candle lays the model out itself: GPUs first, then RAM.
@@ -183,7 +184,7 @@ reserves its prompt plus `max_tokens`, or a whole context when `max_tokens`
 isn't set, so with a pool of one context such requests run one at a time. Set
 `max_batch` or `kv_tokens` to fix the pool; it is then used as it is.
 
-Layers with a sliding window (Gemma 3 and 4) take less of it: they keep the
+Layers with a sliding window (Gemma 3, Gemma 4, Muse-Glimmer and Flint) take less of it: they keep the
 last 1,024 tokens, and the same again from near the end of the prompt so that
 the next turn can reuse it. That is at most about 2,100 positions for each
 conversation, plus one prompt piece (1,024 by default), whatever the context;
@@ -384,9 +385,13 @@ where it supports the model), and `max_batch` must be 1 or more.
 
 ### Audio input
 
-Gemma 4 12B takes recordings in chats, on the candle backend with its `mmproj`
-file (the same file, fetched and added the same way, as for
-[images](#image-input)) and `max_batch` 1 or more.
+Models take recordings in chats on the candle backend when their `mmproj` file
+(the same file, fetched and added the same way, as for
+[images](#image-input)) holds an audio projector this engine implements
+(`gemma4ua`), their tokenizer holds the audio placeholder tokens, and
+`max_batch` is 1 or more. Whether a model takes audio is its `mmproj` file's
+projector's business, never its architecture's: any supported architecture
+works but Qwen 4 (M-RoPE positions are unverified there).
 
 - **Sending audio.** In `user` messages only. OpenAI
   `/v1/chat/completions`: `input_audio` parts, `data` in base64 and `format`
@@ -1002,7 +1007,7 @@ models on V100s with both backends. Against the MVP list in [features.md](docs/f
 |---|---|---|
 | Install | one binary (daemon, worker, CLI); config file; CUDA build; systemd unit (`contrib/systemd`); portable CPU builds (x86-64 v2/v3/v4, `AIE_CPU_TARGET`); `tools/release.sh` and `install.sh` (see below for what is verified) | v4 build compiled but not run (no AVX-512 here) |
 | Models | pull by Hugging Face shorthand and from OCI registries (verified, resumable, split models); local GGUF files; Whisper, Parakeet and Phonon safetensors folders (pulled or added); an audio codec beside an Orpheus GGUF; list, verify and repair, remove; several stores, one per disk, chosen at pull (`--store`) | registry credentials (v1) |
-| Serving | ollama and OpenAI APIs with streaming; several models at once; presets; keep-alive; one request at a time per model copy on llama.cpp, continuous batching on candle, with optional copies per model (#17); image input for models with a vision file, candle backend (#62); text embeddings, candle backend (#54); speech to text with Whisper and Parakeet; English text to speech with Phonon and Orpheus; audio input in chats for Gemma 4 12B, candle backend (#135) | image input on llama.cpp; image input for Gemma 4; realtime audio; video |
+| Serving | ollama and OpenAI APIs with streaming; several models at once; presets; keep-alive; one request at a time per model copy on llama.cpp, continuous batching on candle, with optional copies per model (#17); image input for models with a vision file, candle backend (#62); text embeddings, candle backend (#54); speech to text with Whisper and Parakeet; English text to speech with Phonon and Orpheus; audio input in chats for models whose `mmproj` file holds an audio projector, candle backend (#135) | image input on llama.cpp; image input for Gemma 4; realtime audio; video |
 | Placement | anatomy; auto-place (candle's layout, or llama.cpp's fit); intents by share per tier; fit check by our estimate, then llama.cpp's dry run before loading; apply on reload; every load verified weight by weight; web UI with machine view and placement editor (`/ui/`) | KV cache placement (v1) |
 | Monitoring | per model: requests, tokens, prompt and generation speed, disk-tier residency (`/api/aie/stats`, UI); per device: used and free memory, and what each model holds as measured by NVML and the kernel (`/api/ps`, `ai-engine ps`, `/api/aie/machine`; see "Memory usage"); the machine view's RAM bar shows the last minute of host memory (ours, free, other, disk cache; blurred by how much each border moved), per NUMA node on multi-socket machines (verified on a one-node machine only); placement panel shows per-device weights/KV/scratch, expert cache split and disk-tier residency | Prometheus (v1) |
 

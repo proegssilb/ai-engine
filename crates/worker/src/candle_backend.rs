@@ -660,15 +660,32 @@ pub(crate) fn gemma4_mmproj(g: &aie_gguf::Gguf) -> bool {
         .any(|k| g.get_str(k).is_some_and(|p| p.starts_with("gemma4")))
 }
 
-/// The host memory the audio weights will take.
-fn audio_bytes(cfg: &Config, batched: bool, p: &Prepared, embeds: bool) -> u64 {
-    if embeds || !batched || p.model_cfg.arch != aie_candle::Arch::Gemma4 {
+/// The host memory the audio weights will take: the `mmproj` file's audio
+/// projector's, for whichever architecture the model is.
+fn audio_bytes(cfg: &Config, batched: bool, embeds: bool) -> u64 {
+    if embeds || !batched {
         return 0;
     }
     mmproj_header(cfg)
-        .filter(aie_candle::audio::in_file)
+        .filter(|g| aie_candle::audio::AudioProjector::from_mmproj(g).is_some())
         .and_then(|g| aie_candle::audio::weight_bytes(&g))
         .unwrap_or(0)
+}
+
+/// Why this model takes no pictures: it says so by name, and — when the file
+/// beside it is an audio one — by its projector.
+fn why_no_pictures(cfg: &Config) -> String {
+    let name = match cfg.candle.model_name.as_str() {
+        "" => "this model",
+        name => name,
+    };
+    match mmproj_header(cfg).and_then(|g| aie_candle::audio::AudioProjector::from_mmproj(&g)) {
+        Some(projector) => format!(
+            "{name} takes audio (its mmproj file holds a {} projector), not pictures",
+            projector.name()
+        ),
+        None => format!("{name} doesn't take pictures"),
+    }
 }
 
 /// Load the audio embedder, if the model has one. As for pictures, the model
@@ -700,11 +717,21 @@ fn load_audio(
             "{name}: audio needs the candle backend's batching engine (max_batch 1 or more)"
         ));
     }
-    if !mmproj_header(cfg).is_some_and(|g| aie_candle::audio::in_file(&g)) {
-        return no(format!(
-            "{name} doesn't take audio: its mmproj file has no audio weights of the one kind \
-             that runs here (gemma4ua)"
-        ));
+    // the projector decides, never the architecture: any supported model with
+    // an audio mmproj beside it gets an attempted load here
+    let header = mmproj_header(cfg);
+    if !header.as_ref().is_some_and(aie_candle::audio::in_file) {
+        let why = match header
+            .as_ref()
+            .and_then(|g| g.get_str("clip.audio.projector_type"))
+        {
+            Some(kind) => format!(
+                "{name} doesn't take audio: its mmproj file's audio projector {kind:?} isn't \
+                 one that runs here"
+            ),
+            None => format!("{name} doesn't take audio: its mmproj file has no audio projector"),
+        };
+        return no(why);
     }
     let marks = marks.filter(|m| model.tokenizer().is_special(m.placeholder));
     let loaded = marks
@@ -741,12 +768,6 @@ fn load_vision(
     warnings: &mut Vec<String>,
 ) -> (crate::images::Images, u64) {
     use crate::images::Images;
-    if model.audio_width().is_some() {
-        return (
-            Images::unavailable("Gemma 4 models don't take pictures here"),
-            0,
-        );
-    }
     if let Some(why) = no_vision(cfg, batched) {
         return (Images::unavailable(why), 0);
     }
@@ -755,7 +776,7 @@ fn load_vision(
     };
     let loaded = (|| {
         if model.image_width().is_none() {
-            return Err("the text model can't take images".into());
+            return Err(why_no_pictures(cfg));
         }
         let placeholder = image_pad
             // a token text can spell must not stand for a picture
@@ -939,7 +960,7 @@ fn fit(cfg: &Config, p: &Prepared, gpus: &Gpus, pictures: bool) -> Result<Vec<De
         batched,
         embeds,
     } = predicted_rows(cfg, p, gpus)?;
-    add_vision(&mut rows, None, audio_bytes(cfg, batched, p, embeds), 0);
+    add_vision(&mut rows, None, audio_bytes(cfg, batched, embeds), 0);
     if let Some(bytes) = vision_file(cfg, batched, embeds).filter(|_| pictures) {
         let gpu = vision_gpu(&p.placement, p.model_cfg.n_layer);
         add_vision(&mut rows, gpu, bytes, VISION_SCRATCH_ESTIMATE);
@@ -1239,12 +1260,7 @@ pub(crate) fn dry_run_candle(cfg: &Config) -> Result<DryRun, String> {
         batched,
         embeds,
     } = predicted_rows(cfg, &p, &gpus)?;
-    add_vision(
-        &mut measured,
-        None,
-        audio_bytes(cfg, batched, &p, embeds),
-        0,
-    );
+    add_vision(&mut measured, None, audio_bytes(cfg, batched, embeds), 0);
     // Counted only where it fits, in host memory and on the GPU, after the
     // model's own need: a model that fits without pictures must not be refused
     // for them (it then loads without).
@@ -2246,5 +2262,352 @@ mod tests {
         }
         fail.send(()).unwrap();
         assert!(starts.try_recv().is_err());
+    }
+
+    // ---- the audio seam through the worker's load path ----
+
+    fn goldens(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/goldens")
+            .join(name)
+    }
+
+    /// Deterministic values in `[-scale, scale)` (as `aie-candle`'s
+    /// `audio_seam` builds its fixtures with).
+    fn seeded(n: usize, scale: f32, seed: u64) -> Vec<f32> {
+        let mut state = seed | 1;
+        (0..n)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let u = (state >> 40) as f32 / (1u64 << 24) as f32;
+                (u * 2.0 - 1.0) * scale
+            })
+            .collect()
+    }
+
+    fn le_bytes(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    /// Every fixture below gets a name of its own: tests run side by side.
+    fn temp(name: &str) -> std::path::PathBuf {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "aie-worker-audio-{name}-{}-{n}.gguf",
+            std::process::id()
+        ))
+    }
+
+    /// The goldens' tiny Qwen 3 with `<|audio>`, `<|audio|>` and `<audio|>`
+    /// added to its vocabulary (as control tokens, as the real files mark
+    /// them) and its embedding and output matrices padded to match. Built
+    /// here, never committed — an independent copy of `aie-candle`'s
+    /// `audio_seam` builder.
+    fn qwen3_with_audio_marks() -> std::path::PathBuf {
+        use aie_gguf::{Gguf, Value, write::Writer};
+        const WIDTH: usize = 64; // tiny-qwen3's embedding width
+        const N_MARKS: u32 = 3;
+        let source = goldens("tiny-qwen3.gguf");
+        let g = Gguf::open(&source).unwrap();
+        let bytes = std::fs::read(&source).unwrap();
+        let mut w = Writer::new();
+        for (k, v) in &g.metadata {
+            w = match k.as_str() {
+                "tokenizer.ggml.tokens" => {
+                    let mut tokens: Vec<Value> = v.as_array().unwrap().to_vec();
+                    for mark in ["<|audio>", "<|audio|>", "<audio|>"] {
+                        tokens.push(Value::String(mark.into()));
+                    }
+                    w.kv(k.clone(), Value::Array(8, tokens))
+                }
+                "tokenizer.ggml.token_type" => {
+                    let mut types: Vec<Value> = v.as_array().unwrap().to_vec();
+                    // 3 is control: a special token
+                    types.extend((0..N_MARKS).map(|_| Value::I32(3)));
+                    w.kv(k.clone(), Value::Array(5, types))
+                }
+                _ => w.kv(k.clone(), v.clone()),
+            };
+        }
+        for t in &g.tensors {
+            let from = g.file_offset(t) as usize;
+            let mut data = bytes[from..from + t.size as usize].to_vec();
+            // the matrices keyed by the vocabulary gain a row per new mark
+            if matches!(t.name.as_str(), "token_embd.weight" | "output.weight") {
+                assert_eq!(t.dims, vec![WIDTH as u64, 512]);
+                data.extend(le_bytes(&seeded(WIDTH * N_MARKS as usize, 0.5, 7)));
+                w = w.tensor_data(
+                    t.name.clone(),
+                    t.ty,
+                    &[t.dims[0], t.dims[1] + N_MARKS as u64],
+                    data,
+                );
+            } else {
+                w = w.tensor_data(t.name.clone(), t.ty, &t.dims, data);
+            }
+        }
+        let path = temp("qwen3-audio");
+        w.write_file(&path).unwrap();
+        path
+    }
+
+    /// An `mmproj` file with one audio projector: `projector` as written
+    /// under `clip.audio.projector_type` (`None` leaves the key out), giving
+    /// embeddings `width` wide from frames of `frame` samples.
+    fn audio_mmproj(
+        name: &str,
+        projector: Option<&str>,
+        width: usize,
+        frame: usize,
+    ) -> std::path::PathBuf {
+        use aie_gguf::{GgmlType, Value, write::Writer};
+        let mut w = Writer::new()
+            .str("general.architecture", "clip")
+            .str("general.type", "mmproj")
+            .str("general.name", name)
+            .kv("clip.has_audio_encoder", Value::Bool(true))
+            .u32("clip.audio.projection_dim", width as u32)
+            .u32("clip.audio.embedding_length", frame as u32);
+        if let Some(p) = projector {
+            w = w.str("clip.audio.projector_type", p);
+        }
+        // GGUF lists dimensions innermost first: [frame, width]
+        let weight = seeded(width * frame, 0.05, 11);
+        w = w.tensor_data(
+            "mm.a.input_projection.weight",
+            GgmlType::F32,
+            &[frame as u64, width as u64],
+            le_bytes(&weight),
+        );
+        let path = temp(name);
+        w.write_file(&path).unwrap();
+        path
+    }
+
+    /// The goldens' tiny Qwen 4 with its `ple.image_token_id` marked special.
+    /// The golden points that id at an ordinary vocab word; a real conversion
+    /// marks the placeholder as a control token, and the worker refuses a
+    /// placeholder text can spell (see [`load_vision`]). Built here, never
+    /// committed.
+    fn qwen4_with_special_image_token() -> std::path::PathBuf {
+        use aie_gguf::{Gguf, Value, write::Writer};
+        let source = goldens("tiny-qwen4.gguf");
+        let g = Gguf::open(&source).unwrap();
+        let bytes = std::fs::read(&source).unwrap();
+        let image = g.arch_u64("ple.image_token_id").expect("an image token");
+        let mut w = Writer::new();
+        for (k, v) in &g.metadata {
+            w = match k.as_str() {
+                "tokenizer.ggml.token_type" => {
+                    let (elem, types) = match v {
+                        Value::Array(elem, types) => (*elem, types.clone()),
+                        _ => panic!("token types are an array"),
+                    };
+                    let mut types = types;
+                    let at = usize::try_from(image).unwrap();
+                    // 3 is control, in the array's own element type
+                    types[at] = match types[at] {
+                        Value::U32(_) => Value::U32(3),
+                        _ => Value::I32(3),
+                    };
+                    w.kv(k.clone(), Value::Array(elem, types))
+                }
+                _ => w.kv(k.clone(), v.clone()),
+            };
+        }
+        for t in &g.tensors {
+            let from = g.file_offset(t) as usize;
+            w = w.tensor_data(
+                t.name.clone(),
+                t.ty,
+                &t.dims,
+                bytes[from..from + t.size as usize].to_vec(),
+            );
+        }
+        let path = temp("qwen4-image-token");
+        w.write_file(&path).unwrap();
+        path
+    }
+
+    /// The audio embedder's bytes join the prediction through the seam: the
+    /// projector's weight bytes when the engine is batched, nothing otherwise.
+    #[test]
+    fn the_audio_embedders_bytes_join_the_prediction() {
+        let mmproj = goldens("tiny-gemma4-audio-mmproj.gguf");
+        let mut cfg = tiny_config(goldens("tiny-gemma4-audio.gguf"));
+        cfg.candle.vision = Some(mmproj.clone());
+        let header = aie_gguf::Gguf::open_header(&mmproj).unwrap();
+        let want = aie_candle::audio::weight_bytes(&header).expect("the file has the matrix");
+        assert!(want > 0);
+        assert_eq!(audio_bytes(&cfg, true, false), want);
+        // an unbatched engine or an embedding context loads no embedder
+        assert_eq!(audio_bytes(&cfg, false, false), 0);
+        assert_eq!(audio_bytes(&cfg, true, true), 0);
+        // a file whose projector this engine doesn't run counts nothing here
+        cfg.candle.vision = None;
+        assert_eq!(audio_bytes(&cfg, true, false), 0);
+    }
+
+    /// Whether the model in `path` and the `mmproj` file are ones whose audio
+    /// candle runs: the projector decides, never the architecture.
+    #[test]
+    fn takes_audio_follows_the_projector_not_the_architecture() {
+        let shards = |p: &Path| aie_gguf::open_shards(p, false).unwrap();
+        let marked = qwen3_with_audio_marks();
+        let audio = audio_mmproj("seam", Some("gemma4ua"), 64, 160);
+        // a Qwen 3 — no audio of its own in llama.cpp's world — with a
+        // gemma4ua mmproj of a matching width
+        assert!(crate::takes_audio(&shards(&marked), &audio));
+        // the golden Gemma 4 with its own audio mmproj still says yes
+        assert!(crate::takes_audio(
+            &shards(&goldens("tiny-gemma4-audio.gguf")),
+            &goldens("tiny-gemma4-audio-mmproj.gguf")
+        ));
+        // a vision-only mmproj doesn't
+        assert!(!crate::takes_audio(
+            &shards(&marked),
+            &goldens("tiny-qwen4-mmproj.gguf")
+        ));
+        // nor one with no audio projector key, nor a file that isn't an mmproj
+        let none = audio_mmproj("none", None, 64, 160);
+        assert!(!crate::takes_audio(&shards(&marked), &none));
+        assert!(!crate::takes_audio(
+            &shards(&marked),
+            &goldens("tiny-qwen3.gguf")
+        ));
+        // the marks are not this check's business: a Qwen 3 without them
+        // still says yes here, and the load degrades instead (below)
+        assert!(crate::takes_audio(
+            &shards(&goldens("tiny-qwen3.gguf")),
+            &audio
+        ));
+        std::fs::remove_file(&marked).ok();
+        std::fs::remove_file(&audio).ok();
+        std::fs::remove_file(&none).ok();
+    }
+
+    /// A Qwen 3 with audio marks and a gemma4ua mmproj loads through the real
+    /// path with recordings available; pictures are refused, and the reason
+    /// names the projector.
+    #[test]
+    fn a_qwen3_with_an_audio_mmproj_loads_with_recordings_available() {
+        let marked = qwen3_with_audio_marks();
+        let audio = audio_mmproj("qwen3-seam", Some("gemma4ua"), 64, 160);
+        let mut cfg = tiny_config(marked.clone());
+        cfg.candle.vision = Some(audio.clone());
+        let loaded = load_candle(&cfg).expect("it loads");
+        let crate::Kind::Llm(llm) = &loaded.kind else {
+            panic!("a language model");
+        };
+        assert!(llm.recordings.check().is_ok());
+        let e = llm.images.check().unwrap_err();
+        assert!(e.message().contains("gemma4ua"), "{e}");
+        assert!(e.message().contains("takes audio"), "{e}");
+        assert!(
+            loaded
+                .status
+                .warnings
+                .iter()
+                .any(|w| w.contains("gemma4ua")),
+            "{:?}",
+            loaded.status.warnings
+        );
+        std::fs::remove_file(&marked).ok();
+        std::fs::remove_file(&audio).ok();
+    }
+
+    /// Without the marks in the vocabulary the load degrades to text only,
+    /// with the documented reason as a warning.
+    #[test]
+    fn missing_audio_marks_degrade_to_text_with_a_warning() {
+        let audio = audio_mmproj("no-marks", Some("gemma4ua"), 64, 160);
+        let mut cfg = tiny_config(goldens("tiny-qwen3.gguf"));
+        cfg.candle.vision = Some(audio.clone());
+        let loaded = load_candle(&cfg).expect("it loads");
+        let crate::Kind::Llm(llm) = &loaded.kind else {
+            panic!("a language model");
+        };
+        let e = llm.recordings.check().unwrap_err();
+        assert!(e.message().contains("no audio tokens"), "{e}");
+        assert!(
+            loaded
+                .status
+                .warnings
+                .iter()
+                .any(|w| w.contains("no audio tokens")),
+            "{:?}",
+            loaded.status.warnings
+        );
+        std::fs::remove_file(&audio).ok();
+    }
+
+    /// A non-batched engine (`max_batch` 0) refuses audio — and pictures —
+    /// with the batching engine's reason.
+    #[test]
+    fn an_unbatched_engine_refuses_audio_with_the_batching_reason() {
+        let marked = qwen3_with_audio_marks();
+        let audio = audio_mmproj("unbatched", Some("gemma4ua"), 64, 160);
+        let mut cfg = tiny_config(marked.clone());
+        cfg.context.max_batch = 0;
+        cfg.candle.vision = Some(audio.clone());
+        let loaded = load_candle(&cfg).expect("it loads");
+        let crate::Kind::Llm(llm) = &loaded.kind else {
+            panic!("a language model");
+        };
+        let e = llm.recordings.check().unwrap_err();
+        assert!(e.message().contains("batching engine"), "{e}");
+        assert!(e.message().contains("max_batch 1 or more"), "{e}");
+        let e = llm.images.check().unwrap_err();
+        assert!(e.message().contains("batching engine"), "{e}");
+        std::fs::remove_file(&marked).ok();
+        std::fs::remove_file(&audio).ok();
+    }
+
+    /// The accepted change pinned: Gemma 4's audio shards with its audio
+    /// mmproj still load with audio working, and the load now warns about
+    /// pictures — naming the projector — instead of silently skipping them.
+    #[test]
+    fn gemma4_audio_loads_with_a_vision_warning_naming_the_projector() {
+        let mut cfg = tiny_config(goldens("tiny-gemma4-audio.gguf"));
+        cfg.candle.vision = Some(goldens("tiny-gemma4-audio-mmproj.gguf"));
+        let loaded = load_candle(&cfg).expect("it loads");
+        let crate::Kind::Llm(llm) = &loaded.kind else {
+            panic!("a language model");
+        };
+        assert!(llm.recordings.check().is_ok());
+        let e = llm.images.check().unwrap_err();
+        assert!(e.message().contains("gemma4ua"), "{e}");
+        assert!(e.message().contains("not pictures"), "{e}");
+        assert!(
+            loaded
+                .status
+                .warnings
+                .iter()
+                .any(|w| w.contains("gemma4ua") && w.contains("serving text only")),
+            "{:?}",
+            loaded.status.warnings
+        );
+    }
+
+    /// Qwen 4's vision path is untouched by the audio seam: its mmproj still
+    /// loads as a vision tower, and audio stays out (M-RoPE).
+    #[test]
+    fn qwen4_vision_is_unaffected_by_the_audio_seam() {
+        let model = qwen4_with_special_image_token();
+        let mut cfg = tiny_config(model.clone());
+        cfg.candle.vision = Some(goldens("tiny-qwen4-mmproj.gguf"));
+        let loaded = load_candle(&cfg).expect("it loads");
+        let crate::Kind::Llm(llm) = &loaded.kind else {
+            panic!("a language model");
+        };
+        // pictures load as they always did
+        assert!(llm.images.check().is_ok());
+        // and audio stays out: M-RoPE until its positions are verified
+        let e = llm.recordings.check().unwrap_err();
+        assert!(e.message().contains("doesn't take audio"), "{e}");
+        std::fs::remove_file(&model).ok();
     }
 }

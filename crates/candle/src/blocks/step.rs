@@ -29,6 +29,10 @@ pub(crate) struct StepCx<'a, 'w> {
     pub(crate) decode: bool,
     /// Rotation tables and masks, for the place the layer runs on.
     pub(crate) tables: &'a Tables,
+    /// The per-layer embedding slices projected at the trunk's start
+    /// (Gemma 4 E-series), `(rows, n_layer, n_embd_per_layer)` f32 on the
+    /// host, or `None` when the model has no per-layer embeddings.
+    pub(crate) per_layer: Option<&'a Tensor>,
     /// The step's clock (the `AIE_CANDLE_STEP_TIMING` log).
     pub(crate) timing: &'a mut StepTiming,
 }

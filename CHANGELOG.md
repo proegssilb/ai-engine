@@ -8,6 +8,30 @@ stage of [docs/vision.md](docs/vision.md)).
 
 ## [Unreleased]
 
+### Added
+
+- Muse-Glimmer 30B (text) on the candle engine: sliding-window layers with an
+  attention output gate, post-norms of their own epsilon, and RoPE on the
+  sliding layers only, as llama.cpp's graph runs it. Verified token for token
+  against llama.cpp on tiny random models; the real sizes are not tried yet.
+- Flint (text) on the candle engine: a Qwen 2-MoE trunk with QK norms,
+  attention sinks, leading dense layers, and per-layer sliding-window and rope
+  patterns. Same verification as above.
+- Gemma 4 26B-A4B (mixture of experts) and E2B, E4B (per-layer embeddings,
+  shared KV) on the candle engine; they ran on llama.cpp before. Shared layers
+  read the KV of an earlier layer of the same sliding type and keep none of
+  their own, so the KV cache and the memory accounting count them once.
+
+### Changed
+
+- Whether a model takes audio in chats is its `mmproj` file's projector's
+  business, never its architecture's: any supported architecture but Qwen 4
+  (M-RoPE positions are unverified there) takes recordings when its `mmproj`
+  holds a `gemma4ua` audio projector and its tokenizer the audio placeholder
+  tokens. An audio `mmproj` discoverable beside any supported model now gets an
+  attempted load; one that doesn't fit degrades to text only with a warning
+  instead of being ignored.
+
 ## [0.3.0] - 2026-12-29
 
 This release adds Gemma 4 12B on the candle engine, with recordings in chats;

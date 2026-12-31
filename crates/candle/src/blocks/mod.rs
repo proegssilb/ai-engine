@@ -11,9 +11,11 @@
 pub(crate) mod attention;
 pub(crate) mod delta_net;
 pub(crate) mod dense_ffn;
+pub(crate) mod gemma4_moe;
 pub(crate) mod hyper;
 pub(crate) mod moe;
 pub(crate) mod moe_shared;
+pub(crate) mod per_layer_embd;
 pub(crate) mod ple;
 pub(crate) mod probe;
 pub(crate) mod qsa;
@@ -196,7 +198,8 @@ impl Residual {
                 // ... and bring the result back to the layer's home
                 let mut y = w.move_to(y, sub.place, home)?;
                 if let Some(n) = &sub.post_norm {
-                    y = n.forward(&y, eps)?;
+                    // Muse-Glimmer's post-norms run at their own epsilon
+                    y = n.forward(&y, w.cfg.post_norm_eps.unwrap_or(eps))?;
                 }
                 h + y
             }

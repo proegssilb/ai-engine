@@ -1,6 +1,6 @@
 [package]
 name = "aie-candle"
-description = "candle backend: GGUF models (Qwen 3, Qwen 3 MoE, Llama, Gemma 3) in safe Rust, on the CPU and (with `cuda`) on NVIDIA GPUs"
+description = "candle backend: GGUF models (Qwen 3, Qwen 3 MoE, Qwen 4, Llama, Gemma 3, Gemma 4, Muse-Glimmer, Flint) in safe Rust, on the CPU and (with `cuda`) on NVIDIA GPUs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
