@@ -22,15 +22,19 @@ pub enum Kind {
     Gemma3,
     /// Gemma 3 with the linear RoPE scaling its larger sizes use.
     Gemma3Scaled,
+    MuseGlimmer,
+    Flint,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [
+    pub const ALL: [Kind; 7] = [
         Kind::Qwen3,
         Kind::Qwen3Moe,
         Kind::Llama,
         Kind::Gemma3,
         Kind::Gemma3Scaled,
+        Kind::MuseGlimmer,
+        Kind::Flint,
     ];
 
     fn arch(self) -> &'static str {
@@ -39,14 +43,18 @@ impl Kind {
             Kind::Qwen3Moe => "qwen3moe",
             Kind::Llama => "llama",
             Kind::Gemma3 | Kind::Gemma3Scaled => "gemma3",
+            Kind::MuseGlimmer => "muse-glimmer",
+            Kind::Flint => "flint",
         }
     }
 
     /// The llama.cpp test vocabulary this kind is built around.
     pub fn default_vocab(self) -> &'static str {
         match self {
-            Kind::Qwen3 | Kind::Qwen3Moe => "qwen2",
+            Kind::Qwen3 | Kind::Qwen3Moe | Kind::Flint => "qwen2",
             Kind::Llama | Kind::Gemma3 | Kind::Gemma3Scaled => "llama-spm",
+            // Muse-Glimmer converts with the GPT-2 vocabulary
+            Kind::MuseGlimmer => "gpt-2",
         }
     }
 }
@@ -137,8 +145,12 @@ pub fn tiny_with(kind: Kind, vocab: &str, tweak: &Tweak) -> Option<PathBuf> {
         Kind::Llama => (64, 96, 4, 2, 16, 3),
         // six layers: five sliding ones and one global
         Kind::Gemma3 | Kind::Gemma3Scaled => (32, 64, 2, 1, 16, 6),
+        Kind::MuseGlimmer => (64, 96, 4, 2, 16, 6),
+        // three layers, the first one dense; routed and shared experts alike
+        Kind::Flint => (64, 48, 4, 2, 16, 3),
     };
     let (experts, used) = (8u64, 2u64);
+    let shexp_ff = 24u64;
     let (q, kv) = (heads * head_dim, kv_heads * head_dim);
 
     let mut w = Writer::new()
@@ -158,6 +170,28 @@ pub fn tiny_with(kind: Kind, vocab: &str, tweak: &Tweak) -> Option<PathBuf> {
             .u32(k("expert_feed_forward_length"), ff as u32)
             .u32(k("expert_count"), experts as u32)
             .u32(k("expert_used_count"), used as u32),
+        Kind::Flint => {
+            let flags = |v: &[bool]| Value::Array(7, v.iter().map(|&b| Value::Bool(b)).collect());
+            w.u32(k("feed_forward_length"), ff as u32)
+                .u32(k("expert_feed_forward_length"), ff as u32)
+                .u32(k("expert_count"), experts as u32)
+                .u32(k("expert_used_count"), used as u32)
+                .u32(k("expert_shared_count"), 1)
+                .u32(k("expert_shared_feed_forward_length"), shexp_ff as u32)
+                .kv(k("expert_weights_norm"), Value::Bool(true))
+                // the vendored llama.cpp reads this one as required, and its
+                // graph builds only for a named function: SOFTMAX (1)
+                .u32(k("expert_gating_func"), 1)
+                .u32(k("leading_dense_block_count"), 1)
+                // short window and a middle layer that neither slides nor
+                // rotates, so both patterns are exercised
+                .u32(k("attention.sliding_window"), 8)
+                .kv(
+                    k("attention.sliding_window_pattern"),
+                    flags(&[true, true, false]),
+                )
+                .kv(k("attention.rope_pattern"), flags(&[true, false, true]))
+        }
         _ => w.u32(k("feed_forward_length"), ff as u32),
     };
     w = match kind {
@@ -178,6 +212,25 @@ pub fn tiny_with(kind: Kind, vocab: &str, tweak: &Tweak) -> Option<PathBuf> {
                 w
             }
         }
+        Kind::MuseGlimmer => {
+            // six layers as llama.cpp's period-4 fallback gives them: every
+            // fourth one full; no `rope.freq_base_swa`, so the sliding ones
+            // take the training base
+            let pattern = Value::Array(
+                7,
+                [true, true, true, false, true, true]
+                    .iter()
+                    .map(|&b| Value::Bool(b))
+                    .collect(),
+            );
+            w.kv(k("rope.freq_base"), Value::F32(1_000_000.0))
+                .u32(k("attention.sliding_window"), 8)
+                .kv(k("attention.sliding_window_pattern"), pattern)
+                .kv(k("final_logit_softcapping"), Value::F32(10.0))
+                .kv(k("logit_scale"), Value::F32(2.0))
+        }
+        // no `rope.freq_base`: the global 10000 default, sliding layers included
+        Kind::Flint => w,
     };
     if let Some((key, val)) = &tweak.extra_kv {
         w = w.kv(k(key), val.clone());
@@ -209,8 +262,9 @@ pub fn tiny_with(kind: Kind, vocab: &str, tweak: &Tweak) -> Option<PathBuf> {
         rnd.values(embd * n_rows, 1.0),
     );
     add("output_norm.weight".into(), vec![embd], rnd.norm(embd));
-    // Qwen 3 has its own output matrix; the others share the embeddings
-    if matches!(kind, Kind::Qwen3) {
+    // Qwen 3, Muse-Glimmer and Flint have their own output matrix (the
+    // vendored llama.cpp requires Flint's); the others share the embeddings
+    if matches!(kind, Kind::Qwen3 | Kind::MuseGlimmer | Kind::Flint) {
         let (n, d, v) = matrix(&mut rnd, "output.weight".into(), embd, n_rows);
         add(n, d, v);
     }
@@ -230,12 +284,22 @@ pub fn tiny_with(kind: Kind, vocab: &str, tweak: &Tweak) -> Option<PathBuf> {
             add(p("attn_q_norm.weight"), vec![head_dim], rnd.norm(head_dim));
             add(p("attn_k_norm.weight"), vec![head_dim], rnd.norm(head_dim));
         }
+        if matches!(kind, Kind::MuseGlimmer) {
+            let (n, d, v) = matrix(&mut rnd, p("attn_gate.weight"), embd, q);
+            add(n, d, v);
+        }
+        // clearly non-zero and not hugely negative: a sink that vanishes in
+        // the exponential would hide a bug that ignores it
+        if matches!(kind, Kind::Flint) {
+            add(p("attn_sinks.weight"), vec![heads], rnd.values(heads, 2.0));
+        }
         add(p("ffn_norm.weight"), vec![embd], rnd.norm(embd));
-        if matches!(kind, Kind::Gemma3 | Kind::Gemma3Scaled) {
+        if matches!(kind, Kind::Gemma3 | Kind::Gemma3Scaled | Kind::MuseGlimmer) {
             add(p("post_attention_norm.weight"), vec![embd], rnd.norm(embd));
             add(p("post_ffw_norm.weight"), vec![embd], rnd.norm(embd));
         }
-        if matches!(kind, Kind::Qwen3Moe) {
+        let routed = matches!(kind, Kind::Qwen3Moe) || (matches!(kind, Kind::Flint) && l >= 1);
+        if routed {
             let (n, d, v) = matrix(&mut rnd, p("ffn_gate_inp.weight"), embd, experts);
             add(n, d, v);
             for (name, n_in, n_out) in [
@@ -248,6 +312,16 @@ pub fn tiny_with(kind: Kind, vocab: &str, tweak: &Tweak) -> Option<PathBuf> {
                     vec![n_in, n_out, experts],
                     rnd.values(n_in * n_out * experts, fan(n_in)),
                 );
+            }
+            if matches!(kind, Kind::Flint) {
+                for (name, n_in, n_out) in [
+                    ("ffn_gate_shexp.weight", embd, shexp_ff),
+                    ("ffn_up_shexp.weight", embd, shexp_ff),
+                    ("ffn_down_shexp.weight", shexp_ff, embd),
+                ] {
+                    let (n, d, v) = matrix(&mut rnd, p(name), n_in, n_out);
+                    add(n, d, v);
+                }
             }
         } else {
             for (name, n_in, n_out) in [

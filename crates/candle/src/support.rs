@@ -84,6 +84,37 @@ fn loadable_config(shards: &[Shard]) -> Result<Config, String> {
 /// does (the `llama` architecture), and anywhere else it is not known to be
 /// harmless.
 fn harmless(cfg: &Config, name: &str) -> bool {
+    // Gemma 4's per-expert down scale: the converter folds the router's
+    // `per_expert_scale` into `ffn_down_exps.scale`, but the vendored
+    // llama.cpp never reads it for a non-quantized file (it is folded into the
+    // NVFP4 weight scales instead), so leaving it out computes what the
+    // reference does
+    if cfg.arch == Arch::Gemma4 && name.ends_with(".ffn_down_exps.scale") {
+        return true;
+    }
+    // Gemma 4's KV-shared layers compute queries only, and the loader leaves
+    // their keys, values and key norm out; llama.cpp tolerates a file that
+    // still carries them the same way — it requests exactly those tensors
+    // TENSOR_NOT_REQUIRED (`gemma4.cpp`'s `kv_flags`) and never reads them —
+    // so both engines compute what the file describes without them
+    if cfg.arch == Arch::Gemma4
+        && cfg.n_kv_shared > 0
+        && name
+            .strip_prefix("blk.")
+            .and_then(|rest| rest.split_once('.'))
+            .is_some_and(|(layer, base)| {
+                layer
+                    .parse::<usize>()
+                    .ok()
+                    .is_some_and(|l| l >= cfg.kv_shared_from())
+                    && matches!(
+                        base,
+                        "attn_k.weight" | "attn_v.weight" | "attn_k_norm.weight"
+                    )
+            })
+    {
+        return true;
+    }
     // The multi-token-prediction blocks of `qwen4exp` (`blk.<n>` past the
     // model's own layers, `nextn.*` among them): a drafting head for
     // speculative decoding. llama.cpp leaves them out of generation too.

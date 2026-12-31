@@ -212,6 +212,16 @@ pub(crate) fn role(cfg: &Config, name: &str) -> Option<Role> {
         "rope_freqs.weight" => {
             return matches!(cfg.arch, Arch::Llama | Arch::Gemma4).then_some(Role::HostTable);
         }
+        // Gemma 4 E-series: the per-layer embedding table and its projection
+        // (qwen4exp carries a table of the same name, handled below)
+        "per_layer_token_embd.weight" | "per_layer_model_proj.weight"
+            if cfg.arch == Arch::Gemma4 && cfg.n_embd_per_layer > 0 =>
+        {
+            return Some(Role::Matrix);
+        }
+        "per_layer_proj_norm.weight" if cfg.arch == Arch::Gemma4 && cfg.n_embd_per_layer > 0 => {
+            return Some(Role::Norm);
+        }
         _ => {}
     }
     if cfg.arch == Arch::Qwen4Exp {
@@ -219,28 +229,84 @@ pub(crate) fn role(cfg: &Config, name: &str) -> Option<Role> {
     }
     let rest = name.strip_prefix("blk.")?;
     let (layer, base) = rest.split_once('.')?;
-    if layer.parse::<usize>().ok()? >= cfg.n_layer {
+    let layer = layer.parse::<usize>().ok()?;
+    if layer >= cfg.n_layer {
         return None;
     }
     let qk_norms = matches!(
         cfg.arch,
-        Arch::Qwen3 | Arch::Qwen3Moe | Arch::Gemma3 | Arch::Gemma4
+        Arch::Qwen3
+            | Arch::Qwen3Moe
+            | Arch::Gemma3
+            | Arch::Gemma4
+            | Arch::MuseGlimmer
+            | Arch::Flint
     );
-    let gemma = matches!(cfg.arch, Arch::Gemma3 | Arch::Gemma4);
+    let post_norms = matches!(cfg.arch, Arch::Gemma3 | Arch::Gemma4 | Arch::MuseGlimmer);
+    // Flint routes its experts only past the leading dense layers
+    let routed = match cfg.arch {
+        Arch::Qwen3Moe => true,
+        Arch::Flint => layer >= cfg.dense_lead,
+        // Gemma 4 routes a layer when the file gives it a router; the loader
+        // makes that per-layer choice, the accounting one for all of them
+        Arch::Gemma4 if cfg.n_expert > 0 => true,
+        _ => false,
+    };
+    // Gemma 4's mixture-of-experts layers carry their own norms around the
+    // shared dense MLP and the routed experts
+    let gemma4_moe = cfg.arch == Arch::Gemma4 && cfg.n_expert > 0;
+    // Gemma 4 E-series: every layer carries the per-layer embedding block
+    let gemma4_ple = cfg.arch == Arch::Gemma4 && cfg.n_embd_per_layer > 0;
     match base {
         "attn_q.weight" | "attn_k.weight" | "attn_v.weight" | "attn_output.weight" => {
+            // a layer that shares another's keys and values computes queries
+            // only: llama.cpp requests its key and value weights
+            // TENSOR_NOT_REQUIRED (`gemma4.cpp`'s `kv_flags`) and never reads
+            // them, and the loader here leaves them out too
+            if cfg.arch == Arch::Gemma4
+                && cfg.kv_source_of(layer).is_some()
+                && matches!(base, "attn_k.weight" | "attn_v.weight")
+            {
+                return None;
+            }
             Some(Role::Matrix)
         }
+        "attn_gate.weight" => (cfg.arch == Arch::MuseGlimmer).then_some(Role::Matrix),
+        "attn_sinks.weight" => (cfg.arch == Arch::Flint).then_some(Role::Norm),
         "attn_norm.weight" | "ffn_norm.weight" => Some(Role::Norm),
-        "attn_q_norm.weight" | "attn_k_norm.weight" => qk_norms.then_some(Role::Norm),
-        "post_attention_norm.weight" | "post_ffw_norm.weight" => gemma.then_some(Role::Norm),
-        "layer_output_scale.weight" => (cfg.arch == Arch::Gemma4).then_some(Role::Norm),
-        "ffn_gate_inp.weight" => (cfg.arch == Arch::Qwen3Moe).then_some(Role::Router),
-        "ffn_gate_exps.weight" | "ffn_up_exps.weight" | "ffn_down_exps.weight" => {
-            (cfg.arch == Arch::Qwen3Moe).then_some(Role::Matrix)
+        "attn_q_norm.weight" | "attn_k_norm.weight" => {
+            // as above: a shared layer's keys belong to its source
+            if base == "attn_k_norm.weight"
+                && cfg.arch == Arch::Gemma4
+                && cfg.kv_source_of(layer).is_some()
+            {
+                return None;
+            }
+            qk_norms.then_some(Role::Norm)
         }
+        "post_attention_norm.weight" | "post_ffw_norm.weight" => post_norms.then_some(Role::Norm),
+        "pre_ffw_norm_2.weight" | "post_ffw_norm_1.weight" | "post_ffw_norm_2.weight" => {
+            gemma4_moe.then_some(Role::Norm)
+        }
+        "layer_output_scale.weight" => (cfg.arch == Arch::Gemma4).then_some(Role::Norm),
+        // Gemma 4 E-series: the per-layer embedding block
+        "inp_gate.weight" | "proj.weight" => gemma4_ple.then_some(Role::Matrix),
+        "post_norm.weight" => gemma4_ple.then_some(Role::Norm),
+        "ffn_gate_inp.weight" => routed.then_some(Role::Router),
+        "ffn_gate_inp.scale" => gemma4_moe.then_some(Role::Norm),
+        "ffn_gate_exps.weight" | "ffn_up_exps.weight" | "ffn_down_exps.weight" => {
+            routed.then_some(Role::Matrix)
+        }
+        "ffn_gate_shexp.weight" | "ffn_up_shexp.weight" | "ffn_down_shexp.weight" => {
+            (routed && cfg.arch == Arch::Flint).then_some(Role::Matrix)
+        }
+        // Gemma 4 keeps its shared dense MLP in every layer, routed or not
         "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight" => {
-            (cfg.arch != Arch::Qwen3Moe).then_some(Role::Matrix)
+            if cfg.arch == Arch::Gemma4 {
+                Some(Role::Matrix)
+            } else {
+                (!routed).then_some(Role::Matrix)
+            }
         }
         _ => None,
     }
@@ -254,16 +320,25 @@ const BLOCK_TENSORS: &[&str] = &[
     "attn_k.weight",
     "attn_v.weight",
     "attn_output.weight",
+    "attn_gate.weight",
+    "attn_sinks.weight",
     "attn_q_norm.weight",
     "attn_k_norm.weight",
     "post_attention_norm.weight",
     "post_ffw_norm.weight",
+    "pre_ffw_norm_2.weight",
+    "post_ffw_norm_1.weight",
+    "post_ffw_norm_2.weight",
     "ffn_norm.weight",
     "ffn_gate.weight",
     "ffn_up.weight",
     "ffn_down.weight",
     "layer_output_scale.weight",
+    "inp_gate.weight",
+    "proj.weight",
+    "post_norm.weight",
     "ffn_gate_inp.weight",
+    "ffn_gate_inp.scale",
     "ffn_gate_exps.weight",
     "ffn_up_exps.weight",
     "ffn_down_exps.weight",
@@ -297,8 +372,9 @@ const BLOCK_TENSORS: &[&str] = &[
 ];
 
 /// The tensors a model of this config can't load without: [`role`]'s, less
-/// the optional ones: `output.weight`, Llama's `rope_freqs.weight`, and
-/// Gemma 4's `attn_v` and `layer_output_scale`.
+/// the optional ones: `output.weight`, Llama's `rope_freqs.weight`, Gemma
+/// 4's `attn_v` and `layer_output_scale`, and the key and value tensors of
+/// Gemma 4's layers that share another layer's cache.
 pub(crate) fn required_tensors(cfg: &Config) -> impl Iterator<Item = String> + '_ {
     let top = [
         "token_embd.weight",
@@ -307,6 +383,8 @@ pub(crate) fn required_tensors(cfg: &Config) -> impl Iterator<Item = String> + '
         "output_hc_down.weight",
         "output_hc_up.weight",
         "per_layer_token_embd.weight",
+        "per_layer_model_proj.weight",
+        "per_layer_proj_norm.weight",
     ];
     let gemma4 = cfg.arch == Arch::Gemma4;
     let rope_freqs =
@@ -1059,12 +1137,20 @@ mod tests {
             rope_scale_swa: 1.0,
             sliding_window: None,
             swa_layers: Vec::new(),
+            rope_layers: Vec::new(),
             attn_scale: 1.0,
             embed_scale: None,
+            embed_norm: false,
             logit_softcap: None,
+            logit_scale: None,
+            post_norm_eps: None,
             n_expert: 0,
             n_expert_used: 0,
             n_ff_exp: 0,
+            dense_lead: 0,
+            n_ff_shexp: 0,
+            n_embd_per_layer: 0,
+            n_kv_shared: 0,
             qwen4: None,
         }
     }

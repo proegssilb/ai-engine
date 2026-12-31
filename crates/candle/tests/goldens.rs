@@ -3,26 +3,15 @@
 //!
 //! * `tiny-qwen3`: an architecture we run today. Prefill and decode logits
 //!   must match what transformers computed in f32.
-//! * `tiny-qwen4`: Qwen4-35B-A3B in miniature (`qwen4exp`). We can't run it
-//!   yet. These tests pin the fixture itself: the GGUF must say what the
-//!   Hugging Face config said, and the golden file must have every tensor the
-//!   future per-block tests will compare against.
-//!
-//! TODO(milestone 2, the Qwen4 blocks): once `qwen4exp` loads, compare per
-//! block against the goldens of `tiny-qwen4`, each with its own test next to
-//! the block, feeding it the golden input and comparing with the golden
-//! output (names in `tools/goldens/README.md`):
-//!   * hyper-connection: `layer.{i}.attn_hc.in` -> `.pre` and `.inject_w`;
-//!     `layer.{i}.out` from `.in`, the mixer output and the inject weights
-//!   * gated DeltaNet with its convolution: `layer.{i}.attn_hc.pre` ->
-//!     `layer.{i}.mixer.out`, and `state.recurrent` / `state.conv` after the
-//!     prefill and after each decode step
-//!   * QSA attention with its indexer: the same, plus `indexer.topk`
-//!   * MoE with the shared expert: `mlp_hc.pre` -> `moe.out` (router
-//!     logits, top-k, routed and shared parts separately)
-//!   * PLE n-gram embedding at layer 1: token ids -> `ple.ngram_emb`, then
-//!     `ple.out`
-//!   * the final hyper-connection mixer: `final.mix`, then `logits`
+//! * `tiny-qwen4`: Qwen4-35B-A3B in miniature (`qwen4exp`). The end-to-end
+//!   logit comparison lives in `qwen4_e2e.rs`; the per-block comparisons the
+//!   goldens were captured for live next to each block: hyper-connections in
+//!   `qwen4_hyper.rs`, gated DeltaNet with its convolution in
+//!   `qwen4_delta_net.rs`, QSA attention with its indexer in `qwen4_qsa.rs`,
+//!   MoE with the shared expert in `qwen4_moe.rs`, PLE n-gram embedding in
+//!   `qwen4_ple.rs`. The fixture itself is pinned here: the GGUF must say what
+//!   the Hugging Face config said, and the golden file must have every tensor
+//!   those tests compare against (names in `tools/goldens/README.md`).
 
 mod common;
 // Not in common/mod.rs: aie-worker's tests include that file and have no candle_core.

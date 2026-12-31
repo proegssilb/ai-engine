@@ -54,6 +54,9 @@ fn pre_tokenizer(pre: &str) -> Option<PreTok> {
     };
     match pre {
         "qwen2" | "deepseek-r1-qwen" => Some(plain(&[QWEN2_SPLIT])),
+        // Flint: three regexes in llama.cpp's order (llama-vocab.cpp's
+        // `LLAMA_VOCAB_PRE_TYPE_FLINT`)
+        "flint" => Some(plain(FLINT_SPLITS)),
         "qwen35" => Some(plain(&[QWEN35_SPLIT])),
         // Qwen 3.5's split, but llama.cpp also turns on `ignore_merges`
         "qwen4" => Some(PreTok {
@@ -95,9 +98,18 @@ const LLAMA3_SPLIT: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|
 /// GPT-2's pre-tokenizer, as llama.cpp writes it (`LLAMA_VOCAB_PRE_TYPE_GPT2`).
 const GPT2_SPLIT: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)";
 
+/// Flint's pre-tokenizer, as llama.cpp writes it
+/// (`LLAMA_VOCAB_PRE_TYPE_FLINT`): runs of one to three digits, then CJK and
+/// kana runs, then words.
+const FLINT_SPLITS: &[&str] = &[
+    r"\p{N}{1,3}",
+    "[一-龥぀-ゟ゠-ヿ]+",
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+];
+
 /// The pre-tokenizer names [`pre_tokenizer`] knows, for error messages.
-const KNOWN_PRE: &str = "\"qwen2\", \"deepseek-r1-qwen\", \"qwen35\", \"qwen4\", \"gpt-2\", \"smollm\", \
-     \"llama-bpe\" (and its aliases)";
+const KNOWN_PRE: &str = "\"qwen2\", \"deepseek-r1-qwen\", \"qwen35\", \"qwen4\", \"flint\", \
+     \"gpt-2\", \"smollm\", \"llama-bpe\" (and its aliases)";
 
 /// SentencePiece's stand-in for a space ("▁", U+2581).
 const SPM_SPACE: &str = "\u{2581}";
@@ -315,6 +327,12 @@ fn eog_ids(g: &Gguf, texts: &[String], eos: Option<Token>) -> HashSet<Token> {
     eog.extend(eos);
     for name in EOG_TEXTS {
         eog.extend(ids.get(name).copied());
+    }
+    // Flint's two chat markers end generation as well (llama-vocab.cpp)
+    if g.get_str("tokenizer.ggml.pre") == Some("flint") {
+        for name in ["<|user|>", "<|observation|>"] {
+            eog.extend(ids.get(name).copied());
+        }
     }
     // the ids the file names, else the tokens found by their text
     for key in [
@@ -1271,6 +1289,25 @@ mod tests {
         }
         assert!(!pre_tokenizer("qwen35").unwrap().ignore_merges);
         assert!(pre_tokenizer("qwen4").unwrap().ignore_merges);
+    }
+
+    #[test]
+    fn flint_splits_as_llama_cpp() {
+        // digits in runs of up to three, CJK and kana in their own runs,
+        // then GPT-2-like words with contractions
+        let cases: &[(&str, &[&str])] = &[
+            ("1234567", &["123", "456", "7"]),
+            ("a12bc", &["a", "12", "bc"]),
+            ("你好世界，好", &["你好世界", "，", "好"]),
+            ("日本語と english", &["日本語と", " english"]),
+            ("I'm sure they'LL", &["I'm", " sure", " they'LL"]),
+            ("wait\n\nnext  gap", &["wait", "\n\n", "next", " ", " gap"]),
+        ];
+        for (text, want) in cases {
+            assert_eq!(split("flint", text), *want, "{text:?}");
+        }
+        let p = pre_tokenizer("flint").unwrap();
+        assert!(!p.ignore_merges && !p.add_bos);
     }
 
     #[test]

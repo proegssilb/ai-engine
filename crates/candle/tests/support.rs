@@ -353,26 +353,35 @@ fn gemma4_is_supported_and_its_other_variants_say_why_not() {
     let _serial = serial();
     let source = goldens::dir().join("tiny-gemma4.gguf");
     passes("gemma4", &source);
+    // the E-series hparams are no longer refused as variants. Sharing keys
+    // and values alone leaves the shared layers' own key, value and key-norm
+    // tensors in the file — a converted E-series file carries none of them —
+    // and `support` tolerates them the way llama.cpp does: it requests those
+    // tensors TENSOR_NOT_REQUIRED (`gemma4.cpp`'s `kv_flags`) and never reads
+    // them, and so does the loader here, which computes queries only for a
+    // shared layer; a file that sets the per-layer width without its table is
+    // refused for what it lacks
+    let shared = rewritten(
+        &source,
+        "gemma4",
+        &Change {
+            kv: &[("gemma4.attention.shared_kv_layers", Value::U32(2))],
+            ..Default::default()
+        },
+    );
+    let shards = aie_gguf::open_shards(&shared.0, false).expect("the headers parse");
+    assert_eq!(support(&shards), Ok(()));
     let check = |what: &str, change: Change, words: &[&str]| {
         fails(what, &rewritten(&source, "gemma4", &change).0, words);
     };
-    for (key, word) in [
-        (
-            "gemma4.embedding_length_per_layer_input",
-            "per-layer embeddings",
-        ),
-        ("gemma4.attention.shared_kv_layers", "share keys"),
-        ("gemma4.expert_count", "mixture-of-experts"),
-    ] {
-        check(
-            key,
-            Change {
-                kv: &[(key, Value::U32(2))],
-                ..Default::default()
-            },
-            &[word],
-        );
-    }
+    check(
+        "per-layer embeddings without their table",
+        Change {
+            kv: &[("gemma4.embedding_length_per_layer_input", Value::U32(2))],
+            ..Default::default()
+        },
+        &["per_layer_token_embd.weight"],
+    );
     check(
         "no rope_freqs",
         Change {

@@ -10,6 +10,52 @@ Nothing here is C++: the goldens come from transformers, not from a new
 llama.cpp tool. llama.cpp is used only for its converter
 (`vendor/llama.cpp/convert_hf_to_gguf.py`), to make the GGUFs.
 
+## Models built at test time, checked against the vendored llama.cpp
+
+The transformers-first route above needs Hugging Face transformers and torch
+(pinned in `requirements.txt`, installed by `regenerate.sh` into a venv). That
+Python stack is not available in this workspace's environment, so the
+architectures added since — Gemma 4's 26B-A4B and E2B/E4B, Muse-Glimmer,
+Flint, and the audio seam — use no committed goldens at all. Their tests build
+tiny random models at test time and check them against the engine this
+repository vendors:
+
+* **Fixtures are written at test time** with the `aie-gguf` writer
+  (`aie_gguf::write::Writer`). `crates/candle/tests/common/mod.rs` has a
+  `Kind` per architecture and `tiny_with`, which builds a small random model
+  around a vocabulary from `vendor/llama.cpp/models/`; `gemma4_moe.rs`,
+  `gemma4_e.rs`, `audio_seam.rs`, `flint.rs`, `muse_glimmer.rs` and
+  `support.rs` rewrite or extend the committed `tiny-gemma4.gguf` /
+  `tiny-qwen3.gguf` the same way — adding expert tensors, per-layer embedding
+  blocks, an `mm.a.input_projection.weight`, sinks, metadata keys. Nothing new
+  is committed, and CI stays Python-free.
+* **The oracle is the vendored llama.cpp** (the Dec 3 pin under `vendor/`),
+  through `common/mod.rs`'s `LlamaCpp` (greedy generation, token for token)
+  and `common/llama_logits.rs` (step-by-step logits through the raw bindings,
+  with settings that vary llama.cpp's own summation order as a noise
+  baseline). The greedy-agreement tests are `tiny_parity.rs`,
+  `muse_glimmer.rs`, `flint.rs`, `gemma4_moe.rs`
+  (`logits_match_llama_cpp`, `every_layer_matches_llama_cpp`) and
+  `gemma4_e.rs`. Where a fused prefill-attention kernel exists (CUDA builds),
+  `flint.rs` also runs its parity with `AIE_CANDLE_PREFILL_ATTN=candle`, by
+  re-executing the test binary as a child because the env is read once per
+  process. Real-size models go through the same oracle via `real_models.rs`
+  when `AIE_CANDLE_TEST_MODELS` points at them.
+* **What this guarantees**: our graph computes what llama.cpp's graph
+  computes — the same tensors read the same way, the same text out on tiny
+  models — not what transformers computes. For the committed Qwen
+  architectures candle also matches transformers' own outputs to 1e-4..1e-3
+  (`qwen4_e2e.rs`, `goldens.rs`), but for the new architectures agreement
+  with transformers was never directly observable here; the converter-side
+  conventions (Muse's norm shift and rope unpermute, Flint's sink rename) are
+  mirrored from llama.cpp's loader instead.
+
+The committed goldens remain the reference for what they cover: `goldens.rs`
+still pins `tiny-qwen3` and `tiny-qwen4`, and `gemma4.rs`'s
+`a_recording_matches_transformers` compares the audio embedder against the
+transformers-produced `tiny-gemma4-audio.goldens.safetensors`, captured while
+that Python stack was still available.
+
 ## Files
 
 | File | What it does |

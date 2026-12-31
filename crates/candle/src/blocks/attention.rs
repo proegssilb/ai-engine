@@ -21,7 +21,10 @@ use std::any::Any;
 pub(crate) enum Qkv {
     Split {
         wq: QMatMul,
-        wk: QMatMul,
+        /// `None`: queries only — the layer reads another layer's keys and
+        /// values (Gemma 4 E-series' shared KV), so there is nothing to
+        /// project but the queries.
+        wk: Option<QMatMul>,
         /// `None`: the values are the key projection's output (Gemma 4's
         /// `attention_k_eq_v`).
         wv: Option<QMatMul>,
@@ -34,25 +37,39 @@ pub(crate) enum Qkv {
 }
 
 impl Qkv {
-    /// `(q, k, v)` for the rows `x`, each `(rows, dim)`.
-    pub(crate) fn forward(&self, x: &Tensor, kernels: bool) -> Result<(Tensor, Tensor, Tensor)> {
+    /// `(q, Some((k, v)))` for the rows `x`, each `(rows, dim)`; `(q, None)`
+    /// for a [`Qkv::Split`] without a key projection.
+    pub(crate) fn forward(
+        &self,
+        x: &Tensor,
+        kernels: bool,
+    ) -> Result<(Tensor, Option<(Tensor, Tensor)>)> {
         let mul = |w: &QMatMul| ops::matvec(w, x, kernels);
         match self {
             Qkv::Split { wq, wk, wv } => {
-                let (q, k) = (mul(wq)?, mul(wk)?);
-                let v = match wv {
-                    Some(wv) => mul(wv)?,
-                    None => k.clone(),
+                let q = mul(wq)?;
+                let kv = match wk {
+                    Some(wk) => {
+                        let k = mul(wk)?;
+                        let v = match wv {
+                            Some(wv) => mul(wv)?,
+                            None => k.clone(),
+                        };
+                        Some((k, v))
+                    }
+                    None => None,
                 };
-                Ok((q, k, v))
+                Ok((q, kv))
             }
             Qkv::Fused { w, q_dim, kv_dim } => {
                 let y = mul(w)?;
                 // one row is a contiguous run, so its slices are views
                 Ok((
                     y.narrow(1, 0, *q_dim)?,
-                    y.narrow(1, *q_dim, *kv_dim)?,
-                    y.narrow(1, q_dim + kv_dim, *kv_dim)?,
+                    Some((
+                        y.narrow(1, *q_dim, *kv_dim)?,
+                        y.narrow(1, q_dim + kv_dim, *kv_dim)?,
+                    )),
                 ))
             }
         }
@@ -73,6 +90,9 @@ pub(crate) fn fused_qkv_enabled() -> bool {
 pub(crate) struct Attention {
     pub(crate) qkv: Qkv,
     pub(crate) wo: QMatMul,
+    /// `sigmoid(gate @ x)` multiplies the attention output before `wo`, `x`
+    /// the normalized block input (Muse-Glimmer).
+    pub(crate) gate: Option<QMatMul>,
     /// Per-head RMS norms of the queries and keys (Qwen 3, Gemma 3).
     pub(crate) q_norm: Option<Tensor>,
     pub(crate) k_norm: Option<Tensor>,
@@ -85,12 +105,23 @@ pub(crate) struct Attention {
     /// `Some(n)`: the layer attends only to the last `n` tokens and reads
     /// the local rope tables. `None`: full attention, the global tables.
     pub(crate) window: Option<usize>,
+    /// Whether RoPE rotates this layer's queries and keys; Muse-Glimmer's
+    /// full-attention layers do not (`rope_pattern`).
+    pub(crate) rope: bool,
     /// Rope rotates adjacent pairs of values, not the two halves.
     pub(crate) interleaved: bool,
     /// Gemma 3 scales the queries by `attn_scale`; the others scale the
     /// scores.
     pub(crate) scale_queries: bool,
     pub(crate) attn_scale: f32,
+    /// `(n_head,)` per-head sink logits (Flint): a zero-value pseudo-key on
+    /// the softmax denominator. The attention kernels take none: with these,
+    /// the candle ops run instead.
+    pub(crate) sinks: Option<Tensor>,
+    /// `Some(src)`: the layer keeps no cache of its own (Gemma 4 E-series'
+    /// shared KV) — it computes queries only and reads the keys and values
+    /// of layer `src`, which holds them under the same shape and window.
+    pub(crate) kv_source: Option<usize>,
 }
 
 /// The fewest new tokens of one sequence for which prefill attention goes to
@@ -119,17 +150,22 @@ impl Block for Attention {
     }
 
     fn state(&self) -> StateNeed {
-        StateNeed::Kv {
-            n_kv_head: self.n_kv_head,
-            head_dim: self.head_dim,
-            aux_width: 0,
+        match self.kv_source {
+            // a layer that reads another's cache keeps nothing itself
+            Some(_) => StateNeed::None,
+            None => StateNeed::Kv {
+                n_kv_head: self.n_kv_head,
+                head_dim: self.head_dim,
+                aux_width: 0,
+            },
         }
     }
 
     /// Self-attention for the batch's rows `x`, `(rows, n_embd)`.
     /// Everything but the attention itself works on all rows at once; each
     /// sequence then stores its rows' keys and values in the pool and
-    /// attends over its own cache.
+    /// attends over its own cache. A layer with a [`kv_source`](Self::kv_source)
+    /// stores nothing and attends over its source layer's cache instead.
     fn forward(&self, x: &Tensor, cx: &mut StepCx<'_, '_>) -> Result<Tensor> {
         let il = cx.il;
         let kernels = cx.kernels(x);
@@ -138,37 +174,54 @@ impl Block for Attention {
         let pool = &mut *cx.pool;
         let work = &mut *cx.work;
         let rows = x.dim(0)?;
-        let (q, k, v) = self.qkv.forward(x, kernels)?;
+        // a shared layer reads its source's cache, whatever it computes
+        let src = self.kv_source.unwrap_or(il);
+        let (q, kv) = self.qkv.forward(x, kernels)?;
         let q = q.reshape((1, rows, self.n_head, self.head_dim))?;
-        let k = k.reshape((1, rows, self.n_kv_head, self.head_dim))?;
-        let v = v.reshape((1, rows, self.n_kv_head, self.head_dim))?;
         // per-head norms act on the last axis, before the rotation
         let q = match &self.q_norm {
             Some(w) => ops::rms_norm(&q, w, self.rms_eps)?,
             None => q,
         };
-        let k = match &self.k_norm {
-            Some(w) => ops::rms_norm(&k, w, self.rms_eps)?,
-            None => k,
-        };
-        let v = if self.value_norm {
-            let ones = Tensor::ones(self.head_dim, v.dtype(), v.device())?;
-            ops::rms_norm(&v, &ones, self.rms_eps)?
-        } else {
-            v
-        };
         // (1, rows, heads, d) -> (1, heads, rows, d)
         let q = q.transpose(1, 2)?.contiguous()?;
-        let k = k.transpose(1, 2)?.contiguous()?;
-        let v = v.transpose(1, 2)?.contiguous()?;
         let sliding = self.window.is_some();
-        let (cos, sin) = if sliding {
-            tables.rope_swa.as_ref().unwrap_or(&tables.rope_full)
-        } else {
-            &tables.rope_full
+        let rope = |t: Tensor| -> Result<Tensor> {
+            if !self.rope {
+                return Ok(t);
+            }
+            let (cos, sin) = if sliding {
+                tables.rope_swa.as_ref().unwrap_or(&tables.rope_full)
+            } else {
+                &tables.rope_full
+            };
+            ops::rope(&t, cos, sin, self.interleaved)
         };
-        let q = ops::rope(&q, cos, sin, self.interleaved)?;
-        let k = ops::rope(&k, cos, sin, self.interleaved)?;
+        let q = rope(q)?;
+        let (k, v) = match kv {
+            Some((k, v)) => {
+                let k = k.reshape((1, rows, self.n_kv_head, self.head_dim))?;
+                let v = v.reshape((1, rows, self.n_kv_head, self.head_dim))?;
+                let k = match &self.k_norm {
+                    Some(w) => ops::rms_norm(&k, w, self.rms_eps)?,
+                    None => k,
+                };
+                let v = if self.value_norm {
+                    let ones = Tensor::ones(self.head_dim, v.dtype(), v.device())?;
+                    ops::rms_norm(&v, &ones, self.rms_eps)?
+                } else {
+                    v
+                };
+                // (1, rows, heads, d) -> (1, heads, rows, d)
+                let (k, v) = (
+                    k.transpose(1, 2)?.contiguous()?,
+                    v.transpose(1, 2)?.contiguous()?,
+                );
+                (Some(rope(k)?), Some(v))
+            }
+            // queries only: there is nothing to store or rotate
+            None => (None, None),
+        };
         // Gemma 3 scales the queries; the others scale the scores
         let (q, score_scale) = if self.scale_queries {
             ((q * f64::from(self.attn_scale))?, 1.0)
@@ -188,8 +241,13 @@ impl Block for Attention {
             }
         };
         let q = round(q, testhooks::ggml::F32_QUERIES)?;
-        let k = round(k, testhooks::ggml::F32_CACHE)?;
-        let v = round(v, testhooks::ggml::F32_CACHE)?;
+        let (k, v) = match (k, v) {
+            (Some(k), Some(v)) => (
+                Some(round(k, testhooks::ggml::F32_CACHE)?),
+                Some(round(v, testhooks::ggml::F32_CACHE)?),
+            ),
+            _ => (None, None),
+        };
 
         let mut outs = Vec::with_capacity(spans.len());
         let batched = tables.decode.as_ref().map_or(&[][..], |d| &d.spans);
@@ -204,12 +262,16 @@ impl Block for Attention {
             }
             // this sequence's rows, as (1, heads, n, d)
             let part = |t: &Tensor| t.narrow(2, span.row, span.n);
-            let (qs, ks, vs) = (part(&q)?, part(&k)?, part(&v)?);
-            pool.write(il, w.kv, span.start, &ks, &vs)?;
+            let qs = part(&q)?;
+            // a shared layer stores nothing: its source keeps these positions
+            if let (Some(k), Some(v)) = (&k, &v) {
+                pool.write(il, w.kv, span.start, &part(k)?, &part(v)?)?;
+            }
             let index = if sliding { &st.blocks_swa } else { &st.blocks };
             let index = index.as_ref().expect("a sequence that is not batched");
-            let (k_all, v_all) = pool.gather(il, index)?;
-            if span.n >= PREFILL_ATTN_MIN_TOKENS
+            let (k_all, v_all) = pool.gather(src, index)?;
+            if self.sinks.is_none()
+                && span.n >= PREFILL_ATTN_MIN_TOKENS
                 && prefill_on_kernel(
                     aie_kernels::flash_attention_device(qs.device()),
                     self.n_head,
@@ -235,6 +297,7 @@ impl Block for Attention {
                 mask.as_ref(),
                 score_scale,
                 QSA_SCORE_BYTES,
+                self.sinks.as_ref(),
             )?);
         }
         for d in tables.decode.iter().flat_map(|t| &t.groups) {
@@ -247,37 +310,42 @@ impl Block for Attention {
             };
             let qd = pick(&q)?.transpose(0, 2)?.contiguous()?;
             let store = |t: &Tensor| pick(t)?.squeeze(0)?.transpose(0, 1)?.contiguous();
-            let shape = (self.n_kv_head, self.head_dim);
-            let kind = (sliding, shape.0, shape.1);
-            let Some((_, write)) = d.write.iter().find(|(s, _)| *s == kind) else {
-                bail!("layer {il}: no rows were planned for keys and values of {shape:?}");
-            };
-            pool.write_rows(il, write, &store(&k)?, &store(&v)?)?;
-            for &i in &d.spans {
-                let end = spans[i].start + 1;
-                pool.mark_written(work[i].kv, end);
+            // a shared layer stores nothing and reads its source's rows
+            if let (Some(k), Some(v)) = (&k, &v) {
+                let shape = (self.n_kv_head, self.head_dim);
+                let kind = (sliding, shape.0, shape.1);
+                let Some((_, write)) = d.write.iter().find(|(s, _)| *s == kind) else {
+                    bail!("layer {il}: no rows were planned for keys and values of {shape:?}");
+                };
+                pool.write_rows(il, write, &store(k)?, &store(v)?)?;
+                for &i in &d.spans {
+                    let end = spans[i].start + 1;
+                    pool.mark_written(work[i].kv, end);
+                }
             }
             // our kernel gathers from the pool itself; otherwise gather and
             // attend
-            let (k_pool, v_pool) = pool.layer(il);
+            let (k_pool, v_pool) = pool.layer(src);
             let keys = match &d.swa {
                 Some(swa) if sliding => swa,
                 _ => &d.full,
             };
-            if let Some(o) = aie_kernels::decode_attention(
-                &qd.squeeze(2)?,
-                k_pool,
-                v_pool,
-                &keys.gather,
-                &keys.lens,
-                keys.max_len,
-                score_scale as f32,
-                self.window,
-            )? {
+            if self.sinks.is_none()
+                && let Some(o) = aie_kernels::decode_attention(
+                    &qd.squeeze(2)?,
+                    k_pool,
+                    v_pool,
+                    &keys.gather,
+                    &keys.lens,
+                    keys.max_len,
+                    score_scale as f32,
+                    self.window,
+                )?
+            {
                 outs.push(o);
                 continue;
             }
-            let (k_all, v_all) = pool.gather_rows(il, &keys.gather, n)?;
+            let (k_all, v_all) = pool.gather_rows(src, &keys.gather, n)?;
             // (b, n_head * head_dim): one output row per sequence of the group
             outs.push(ops::attention(
                 &qd,
@@ -285,6 +353,7 @@ impl Block for Attention {
                 &v_all,
                 keys.mask.as_ref(),
                 score_scale,
+                self.sinks.as_ref(),
             )?);
         }
         let mut out = if outs.len() == 1 {
@@ -294,6 +363,12 @@ impl Block for Attention {
         };
         if let Some(u) = tables.decode.as_ref().and_then(|d| d.unpermute.as_ref()) {
             out = out.index_select(u, 0)?;
+        }
+        // Muse-Glimmer: sigmoid(gate @ x) onto the attention output, before
+        // o_proj (`x` is the block's normalized input)
+        if let Some(gate) = &self.gate {
+            let g = candle_nn::ops::sigmoid(&ops::matvec(gate, x, kernels)?)?;
+            out = (out * g)?;
         }
         ops::matvec(&self.wo, &out, kernels)
     }
@@ -336,7 +411,7 @@ mod tests {
         .unwrap();
         let split = Qkv::Split {
             wq: QMatMul::from_qtensor(q).unwrap(),
-            wk: QMatMul::from_qtensor(k).unwrap(),
+            wk: Some(QMatMul::from_qtensor(k).unwrap()),
             wv: Some(QMatMul::from_qtensor(v).unwrap()),
         };
         let fused = Qkv::Fused {
@@ -346,14 +421,14 @@ mod tests {
         };
         for rows in [1, 5] {
             let x = Tensor::from_vec(noise(rows * n_embd, 9), (rows, n_embd), &dev).unwrap();
-            let (a, b) = (
-                split.forward(&x, false).unwrap(),
-                fused.forward(&x, false).unwrap(),
-            );
-            for (a, b) in [(a.0, b.0), (a.1, b.1), (a.2, b.2)] {
-                let flat = |t: Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-                assert_eq!(flat(a), flat(b));
-            }
+            let (q, kv) = split.forward(&x, false).unwrap();
+            let (fq, fkv) = fused.forward(&x, false).unwrap();
+            let flat = |t: Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            assert_eq!(flat(q), flat(fq));
+            let (k, v) = kv.expect("the split has keys");
+            let (fk, fv) = fkv.expect("the fused has keys");
+            assert_eq!(flat(k), flat(fk));
+            assert_eq!(flat(v), flat(fv));
         }
     }
 }

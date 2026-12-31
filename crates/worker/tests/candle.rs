@@ -1024,12 +1024,13 @@ async fn pictures_are_refused_with_the_reason() {
         ),
         (Backend::Candle, 0, None, "turned off"),
         (Backend::Llama, 4096, None, "need the candle backend"),
-        // a vision file that doesn't load leaves the model serving text
+        // a vision file that doesn't load leaves the model serving text: the
+        // reason names the model (it has no audio projector either)
         (
             Backend::Candle,
             4096,
             Some(model.0.clone()),
-            "the text model can't take images",
+            "doesn't take pictures",
         ),
     ];
     for (i, (backend, tokens, vision, why)) in cases.into_iter().enumerate() {
@@ -1354,7 +1355,14 @@ async fn a_recording_is_served_counted_and_cached_by_content() {
     let (mut c, _socket) = start(audio_config(), "audio").await;
     let status = c.status(StatusRequest {}).await.unwrap().into_inner();
     assert!(status.audio && !status.vision, "{status:?}");
-    assert!(status.vision_unavailable.contains("Gemma 4"), "{status:?}");
+    // the load warns about the pictures rather than skipping them silently:
+    // the reason names the model and its mmproj's projector
+    assert!(
+        status
+            .vision_unavailable
+            .contains("takes audio (its mmproj file holds a gemma4ua projector), not pictures"),
+        "{status:?}"
+    );
     // the dry run's prediction is what the load counted, the audio weights
     // with it
     let memory: Vec<aie_worker::Measured> = serde_json::from_str(&status.memory_json).unwrap();
@@ -1408,7 +1416,8 @@ async fn a_recording_is_served_counted_and_cached_by_content() {
     }
     let pictured = chat(serde_json::json!([{ "type": "image", "data": "AQ==" }]));
     let e = c.generate(ask(vec![], pictured)).await.unwrap_err();
-    assert!(e.message().contains("don't take pictures"), "{e}");
+    // the reason is the load's: it takes audio, not pictures
+    assert!(e.message().contains("not pictures"), "{e}");
 
     // without the file, the reason says how to get it
     let mut cfg = audio_config();

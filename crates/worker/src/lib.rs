@@ -44,13 +44,14 @@ pub fn mmproj_has_pictures(mmproj: &std::path::Path) -> bool {
     !aie_gguf::Gguf::open_header(mmproj).is_ok_and(|g| candle_backend::gemma4_mmproj(&g))
 }
 
-/// Whether the model and its `mmproj` file are ones whose audio candle runs.
+/// Whether the model and its `mmproj` file are ones whose audio candle runs:
+/// the model loads, and the file holds an audio projector this engine
+/// implements — whichever architecture the model is. One that doesn't read is
+/// only found out at load.
 pub fn takes_audio(shards: &[aie_gguf::Shard], mmproj: &std::path::Path) -> bool {
-    shards
-        .first()
-        .is_some_and(|s| s.gguf.architecture() == Some("gemma4"))
-        && chat_support(shards).is_ok()
-        && aie_gguf::Gguf::open_header(mmproj).is_ok_and(|g| aie_candle::audio::in_file(&g))
+    chat_support(shards).is_ok()
+        && aie_gguf::Gguf::open_header(mmproj)
+            .is_ok_and(|g| aie_candle::audio::AudioProjector::from_mmproj(&g).is_some())
 }
 
 pub use aie_backend::{Stop, Utf8Stream};
@@ -571,7 +572,8 @@ fn image_pad(meta: &aie_gguf::Gguf) -> Option<aie_backend::Token> {
     aie_backend::Token::try_from(id).ok()
 }
 
-/// Gemma 4's audio marks, by their texts in the vocabulary.
+/// The audio marks, by their texts in the vocabulary: whatever the model's
+/// architecture, a recording's place is marked with these.
 fn audio_marks(meta: &aie_gguf::Gguf) -> Option<recordings::Marks> {
     let tokens = meta.get("tokenizer.ggml.tokens")?.as_array()?;
     let id = |text: &str| {

@@ -483,7 +483,7 @@ impl Qsa {
             }
             let mask = Tensor::from_vec(mask, (m, n_keys), device)?;
             let qs = q.narrow(2, from, m)?.contiguous()?;
-            outs.push(ops::attention(&qs, &k, &v, Some(&mask), scale)?);
+            outs.push(ops::attention(&qs, &k, &v, Some(&mask), scale, None)?);
         }
         Ok(outs)
     }
@@ -750,7 +750,7 @@ impl Block for Qsa {
                 let qs = qs.narrow(2, from, m)?.contiguous()?;
                 if let Some((k_all, v_all)) = &all {
                     let mask = selection_mask(&sel, self.selection_width(), total, x.device())?;
-                    outs.push(ops::attention(&qs, k_all, v_all, Some(&mask), scale)?);
+                    outs.push(ops::attention(&qs, k_all, v_all, Some(&mask), scale, None)?);
                 } else {
                     // (m, heads, d) for the kernel; not for a decode step,
                     // whose kernels are `attend_kernels`

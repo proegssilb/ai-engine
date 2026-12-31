@@ -295,7 +295,10 @@ pub fn mask(
 /// batch of decoding rows, all padded to `total`). `mask` is added to the
 /// scores: `(n, total)`, or `(b, 1, 1, 1, total)` for a batch. `scale`
 /// multiplies the scores (pass 1.0 when the queries were scaled already).
-/// The result is `(b * n, n_head * head_dim)`.
+/// `sinks`, `(n_head,)`: a zero-value pseudo-key per head whose (unscaled)
+/// logit joins the softmax denominator only (Flint), so the weights sum to
+/// less than 1; `None` attends plainly. The result is
+/// `(b * n, n_head * head_dim)`.
 ///
 /// The `n_head / n_kv_head` query heads that share a key/value head are
 /// stacked into the rows of one matrix product, so the keys and values are
@@ -306,6 +309,7 @@ pub fn attention(
     v: &Tensor,
     mask: Option<&Tensor>,
     scale: f64,
+    sinks: Option<&Tensor>,
 ) -> Result<Tensor> {
     let (b, n_head, n, head_dim) = q.dims4()?;
     let (_, n_kv_head, total, _) = k.dims4()?;
@@ -323,7 +327,38 @@ pub fn attention(
             .broadcast_add(m)?
             .reshape((b, n_kv_head, group * n, total))?;
     }
-    let probs = candle_nn::ops::softmax_last_dim(&scores)?;
+    // one sink logit per score row: head h feeds the rows of group `h %
+    // group` of key/value head `h / group`, the same order as the queries
+    let sink = sinks.map(|s| {
+        s.reshape((n_kv_head, group))
+            .unwrap()
+            .unsqueeze(2)
+            .unwrap()
+            .expand((n_kv_head, group, n))
+            .unwrap()
+            .contiguous()
+            .unwrap()
+            .reshape((1, n_kv_head, group * n, 1))
+            .unwrap()
+    });
+    let probs = match &sink {
+        None => candle_nn::ops::softmax_last_dim(&scores)?,
+        // llama.cpp's correction (ggml-cpu's `soft_max` with sinks): the
+        // maximum and the denominator include the sink, the numerator does
+        // not get one, so the masked rows stay finite and the weights sum
+        // below 1
+        Some(sink) => {
+            let max = scores
+                .max_keepdim(candle_core::D::Minus1)?
+                .broadcast_maximum(sink)?;
+            let e = scores.broadcast_sub(&max)?.exp()?;
+            let e_sink = sink.broadcast_sub(&max)?.exp()?;
+            let denom = e
+                .sum_keepdim(candle_core::D::Minus1)?
+                .broadcast_add(&e_sink)?;
+            e.broadcast_div(&denom)?
+        }
+    };
     let out = probs.matmul(v)?; // (1, n_kv_head, group * n, d)
     out.reshape((b, n_head, n, head_dim))?
         .transpose(1, 2)?
@@ -344,12 +379,13 @@ pub(crate) fn attention_in_pieces(
     mask: Option<&Tensor>,
     scale: f64,
     limit: usize,
+    sinks: Option<&Tensor>,
 ) -> Result<Tensor> {
     let (_, n_head, n, head_dim) = q.dims4()?;
     let total = k.dim(2)?;
     let rows = (limit / (n_head * total * 4).max(1)).max(PIECE_ROWS);
     if rows >= n {
-        return attention(q, k, v, mask, scale);
+        return attention(q, k, v, mask, scale, sinks);
     }
     // one tensor for all of them: small results kept until a `cat` would
     // fragment the CUDA pool
@@ -360,7 +396,7 @@ pub(crate) fn attention_in_pieces(
         let m = rows.min(n - from);
         let q = q.narrow(2, from, m)?.contiguous()?;
         let mask = mask.map(|t| t.narrow(0, from, m)).transpose()?;
-        out.slice_set(&attention(&q, k, v, mask.as_ref(), scale)?, 0, from)?;
+        out.slice_set(&attention(&q, k, v, mask.as_ref(), scale, sinks)?, 0, from)?;
     }
     Ok(out)
 }
@@ -435,12 +471,46 @@ mod tests {
                 let t = t.unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
                 t.iter().map(|x| x.to_bits()).collect()
             };
-            let whole = flat(attention(&q, &k, &v, mask.as_ref(), 0.5));
+            let whole = flat(attention(&q, &k, &v, mask.as_ref(), 0.5, None));
             for rows in [1, 2, 3, 4, 5, 6, 7, 9, 12, 16, 33, 36, 37] {
                 let limit = rows * heads * total * 4;
-                let pieces = attention_in_pieces(&q, &k, &v, mask.as_ref(), 0.5, limit);
+                let pieces = attention_in_pieces(&q, &k, &v, mask.as_ref(), 0.5, limit, None);
                 assert!(flat(pieces) == whole, "{heads} heads, {rows} rows");
             }
+        }
+    }
+
+    /// A sink of logit 0 with the queries and keys the identity: every score
+    /// row holds one `e` and `n - 1` ones, so the weights sum to
+    /// `(e + n - 1) / (e + n)` — below 1, the sink in the denominator only.
+    #[test]
+    fn sinks_join_the_denominator_only() {
+        let dev = Device::Cpu;
+        let n = 4usize;
+        let eye = Tensor::eye(n, candle_core::DType::F32, &dev).unwrap();
+        let q = eye.reshape((1, 1, n, n)).unwrap();
+        let k = eye.reshape((1, 1, n, n)).unwrap();
+        let v = Tensor::ones((1, 1, n, n), candle_core::DType::F32, &dev).unwrap();
+        let sinks = Tensor::zeros((1,), candle_core::DType::F32, &dev).unwrap();
+        let e = std::f32::consts::E;
+        let want = (e + n as f32 - 1.0) / (e + n as f32);
+        let out = attention(&q, &k, &v, None, 1.0, Some(&sinks))
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        for g in &out {
+            assert!((g - want).abs() < 1e-5, "{g} against {want}");
+        }
+        let plain = attention(&q, &k, &v, None, 1.0, None)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        for g in &plain {
+            assert!((g - 1.0).abs() < 1e-5, "{g} against 1");
         }
     }
 

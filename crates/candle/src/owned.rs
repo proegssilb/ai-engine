@@ -311,7 +311,7 @@ impl Plan {
                         Qkv::Fused { w: qkv, .. } => quant(qkv, q_dim + 2 * kv_dim, c.n_embd),
                         Qkv::Split { wq, wk, wv } => {
                             quant(wq, q_dim, c.n_embd)
-                                && quant(wk, kv_dim, c.n_embd)
+                                && wk.as_ref().is_some_and(|wk| quant(wk, kv_dim, c.n_embd))
                                 && wv.as_ref().is_some_and(|wv| quant(wv, kv_dim, c.n_embd))
                         }
                     };

@@ -85,7 +85,7 @@ fn the_probe_adds_state_and_not_kv_and_changes_no_token() {
 #[test]
 fn a_session_reuses_all_but_the_last_token_of_a_prompt_sent_again() {
     let _serial = serial();
-    for kind in [Kind::Qwen3, Kind::Gemma3] {
+    for kind in [Kind::Qwen3, Kind::Gemma3, Kind::MuseGlimmer] {
         let model = load(kind, true);
         let p = prompt(&model, 40, 2);
         let mut s = model.new_session(256);
